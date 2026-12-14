@@ -1,0 +1,145 @@
+/** B2 API 以真实身份和仓储执行，只有模型调用使用测试替身。 */
+import { createHash, randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { B2GenerationResult, B2Task } from "@/domain/b2/schema";
+import { GET as workspace } from "@/app/api/b2/workspace/route";
+import { POST as create } from "@/app/api/b2/tasks/route";
+import { GET as detail, PATCH as patch } from "@/app/api/b2/tasks/[id]/route";
+import { POST as send } from "@/app/api/b2/tasks/[id]/messages/route";
+import { PUT as preferences } from "@/app/api/b2/preferences/route";
+import { recordVisit } from "@/server/shops/activity";
+
+import { createShop, saveShop } from "@/server/shops/store";
+import { RequestError } from "@/server/request";
+
+const generate = vi.hoisted(() => vi.fn());
+vi.mock("@/server/b2/generate", async original => ({
+  ...(await original<typeof import("@/server/b2/generate")>()), generateB2Reply: generate,
+}));
+
+const cookie = "shop_manager=" + "a".repeat(64);
+const owner = createHash("sha256").update("a".repeat(64)).digest("hex");
+let directory: string;
+let task: B2Task;
+let shopId: string;
+const base = "http://site.test/api/b2";
+const context = () => ({ params: Promise.resolve({ id: task.id }) });
+function request(path: string, body?: unknown, headers: HeadersInit = { cookie }) {
+  return new Request(base + path, {
+    method: body === undefined ? "GET" : "POST", headers,
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+}
+
+const output: B2GenerationResult = {
+  message: "已根据原文起草；等待原因尚未核实。",
+  draft: "很抱歉让您等了这么久，也谢谢您对菜品口味的认可。",
+  analysis: { summary: "口味认可与等待投诉。", topics: [], usedSources: ["顾客原文"], missingFacts: ["等待原因"], suggestedActions: [], needsHuman: false },
+  questions: [],
+};
+
+beforeEach(async () => {
+  vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
+  directory = mkdtempSync(join(tmpdir(), "b2-api-"));
+  vi.stubEnv("SHOP_DATA_DIR", directory);
+  generate.mockReset();
+  const initial = createShop(owner, { name: "小城饭馆", category: "restaurant" });
+  const shop = saveShop(owner, initial.merchant.id, { ...initial, status: "active", enabledApps: ["a1"] });
+  shopId = shop.merchant.id;
+  const feedbackId = randomUUID();
+  recordVisit(shop.cards[0].cardId, feedbackId, { text: "菜味道不错，但等了四十分钟。", score: 2, itemId: null, tagIds: [] });
+  const response = await create(request("/tasks", { shopId, mode: "feedback", feedbackId }));
+  expect(response.status).toBe(201);
+  task = (await response.json()).task as B2Task;
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+  rmSync(directory, { recursive: true, force: true });
+});
+
+it("工作区、详情及偏好接口返回无缓存经营数据，新设备仍读到已有任务", async () => {
+  const response = await workspace(request("/workspace?shop=" + shopId));
+  expect(response.headers.get("cache-control")).toContain("no-store");
+  expect(await response.json()).toMatchObject({ currentShop: { id: shopId }, feedbacks: [{ sourceKind: "internal_feedback" }], tasks: [{ id: task.id }] });
+  const fresh = await workspace(request("/workspace", undefined, {}));
+  expect(fresh.headers.get("set-cookie")).toBeNull();
+  expect(await fresh.json()).toMatchObject({ currentShop: { id: shopId }, tasks: [{ id: task.id }] });
+  expect((await detail(request("/tasks/" + task.id), context())).status).toBe(200);
+  const saved = await preferences(request("/preferences", { shopId, version: 0, voice: "自然", policy: "", contact: "", examples: [] }));
+  expect(await saved.json()).toMatchObject({ preferences: { version: 1, voice: "自然" } });
+});
+
+it("跨站、范围外任务与损坏输入在模型调用前拒绝", async () => {
+  const body = { revision: task.revision, message: "起草回复" };
+  expect((await send(request("/tasks/" + task.id + "/messages", body, { cookie, origin: "https://other.test" }), context())).status).toBe(403);
+  vi.stubEnv("DEMO_MERCHANT_OWNER", "outside-demo");
+  expect((await send(request("/tasks/" + task.id + "/messages", body, {}), context())).status).toBe(404);
+  expect((await send(request("/tasks/" + task.id + "/messages", body, { cookie: "shop_manager=" + "b".repeat(64) }), context())).status).toBe(404);
+  vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
+  expect((await send(request("/tasks/" + task.id + "/messages", { ...body, unauthorized: true }), context())).status).toBe(422);
+  expect(generate).not.toHaveBeenCalled();
+});
+
+it("模型调用期间用户消息已可恢复，并发请求不会重复运行；完成结果可重新读取", async () => {
+  let started!: () => void;
+  const entered = new Promise<void>(resolve => { started = resolve; });
+  let complete!: (result: B2GenerationResult) => void;
+  generate.mockImplementationOnce(() => { started(); return new Promise<B2GenerationResult>(resolve => { complete = resolve; }); });
+  const pending = send(request("/tasks/" + task.id + "/messages", { revision: task.revision, message: "帮我回复，不要套话。" }), context());
+  await entered;
+  const running: B2Task = (await (await detail(request("/tasks/" + task.id), context())).json()).task;
+  expect(running.run).not.toBeNull();
+  expect(running.messages[0].content).toBe("帮我回复，不要套话。");
+  expect((await send(request("/tasks/" + task.id + "/messages", { revision: running.revision, message: "重复请求" }), context())).status).toBe(409);
+  complete(output);
+  const response = await pending;
+  expect(response.status).toBe(200);
+  const finished: B2Task = (await response.json()).task;
+  expect(finished).toMatchObject({ run: null, draft: output.draft, draftVersion: 1, approvedVersion: null });
+  expect(generate).toHaveBeenCalledTimes(1);
+  const input = generate.mock.calls[0][0];
+  expect(input.shop.merchant.id).toBe(shopId);
+  expect(input.task.messages).toHaveLength(1);
+  expect((await (await detail(request("/tasks/" + task.id), context())).json()).task.draft).toBe(output.draft);
+  const copied = await patch(request("/tasks/" + task.id, { action: "copied", revision: finished.revision, draftVersion: finished.draftVersion }), context());
+  expect(copied.status).toBe(200);
+  expect(await copied.json()).toMatchObject({ task: { approvedVersion: null, copiedDraftVersion: 1, manuallyRepliedAt: null, handlingStatus: "pending" } });
+});
+
+it("失败接口保留用户补充和已有草稿，原始供应商异常不会泄露或变成机械回复", async () => {
+  const saved = await patch(request("/tasks/" + task.id, { action: "save_draft", revision: task.revision, draft: "已有人工草稿。" }), context());
+  task = (await saved.json()).task as B2Task;
+  generate.mockRejectedValueOnce(new Error("provider secret diagnostic"));
+  const response = await send(request("/tasks/" + task.id + "/messages", { revision: task.revision, message: "请改得自然一点。" }), context());
+  expect(response.status).toBe(502);
+  const text = await response.text();
+  expect(text).not.toContain("provider secret diagnostic");
+  const body = JSON.parse(text) as { error: string; task: B2Task };
+  expect(body.task.draft).toBe("已有人工草稿。");
+  expect(body.task.messages.at(-2)?.content).toBe("请改得自然一点。");
+  expect(body.task.messages.at(-1)?.kind).toBe("error");
+  expect(body.task.run).toBeNull();
+});
+
+it("可展示的超时状态保持准确HTTP码，取消后的结果不覆盖人工编辑", async () => {
+  generate.mockRejectedValueOnce(new RequestError(504, "本次生成超时，请重试。"));
+  const failed = await send(request("/tasks/" + task.id + "/messages", { revision: task.revision, message: "生成回复。" }), context());
+  expect(failed.status).toBe(504);
+  task = (await failed.json()).task as B2Task;
+  let started!: () => void;
+  const entered = new Promise<void>(resolve => { started = resolve; });
+  let complete!: (result: B2GenerationResult) => void;
+  generate.mockImplementationOnce(() => { started(); return new Promise<B2GenerationResult>(resolve => { complete = resolve; }); });
+  const pending = send(request("/tasks/" + task.id + "/messages", { revision: task.revision, message: "再试一次。" }), context());
+  await entered;
+  const running: B2Task = (await (await detail(request("/tasks/" + task.id), context())).json()).task;
+  const edited = await patch(request("/tasks/" + task.id, { action: "save_draft", revision: running.revision, draft: "商家的最新编辑。" }), context());
+  expect(edited.status).toBe(200);
+  complete(output);
+  const late = await pending;
+  expect(late.status).toBe(409);
+  expect((await late.json()).task.draft).toBe("商家的最新编辑。");
+});
