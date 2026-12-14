@@ -39,4 +39,6 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends ffmpeg fonts-noto-cjk
       - run: npm test
+      - name: 验证生成服务离线检查脚本
+        run: python3 -m unittest discover -s scripts/a2-generation
       - run: npm run build
