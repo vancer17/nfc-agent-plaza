@@ -1,0 +1,34 @@
+site-selection-skill（选址智能分析 Skill / Site Scout）
+Copyright 2026 ShaoRoy
+Project: https://github.com/ShaoRoy/site-selection-skill
+Contact: yingshao113113@gmail.com
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+本作品依据 Apache License 2.0 授权，协议全文见同目录 LICENSE 文件。
+
+────────────────────────────────────────────────────────────
+第三方数据与许可边界（重要）
+
+本仓库包含的代码、脚本、Markdown 指令与文档、参数与基准数据、模板、Skill 配置，
+按 Apache License 2.0 授权。
+
+下列第三方数据源及其衍生数据不在 Apache License 2.0 的授权范围内，
+各自适用其原始许可条款，作者不对其权利作任何保证：
+
+  · OpenStreetMap 及其衍生数据（ODbL）
+  · WorldPop 人口栅格数据（CC BY 4.0）
+  · 高德地图 / 腾讯地图 API 返回数据（各自服务条款）
+  · 国家统计局等公开统计口径数据（各自发布条款）
+
+使用者对外分发本作品或其衍生作品时，须自行核查上述第三方数据的许可要求，
+Apache License 2.0 不为这些数据背书。
+
+────────────────────────────────────────────────────────────
+关于工具输出（非协议正文，仅作说明）
+
+Apache License 2.0 约束的是「本作品代码副本的分发行为」，不约束本工具运行后
+输出的选址评估报告、页面展示与终端输出。这些输出属于使用者的业务成果，
+可自由使用、修改、对外发布，协议不强制在其上标注来源。
+
+生成的 HTML 报告页脚的 “Powered by site-selection-skill | © ShaoRoy”
+是社区友好标注，不是 Apache License 2.0 的强制要求，使用者可自行删除。

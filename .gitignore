@@ -221,3 +221,52 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# 本地编辑器、AI 协作环境和临时记录
+.claude/
+.agents/
+.codex/
+.vscode/
+.idea/
+AGENTS.md
+Agent.md
+CLAUDE.md
+.DS_Store
+/tmp/
+/docs/frontend-audit-*/
+/docs/storefront-proposal-*/
+/docs/demo-scope-delivery-*.md
+
+# Node.js 与 Next.js。保留上方 Python lib/ 规则可能误排的源码。
+!src/lib/
+node_modules/
+.next/
+out/
+.next-cache/
+.turbo/
+.cache/
+.vercel/
+coverage/
+playwright-report/
+blob-report/
+test-results/
+next-env.d.ts
+*.tsbuildinfo
+*.log
+*.bak
+.env.*
+!.env.example
+
+# 门店、顾客和媒体运行数据
+/.a2-data/
+/.shop-data/
+/.playwright-shop-data/
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+*.db-wal
+*.db-shm
