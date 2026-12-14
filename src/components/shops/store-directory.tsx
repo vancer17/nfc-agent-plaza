@@ -1,0 +1,175 @@
+/** 经营者的门店清单、筛选和草稿登记。 */
+"use client";
+
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { ChevronRight, ImagePlus, Plus, Search, Store, X } from "lucide-react";
+import type { CoverView, ShopConfig } from "@/domain/shops";
+import type { MerchantCategory } from "@/domain/a1/schema";
+import { uploadShopPhoto } from "./photo-editor";
+import { CoverEditor } from "./cover-editor";
+import { CoverFrame } from "./cover-frame";
+import { selectShopCover } from "./store-gallery";
+import { APPLICATIONS, CATEGORY_LABELS, errorText, SHOP_ENDPOINT, shopRequest, STATUS_LABELS, writeShop } from "./shop-admin";
+import { directoryQuery, getDirectoryFilters, type DirectoryFilters } from "./store-filters";
+import styles from "./stores.module.css";
+import layout from "./directory-editor.module.css";
+
+/** 读取真实门店，区分初次登记、筛选无结果和读取失败。 */
+export function StoreDirectory() {
+  const router = useRouter();
+  const [shops, setShops] = useState<ShopConfig[] | null>(null);
+  const [loadingAttempt, setLoadingAttempt] = useState(0);
+  const [loadError, setLoadError] = useState("");
+  const [filters, setFilters] = useState<DirectoryFilters>({ name: "", status: "" });
+  const [name, setName] = useState("");
+  const [category, setCategory] = useState<MerchantCategory>("restaurant");
+  const [file, setFile] = useState<File | null>(null);
+  const [preview, setPreview] = useState("");
+  const [coverView, setCoverView] = useState<CoverView>();
+  const [created, setCreated] = useState<ShopConfig | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const dialog = useRef<HTMLDialogElement>(null);
+  const submitting = useRef(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    function restoreFilters() { setFilters(getDirectoryFilters(window.location.search)); }
+    shopRequest<{ shops: ShopConfig[] }>(SHOP_ENDPOINT, { signal: controller.signal })
+      .then((data) => { restoreFilters(); setShops(data.shops); setLoadError(""); })
+      .catch((cause: unknown) => { if (!controller.signal.aborted) setLoadError(errorText(cause)); });
+    window.addEventListener("popstate", restoreFilters);
+    return () => { controller.abort(); window.removeEventListener("popstate", restoreFilters); };
+  }, [loadingAttempt]);
+
+  useEffect(() => () => { if (preview) URL.revokeObjectURL(preview); }, [preview]);
+
+  function filter(next: DirectoryFilters) {
+    setFilters(next);
+    window.history.replaceState(null, "", "/merchant/stores" + directoryQuery(next));
+  }
+
+  function selectCover(selected: File | null) {
+    setFile(selected);
+    setCoverView(undefined);
+    setPreview(selected ? URL.createObjectURL(selected) : "");
+  }
+
+  /** 已登记的门店沿用原 ID，重试时在最新配置上保存封面。 */
+  async function register(event: FormEvent) {
+    event.preventDefault();
+    if (submitting.current || !name.trim()) return;
+    submitting.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      const shop = created
+        ? (await shopRequest<{ shop: ShopConfig }>(SHOP_ENDPOINT + "/" + created.merchant.id)).shop
+        : (await shopRequest<{ shop: ShopConfig }>(SHOP_ENDPOINT, {
+          method: "POST", body: JSON.stringify({ name: name.trim(), category }),
+        })).shop;
+      setCreated(shop);
+      if (file) {
+        const photo = await uploadShopPhoto(shop.merchant.id, file);
+        await writeShop({ ...shop, photos: [...shop.photos.map((current) => ({ ...current, cover: false })), {
+          ...photo, cover: true, visible: true, category: "exterior", coverView,
+        }] });
+      }
+      dialog.current?.close();
+      router.push("/merchant/stores/" + shop.merchant.id + directoryQuery(filters));
+    } catch (cause) {
+      setError(errorText(cause));
+      submitting.current = false;
+      setBusy(false);
+    }
+  }
+
+  function resetRegistration() {
+    submitting.current = false;
+    setBusy(false);
+    setName("");
+    setCategory("restaurant");
+    selectCover(null);
+    setCreated(null);
+    setError("");
+    if (created) setLoadingAttempt((value) => value + 1);
+  }
+
+  const keyword = filters.name.trim().toLocaleLowerCase();
+  const matches = (shops ?? []).filter((shop) => (!filters.status || shop.status === filters.status)
+    && shop.merchant.name.toLocaleLowerCase().includes(keyword));
+  const registerButton = <button className="b-button-primary" type="button" onClick={() => dialog.current?.showModal()}>
+    <Plus aria-hidden="true" size={17} />注册门店
+  </button>;
+
+  return <div className="b-workspace-page">
+    <header className="b-page-header"><div>
+      <p className={layout.breadcrumb}>经营管理<ChevronRight size={13} aria-hidden="true" />门店管理</p>
+      <h1 className={styles.pageTitle}>门店管理</h1>
+    </div>{!!shops?.length && !loadError && registerButton}</header>
+    {loadError ? <div role="alert" className={styles.error}>{loadError} <button className={styles.textAction} onClick={() => setLoadingAttempt((n) => n + 1)}>重新读取</button></div>
+      : !shops ? <p role="status">正在读取门店…</p>
+      : shops.length === 0 ? <section className={styles.empty}>
+        <span className={layout.emptyIcon}><Store aria-hidden="true" size={27} /></span>
+        <h2>尚未登记门店</h2><p>注册后，可为门店配置评价对象、照片和顾客入口。</p>{registerButton}
+      </section>
+      : <section className={layout.directory} aria-labelledby="shop-directory-title">
+        <h2 id="shop-directory-title">门店清单 <span>{shops.length}</span></h2>
+        <div className={layout.filters}>
+          <label className={layout.search}><Search size={16} aria-hidden="true" /><input type="search" aria-label="搜索门店名称" placeholder="搜索门店名称"
+            maxLength={80} value={filters.name} onChange={(event) => filter({ ...filters, name: event.target.value })} /></label>
+          <select aria-label="筛选发布状态" className={layout.statusFilter} value={filters.status}
+            onChange={(event) => filter({ ...filters, status: event.target.value as DirectoryFilters["status"] })}>
+            <option value="">全部发布状态</option>{Object.entries(STATUS_LABELS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+          </select>
+        </div>
+        {matches.length ? <table className={layout.table} aria-label="门店清单"><thead><tr>
+          <th scope="col">门店</th><th scope="col">发布状态</th><th scope="col">已选应用</th><th scope="col">点位数</th><th scope="col">操作</th>
+        </tr></thead><tbody>{matches.map((shop) => {
+          const cover = selectShopCover(shop.photos);
+          return <tr key={shop.merchant.id}>
+            <th scope="row"><div className={layout.storeName}><span className={cover ? layout.listCover : styles.shopIcon}>{cover ? <CoverFrame alt=""
+              view={cover.coverView} loading="lazy" src={SHOP_ENDPOINT + "/" + shop.merchant.id + "/photos/" + cover.id + "?size=thumb"} /> : <Store size={20} aria-hidden="true" />}</span>
+              <span><strong>{shop.merchant.name}</strong><small>{CATEGORY_LABELS[shop.merchant.category]}</small></span></div></th>
+            <td><span className={styles.status} data-state={shop.status}>{STATUS_LABELS[shop.status]}</span></td>
+            <td data-label="已选应用">{APPLICATIONS.filter((app) => shop.enabledApps.includes(app.id)).map((app) => app.name).join("、") || "未选择"}</td>
+            <td data-label="点位数">{shop.cards.length}</td>
+            <td><Link className={styles.textAction} aria-label={"管理" + shop.merchant.name}
+              href={"/merchant/stores/" + shop.merchant.id + directoryQuery(filters)}>管理<ChevronRight size={14} aria-hidden="true" /></Link></td>
+          </tr>;
+        })}</tbody></table> : <div className={layout.noMatches}><p>没有符合条件的门店</p>
+          <button type="button" className={styles.textAction} onClick={() => filter({ name: "", status: "" })}>清除筛选</button></div>}
+      </section>}
+    <dialog ref={dialog} className={layout.registerDialog} aria-labelledby="register-shop-title"
+      onClose={event => { if (event.target === event.currentTarget) resetRegistration(); }}
+      onCancel={(event) => { if (submitting.current) event.preventDefault(); }}>
+      <form onSubmit={register}>
+        <div className={layout.dialogHead}><h2 id="register-shop-title">注册门店</h2>
+          <button type="button" disabled={busy} aria-label="关闭注册面板" onClick={() => dialog.current?.close()}><X size={19} /></button></div>
+        <fieldset disabled={busy} className={layout.dialogFields}>
+          <label className={styles.field}>门店名称<input autoFocus readOnly={!!created} required maxLength={80} placeholder="填写顾客熟悉的店名" value={name} onChange={(e) => setName(e.target.value)} /></label>
+          <label className={styles.field}>所属行业<select disabled={!!created} value={category} onChange={(e) => setCategory(e.target.value as MerchantCategory)}>
+            {Object.entries(CATEGORY_LABELS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>
+          <label className={styles.field}>门店封面（选填）<span className={styles.coverUpload}>
+            {file && preview ? <span className={layout.uploadCover}><CoverFrame src={preview} alt="待上传的门店封面" view={coverView} /></span> : <ImagePlus size={24} />}
+            <span className={layout.fileName}>{file?.name ?? "选择门头或外观照片"}</span>
+            <input type="file" accept="image/jpeg,image/png,image/webp" onChange={(e) => { selectCover(e.target.files?.[0] ?? null); e.target.value = ""; }} />
+          </span></label>
+          {file && <div className={styles.actions}>
+            <CoverEditor src={preview} view={coverView} photoCount={1} onApply={setCoverView} />
+            <button className={styles.textAction} type="button" onClick={() => selectCover(null)}>移除待上传封面</button>
+            <small>门店发布后顾客可查看这张封面和完整照片。</small>
+          </div>}
+          {error && <div role="alert" className={styles.error}>{created && "门店已登记，封面尚未保存。"}{error}</div>}
+          {created && !busy && <Link className={styles.textAction} href={"/merchant/stores/" + created.merchant.id + directoryQuery(filters)}>前往已登记门店</Link>}
+        </fieldset>
+        <div className={layout.dialogFoot}>
+          <button className="b-button-secondary" disabled={busy} type="button" onClick={() => dialog.current?.close()}>取消</button>
+          <button className="b-button-primary" disabled={busy} type="submit">{busy ? "正在保存…" : created ? "重试并继续" : "登记并配置"}</button>
+        </div>
+      </form>
+    </dialog>
+  </div>;
+}

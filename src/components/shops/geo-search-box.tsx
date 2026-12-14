@@ -1,6 +1,8 @@
+/** 备用地图的地点检索，加载 Leaflet 控件时保留已输入的关键词和焦点。 */
 "use client";
 
 import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
+import { flushSync } from "react-dom";
 import type { Map as LeafletMap } from "leaflet";
 import { type MapPinCandidate, pinToWgs84 } from "@/domain/shop-map";
 import { errorText, shopRequest } from "./shop-admin";
@@ -222,7 +224,6 @@ export function GeoSearchBox({ ref, ...props }: Props) {
         const resume = fallbackSubmitted.current;
         fallbackSubmitted.current = false;
         fallbackRequest.current?.abort();
-        setControlReady(true);
 
         const edited = (event: Event) => {
           reset();
@@ -258,6 +259,10 @@ export function GeoSearchBox({ ref, ...props }: Props) {
           input.dispatchEvent(new Event("input", { bubbles: true }));
         }
         if (fallbackInput.current && document.activeElement === fallbackInput.current) input.focus();
+        flushSync(
+          /** 与 Leaflet 插入新搜索框同步移除临时框，避免交接后的输入仍落在旧框里。 */
+          (): void => setControlReady(true),
+        );
         input.addEventListener(
           "keydown",
           (e) => {
