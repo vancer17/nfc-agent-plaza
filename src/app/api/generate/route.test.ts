@@ -1,0 +1,171 @@
+/**
+ * A1 草稿 API 契约测试。门店校验和生成逻辑经过真实路由，仅替换 SDK 的模型调用。
+ */
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { NoOutputGeneratedError } from "ai";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { ReviewDraftResponseSchema, type ReviewDraftRequest } from "@/domain/a1/schema";
+import { createShop, saveShop } from "@/server/shops/store";
+import { configureRestaurant } from "../../../../test/fixtures/restaurant";
+import { POST } from "./route";
+
+const generate = vi.hoisted(() => vi.fn());
+vi.mock("ai", async (original) => ({
+  ...(await original<typeof import("ai")>()),
+  generateText: generate,
+}));
+
+const directory = mkdtempSync(join(tmpdir(), "a1-generate-"));
+const requestId = "0d857a26-1990-4f3d-9349-91d4f9340eb9";
+let cardId: string;
+
+beforeAll(() => {
+  vi.stubEnv("SHOP_DATA_DIR", directory);
+  const shop = createShop("test", { name: "青禾小馆", category: "restaurant" });
+  cardId = saveShop("test", shop.merchant.id, configureRestaurant(shop)).cards[0].cardId;
+});
+beforeEach(() => {
+  vi.stubEnv("SHOP_DATA_DIR", directory);
+  vi.stubEnv("ALIBABA_API_KEY", "unit-test");
+  generate.mockReset();
+});
+afterEach(() => vi.unstubAllEnvs());
+afterAll(() => rmSync(directory, { recursive: true, force: true }));
+
+/** 通过真实 HTTP 入口发起一次评价生成请求。 */
+function request(overrides: Partial<ReviewDraftRequest["payload"]> = {}) {
+  return POST(new Request("http://localhost/api/generate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      type: "review_draft",
+      requestId,
+      payload: {
+        cardId, score: 4, itemId: "scallion_noodle",
+        tagIds: ["restaurant_portion"], variation: 1, ...overrides,
+      },
+    }),
+  }));
+}
+
+/** 模拟 SDK 从模型解析出的结构化文本；产品代码不导入本测试数据。 */
+function modelOutput(text: string, usedCustomerNote = false) {
+  return { output: { text, sourceTagIds: ["restaurant_portion"], sourceItemId: null, usedCustomerNote } };
+}
+
+/** 所有故障都返回错误，响应中不能混入可误认为成功的评价。 */
+async function expectError(response: Response, status: number, code?: string) {
+  expect(response.status).toBe(status);
+  const body = await response.json();
+  expect(body.error).toEqual(expect.any(String));
+  if (code) expect(body.code).toBe(code);
+  expect(body).not.toHaveProperty("text");
+  expect(body).not.toHaveProperty("kind");
+}
+
+describe("POST /api/generate", () => {
+  it("将完整编辑稿、选项、评分和备注发给模型，原样交付模型正文", async () => {
+    const previousDraft = "我编辑了一版，最后这句也是我亲手加的。";
+    const customerNote = "这次赶时间，到店前有点担心吃不完一碗，面端上来以后反而觉得分量刚好。";
+    const text = "本来怕这么赶会吃不完，到最后碗里倒没剩。这个量挺合我意的。";
+    generate.mockResolvedValueOnce(modelOutput(text, true));
+    const response = await request({ previousDraft, customerNote, variation: 2 });
+    expect(response.status).toBe(200);
+    const draft = ReviewDraftResponseSchema.parse(await response.json());
+    expect(draft).toMatchObject({ requestId, text, fallback: false, usedCustomerNote: true });
+    expect(generate).toHaveBeenCalledTimes(1);
+    const { messages, system } = generate.mock.calls[0][0];
+    expect(messages).toHaveLength(1);
+    expect(messages[0].role).toBe("user");
+    const materials = JSON.parse(messages[0].content);
+    expect(Object.keys(materials).sort()).toEqual(["任务", "评分", "品类", "所选项目", "顾客勾选的体验", "顾客自己说的", "当前编辑稿"].sort());
+    expect(materials).toMatchObject({
+      评分: 4,
+      顾客自己说的: customerNote,
+      顾客勾选的体验: [{ id: "restaurant_portion", label: "分量正好" }],
+      当前编辑稿: previousDraft,
+    });
+    const skill = readFileSync(join(process.cwd(), "src/server/a1/review-writing/SKILL.md"), "utf8");
+    expect(skill.trim()).not.toBe("");
+    expect(system).toBe(skill);
+    expect(system).not.toContain(customerNote);
+    expect(system).not.toContain(previousDraft);
+  });
+
+  it("允许不选项目，首次请求不会携带换稿指令所需的旧稿", async () => {
+    const text = "这次我记住的是分量。";
+    generate.mockResolvedValueOnce(modelOutput(text));
+    const response = await request({ itemId: null, tagIds: ["restaurant_service"] });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ sourceItemId: null, text, fallback: false });
+    const materials = JSON.parse(generate.mock.calls[0][0].messages[0].content);
+    expect(materials).not.toHaveProperty("当前编辑稿");
+  });
+
+  it.each([
+    { score: 2 }, { tagIds: ["hotel_bed_comfort"] }, { itemId: "unknown" },
+    { customerNote: "话".repeat(201) },
+  ])("在模型调用前拒绝无效的业务输入 %o", async (fields) => {
+    await expectError(await request(fields), 422);
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it("模型可以保留顾客本来就写好的句子", async () => {
+    const customerNote = "这个分量我吃着挺合适。";
+    generate.mockResolvedValueOnce(modelOutput(customerNote, true));
+    const response = await request({ customerNote });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ text: customerNote, fallback: false });
+    expect(generate).toHaveBeenCalledTimes(1);
+  });
+
+  it("只给与当前编辑稿相同的换稿返回未改变错误", async () => {
+    const previousDraft = "面端上来一看，这个量对我吃正好。";
+    const next = "面端上来一看，这个量对我吃偏多。";
+    generate.mockResolvedValueOnce(modelOutput(previousDraft)).mockResolvedValueOnce(modelOutput(next));
+    await expectError(await request({ previousDraft, variation: 2 }), 409, "unchanged_draft");
+    const response = await request({ previousDraft, variation: 2 });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ text: next });
+    expect(generate).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["", "   ", "字".repeat(201)])("模型返回不可用正文时拒绝交付", async (text) => {
+    generate.mockResolvedValueOnce(modelOutput(text));
+    await expectError(await request({ customerNote: "汤有点咸。" }), 502, "invalid_draft");
+    expect(generate).toHaveBeenCalledTimes(1);
+  });
+
+  it("SDK 没有得到有效结构化输出时也不回传默认答案", async () => {
+    generate.mockRejectedValueOnce(new NoOutputGeneratedError());
+    await expectError(await request({ customerNote: "面条我挺喜欢。" }), 502, "invalid_draft");
+    expect(generate).toHaveBeenCalledTimes(1);
+  });
+
+  it("供应商报错时不回显顾客原话或错误详情", async () => {
+    const customerNote = "坐里面我比较舒服。";
+    generate.mockRejectedValueOnce(new Error(customerNote));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const response = await request({ customerNote });
+    expect(await response.clone().text()).not.toContain(customerNote);
+    await expectError(response, 503, "model_unavailable");
+    expect(warn.mock.calls.flat().join(" ")).not.toContain(customerNote);
+  });
+
+  it("缺少凭据时不调用模型且没有评价正文", async () => {
+    vi.stubEnv("ALIBABA_API_KEY", "");
+    await expectError(await request(), 503, "model_unavailable");
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it("到达服务端截止时间后终止模型调用并返回可重试错误", async () => {
+    vi.stubEnv("A1_LLM_TIMEOUT_MS", "1000");
+    generate.mockImplementationOnce(({ abortSignal }: { abortSignal: AbortSignal }) =>
+      new Promise((_, reject) => abortSignal.addEventListener("abort", () => reject(abortSignal.reason), { once: true })),
+    );
+    await expectError(await request(), 504, "model_timeout");
+    expect(generate).toHaveBeenCalledTimes(1);
+  });
+});

@@ -1,0 +1,20 @@
+.shell{min-height:100dvh;color:var(--ink,#17263f);background:linear-gradient(180deg,#f3f7ff 0,#f7f9fc 300px,#f7f9fc 100%);--customer-width:1160px}
+.wide{--customer-width:1480px}
+.header{background:rgba(255,255,255,.94);border-bottom:1px solid #e7edf7}
+.headerInner{width:min(calc(100% - 48px),var(--customer-width));min-height:68px;margin:auto;display:flex;align-items:center;justify-content:space-between;gap:20px}
+.brand{display:inline-flex;align-items:center;gap:11px;min-width:0;color:#17263f;text-decoration:none}
+.brandIcon{flex:none;display:grid;place-items:center;width:36px;height:36px;border:1px solid #d8e5ff;border-radius:12px;background:#edf4ff;color:#315efb}
+.brandName{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:16px;font-weight:720;letter-spacing:-.02em}
+.back{flex:none;display:inline-flex;align-items:center;gap:6px;min-height:40px;color:#4a5f7d;font-size:13px;font-weight:650;text-decoration:none}
+.back:hover,.noticeLink:hover{color:#254fe0}
+.welcome{flex:none;color:#8391a7;font-size:12px}
+.main{width:min(calc(100% - 48px),var(--customer-width));margin:auto;padding:28px 0 56px;min-width:0}
+.pageHeading{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:24px}
+.pageHeading h1{margin:0;font-size:clamp(25px,3.5vw,36px);font-weight:750;line-height:1.3;letter-spacing:-.035em;color:#17263f}
+.pageHeading p{display:flex;align-items:center;gap:5px;color:#79879b;font-size:13px}
+.notice{max-width:560px;margin:42px auto;padding:38px 30px;border:1px solid #e4eaf4;border-radius:22px;background:white;text-align:center;box-shadow:0 10px 35px #24375406}
+.noticeIcon{display:grid;place-items:center;width:58px;height:58px;margin:0 auto 20px;border-radius:18px;background:#eff4ff;color:#617fbd}
+.notice h2{margin:0;color:#263855;font-size:23px;font-weight:700}
+.noticeText{margin-top:12px;color:#738198;font-size:14px;line-height:1.8}
+.noticeLink{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:42px;margin-top:23px;padding:9px 17px;border:1px solid #dce5f6;border-radius:11px;color:#315efb;font-size:13px;font-weight:650;text-decoration:none;background:#f8faff}
+@media(max-width:640px){.headerInner{width:calc(100% - 32px);min-height:60px;gap:12px}.brand{gap:8px}.brandIcon{width:32px;height:32px;border-radius:10px}.brandName{font-size:15px}.back{font-size:12px;gap:4px}.welcome{font-size:11px}.main{width:calc(100% - 28px);padding:22px 0 max(34px,env(safe-area-inset-bottom))}.pageHeading{margin-bottom:20px;gap:7px}.pageHeading h1{font-size:26px}.pageHeading p{font-size:12px}.notice{margin:24px auto;padding:30px 20px}.notice h2{font-size:21px}}
