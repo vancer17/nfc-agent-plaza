@@ -1,0 +1,1 @@
+QRCode for JavaScript, copyright Kazuhiko Arase. The Node adaptation is copied from qrcode-terminal 0.12.0 (vendor/QRCode). Original notices and the distribution license are included. Upstream: https://github.com/gtanner/qrcode-terminal

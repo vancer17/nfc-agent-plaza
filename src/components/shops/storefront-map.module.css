@@ -1,0 +1,63 @@
+/* 地图尺寸由门店卡片决定，切换按钮所在一角留给卡片本身。 */
+.frame {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  isolation: isolate;
+  overflow: hidden;
+  background: var(--canvas, #f0f3f6);
+  color: var(--ink, #182639);
+}
+.host, .canvas { width: 100%; height: 100%; }
+.host { position: absolute; inset: 0; z-index: 0; }
+.canvas { touch-action: pan-y pinch-zoom; }
+.frame[data-map-mode="expanded"] .canvas { touch-action: none; }
+.canvas :global(.leaflet-control-attribution) { font-size: .62rem; }
+.pinLabel {
+  max-width: min(11rem, 32vw);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ink, #182639);
+  font-family: inherit;
+  font-weight: 600;
+  font-size: .76rem;
+  line-height: 1.4;
+}
+.feedback, .zoom {
+  position: absolute;
+  z-index: 1;
+  border: 1px solid var(--line, #d8e0eb);
+  border-radius: .65rem;
+  background: var(--surface, #fff);
+  box-shadow: 0 2px 8px #24375214;
+}
+.feedback {
+  left: 50%;
+  top: 50%;
+  display: flex;
+  align-items: center;
+  gap: .35rem;
+  width: max-content;
+  max-width: 90%;
+  padding: .4rem .65rem;
+  transform: translate(-50%, -50%);
+  color: var(--muted, #526175);
+  font-size: .78rem;
+}
+.feedback button, .zoom button {
+  display: grid;
+  place-items: center;
+  color: var(--accent-deep, #2854ae);
+  font: inherit;
+  cursor: pointer;
+}
+.feedback button { border: 0; background: transparent; padding: .25rem; font-weight: 650; }
+.zoom { right: .75rem; top: 50%; display: grid; overflow: hidden; transform: translateY(-50%); }
+.zoom button { width: 2.25rem; height: 2.25rem; border: 0; background: transparent; color: var(--ink, #182639); }
+@media (pointer: coarse) {
+  .zoom button { width: 2.75rem; height: 2.75rem; }
+}
+.zoom button + button { border-top: 1px solid var(--line, #d8e0eb); }
+.zoom button:hover, .zoom button:focus-visible { background: var(--accent-soft, #edf4ff); }
+.zoom button:focus-visible, .feedback button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
