@@ -1,0 +1,77 @@
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { reviewSelectionKey } from "@/domain/shops";
+import { readActivity, recordVisit } from "./activity";
+import { createShop, saveShop } from "./store";
+
+let directory: string;
+beforeEach(() => {
+  directory = mkdtempSync(join(tmpdir(), "shop-feedback-"));
+  vi.stubEnv("SHOP_DATA_DIR", directory);
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+  rmSync(directory, { recursive: true, force: true });
+});
+
+it("一次访问只计一次，重复确认幂等，历史反馈保留提交时的门店和事实名称", () => {
+  const draft = createShop("owner", { name: "星光网咖", category: "internet_cafe" });
+  const id = draft.merchant.id;
+  const shop = saveShop("owner", id, { ...draft, status: "active", enabledApps: ["a1"] });
+  const card = shop.cards[0].cardId;
+  const fact = shop.facts.find(entry => entry.enabled)!;
+  const visit = randomUUID();
+  const feedback = { itemId: null, score: 4, tagIds: [fact.id], text: "这张椅子坐起来挺舒服。" };
+  recordVisit(card, visit);
+  recordVisit(card, visit, feedback);
+  recordVisit(card, visit, feedback);
+  expect(() => recordVisit(card, visit, { ...feedback, score: 3 })).toThrow("已经提交");
+  const changed = saveShop("owner", id, { ...shop, merchant: { ...shop.merchant, name: "星光新店" },
+    facts: shop.facts.map(entry => entry.id === fact.id ? { ...entry, enabled: false } : entry) });
+  expect(() => recordVisit(card, randomUUID(), feedback, reviewSelectionKey(shop, null, [fact.id]))).toThrow("门店配置已更新");
+  const { visits, feedbacks } = readActivity([changed]);
+  expect(visits).toHaveLength(1);
+  expect(visits[0].count).toBe(1);
+  expect(feedbacks).toHaveLength(1);
+  expect(feedbacks[0].feedbackId).toBe(visit);
+  expect(readActivity([changed]).feedbacks[0].feedbackId).toBe(visit);
+  expect(feedbacks[0]).toMatchObject({ shopName: "星光网咖", facts: [{ label: fact.label }], text: feedback.text });
+  expect(() => recordVisit(card, randomUUID(), feedback)).toThrow("选项已更新");
+  expect(() => recordVisit(card, randomUUID(), { ...feedback, tagIds: [] })).toThrow("无效");
+  saveShop("owner", id, { ...changed, status: "paused" });
+  expect(() => recordVisit(card, randomUUID())).toThrow("暂未开放");
+  expect(readActivity([changed]).visits[0].count).toBe(1);
+});
+
+it("仅开放 A2 的扫码点位按访问计数，不能用该点位提交 A1 评论或内部反馈", () => {
+  const draft = createShop("owner", { name: "街角工作室", category: "restaurant" });
+  const shop = saveShop("owner", draft.merchant.id, { ...draft, status: "active", enabledApps: ["a2"] });
+  const cardId = shop.cards[0].cardId;
+  recordVisit(cardId, randomUUID());
+  expect(() => recordVisit(cardId, randomUUID(), { itemId: null, score: 2, text: "等候有点久", tagIds: [] })).toThrow(/暂未开放评价/);
+  expect(readActivity([shop]).visits[0].count).toBe(1);
+  expect(readActivity([shop]).feedbacks).toEqual([]);
+});
+
+it("移除点位后按原门店归集访问，名称取最后一次访问时的记录", () => {
+  const draft = createShop("owner", { name: "上午餐馆", category: "restaurant" });
+  const shop = saveShop("owner", draft.merchant.id, {
+    ...draft, status: "active", enabledApps: ["a1"],
+    cards: draft.cards.map(card => ({ ...card, pointLabel: "Z桌" })),
+  });
+  const card = shop.cards[0];
+  recordVisit(card.cardId, randomUUID());
+  const renamed = saveShop("owner", shop.merchant.id, {
+    ...shop, cards: [{ ...card, pointLabel: "A桌" }],
+  });
+  recordVisit(card.cardId, randomUUID());
+  const replaced = saveShop("owner", shop.merchant.id, {
+    ...renamed, cards: [{ ...card, cardId: "", pointId: randomUUID(), pointLabel: "前台" }],
+  });
+  expect(readActivity([replaced]).visits).toEqual([{
+    shopId: shop.merchant.id, cardId: card.cardId, pointLabel: "A桌", count: 2, source: "point",
+  }]);
+});

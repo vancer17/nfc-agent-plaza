@@ -1,0 +1,109 @@
+/* 经营工作区的门店范围、数据摘要和记录详情。 */
+.pageHead, .panelHead, .meta, .recordFoot, .scope, .metric > div, .drawerHead { display: flex; align-items: center; gap: .75rem; }
+.pageHead, .panelHead, .recordFoot, .metric > div, .drawerHead { justify-content: space-between; }
+.pageHead { min-height: 2.5rem; flex-wrap: wrap; }
+.pageHead h1 { font-size: clamp(1.45rem, 2.6vw, 1.85rem); font-weight: 700; letter-spacing: -.03em; }
+.scope { gap: .6rem; max-width: 100%; }
+.scope label { flex-shrink: 0; color: var(--muted); font-size: .85rem; }
+.scope select { min-width: 0; max-width: min(17rem, 60vw); padding: .45rem .7rem; border: 1px solid #cbd3df; border-radius: .5rem; background: var(--surface); color: var(--ink); font-size: .875rem; }
+.panel, .metric { min-width: 0; border: 1px solid var(--line); border-radius: .8rem; background: var(--surface); }
+.panel { overflow: hidden; }
+.panelHead, .drawerHead { padding: 1rem 1.25rem; border-bottom: 1px solid var(--line); }
+.panelHead h2, .drawerHead h2 { color: var(--ink); font-size: 1.05rem; font-weight: 650; }
+.panelHead a, .recordFoot button, .empty a { display: inline-flex; align-items: center; gap: .25rem; color: var(--accent-deep); font-size: .83rem; }
+.panelHead a:hover, .recordFoot button:hover, .empty a:hover { text-decoration: underline; }
+.filters { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem; padding: .75rem 1.25rem; border-bottom: 1px solid var(--line); }
+.filters a { display: inline-flex; align-items: center; gap: .4rem; padding: .38rem .7rem; border-radius: .4rem; color: #47536a; font-size: .86rem; }
+.filters a:hover { background: var(--canvas); }
+.filters a[aria-current] { color: var(--accent-deep); background: #eef2ff; font-weight: 650; }
+.filters span { font-size: .78rem; font-variant-numeric: tabular-nums; }
+.empty { padding: 3rem 1.2rem; text-align: center; color: var(--muted); }
+.empty strong { display: block; color: var(--ink); font-size: 1rem; font-weight: 600; }
+.empty p { margin-top: .45rem; font-size: .87rem; }
+.empty a { margin-top: .85rem; }
+.metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .85rem; }
+.metric { padding: 1rem 1.1rem; }
+.metric > div { color: #495568; font-size: .875rem; font-weight: 550; }
+.metric strong { display: block; margin: .5rem 0 .1rem; font-size: 1.8rem; line-height: 1.2; letter-spacing: -.025em; font-variant-numeric: tabular-nums; }
+.metric p { color: var(--muted); font-size: .77rem; }
+.record { padding: 1rem 1.25rem; }
+.record + .record { border-top: 1px solid var(--line); }
+.meta { flex-wrap: wrap; gap: .55rem; color: var(--muted); font-size: .79rem; }
+.meta time { margin-left: auto; font-variant-numeric: tabular-nums; }
+.kind, .archived { display: inline-flex; align-items: center; padding: .15rem .45rem; border-radius: .3rem; white-space: nowrap; font-size: .75rem; }
+.kind[data-internal="true"] { background: #fff3de; color: #8b4d0a; }
+.kind[data-internal="false"] { background: #edf2ff; color: #3255ac; }
+.score { display: inline-flex; align-items: center; gap: .25rem; color: #414c5b; }
+.score svg { color: #ac7224; }
+.excerpt, .fullText { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); font-size: .94rem; line-height: 1.7; }
+.excerpt { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; margin: .6rem 0 .45rem; }
+.recordFoot { color: var(--muted); font-size: .79rem; overflow-wrap: anywhere; }
+.recordFoot button { flex-shrink: 0; padding: .3rem 0 .3rem .5rem; cursor: pointer; }
+.drawer { position: fixed; inset: 0 0 0 auto; width: min(31rem, 100vw); max-width: 100vw; height: 100dvh; max-height: 100dvh; margin: 0; padding: 0; color: var(--ink); background: var(--surface); box-shadow: -10px 0 40px #1f293718; border: 0; }
+.drawer::backdrop { background: #17233754; }
+.drawerSheet { min-height: 100%; }
+.drawerHead { position: sticky; top: 0; background: var(--surface); }
+.drawerBody { padding: 1.25rem; }
+.drawerBody h3 { margin: 1.3rem 0 .55rem; font-size: .92rem; font-weight: 650; }
+.drawerBody dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .6rem 1rem; font-size: .86rem; }
+.drawerBody dt, .drawerBody li span { color: var(--muted); }
+.drawerBody dd { overflow-wrap: anywhere; }
+.drawerBody li + li { margin-top: .25rem; }
+.dimensions { display: flex; flex-wrap: wrap; gap: .6rem; padding: 1rem 1.25rem; }
+.dimensions > div { display: flex; align-items: center; gap: .6rem; padding: .35rem .65rem; border-radius: .4rem; background: var(--canvas); font-size: .84rem; overflow-wrap: anywhere; }
+.dimensions dd { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.points { width: 100%; border-collapse: collapse; text-align: left; font-size: .875rem; }
+.points :is(th, td) { padding: .82rem 1.25rem; overflow-wrap: anywhere; }
+.points thead, .points tfoot { background: #f7f9fc; }
+.points thead th { font-weight: 550; color: #586578; font-size: .8rem; }
+.points tbody tr, .points tfoot { border-top: 1px solid var(--line); }
+.points tbody th, .points tfoot th { font-weight: 600; }
+.points tr > :last-child { text-align: right; font-variant-numeric: tabular-nums; }
+.archived { margin-left: .5rem; background: var(--canvas); color: var(--muted); font-weight: 400; }
+@media (max-width: 1100px) {
+  .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .65rem; }
+}
+@media (max-width: 639px) {
+  .pageHead h1 { font-size: 1.45rem; }
+  .scope { flex-wrap: wrap; gap: .35rem; }
+  .panelHead, .record, .filters, .dimensions, .drawerHead, .drawerBody { padding: .85rem .95rem; }
+  .filters { gap: .12rem; }
+  .filters a { padding: .38rem .48rem; }
+  .drawer { width: 100vw; }
+  .metric { padding: .8rem; }
+  .metric > div { gap: .2rem; }
+  .points thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .points, .points tbody, .points tfoot { display: block; }
+  .points tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .3rem .75rem; align-items: start; padding: .85rem .95rem; }
+  .points :is(th, td) { padding: 0; }
+  .points tbody th, .points tbody td { grid-column: 1; }
+  .points tbody td { color: var(--muted); font-size: .8rem; }
+  .points tbody td:last-child { grid-column: 2; grid-row: 1 / 4; align-self: center; color: var(--ink); }
+  .points tbody td::before { content: attr(data-label) " "; content: attr(data-label) " " / ""; font-size: .75rem; color: var(--muted); }
+  .points tbody td:last-child::before { display: block; }
+  .points tfoot tr { align-items: center; }
+}
+
+.pointCount { color: var(--accent-deep); font-weight: 600; text-decoration: underline; text-underline-offset: .2em; }
+@media (max-width: 639px) {
+  .points tfoot { font-size: .8rem; }
+  .points tfoot tr { grid-template-columns: 1fr auto; }
+  .points tfoot td { grid-column: 1 / -1; display: flex; justify-content: space-between; }
+  .points tfoot td::before { content: attr(data-label) " "; content: attr(data-label) " " / ""; color: var(--muted); }
+}
+
+.funnel { margin-top:1.2rem; min-width:0; }
+.funnel h3 { font-size:.9rem; font-weight:650; }
+.funnel p { margin:.5rem 0; color:var(--muted); font-size:.85rem; line-height:1.6; }
+.funnel .points { margin-top:.6rem; }
+.stageLink { display:inline-block; margin:.25rem .65rem .25rem 0; color:var(--accent-deep); text-decoration:underline; font-size:.83rem; }
+
+/* 内部反馈可直接交给评价回复，保持原记录的稳定引用。 */
+.recordActions { display: flex; align-items: center; justify-content: flex-end; gap: .7rem; flex-wrap: wrap; flex-shrink: 0; }
+.replyLink, .drawerReply { display: inline-flex; align-items: center; justify-content: center; gap: .35rem; color: var(--accent-deep); font-size: .83rem; }
+.replyLink:hover { text-decoration: underline; }
+.drawerReply { margin-top: 1.4rem; padding: .65rem 1rem; border-radius: .55rem; background: #eef3ff; font-weight: 600; }
+.drawerReply:hover { background: #e4ecff; }
+@media (max-width: 639px) { .recordFoot { flex-wrap: wrap; gap: .45rem; } .recordActions { margin-left: auto; } }
+
+.countNote { margin: -.25rem 0 .9rem; color: var(--muted); font-size: .79rem; line-height: 1.6; }
