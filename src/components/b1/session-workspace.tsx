@@ -1,3 +1,4 @@
+/** 经营诊断的会话切换和地址恢复，保持门店范围与工作台导航一致。 */
 "use client";
 
 import { useCallback, useContext, useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
@@ -38,14 +39,15 @@ function storeLast(shop:string,value:string){
 function newDraftId(){
   return Array.from(crypto.getRandomValues(new Uint32Array(3)),n=>n.toString(36)).join("-");
 }
-function updateAddress(shop:string,period:B1Period,asOf:string,id:string|undefined,push:boolean,draft?:string){
-
+/** 将门店、周期和会话写入地址，按用户操作决定新建或替换历史记录。 */
+function updateAddress(shop:string,period:B1Period,asOf:string,id:string|undefined,push:boolean,draft?:string): void {
   const url=new URL(window.location.href);
   url.searchParams.set("shop",shop);url.searchParams.set("period",period);url.searchParams.set("asOf",asOf);
   if(draft&&!id)url.searchParams.set("draft",draft);else url.searchParams.delete("draft");
   if(push)url.hash="";
   if(id)url.searchParams.set("sessionId",id);else url.searchParams.delete("sessionId");
-  if(url.href!==window.location.href)window.history[push?"pushState":"replaceState"](window.history.state,"",url);
+  // 交给 App Router 同步新的查询参数，避免拷贝其内部历史标记后侧栏仍沿用旧范围。
+  if (url.href !== window.location.href) window.history[push ? "pushState" : "replaceState"](null, "", url);
   storeLast(shop,id||"new");
 }
 function historyEntry(item:HistoryItem,all:HistoryItem[]){

@@ -46,8 +46,18 @@ jobs:
   browser:
     name: 浏览器回归
     runs-on: ubuntu-24.04
+    # 与生成视觉基线的 Debian 13 环境保持相同的字体和渲染依赖。
+    container: debian:13-slim
     timeout-minutes: 35
+    env:
+      LANG: C.UTF-8
+      DEBIAN_FRONTEND: noninteractive
+      A2_OCC_CHROMIUM: /usr/bin/chromium
     steps:
+      - name: 准备浏览器、媒体工具与中文字体
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends git ca-certificates chromium ffmpeg python3 fonts-noto-cjk fonts-liberation fonts-dejavu-core fonts-noto-color-emoji
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
@@ -55,14 +65,10 @@ jobs:
         with:
           node-version: 24.22.3
           cache: npm
-      - name: 准备浏览器、媒体工具与中文字体
+      - name: 安装应用与 Playwright 固定版本的浏览器
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ffmpeg fonts-noto-cjk fonts-liberation fonts-dejavu-core
           npm ci --no-fund --no-audit
           npx playwright install chromium --only-shell
-          echo "A2_OCC_CHROMIUM=$(command -v google-chrome)" >> "$GITHUB_ENV"
-          echo "B1_REPORT_CHROMIUM=$(command -v google-chrome)" >> "$GITHUB_ENV"
       - name: 在应用目录外安装固定版本的 OpenChatCut
         env:
           ONNXRUNTIME_NODE_INSTALL: skip
@@ -78,3 +84,13 @@ jobs:
         run: npm run test:e2e -- --workers=1 --reporter=list --update-snapshots=none
       - name: 顾客门店与商家体验专项
         run: npx playwright test --config=e2e/customer-storefront.config.ts --reporter=list --update-snapshots=none
+      - name: 仅保留合成测试数据的失败对照图
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: browser-differences
+          retention-days: 2
+          if-no-files-found: ignore
+          path: |
+            test-results/**/*-actual.png
+            test-results/**/*-diff.png

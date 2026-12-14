@@ -405,7 +405,10 @@ test("草稿按当前表单预览，仅开出片时仍能浏览已发布项目",
   }
 });
 
-test("工作台两组导航覆盖十个入口，高亮随切换、刷新和后退更新", async ({ page }) => {
+test("工作台两组导航覆盖十个入口，高亮随切换、刷新和后退更新",
+  /** 预置门店，验证诊断页补齐会话地址后，进入回复页仍能沿用同一经营范围。 */
+  async ({ page }): Promise<void> => {
+  await registerStore(page, "工作台导航");
   await page.goto("/");
   await page.getByRole("link", { name: "工作台", exact: true }).click();
   await expect(page).toHaveURL("/merchant");
@@ -415,6 +418,7 @@ test("工作台两组导航覆盖十个入口，高亮随切换、刷新和后�
   await expect(nav.getByText("经营管理", { exact: true })).toBeVisible();
   const current = nav.locator('a[aria-current="page"]');
   await expect(current).toHaveText("经营总览");
+  let diagnosisShop = "";
   for (const [label, route] of [
     ["到店评价", directoryPath + "?from=workspace"],
     ["门店管理", "/merchant/stores"],
@@ -426,8 +430,22 @@ test("工作台两组导航覆盖十个入口，高亮随切换、刷新和后�
     ["数据触点", "/merchant/touchpoints"],
     ["顾客反馈", "/merchant/reviews"],
   ]) {
-    await nav.getByRole("link", { name: label, exact: true }).click();
-    await expect(page).toHaveURL(route);
+    const destination = label === "评价回复" ? route + "?shop=" + diagnosisShop : route;
+    const link = nav.getByRole("link", { name: label, exact: true });
+    await expect(link).toHaveAttribute("href", destination);
+    await link.click();
+    if (label === "经营诊断") {
+      const selector = page.getByRole("combobox", { name: "分析门店" });
+      diagnosisShop = await selector.inputValue();
+      expect(diagnosisShop).not.toBe("");
+      await expect(page).toHaveURL(
+        /** 诊断页初始化时替换地址，避免只命中替换前的瞬时路径。 */
+        (url: URL): boolean => url.pathname === route && url.searchParams.get("shop") === diagnosisShop &&
+          url.searchParams.get("period") === "week" && url.searchParams.has("asOf"),
+      );
+    } else {
+      await expect(page).toHaveURL(destination);
+    }
     await expect(page.getByRole("heading", { name: label, level: 1, exact: true })).toBeVisible();
     await expect(current).toHaveText(label);
   }
