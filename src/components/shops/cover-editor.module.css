@@ -1,0 +1,55 @@
+.launch, .dialog button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .35rem;
+  min-height: 44px;
+  font-size: .875rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.launch, .row > button { color: var(--accent-deep); }
+.launch { justify-self: start; }
+.dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(43rem, 100vw);
+  max-width: 100vw;
+  max-height: 96dvh;
+  padding: 0;
+  overflow: hidden;
+  color: var(--ink);
+  background: var(--surface);
+  border: 0;
+  border-radius: 1rem;
+  box-shadow: 0 12px 72px #0d193533;
+}
+.dialog::backdrop { background: rgb(15 26 48 / .53); }
+html:has(.dialog[open]) { overflow: hidden; scrollbar-gutter: stable; }
+.sheet { display: flex; flex-direction: column; max-height: 96dvh; }
+.head, .foot, .row { display: flex; align-items: center; gap: .65rem; justify-content: space-between; }
+.head, .foot { padding: .55rem 1.5rem; flex: none; }
+.head { border-bottom: 1px solid var(--line); }
+.head h2 { font-size: 1.1rem; font-weight: 700; }
+.head button { width: 44px; margin-right: -.6rem; }
+.body { display: grid; gap: .75rem; padding: 1rem 1.5rem; overflow: auto; overscroll-behavior: contain; font-size: .86rem; }
+.row small, .hint { font-size: .8rem; line-height: 1.65; color: var(--muted); }
+.row input { width: 0; flex: 1; height: 44px; accent-color: var(--accent); }
+.row > span:last-child { font-variant-numeric: tabular-nums; }
+.tabs { display: flex; align-items: center; gap: .2rem; border-radius: .7rem; padding: .2rem; background: var(--canvas); }
+.tabs button { flex: 1 0 auto; border-radius: .5rem; padding: 0 .8rem; color: var(--muted); }
+.tabs button[aria-pressed=true] { background: white; color: var(--accent-deep); box-shadow: 0 1px 4px #2d446a21; }
+.area { min-width: 0; }
+.window { max-width: 100%; aspect-ratio: 16 / 9; margin-inline: auto; overflow: hidden; border-radius: .9rem; }
+.stage { position: relative; container: storefront / inline-size; aspect-ratio: 16 / 9; transform-origin: top left; }
+.warning { color: #935a03; }
+.foot { border-top: 1px solid var(--line); padding-bottom: max(.55rem, env(safe-area-inset-bottom)); }
+.foot button:first-child { margin-right: auto; color: var(--muted); }
+.foot button:disabled { opacity: .55; cursor: default; }
+@media (max-width: 640px) {
+  .dialog { border-radius: .9rem .9rem 0 0; margin: auto 0 0; }
+  .head, .foot, .body { padding-inline: 1rem; }
+  .tabs button, .foot button:not(:first-child) { padding-inline: .65rem; }
+  .body { gap: .55rem; }
+}

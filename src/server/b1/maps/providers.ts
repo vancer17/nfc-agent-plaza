@@ -1,0 +1,110 @@
+/** 供应商适配契约。经纬度均用 GCJ-02，第三方原始响应不进入会话。 */
+import type { B1MapPlace, B1MapPoint, B1MapRoute, B1PlaceDetail } from "@/domain/b1/map-investigation";
+import { haversine } from "../../../../third-party/site-selection/geo";
+
+export type Coordinates = Pick<B1MapPoint, "lat" | "lng">;
+export interface Nearby {
+  places: B1MapPlace[];
+  raw: number;
+  limited: boolean;
+}
+export type GeocodeIssue = "no_match" | "ambiguous" | "coarse";
+export interface MapProvider {
+  source: string;
+  geocode(address: string, city: string, signal?: AbortSignal, report?: (code: GeocodeIssue) => void): Promise<B1MapPoint | undefined>;
+  detail(id: string, signal?: AbortSignal, knownPlace?: B1MapPlace): Promise<B1PlaceDetail | undefined>;
+  walkingMatrix?(origins: B1MapPoint[], destination: B1MapPoint, signal?: AbortSignal): Promise<(B1MapRoute | undefined)[]>;
+  nearby(point: B1MapPoint, keyword: string, radius: number, signal?: AbortSignal): Promise<Nearby>;
+  walk(origin: B1MapPoint, destination: B1MapPoint, signal?: AbortSignal): Promise<B1MapRoute | undefined>;
+}
+
+export function object(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+export function list(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+export function word(value: unknown): string {
+  return typeof value === "string" ? value.trim().slice(0, 240) : "";
+}
+export function number(value: unknown): number | undefined {
+  if (typeof value !== "number" && !(typeof value === "string" && value.trim())) return;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : undefined;
+}
+export function point(lngValue: unknown, latValue: unknown): Coordinates | undefined {
+  const lng = number(lngValue),
+    lat = number(latValue);
+  if (lng === undefined || lat === undefined || Math.abs(lng) > 180 || Math.abs(lat) > 90) return;
+  return { lng, lat };
+}
+export async function getJson(url: URL, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  const timeout = AbortSignal.timeout(8200);
+  const response = await fetch(url, {
+    cache: "no-store",
+    redirect: "error",
+    signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
+    headers: {
+      Accept: "application/json",
+      "User-Agent": "NFC-Agent-Plaza-B1/1.0 (merchant map investigation)",
+    },
+  });
+  if (!response.ok) throw new Error("地图服务暂时未能响应");
+  return object(await response.json());
+}
+export function buildUrl(base: string, args: Record<string, string>): URL {
+  const url = new URL(base);
+  for (const [name, value] of Object.entries(args)) if (value) url.searchParams.set(name, value);
+  return url;
+}
+export function distance(a: Coordinates, b: Coordinates): number {
+  return Math.round(haversine(a.lat, a.lng, b.lat, b.lng));
+}
+export function place(
+  source: string,
+  id: string,
+  name: string,
+  at: Coordinates,
+  address: string,
+  center: Coordinates,
+  floor?: string,
+): B1MapPlace {
+  return {
+    ...at,
+    id: source + ":" + id,
+    name,
+    address,
+    source,
+    distanceMeters: distance(center, at),
+    references: [{ source, id }],
+    ...(floor ? { floor } : {}),
+  };
+}
+export function route(
+  origin: B1MapPoint,
+  destination: B1MapPoint,
+  source: string,
+  meters: unknown,
+  seconds: unknown,
+  path: [number, number][],
+): B1MapRoute | undefined {
+  const distanceMeters = number(meters),
+    durationSeconds = number(seconds);
+  if (
+    distanceMeters === undefined ||
+    durationSeconds === undefined ||
+    distanceMeters < 0 ||
+    durationSeconds < 0
+  )
+    return;
+  return {
+    origin,
+    destination,
+    source,
+    distanceMeters: Math.round(distanceMeters),
+    durationSeconds: Math.round(durationSeconds),
+    path,
+  };
+}
