@@ -1,0 +1,19 @@
+Anthropic knowledge-work-plugins — Apache License, Version 2.0
+https://github.com/anthropics/knowledge-work-plugins
+
+small-business/review-reputation and reference/response-patterns.md:
+dd766e19e97d2aec04c83df34fbde08760e13171
+https://github.com/anthropics/knowledge-work-plugins/tree/dd766e19e97d2aec04c83df34fbde08760e13171/small-business/skills/review-reputation
+
+customer-support/skills/customer-research/SKILL.md and draft-response/SKILL.md:
+ac1fedc80c3113d3e2dee55b7c5a17ff887d0c25
+https://github.com/anthropics/knowledge-work-plugins/tree/ac1fedc80c3113d3e2dee55b7c5a17ff887d0c25/customer-support
+
+Original documents and Apache 2.0 license are preserved in upstream/.
+Modified for AI Supermarket B2 on 2026-12-09:
+Chinese merchant reply workflow; internal-feedback and explicit rehearsal modes;
+scoped business tools; separate reported/verified/authorized/completed facts;
+no automatic send, refund, marketing outreach, connector setup, or fixed reply template.
+The runtime loads the concise adapted SKILL and method reference, not all upstream text.
+
+2026-12-09 工程适配补充：百炼 qwen-plus 的 JSON Object 与 tools 同送实测返回过标量，因此采用 AI SDK 原生 ToolLoopAgent + submitReply 工具参数结构化提交、hasToolCall 停止和末步工具限制，不使用自写模型循环。非空候选稿再经独立上下文的原生 Agent 审校，限一次 submitReviewedDraft 调用，共享总超时；reference/factual-review.md 是针对本项目事实与授权边界编写的适配说明。失败不返回模板。
