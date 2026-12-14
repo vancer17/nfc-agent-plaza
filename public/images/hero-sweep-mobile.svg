@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 390 380" preserveAspectRatio="none">
+  <defs>
+    <path id="sheet" d="M-30 370 C61 349 132 379 218 365 C307 350 362 309 423 249 L421 278 C362 344 310 370 222 385 C136 400 50 369 -30 389 Z"/>
+    <clipPath id="sheet-clip"><use href="#sheet"/></clipPath>
+    <linearGradient id="ice" gradientUnits="userSpaceOnUse" x1="0" y1="296.40" x2="390" y2="228.00">
+      <stop stop-color="#ceddfa" stop-opacity=".08"/>
+      <stop offset=".2" stop-color="#c6d7f8" stop-opacity=".35"/>
+      <stop offset=".48" stop-color="#c5d6fc" stop-opacity=".57"/>
+      <stop offset=".72" stop-color="#cfe8ff" stop-opacity=".70"/>
+      <stop offset=".88" stop-color="#b9d1fa" stop-opacity=".56"/>
+      <stop offset="1" stop-color="#d9e8fd" stop-opacity=".44"/>
+    </linearGradient>
+    <linearGradient id="edge" gradientUnits="userSpaceOnUse" x1="210.60" y1="0" x2="339.30" y2="0">
+      <stop stop-color="white" stop-opacity="0"/>
+      <stop offset=".5" stop-color="white" stop-opacity=".56"/>
+      <stop offset="1" stop-color="white" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <use href="#sheet" fill="url(#ice)"/>
+  <path d="M-30 370 C61 349 132 379 218 365 C307 350 362 309 423 249" clip-path="url(#sheet-clip)" fill="none" stroke="url(#edge)" stroke-width="4"/>
+</svg>

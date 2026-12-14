@@ -11,7 +11,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:e2e": "playwright test"
+    "test:e2e": "node e2e/run-tests.mjs"
   },
   "dependencies": {
     "@ai-sdk/alibaba": "^2.0.99",

@@ -42,3 +42,55 @@ jobs:
       - name: 验证生成服务离线检查脚本
         run: python3 -m unittest discover -s scripts/a2-generation
       - run: npm run build
+
+  browser:
+    name: 浏览器回归
+    runs-on: ubuntu-24.04
+    # 与生成视觉基线的 Debian 13 环境保持相同的字体和渲染依赖。
+    container: debian:13-slim
+    timeout-minutes: 35
+    env:
+      LANG: C.UTF-8
+      DEBIAN_FRONTEND: noninteractive
+      A2_OCC_CHROMIUM: /usr/bin/chromium
+    steps:
+      - name: 准备浏览器、媒体工具与中文字体
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends git ca-certificates chromium ffmpeg python3 fonts-noto-cjk fonts-liberation fonts-dejavu-core fonts-noto-color-emoji
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.22.3
+          cache: npm
+      - name: 安装应用与 Playwright 固定版本的浏览器
+        run: |
+          npm ci --no-fund --no-audit
+          npx playwright install chromium --only-shell
+      - name: 在应用目录外安装固定版本的 OpenChatCut
+        env:
+          ONNXRUNTIME_NODE_INSTALL: skip
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+        run: |
+          engine="$RUNNER_TEMP/openchatcut"
+          git init -q "$engine"
+          git -C "$engine" fetch --depth=1 https://github.com/0xsline/OpenChatCut.git 72ddb3300cda4ed31cbd0bccbfc94fb29b8cffca
+          git -C "$engine" checkout --detach FETCH_HEAD
+          npm ci --prefix "$engine" --no-fund --no-audit
+          echo "A2_OCC_HOME=$engine" >> "$GITHUB_ENV"
+      - name: 全量交互与视觉回归
+        run: npm run test:e2e -- --workers=1 --reporter=list --update-snapshots=none
+      - name: 顾客门店与商家体验专项
+        run: npx playwright test --config=e2e/customer-storefront.config.ts --reporter=list --update-snapshots=none
+      - name: 仅保留合成测试数据的失败对照图
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: browser-differences
+          retention-days: 2
+          if-no-files-found: ignore
+          path: |
+            test-results/**/*-actual.png
+            test-results/**/*-diff.png

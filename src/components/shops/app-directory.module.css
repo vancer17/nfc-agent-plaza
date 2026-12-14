@@ -1,0 +1,19 @@
+.header p, .identity p { color: var(--muted); font-size: .88rem; }
+.header p { margin-top: .4rem; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 20rem), 1fr)); align-items: start; gap: 1rem; }
+.card { min-width: 0; border: 1px solid var(--line); border-radius: .9rem; background: var(--surface); box-shadow: 0 6px 20px #1f23290a; }
+.summary { display: flex; align-items: center; gap: .85rem; padding: 1rem; }
+.cover { width: 5rem; height: 5rem; flex: none; object-fit: cover; border-radius: .55rem; background: var(--canvas); }
+.identity { display: grid; gap: .25rem; min-width: 0; overflow-wrap: anywhere; }
+.category { color: var(--muted); font-size: .76rem; }
+.identity h2 { font-size: 1.16rem; font-weight: 700; line-height: 1.4; letter-spacing: -.025em; }
+.identity p, .pointName, .action { display: flex; align-items: center; gap: .35rem; }
+.identity p { align-items: baseline; font-size: .78rem; }
+.identity svg, .points svg { flex: none; align-self: center; }
+.points { margin: 0 1rem; padding: 0; list-style: none; }
+.points li { border-top: 1px solid var(--line); }
+.points a { display: flex; align-items: center; justify-content: space-between; min-height: 2.85rem; padding: .4rem 0; gap: .8rem; border-radius: .25rem; }
+.pointName { min-width: 0; overflow-wrap: anywhere; font-size: .85rem; }
+.pointName svg { color: var(--muted); }
+.action { flex: none; color: var(--accent-deep); font-size: .83rem; font-weight: 600; }
+.points a:hover .action, .points a:focus-visible .action { text-decoration: underline; text-underline-offset: 3px; }
