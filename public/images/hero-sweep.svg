@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 424" preserveAspectRatio="none">
+  <defs>
+    <path id="sheet" d="M-100 447 C225 350 557 433 899 363 C1141 314 1330 189 1510 25 L1520 102 C1362 255 1162 375 922 410 C569 462 245 381 -100 481 Z"/>
+    <clipPath id="sheet-clip"><use href="#sheet"/></clipPath>
+    <linearGradient id="ice" gradientUnits="userSpaceOnUse" x1="0" y1="330.72" x2="1440" y2="254.40">
+      <stop stop-color="#ceddfa" stop-opacity=".08"/>
+      <stop offset=".2" stop-color="#c6d7f8" stop-opacity=".35"/>
+      <stop offset=".48" stop-color="#c5d6fc" stop-opacity=".57"/>
+      <stop offset=".72" stop-color="#cfe8ff" stop-opacity=".70"/>
+      <stop offset=".88" stop-color="#b9d1fa" stop-opacity=".56"/>
+      <stop offset="1" stop-color="#d9e8fd" stop-opacity=".44"/>
+    </linearGradient>
+    <linearGradient id="edge" gradientUnits="userSpaceOnUse" x1="777.60" y1="0" x2="1252.80" y2="0">
+      <stop stop-color="white" stop-opacity="0"/>
+      <stop offset=".5" stop-color="white" stop-opacity=".56"/>
+      <stop offset="1" stop-color="white" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="haze" gradientUnits="userSpaceOnUse" x1="580" y1="0" x2="1460" y2="0">
+      <stop stop-color="#dee8f9" stop-opacity="0"/>
+      <stop offset=".43" stop-color="#dde7fa" stop-opacity=".16"/>
+      <stop offset=".76" stop-color="#dfeafc" stop-opacity=".32"/>
+      <stop offset="1" stop-color="#e1edff" stop-opacity=".12"/>
+    </linearGradient>
+  </defs>
+  <use href="#sheet" fill="url(#ice)"/>
+  <path d="M-100 447 C225 350 557 433 899 363 C1141 314 1330 189 1510 25" clip-path="url(#sheet-clip)" fill="none" stroke="url(#edge)" stroke-width="10"/>
+  <path d="M635 424 C836 239 1126 56 1490 33 L1490 2 C1115 19 815 205 597 425 Z" fill="url(#haze)"/>
+</svg>
