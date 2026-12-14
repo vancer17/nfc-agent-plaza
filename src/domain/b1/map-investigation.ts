@@ -1,0 +1,95 @@
+/** 门店周边调查的输入、地图要素和来源。返回要素统一为 GCJ-02 坐标。 */
+export interface B1MapRequest {
+  address?: string;
+  shopName?: string;
+  city?: string;
+  keyword?: string;
+  radiusMeters?: number;
+  origin?: string;
+  center?: { lat: number; lng: number; crs: "gcj02" | "wgs84" };
+}
+
+export interface B1MapPoint {
+  lng: number;
+  lat: number;
+  name: string;
+}
+export interface B1MapPlace extends B1MapPoint {
+  id: string;
+  source: string;
+  address: string;
+  distanceMeters?: number;
+  floor?: string;
+  needsReview?: boolean;
+  /** 跨源合并后仍保留数据供应方与原始 ID。 */
+  references: { source: string; id: string }[];
+}
+
+export interface MapReference { source: string; id: string }
+
+export interface B1PlaceDetail {
+  reference: MapReference;
+  name: string;
+  address?: string;
+  category?: string;
+  rating?: number;
+  averagePrice?: number;
+  openingHours?: string;
+  limitations: string[];
+}
+
+export interface B1WalkComparison {
+  origin: string;
+  source?: string;
+  distanceMeters?: number;
+  durationSeconds?: number;
+  note?: string;
+}
+
+export interface B1MapRoute {
+  origin: B1MapPoint;
+  destination: B1MapPoint;
+  source: string;
+  distanceMeters: number;
+  durationSeconds: number;
+  /** 供应商返回的路线，坐标顺序 [经度, 纬度]。 */
+  path: [number, number][];
+}
+
+export interface B1MapResult {
+  kind: "map";
+  status: "ready" | "partial" | "needs_input" | "unavailable";
+  label: string;
+  source: string;
+  observedAt: string;
+  crs: "gcj02";
+  center?: B1MapPoint;
+  places: B1MapPlace[];
+  /** 单独标识本店精确名称和坐标匹配，仍可按来源 ID 继续核查。 */
+  matchedStore?: B1MapPlace;
+  route?: B1MapRoute;
+  details?: B1PlaceDetail[];
+  walks?: B1WalkComparison[];
+  locationQuery?: {address:string;scope:string};
+  locationIssue?: {
+    code: "missing_address" | "no_match" | "ambiguous" | "coarse" | "service_unavailable";
+    address: string;
+    scope: string;
+    source: string;
+  };
+  radiusMeters: number;
+  keyword: string;
+  notes: string[];
+  /** raw 为实际取得行数；unique 为保留下来供核对的点位数，含 ambiguous。 */
+  counts?: { raw: number; unique: number; ambiguous: number; removed: number; merged: number };
+}
+
+/** 商业扩展字段只用于当轮展示；本机记录和服务端历史共用相同投影。 */
+export function mapEvidenceForHistory(result: B1MapResult): B1MapResult {
+  if (!result.details) return result;
+  return {...result,details:result.details.map(detail => {
+    if (detail.reference.source === "OpenStreetMap") return detail;
+    return {reference:detail.reference,name:detail.name,
+      limitations: [...new Set([...detail.limitations,"商业地点详细字段仅供本轮查看，可按原始 ID 再次查询。"])]};
+  })};
+}

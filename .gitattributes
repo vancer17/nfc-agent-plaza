@@ -1,0 +1,5 @@
+# 保留上游原文的换行及缩进，避免破坏补丁上下文与来源校验。
+third-party/qrcode/*.js -text -whitespace
+third-party/qrcode/LICENSE -text -whitespace
+*.patch -text -whitespace
+*.sh text eol=lf
