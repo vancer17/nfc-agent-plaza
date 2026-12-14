@@ -1,0 +1,30 @@
+/* 会员摘要与来源明细沿用经营面板的排版和交互色。 */
+.period, .caption, .line time, .pager span { color: var(--muted); font-size: .79rem; }
+.body, .details { padding: 1rem 1.25rem; }
+.summary { line-height: 1.9; font-size: .95rem; }
+.summary a { color: var(--accent-deep); font-weight: 650; text-decoration: underline; text-underline-offset: .2rem; }
+.distribution, .detailHead, .line, .pager { display: flex; align-items: baseline; flex-wrap: wrap; gap: .35rem .75rem; }
+.distribution { margin-top: 1rem; }
+.distribution h3, .detailHead h3 { font-weight: 650; font-size: .92rem; }
+.choices { display: flex; flex-wrap: wrap; gap: .45rem; margin-top: .55rem; }
+.choices a { display: inline-flex; align-items: center; gap: .55rem; padding: .4rem .65rem; border-radius: .4rem; background: var(--canvas); font-size: .82rem; color: var(--ink); }
+.choices a:hover { background: #edf2ff; color: var(--accent-deep); }
+.choices strong { color: var(--accent-deep); font-weight: 600; font-variant-numeric: tabular-nums; }
+.emptyIcon { margin: 0 auto .65rem; color: var(--muted); }
+.details { border-top: 1px solid var(--line); scroll-margin-top: 1rem; }
+.detailHead, .line { justify-content: space-between; }
+.detailHead a, .pager a { color: var(--accent-deep); font-size: .8rem; }
+.detailHead a:hover, .pager a:hover { text-decoration: underline; }
+.caption { margin: .3rem 0 .55rem; overflow-wrap: anywhere; }
+.records li { border-top: 1px solid var(--line); padding: .75rem 0; }
+.records li:last-child { padding-bottom: 0; }
+.line strong { font-size: .88rem; font-weight: 600; overflow-wrap: anywhere; }
+.records dl { display: grid; grid-template-columns: auto 1fr; gap: .25rem .8rem; margin-top: .45rem; font-size: .83rem; }
+.records dt { color: var(--muted); }
+.records dd { overflow-wrap: anywhere; }
+.pager { justify-content: center; margin-top: .8rem; }
+@media (max-width: 639px) {
+  .body, .details { padding: .85rem .95rem; }
+}
+.evidence { margin-top: .5rem; }
+.evidence summary { width: fit-content; cursor: pointer; color: var(--accent-deep); font-size: .79rem; }
