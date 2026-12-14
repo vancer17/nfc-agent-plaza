@@ -1,0 +1,14 @@
+[Unit]
+Description=B1 门店经营笔记 ReMe
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/nfc-agent-plaza
+ExecStart=%h/nfc-agent-plaza-integrations/b1-reme-venv/bin/python %h/nfc-agent-plaza/scripts/b1-memory/start.py
+Restart=on-failure
+RestartSec=8
+UMask=0077
+
+[Install]
+WantedBy=default.target

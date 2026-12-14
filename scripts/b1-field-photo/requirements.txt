@@ -1,0 +1,2 @@
+# 固定上游源码，单独虚拟环境内安装，不改变现有 QwenPaw 运行依赖。
+qwen-mm-plugins @ git+https://github.com/QwenLM/Qwen-MM-Plugins.git@eea016154bf6e85a9a2d45331e7ae4e786a412c1

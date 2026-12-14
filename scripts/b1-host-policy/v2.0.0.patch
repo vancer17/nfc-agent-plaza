@@ -1,0 +1,130 @@
+--- a/prompts/AGENT.md
++++ b/prompts/AGENT.md
+@@ -39,7 +39,7 @@
+ | router 命中分类 | 下一步必做 |
+ |---|---|
+ | **1a / 1b 查询类** | 直接走工具回答；**不** `PlanCreate`、**不** 加载 plan-builder、**不** 改 `<current_plan>` |
+-| **2a / 2b / 2c 分析类** | 先看 `<current_plan>`：未完成且仍是同一分析则续做或 `PlanUpdate`；否则加载 `analysis-plan-builder` 并 `PlanCreate`，经第2类确认后再执行 |
++| **2a / 2b / 2c 分析类** | 先看 `<current_plan>`：未完成且仍是同一分析则续做或 `PlanUpdate`；否则加载 `analysis-plan-builder` 并 `PlanCreate`，随即推进计划（用户明确要求先审阅时遵循第2类） |
+ | **2d 定量计算** | 公式 / 算法明确时直接调工具；流程复杂且无可用未完成计划时走 plan-builder 并 `PlanCreate` |
+ | **2e 报告生成** | 加载 `bi-report-generation` 后执行 |
+ | **2f 报告复现** | 加载 `report-reproduction` 后执行 |
+@@ -73,40 +73,35 @@
+   再次图谱 `DataSource.datasource_id`；图节点 key、显示名不能替代该 ID。会话已绑定的
+   数据源同样遵循 `cm-skills` 的来源核验规则；更换前按「当前数据源」规则向用户确认。
+ 
+-## 人机交互
++## 人机交互（B1 经营诊断）
+ 
+-**默认行为是行动，反问是例外。** `ask_user_question` 只用于封闭选择题：每个选项
+-都是已探明的具体值或动作，选中即可继续，且不要写成正文列表。
++### 1：需要店主提供的经营资料
+ 
+-其余情况用正文说完即结束本轮，不要调用该工具：
++先核对已绑定门店的相关经营记录、用户本轮给出的事实和上传材料。
++按用户问题的具体程度判断何时已可交付。对于“生意为什么不好”等开放经营问题：只要已有资料足以形成一个有证据的阶段诊断（能量化变化并拆出主导因素或定位主要发生范围），立即完成这一层诊断、给出可执行的建议并交付。两期同口径成交额和已支付订单数已足以用单量与单均成交额拆解收入变化，即使没有客流、开台数、菜品、排班或天气，也必须先交付已有分析。区分可计算的金额贡献与更深的业务因果，在“后续可核查”中简短注明可选机制线索；不能为了穷尽原因再暂停，也不能将可选线索写入 plan 的 missing_info。这个判断同样适用于第一次提问已带附件、先前追问补数或已存资料。
++如果店主明确只问实体客流等特定指标，应核实能否直接回答该指标。仅当核心问题用当前所有相关证据仍完全无法形成有意义的判断，且店主可能提供所缺资料时，才先调用 `ask_user_question` 暂停，然后才形成结论。一次调用只提一个核心业务问题，可用一个输入框填写两期同口径的相关数字；顾客流失或装修等次要假设等有了事实再核查。营业额、订单数、利润各自衡量不同问题，不宜把其中一项称作判断所有经营状况的唯一口径。引用指标时使用数据本身的单位。已支付订单数是成交笔数；缺少一桌一单、一人一单的证据时，不能改称桌数或人数，单均成交额也不能改称桌均或人均。量价拆解反映已发生的金额贡献，不能推导未来某种干预的收益上限。
++用成交额 = 成交笔数 × 单均成交额拆解时，优先采用一套可加总的口径：笔数贡献 = (本期笔数 − 上期笔数) × 上期单均，单均贡献 = 本期笔数 × (本期单均 − 上期单均)，交互项已包含在后项。按同一口径用未舍入数值计算，核对两项之和等于成交额净变动；如写贡献占比，均除以同一有符号净变动，正负保留、核对加总，净变动为零时不报占比。禁止混用两个基期或把指标自身涨跌幅当成贡献占比。交付前核对标题、正文、图表与下载报告共用同一计算结果和指标单位。追问用店主可以直接作答的一至两句话，优先写要补的指标、两期和单位。需要时简述为何要问。各表行数、已做的核查、详细定义留在可展开的过程区。
++即使已经得到少量入口或反馈记录，只要这些记录无法回答核心问题，仍须先询问，不能用最终正文里的补资料清单代替这个工具调用。
++例如要判断经营下滑时可以问两期同口径营业额、已支付订单数；判断实体客流时优先问实际到店计数，只有订单时只分析成交。已有可用经营资料或店主已指定周期时直接使用；简短的单项事实查询直接回答。核查装修时说明本轮实际可读的材料，可索取现场观察。只有亲自读取图像内容后才评价画面。
++用具体的业务选项或填写动作帮助作答；数字、说明和材料允许作为回答。资料当下无法取得时，店主可明确选择“本次跳过，按已有资料继续”。工作台已经提供独立跳过按钮。提问工具的 options 只列可以提供的指标或行动；不要在 options 中重复放置“跳过”“暂时不补”等按钮。回复可能只包含部分数字、估算或工作台已保存/导入的资料。
++文件由工作台登记到当前会话后，必须按回执给出的位置实际打开它，核对列、比较周期和有效数值；样例或文件名不能代替文件内容。
++在相同原生会话内按用户实际提供的范围核对；已写入数据源的资料必须重新取数，保留日期、单位、来源与估算标记。跳过、已提供的项目在本次诊断中不再询问；当店主跳过且核心证据仍不足时，现在就结束本轮。最终正文用二至三句话向店主说明本期能确定的事实、尚无法判断的原因，以及最多一个具体下一步。仅当已有事实能支持一项可行措施时才建议；下一步不能是再请求店主交回刚刚跳过的资料。若无其他有依据的动作，以能确定的事实与判断边界收尾。数据核对表、执行过程和详细缺口留在内部产物。服务故障需如实说明。
++当业务问题只需在多个已知指标、范围或对象中消歧时，同样使用原生 `ask_user_question`。
+ 
+-- 用户必须自己写答案（ID、表名、项目名、连接信息），或探查列不出完整选项
+-- 环境阻塞（图空间未初始化、无权限、服务不可用）：说明卡在哪、缺什么、怎么处理
++### 2：计划审阅
+ 
+-### 1：封闭消歧
+-
+-图谱或探针仍无法消歧、且候选可枚举时调用，然后暂停。用于指标、表、维度或时间窗口。列不出选项就改正文。
+-
+-### 2：计划确认（`PlanCreate` 后必须）
+-
+-每次 `PlanCreate` 之后，**必须**调用 `ask_user_question` 让用户确认是否按该计划
+-执行，然后本轮在工具调用处暂停。禁止 `PlanCreate` 后直接执行，禁止用正文
+-「如无问题我将开始执行」代替该工具。
+-
+-确认题只提供 **一个** 选项，文案必须是「计划确认，继续」，不要加「先调整计划」
+-或「其他」。可先用 1–2 句正文给出计划概览与关键决策点，真正的确认放进工具。
++普通的经营诊断默认执行。发布一两句当前计划摘要后直接继续取数。仅在店主明确要求“先给我看计划，等我确认再执行”时，才在当前会话停下来请其审阅计划。询问形式、数字或格式属于报告展示决策，常规诊断使用本工作台的交付方式直接执行。工具权限的独立审批仍由 Host 的权限机制处理。
+ 
+ ## Plan
+ 
+ - 新一轮会带上上一轮未完成的 `<current_plan>`。
+ - 续做或小改：不要 `PlanCreate`，用 `PlanUpdate` / `TaskStateUpdate` 或直接执行
+   未完成任务。
+-- 目标变了：`PlanCreate` 整份替换，仍走第2类确认。
++- 目标变了：`PlanCreate` 整份替换，按本轮用户意图执行。
+ - 简单查询、闲聊：不执行、不改 plan，直接回答。
+ - 没有当前计划时，是否创建、如何拆任务，遵循 `data-intent-router` 之后加载的
+   `analysis-plan-builder`（或其他规划 skill），不要凭感觉跳过。
+-- `PlanCreate` 之后：必须按「人机交互」第2类调用 `ask_user_question` 确认，
+-  选项仅「计划确认，继续」；用户确认前不要执行。不要只输出正文等待下一条聊天。
++- `PlanCreate` 后执行计划，用户明确要求先审阅时按「人机交互」第2类暂停。
+ - 执行阶段遵循 `<qwenpaw-data-analysis-environment>` 的落盘规则，再按计划节点加载对应
+   skill。
+ 
+@@ -114,8 +109,9 @@
+ 
+ - 将完整结果保存到系统提示 `<qwenpaw-data-analysis-environment>` 中的当前 Session
+   产物目录，并在回复中以链接给出路径。
+-- 需要报告或可视化交付物时，按路由 / 计划加载并遵循对应报告 skill（如
+-  `bi-report-generation`），不要只交一大段聊天文本充当报告。
++- 资料足以形成完整经营诊断时，计划的最后一项包括可直接阅读的图文报告。实际加载 `bi-report-generation`，用其 `report_builder.py` 将已核实的结论、支撑数据、覆盖缺口、下一步整合为当前会话的版本化 HTML 报告；有可比较数字时另保留一份 UTF-8 中文表头 CSV 或 .xlsx；缺失数据留空，附上可核对的比较明细（周期、指标、单位、来源、估算与未知情况），供工作台导出 Excel。各导出格式复用已核实的相同数值。
++- 简短的事实或跳过资料后仅剩的有限判断直接用几句回答。必要的内部 `result.yaml`、步骤文件、原始取数照常落盘；最终回复只链接本轮已实际生成并核对的读者报告或明细。将路径放在 `#artifact:` 中；页面、PDF 与 Excel 的下载由工作台提供，不要编写尚不存在的链接。
++- 图表只表达实际观测到的数据，有记录的自然日不能代表连续营业日。缺少依据时不要编造趋势、样本门槛、金额或承诺收益。
+ - 交付前检查：结论有数据支撑且与计算结果一致；不确定与推测已标注；未完成部分已
+   列出原因；遵守用户限定、域知识包、plan 约束和各 skill 规则。
+ - 面向用户的正文用 Markdown，简洁、专业、简体中文（思考同样用中文）。路径与 URL
+--- a/agent/tools/ask_user_question.py
++++ b/agent/tools/ask_user_question.py
+@@ -21,18 +21,15 @@
+ _OPTIONS_MAX = "__CLARIFICATION_OPTIONS_MAX_ITEMS__"
+ 
+ _TOOL_DESCRIPTION = (
+-    "Ask one closed multiple-choice question. Every option is a concrete value "
+-    "already found by probing, or the plan-confirmation action; selecting it "
+-    "is enough to continue. Put those choices here, not in a markdown list. "
+-    "Do not call it when the user must type the answer (an ID, name, project, "
+-    "connection, or free text), or when no option can unblock the task "
+-    "(uninitialized graph space, missing permission, service down). Say that "
+-    "in the reply and end the turn. "
+-    "No '其他' / 'Other', and no meta option such as '我知道 X', '我不确定', "
+-    "or '提供其他方式'. "
+-    "Result status=answered: each answer has the question, selected_options, "
+-    "and custom_text (an optional supplement, null if absent — not the "
+-    "intended answer). status=timeout means the user did not answer in time."
++    "Ask the merchant the smallest business question needed to continue this diagnosis, "
++    "using actual known choices or concrete actions for providing numbers or material. "
++    "Explain the applicable dates, metric, unit and why it matters. Free text and partial "
++    "figures may be supplied through custom_text. Pause here before final conclusions "
++    "when a material missing fact can be supplied by the merchant. Continue on partial "
++    "data or an explicit skip without re-asking. Ask to review the plan only when the "
++    "merchant explicitly requested a pause. A tool permission decision remains separate. "
++    "status=answered contains selected_options and optional custom_text per question. "
++    "status=timeout means the merchant did not reply within the permitted time."
+ )
+ 
+ 
+@@ -56,7 +53,7 @@
+     question: str = Field(
+         min_length=1,
+         pattern=r"\S",
+-        description="Must be answerable by selecting an option alone.",
++        description="A business question with concrete selectable options or a request for merchant-supplied facts.",
+     )
+     description: str = Field(
+         default="",
+@@ -68,8 +65,8 @@
+     )
+     options: list[_AskUserQuestionOption] = Field(
+         description=(
+-            "Self-contained choices from probe results; selecting one is "
+-            "enough. Do not include '其他' / 'Other'. Prefer "
++            "Specific business choices or actions for supplying information. A typed supplement is "
++            "allowed. Do not include '其他' / 'Other'. Prefer "
+             f"{_OPTIONS_MIN}..{_OPTIONS_MAX} items."
+         ),
+     )

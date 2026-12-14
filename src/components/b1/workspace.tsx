@@ -1,0 +1,111 @@
+/** 当前门店的经营诊断会话、资料空间及历史依据预览。 */
+"use client";
+
+import {useRouter} from "next/navigation";
+import {useCallback,useEffect,useMemo,useRef,useState} from "react";
+import {CalendarDays,Download,ExternalLink,FileSpreadsheet,FileText,Store} from "lucide-react";
+import type {ShopMapPin} from "@/domain/shops";
+import type {B1Period,B1View} from "@/domain/b1/diagnosis";
+import {MerchantPageHeader} from "@/components/merchant-dashboard/page-header";
+import {DiagnosisChat,type DiagnosisChatHandle} from "./chat";
+import {DetailPane,ReportPreviewContext,type ReportPreview} from "./detail-pane";
+import {EvidencePanel} from "./evidence-panel";
+import {SpaceContext,type FileRef,type SpaceRequest} from "./space-context";
+import {FileSpace} from "./file-space";
+import {WorkbookAnalysis} from "./workbook-analysis";
+import styles from "./diagnosis.module.css";
+
+interface ShopOption {id:string;name:string;address:string;mapPin?:ShopMapPin}
+type Panel={type:"library";request:SpaceRequest}|{type:"report";report:ReportPreview}|{type:"legacy"|"workbook"};
+const legacyHashes=new Set(["#b1-data","#b1-location","#b1-staffing","#b1-cash"]);
+const panelTitle={browse:"资料空间",pick:"添加文件",sources:"本次分析依据",note:"经营笔记"} as const;
+
+function LegacyEvidence({endpoint,period,asOf}:{endpoint:string;period:B1Period;asOf:string}){
+  const [view,setView]=useState<B1View|null>(null),[error,setError]=useState(""),[retry,setRetry]=useState(0);
+  useEffect(()=>{
+    const controller=new AbortController();
+    fetch(endpoint+"?"+new URLSearchParams({period,asOf}),{cache:"no-store",signal:controller.signal}).then(async res=>{
+      const body=await res.json();if(!res.ok)throw new Error(body.error||"暂时无法读取历史经营记录。");
+      if(!controller.signal.aborted)setView(body);
+    }).catch(e=>{if(!controller.signal.aborted)setError(e instanceof Error?e.message:"读取失败。");});
+    return ()=>controller.abort();
+  },[endpoint,period,asOf,retry]);
+  if(error)return <p role="alert">{error} <button onClick={()=>{setError("");setRetry(n=>n+1);}}>重试</button></p>;
+  return view?<EvidencePanel view={view} windowInfo={null}/>:<p role="status">正在读取历史记录…</p>;
+}
+
+export function B1Workspace({shop,shops,period,initialAsOf,chatEnabled}:{
+  shop:ShopOption;shops:ShopOption[];period:B1Period;initialAsOf?:string;chatEnabled:boolean;
+}) {
+  const router=useRouter();
+  const endpoint="/api/merchant/shops/"+encodeURIComponent(shop.id)+"/diagnosis";
+  const [scope,setScope]=useState(()=>({period,asOf:initialAsOf||new Date().toISOString()}));
+  const [panel,setPanel]=useState<Panel|null>(null),[wide,setWide]=useState(false);
+  const stage=useRef<HTMLDivElement>(null),trigger=useRef<HTMLElement|null>(null);
+  const receiver=useRef<((items:FileRef[])=>void)|null>(null);
+  const chat=useRef<DiagnosisChatHandle>(null);
+  useEffect(()=>{
+    const node=stage.current;if(!node)return;
+    const choose=()=>setWide(node.clientWidth>=1110);
+    choose();const observer=new ResizeObserver(choose);observer.observe(node);return ()=>observer.disconnect();
+  },[]);
+  const openPanel=useCallback((next:Panel)=>{
+    const el=document.activeElement;
+    if(el instanceof HTMLElement && !el.closest("[data-b1-panel]"))trigger.current=el;
+    setPanel(next);
+  },[]);
+  const closePanel=useCallback(()=>{
+    setPanel(null);
+    if(legacyHashes.has(window.location.hash))window.history.replaceState(window.history.state,"",window.location.pathname+window.location.search);
+    const original=trigger.current;requestAnimationFrame(()=>{if(original?.isConnected)original.focus({preventScroll:true});});
+  },[]);
+  useEffect(()=>{
+    function fromHash(){if(legacyHashes.has(window.location.hash))openPanel({type:"legacy"});}
+    fromHash();window.addEventListener("hashchange",fromHash);return ()=>window.removeEventListener("hashchange",fromHash);
+  },[openPanel]);
+  const space=useMemo(()=>({
+    open:(request:SpaceRequest)=>{
+      const receive=receiver.current;
+      openPanel({type:"library",request:request.mode==="browse"&&receive?{...request,onChoose:receive}:request});
+    },
+    register:(receive:(items:FileRef[])=>void)=>{receiver.current=receive;return ()=>{if(receiver.current===receive)receiver.current=null;};},
+  }),[openPanel]);
+  const selectScope=useCallback((nextPeriod:B1Period,asOf:string)=>{
+    setScope(current=>current.period===nextPeriod && current.asOf===asOf?current:{period:nextPeriod,asOf});
+  },[]);
+  const changedThread=useCallback(()=>setPanel(null),[]);
+  const openReport=useCallback((report:ReportPreview)=>openPanel({type:"report",report}),[openPanel]);
+  const report=panel?.type==="report"?panel.report:null;
+  const title=panel?.type==="library"?panelTitle[panel.request.mode]:report?.title||(panel?.type==="workbook"?"单表分析":"历史经营记录");
+  return <div className={"b-workspace-page "+styles.page}>
+    <MerchantPageHeader title="经营诊断"><div className={styles.scope}>
+      <label><Store size={15} aria-hidden/><span className={styles.srOnly}>分析门店</span>
+        <select name="shop" value={shop.id} onChange={e=>{
+          router.push("/agents/operation-diagnosis?"+new URLSearchParams({shop:e.target.value,period:scope.period}));
+        }}>{shops.map(option=><option key={option.id} value={option.id}>{option.name}</option>)}</select></label>
+      <label><CalendarDays size={15} aria-hidden/><span className={styles.srOnly}>统计周期</span>
+        <select name="period" value={scope.period} onChange={e=>chat.current?.newDiagnosis(e.target.value as B1Period,new Date().toISOString())}>
+          <option value="week">本周截至当前</option><option value="lastWeek">上个完整周</option>
+        </select></label>
+    </div></MerchantPageHeader>
+    <div className={styles.stage} ref={stage} data-split={wide&&!!panel}>
+      <div className={styles.chatArea}><SpaceContext.Provider value={space}><ReportPreviewContext.Provider value={openReport}>
+        <DiagnosisChat key={shop.id} chatRef={chat} shopId={shop.id} shopName={shop.name} shopAddress={shop.address} mapPin={shop.mapPin}
+          enabled={chatEnabled} period={scope.period} asOf={scope.asOf} location={null} onSelectWindow={selectScope}
+          onActiveSessionChange={changedThread} onOpenWorkbook={()=>openPanel({type:"workbook"})}/>
+      </ReportPreviewContext.Provider></SpaceContext.Provider></div>
+      {panel&&<DetailPane wide={wide} title={title} report={!!report} onClose={closePanel}>
+        {panel.type==="library"&&<FileSpace key={[panel.request.mode,panel.request.sessionId||panel.request.draftId,panel.request.turnId].join("/")}
+          endpoint={endpoint} request={panel.request} onClose={closePanel} attach={panel.request.mode==="browse"&&panel.request.onChoose?items=>{panel.request.onChoose?.(items);closePanel();}:undefined}/>}
+        {panel.type==="legacy"&&<LegacyEvidence endpoint={endpoint} period={scope.period} asOf={scope.asOf}/>}
+        {panel.type==="workbook"&&<WorkbookAnalysis shopId={shop.id} period={scope.period} asOf={scope.asOf} onSaved={detail=>{void chat.current?.openSession(detail);}}/>}
+        {report&&<><div className={styles.downloads}>
+          <a href={report.url+"&format=html"} target="_blank" rel="noreferrer"><ExternalLink size={15}/>新页面查看</a>
+          <a href={report.url+"&format=pdf"} download><Download size={15}/>PDF</a>
+          {report.excel&&<a href={report.url+"&format=xlsx"} download><FileSpreadsheet size={15}/>Excel 明细</a>}
+          <a href={report.url+"&format=docx"} download><FileText size={15}/>Word</a>
+        </div><iframe title={report.title} src={report.url+"&format=html"} sandbox="allow-scripts" referrerPolicy="no-referrer"/></>}
+      </DetailPane>}
+    </div>
+  </div>;
+}

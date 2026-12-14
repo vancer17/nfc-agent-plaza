@@ -1,0 +1,20 @@
+{
+	admin off
+	auto_https off
+}
+
+http://127.0.0.1:8781 {
+	bind 127.0.0.1
+	@map {
+		method POST
+		path /api/b1/map-tools
+	}
+	handle @map {
+		reverse_proxy 127.0.0.1:3000 {
+			flush_interval -1
+		}
+	}
+	handle {
+		respond 404
+	}
+}
