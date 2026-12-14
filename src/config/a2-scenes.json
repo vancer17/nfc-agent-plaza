@@ -1,0 +1,114 @@
+{
+  "fps": 24,
+  "silent": true,
+  "width": 720,
+  "height": 1280,
+  "assets": {
+    "beef": "beef.webp",
+    "scallion": "scallion.webp",
+    "window": "window.webp"
+  },
+  "samples": [
+    {
+      "id": "bowl-arrives",
+      "name": "一碗面上桌",
+      "shots": [
+        {
+          "asset": "beef",
+          "seconds": 3
+        },
+        {
+          "asset": "scallion",
+          "seconds": 3
+        },
+        {
+          "asset": "window",
+          "seconds": 3
+        }
+      ],
+      "variants": {
+        "douyin": [
+          "一碗面上桌",
+          "今天吃面",
+          "再来一碗葱油拌面",
+          "窗边开饭"
+        ],
+        "xiaohongshu": [
+          "面馆午餐手记",
+          "午餐的第一碗面",
+          "桌上还有葱油拌面",
+          "坐在窗边慢慢吃"
+        ]
+      }
+    },
+    {
+      "id": "window-lunch",
+      "name": "窗边的一顿午饭",
+      "shots": [
+        {
+          "asset": "window",
+          "seconds": 4
+        },
+        {
+          "asset": "beef",
+          "seconds": 4
+        },
+        {
+          "asset": "window",
+          "seconds": 4
+        }
+      ],
+      "variants": {
+        "douyin": [
+          "窗边的一顿午饭",
+          "窗边留了个位置",
+          "红烧牛肉面上桌",
+          "午饭时间"
+        ],
+        "xiaohongshu": [
+          "在窗边吃一顿午饭",
+          "今天坐在窗边",
+          "午餐是红烧牛肉面",
+          "记下这一餐"
+        ]
+      }
+    },
+    {
+      "id": "today-order",
+      "name": "今天点了什么",
+      "shots": [
+        {
+          "asset": "scallion",
+          "seconds": 3
+        },
+        {
+          "asset": "beef",
+          "seconds": 4
+        },
+        {
+          "asset": "window",
+          "seconds": 3
+        }
+      ],
+      "variants": {
+        "douyin": [
+          "今天点了什么",
+          "先上葱油拌面",
+          "还有红烧牛肉面",
+          "一起开饭"
+        ],
+        "xiaohongshu": [
+          "我的点单小记",
+          "葱油拌面",
+          "红烧牛肉面",
+          "今天这一桌"
+        ]
+      }
+    }
+  ],
+  "assetNames": {
+    "beef": "红烧牛肉面",
+    "scallion": "葱油拌面",
+    "window": "窗边桌台"
+  }
+}

@@ -1,0 +1,2293 @@
+diff --git a/backend/README.md b/backend/README.md
+index 30dba85..a046a3e 100644
+--- a/backend/README.md
++++ b/backend/README.md
+@@ -169,8 +169,8 @@ docker compose logs agent plugin-runner | grep '<编号>'
+ | GET                 | /api/v1/admin/step-trials/:id                         | 【admin】试跑结果（前端轮询）：`status`（queued / running / succeeded / failed，failed = 调用本身出错）、`passed`（格式校验是否通过）、`errors` / `flags` / `preview` / `output`、耗时、token、积分 |
+ | PUT                 | /api/v1/admin/steps/:key/binding                      | 【admin】设为生效 `{source, skill_name?, version?, trial_id}`，返回最新详情。依据的试跑必须是同环节、同候选、通过、24 小时内，否则 68013；技能或版本不可用 68014；绑定钉死版本，技能发新版本不跟随；写绑定历史和审计（`step.*`） |
+ | GET                 | /api/v1/admin/formatters                              | 【admin】视频提示词格式化器只读列表 `[{key,name,description,sample}]`（seedance、h3、generic，代码维护） |
+-| GET/POST            | /api/v1/marketing/options、/marketing/quote           | 营销工作室：平台与角度预设 + `ref_video_max_seconds`（15）；写脚本预估 `{project_id?,has_ref,settings}` → `{credits,steps}`（无参考列 facts、create，有参考再加 reverse、follow；项目已有事实卡时 facts 为 0 仍列出）；无可用文本模型 68003 |
+-| GET/POST/PUT/DELETE | /api/v1/marketing-projects[/:id]                      | 营销项目（id 十六进制）：POST 201 建项目并开第一轮（商品图 1–4 张、可选模特图和参考视频；素材无效 68002、视频模型不满足 68004、参考视频超 15 秒或模型体积上限 68005、积分不足 40001）；PUT `{title?,product?,revision}` 冲突 68009；DELETE 204，有写脚本中的轮次或进行中的出片任务 68010；不存在或不属于自己 68001 |
++| GET/POST            | /api/v1/marketing/options、/marketing/quote           | 营销工作室 GET 返回预设、`ref_video_max_seconds`（15）、`visit_text`（到店支持纯文字）、`project_idempotency`（建单支持幂等键）。写脚本预估 `{project_id?,has_ref,settings}` → `{credits,steps}`（无参考列 facts、create，有参考再加 reverse、follow；项目已有事实卡时 facts 为 0 仍列出）；无可用文本模型 68003 |
++| GET/POST/PUT/DELETE | /api/v1/marketing-projects[/:id]                      | 营销项目（id 十六进制）：POST 201 建项目并开第一轮。常规项目商品图 1–4 张，可选模特图和参考视频。到店模式 `settings.creative_mode=visit_diary` 可传 `product_asset_ids: []` 加非空 `settings.description`，跳过图片分析。可选 `idempotency_key` 为 UUID，同一用户同键同内容返回原项目，同键不同内容返回 409（68009）。素材无效 68002、视频模型不满足 68004、参考视频超 15 秒或模型体积上限 68005、积分不足 40001。PUT `{title?,product?,revision}` 冲突 68009；DELETE 204，有写脚本中的轮次或进行中的出片任务 68010；不存在或不属于自己 68001 |
+ | POST                | /api/v1/marketing-projects/:id/rounds                 | 新一轮 201 `RoundView`；不传 `model_asset_id` 沿用项目模特图，传了就替换；项目正在写脚本 68007 |
+ | POST/PUT            | /api/v1/marketing-rounds/:id/{cancel,reverse,reverse/restore,refollow,render} | 取消（排队环节解冻，进行中的被中断）；改拆解（只认 action / dialogue / product_role / key_colors，revision 冲突 68009，不合法 68015，跟拍出片或重写中 68006）；恢复拆解原稿；按拆解重写跟拍版（只重跑 follow，原地更新同一份脚本，无拆解 68016）；全部出片 `{idempotency_key}` → `{round,skipped}` |
+ | POST                | /api/v1/marketing-step-runs/:id/retry                 | 重试失败的环节：新建运行记录，连同依赖它且未成功的后续环节一起重跑（重试事实卡等于整轮重试）；方法用当前绑定 |
+diff --git a/backend/internal/agent/prompts/system.md b/backend/internal/agent/prompts/system.md
+index f54bfb6..917d213 100644
+--- a/backend/internal/agent/prompts/system.md
++++ b/backend/internal/agent/prompts/system.md
+@@ -46,3 +46,5 @@
+ - 剧本很长、一次写不全所有镜头时，不要分批追加，告诉用户在分镜表里点「从剧本拆分镜」，由系统在后台拆。
+ - 镜头描述和提示词写清景别、机位和运镜、人物动作、光线氛围；画幅和风格词与用户说的保持一致。
+ - 搭好后用 canvas_arrange 整理布局。
++
++内部到店记录模式可按文字要求直接生成创意短片，不需要照片。无图时不引用图号，也不能声称还原真实门店或顾客。提供照片时按图号区分顾客主体、门店环境和门头。两种方式都可选择无旁白。
+diff --git a/backend/internal/config/config.go b/backend/internal/config/config.go
+index db22869..da07595 100644
+--- a/backend/internal/config/config.go
++++ b/backend/internal/config/config.go
+@@ -47,6 +47,7 @@ type Update struct {
+ }
+ 
+ type Server struct {
++	Host            string        `mapstructure:"host"` // 内网服务可显式限制监听地址。
+ 	Name            string        `mapstructure:"name"`
+ 	Mode            string        `mapstructure:"mode"`
+ 	Port            int           `mapstructure:"port"`
+@@ -61,7 +62,7 @@ type Server struct {
+ }
+ 
+ func (s Server) Addr() string {
+-	return fmt.Sprintf(":%d", s.Port)
++	return fmt.Sprintf("%s:%d", s.Host, s.Port)
+ }
+ 
+ type Log struct {
+@@ -286,7 +287,7 @@ func Load(path string) (*Config, error) {
+ 	// 其中 storage.driver 与 storage.s3.* 是旧版对象存储的环境变量，YAML 里已经没有这些项，仍需要绑定才能读到，
+ 	// 否则升级时无法把它们导入为后台存储
+ 	for _, key := range []string{
+-		"server.id_key", "log.instance", "database.allow_newer_schema", "update.updater_token", "ai.secret_key", "ai.allow_fake_ip", "storage.driver",
++		"server.host", "server.id_key", "log.instance", "database.allow_newer_schema", "update.updater_token", "ai.secret_key", "ai.allow_fake_ip", "storage.driver",
+ 		"agent.enabled", "agent.url", "agent.bridge_url", "agent.bridge_addr", "agent.service_token", "agent.web_enabled", "agent.searxng_url", "agent.disabled_tools",
+ 		"storage.s3.endpoint", "storage.s3.region", "storage.s3.bucket", "storage.s3.access_key", "storage.s3.secret_key",
+ 		"storage.s3.use_ssl", "storage.s3.public_base_url", "storage.s3.path_prefix",
+diff --git a/backend/internal/marketing/common.go b/backend/internal/marketing/common.go
+index 2469ba1..d5c4122 100644
+--- a/backend/internal/marketing/common.go
++++ b/backend/internal/marketing/common.go
+@@ -81,6 +81,9 @@ func platformVars(key string) map[string]any {
+ 
+ // baseVars 是各环节共用的输入变量：平台、语言、时长、画幅。
+ func baseVars(b Brief) map[string]any {
++	if b.CreativeMode == VisitDiary {
++		return map[string]any{"creative_mode": b.CreativeMode, "reference_roles": ReferenceNotes(b.ReferenceRoles), "description": b.Description, "language": resolveLanguage(b), "duration": b.Duration, "aspect_ratio": resolveAspect(b)}
++	}
+ 	return map[string]any{
+ 		"platform":     platformVars(b.Platform),
+ 		"language":     resolveLanguage(b),
+diff --git a/backend/internal/marketing/format/format.go b/backend/internal/marketing/format/format.go
+index 30bc119..102c5fd 100644
+--- a/backend/internal/marketing/format/format.go
++++ b/backend/internal/marketing/format/format.go
+@@ -24,6 +24,8 @@ var ErrTooLong = errors.New("提示词超出模型上限")
+ 
+ // Input 是渲染一份提示词需要的全部信息。
+ type Input struct {
++	TextVisit     bool     // 纯文字到店没有附件，也要保留到店短片的格式。
++	VisitRoles    []string // 有图到店按编号标明每张图的素材角色。
+ 	Facts         marketing.ProductFacts
+ 	Script        marketing.Script   // 含旁白（用户可能改过）
+ 	Platform      marketing.Platform // 平台写法要点与禁令
+@@ -122,6 +124,9 @@ func (f formatter) RenderShot(in Input, idx int) (string, error) {
+ 
+ // fit 按删减方案逐步渲染，直到不超过 MaxLen；MaxLen 为 0 不删减。仍超返回 ErrTooLong。
+ func fit(in Input, base options, layout layoutFunc) (string, error) {
++	if in.TextVisit || len(in.VisitRoles) > 0 {
++		layout = visitDiaryLayout
++	}
+ 	base.ref = refNoteFunc(in)
+ 	if in.MaxLen <= 0 {
+ 		return layout(in, base), nil
+diff --git a/backend/internal/marketing/format/visit_diary.go b/backend/internal/marketing/format/visit_diary.go
+new file mode 100644
+index 0000000..138fc58
+--- /dev/null
++++ b/backend/internal/marketing/format/visit_diary.go
+@@ -0,0 +1,33 @@
++// 到店短片有图时按真实图号传递主体、空间与门头，复用上游逐镜提示词编排。
++package format
++
++import (
++	"fmt"
++	"strings"
++
++	"video-canvas/internal/marketing"
++)
++
++func visitDiaryLayout(in Input, o options) string {
++	parts := []string{fmt.Sprintf("到店短片，%s，%s秒。", aspect(in), marketing.FmtSec(totalDuration(in)))}
++	continuity := "保持镜头间主体与场景特征一致。"
++	if !in.TextVisit {
++		parts = append(parts, strings.Join(marketing.ReferenceNotes(in.VisitRoles), "；"), strings.Join(anchors(in, o), "；"))
++		continuity = "按图号保持各自主体与场景特征。"
++	}
++	parts = append(parts, shotLines(in, o)...)
++	hasVoice := false
++	for _, sh := range in.Script.Shots {
++		if strings.TrimSpace(sh.Narration) != "" {
++			hasVoice = true
++			break
++		}
++	}
++	if hasVoice {
++		parts = append(parts, soundLine(in))
++	} else {
++		parts = append(parts, "无旁白，保留镜头自然环境声。", in.Script.Music)
++	}
++	parts = append(parts, continuity+"背景路人仅作环境氛围。字幕和品牌图层留给后期。")
++	return strings.Join(parts, "\n")
++}
+diff --git a/backend/internal/marketing/types.go b/backend/internal/marketing/types.go
+index 3f08ff2..cdc025d 100644
+--- a/backend/internal/marketing/types.go
++++ b/backend/internal/marketing/types.go
+@@ -157,9 +157,11 @@ type Flag = stepkit.Flag
+ 
+ // Brief 是四个环节共用的轮次设置摘要。
+ type Brief struct {
+-	Platform    string // 平台 key（douyin 等），不认识按 generic
+-	Language    string // zh / en
+-	Duration    int    // 成片时长（秒）
+-	AspectRatio string // 画幅，如 9:16
+-	Description string // 用户描述，可空
++	CreativeMode   string   // 顾客到店创作模式
++	ReferenceRoles []string // 逐图用途
++	Platform       string   // 平台 key（douyin 等），不认识按 generic
++	Language       string   // zh / en
++	Duration       int      // 成片时长（秒）
++	AspectRatio    string   // 画幅，如 9:16
++	Description    string   // 用户描述，可空
+ }
+diff --git a/backend/internal/marketing/visit_diary.go b/backend/internal/marketing/visit_diary.go
+new file mode 100644
+index 0000000..44c8723
+--- /dev/null
++++ b/backend/internal/marketing/visit_diary.go
+@@ -0,0 +1,104 @@
++// 到店记录复用营销任务的结构化分析和分镜运行机制。
++package marketing
++
++import (
++	"encoding/json"
++	"fmt"
++	"regexp"
++
++	"video-canvas/internal/stepkit"
++)
++
++// VisitDiary 是保留顾客素材身份、按顾客意图记录到店体验的创作模式。
++const VisitDiary = "visit_diary"
++
++// ReferenceNotes 按上传顺序分配用于分镜和视频提示词的图号。
++func ReferenceNotes(roles []string) []string {
++	notes := make([]string, len(roles))
++	for i, role := range roles {
++		notes[i] = fmt.Sprintf("图%d：%s", i+1, visitRole(role))
++	}
++	return notes
++}
++
++func visitRole(role string) string {
++	switch role {
++	case "environment":
++		return "门店环境"
++	case "storefront":
++		return "门店门头"
++	default:
++		return "拍摄主体"
++	}
++}
++
++// VisitPhotoInput 给观察器的上下文仅含这一张照片及其用途。
++func VisitPhotoInput(role, image string) stepkit.Input {
++	return stepkit.Input{Vars: map[string]any{"creative_mode": VisitDiary, "role": role}, Images: []string{image}}
++}
++
++// VisitPhotoObservation 是单张静态参考图可查证的内容。图号由调用方绑定。
++type VisitPhotoObservation struct {
++	Name    string `json:"name"`
++	Visible string `json:"visible"`
++	People  string `json:"people"`
++}
++
++var photoNumber = regexp.MustCompile(`(?:图[片像]?|参考[图照]?片)[[:space:]]*[0-9０-９一二三四五六七八九十]+`)
++
++func validateVisitPhoto(out json.RawMessage, in stepkit.Input) (stepkit.Flags, error) {
++	var photo VisitPhotoObservation
++	if err := json.Unmarshal(out, &photo); err != nil {
++		return nil, err
++	}
++	if photoNumber.MatchString(photo.Name + photo.Visible) {
++		return nil, stepkit.Hard("观察只针对附上的一张照片，请删除自拟的图号。")
++	}
++	if in.Vars["role"] != "subject" && photo.People == "subject" {
++		return nil, stepkit.Hard("环境、门头照片中的路人只能标为 background；无人物时填 none。")
++	}
++	return nil, nil
++}
++
++// VisitPhotoFacts 按服务端持有的素材次序和用途生成事实卡，保留每张图的人物来源。
++func VisitPhotoFacts(roles []string, photos []VisitPhotoObservation) ProductFacts {
++	facts := ProductFacts{Category: "到店记录", Anchors: make([]string, 0, len(photos))}
++	selectedSubject := false
++	for i, photo := range photos {
++		role := roles[i]
++		if i == 0 || role == "subject" && !selectedSubject {
++			facts.Name = photo.Name
++			selectedSubject = role == "subject"
++		}
++		people := "未见人物"
++		switch photo.People {
++		case "background":
++			people = "仅有背景路人"
++		case "subject":
++			people = "可辨认的拍摄主体人物"
++		}
++		facts.Anchors = append(facts.Anchors, fmt.Sprintf("图%d（%s）｜%s｜人物：%s｜%s", i+1, visitRole(role), photo.Name, people, photo.Visible))
++	}
++	return facts
++}
++
++// VisitDiaryStep 按场景调整事实卡与导演任务契约，输入、调度和结果仍由既有工作流处理。
++func VisitDiaryStep(step stepkit.Step) stepkit.Step {
++	switch step.Key {
++	case StepFacts:
++		step.Title = "到店素材分析"
++		step.Duty = "观察唯一附上的静态照片，记录画面中实际可见的对象和环境。"
++		step.Inputs = []stepkit.Var{{Name: "role", Type: "string", Desc: "照片的拍摄用途"}}
++		step.Builtin = "独立观察这张照片。name 使用前景对象或场所的普通名称，visible 用一两句描述能看清的形状、颜色、摆位、空间或光线。role=subject 指拍摄主体，可能是一碗食物、一件物品或人物；环境和门头中的人物只记为背景路人。people 填 none（未见人物）、background（背景人物）或 subject（仅当这张主体照片明确以人物为主体）。背景人物一律只写背景有人，省略个别人的性别、服饰、身份或动作。局部手或手影可直接在 visible 中说明，不推断整个人。静态画面未显示的素材不要补入，不推演前后动作和剧情，不编写图号。"
++		step.Schema = json.RawMessage(`{"type":"object","required":["name","visible","people"],"properties":{"name":{"type":"string","minLength":1,"maxLength":30},"visible":{"type":"string","minLength":1,"maxLength":100},"people":{"type":"string","enum":["none","background","subject"]}}}`)
++		step.Validate = validateVisitPhoto
++		step.Rules = stepkit.Rules{Hard: []string{"只记录本图的可见事实；图号由系统标记。"}}
++	case StepCreate:
++		step.Title = "到店短片导演"
++		step.Duty = "根据顾客要求和图片事实，写一份连贯可执行的到店短片剧本。"
++		step.Builtin = "facts.anchors 的图号、角色和人物字段是每张参考图的唯一事实来源。不要把另一张图中的对象、人物和服饰归给本图；环境或门头里的背景路人始终只是背景，不担当顾客、主角或跨镜身份。顾客文字描述的是希望拍出的效果，不是原照片中的事实。第一人称、独行等要求可以用主观视角表达；没有人物主体参考图时，不得编造有明确外貌、服装或身份的顾客。所需新动作属于生成安排，直接写动作，不要声称原照片已有这个动作或道具。每镜写出关联的参考图编号，主体在镜头内发生的连续动作、相机运动及与上下镜的衔接。按 duration 安排起止时间；每镜明确主体与背景的关系，保留可识别的外观。仅在意图适合时安排旁白、品牌口播或营销引导。无旁白时 narration 和 voice 用空字符串。hook 是整片的开场想法。"
++		step.Schema = json.RawMessage(fmt.Sprintf(`{"type":"object","required":["scripts"],"properties":{"scripts":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","required":["angle","title","hook","shots","music","voice"],"properties":{"angle":{"type":"string","enum":["pain","feature","lifestyle","compare","unbox","mood"]},"title":{"type":"string","minLength":1,"maxLength":40},"hook":{"type":"string","minLength":1,"maxLength":60},"shots":{"type":"array","minItems":2,"maxItems":6,"items":%s},"music":{"type":"string","maxLength":60},"voice":{"type":"string","maxLength":60}}}}}}`, scriptShotSchema(true)))
++		step.Rules = stepkit.Rules{Hard: []string{"脚本数量等于 count；各镜首尾相接并覆盖指定总时长。"}}
++	}
++	return step
++}
+diff --git a/backend/internal/marketing/visit_text.go b/backend/internal/marketing/visit_text.go
+new file mode 100644
+index 0000000..00cfe7c
+--- /dev/null
++++ b/backend/internal/marketing/visit_text.go
+@@ -0,0 +1,30 @@
++// 到店无图模式按每轮文字意图创作，不借用商品宣传或照片观察的约束。
++package marketing
++
++import (
++	"encoding/json"
++
++	"video-canvas/internal/stepkit"
++)
++
++// VisitTextFacts 只标明创作类别，顾客想法随轮次传递，不将想象中的细节当成可以复用的门店事实。
++func VisitTextFacts() ProductFacts {
++	return ProductFacts{Name: "到店创意短片", Category: "到店记录", Anchors: []string{}, Prohibited: []string{"不虚构门店的价格、优惠、评价、销量和资质"}}
++}
++
++// VisitTextStep 沿用到店分镜结构和可选旁白约定，将观察约束替换为无图导演指令。
++func VisitTextStep(step stepkit.Step) stepkit.Step {
++	step = VisitDiaryStep(step)
++	step.Duty = "根据 description 里的顾客要求，按给定的创意角度各写一份纯文字到店短片剧本。"
++	step.Builtin = "本次没有参考素材。根据门店信息和创作要求设计原创画面，未指定细节时可自行选择构图、运镜与节奏。不得引用图片、虚构素材编号或声称还原真实门店、顾客身份及实际消费经历。未提供的店标、价格、优惠、销量、评价和资质均不得编造。按 duration 规划首尾相接的镜头，每镜描述主体、连续动作、光线、景别与相机运动。保持场景连贯。按用户意图决定是否写旁白，无旁白时 narration 和 voice 为空字符串。hook 是整片的开场想法。"
++	step.Validate = validateVisitText
++	return step
++}
++
++// validateVisitText 让模型重写悬空图号，再执行通用脚本校验。
++func validateVisitText(out json.RawMessage, in stepkit.Input) (stepkit.Flags, error) {
++	if photoNumber.Match(out) {
++		return nil, stepkit.Hard("本次未提供照片，请删除图号并直接描述画面。")
++	}
++	return validateCreate(out, in)
++}
+diff --git a/backend/internal/model/marketing.go b/backend/internal/model/marketing.go
+index 9eec154..17335ef 100644
+--- a/backend/internal/model/marketing.go
++++ b/backend/internal/model/marketing.go
+@@ -43,7 +43,9 @@ const MarketingNodePrefix = "mkt:"
+ type MarketingProject struct {
+ 	BaseModel
+ 	UpdatedAt       time.Time      `gorm:"index:idx_mkt_project_user_updated,priority:2,sort:desc"`
+-	UserID          uint64         `gorm:"not null;index:idx_mkt_project_user_updated,priority:1"`
++	UserID          uint64         `gorm:"not null;index:idx_mkt_project_user_updated,priority:1;uniqueIndex:uk_mkt_project_key,priority:1,where:idempotency_key IS NOT NULL"`
++	IdempotencyKey  *string        `gorm:"type:uuid;uniqueIndex:uk_mkt_project_key,priority:2,where:idempotency_key IS NOT NULL" json:"-"`
++	RequestHash     string         `gorm:"size:64;not null;default:''" json:"-"` // 首次创建的请求摘要，项目编辑后保持不变
+ 	Title           string         `gorm:"size:255;not null;default:''"`
+ 	Product         datatypes.JSON `gorm:"type:jsonb"` // 事实卡，第一轮事实卡环节成功后才有
+ 	ProductAssetIDs datatypes.JSON `gorm:"type:jsonb;not null;default:'[]'"`
+@@ -158,19 +160,22 @@ type MarketingParams = map[string]any
+ 
+ // MarketingSettings 是轮次设置（请求和视图同形）。
+ type MarketingSettings struct {
+-	Platform    string          `json:"platform" binding:"required,oneof=douyin xhs tmall tiktok amazon reels generic" label:"投放平台"`
+-	Language    string          `json:"language" binding:"required,oneof=zh en" label:"旁白语言"`
+-	Angles      []string        `json:"angles" binding:"omitempty,max=4,dive,oneof=pain feature lifestyle compare unbox mood" label:"创意角度"`
+-	AutoCount   int             `json:"auto_count" binding:"min=0,max=4" label:"自动份数"`
+-	VideoModel  string          `json:"video_model" binding:"required,max=128" label:"视频模型"`
+-	TextModel   string          `json:"text_model" binding:"max=128" label:"文本模型"`
+-	Params      MarketingParams `json:"params"`
+-	Description string          `json:"description" binding:"max=1000" label:"描述"`
++	CreativeMode   string          `json:"creative_mode,omitempty" binding:"omitempty,oneof=visit_diary"`                                 // 到店记录可选择无旁白，不要求营销行动号召。
++	ReferenceRoles []string        `json:"reference_roles,omitempty" binding:"omitempty,max=4,dive,oneof=subject environment storefront"` // 与图片顺序一一对应。
++	Platform       string          `json:"platform" binding:"required,oneof=douyin xhs tmall tiktok amazon reels generic" label:"投放平台"`
++	Language       string          `json:"language" binding:"required,oneof=zh en" label:"旁白语言"`
++	Angles         []string        `json:"angles" binding:"omitempty,max=4,dive,oneof=pain feature lifestyle compare unbox mood" label:"创意角度"`
++	AutoCount      int             `json:"auto_count" binding:"min=0,max=4" label:"自动份数"`
++	VideoModel     string          `json:"video_model" binding:"required,max=128" label:"视频模型"`
++	TextModel      string          `json:"text_model" binding:"max=128" label:"文本模型"`
++	Params         MarketingParams `json:"params"`
++	Description    string          `json:"description" binding:"max=1000" label:"描述"`
+ }
+ 
+ // CreateMarketingProjectReq 创建营销项目（同时开第一轮）。
+ type CreateMarketingProjectReq struct {
+-	ProductAssetIDs []uint64          `json:"product_asset_ids" binding:"required,min=1,max=4,dive,min=1" label:"商品图"`
++	IdempotencyKey  string            `json:"idempotency_key,omitempty" binding:"omitempty,uuid" label:"创建任务编号"`
++	ProductAssetIDs []uint64          `json:"product_asset_ids" binding:"required,max=4,dive,min=1" label:"商品图"`
+ 	ModelAssetID    *uint64           `json:"model_asset_id" binding:"omitempty,min=1" label:"模特图"`
+ 	RefVideoAssetID *uint64           `json:"ref_video_asset_id" binding:"omitempty,min=1" label:"参考视频"`
+ 	Settings        MarketingSettings `json:"settings" binding:"required" label:"设置"`
+@@ -426,9 +431,11 @@ type MarketingProjectSummary struct {
+ 
+ // MarketingOptions 是 GET /marketing/options 的响应。
+ type MarketingOptions struct {
+-	Platforms         []MarketingPlatformOption `json:"platforms"`
+-	Angles            []MarketingAngleOption    `json:"angles"`
+-	RefVideoMaxSecond int                       `json:"ref_video_max_seconds"`
++	VisitText          bool                      `json:"visit_text"`          // 到店记录可仅提供文字描述。
++	ProjectIdempotency bool                      `json:"project_idempotency"` // 创建项目可按幂等键安全重试。
++	Platforms          []MarketingPlatformOption `json:"platforms"`
++	Angles             []MarketingAngleOption    `json:"angles"`
++	RefVideoMaxSecond  int                       `json:"ref_video_max_seconds"`
+ }
+ 
+ // MarketingPlatformOption 是一个平台预设。
+diff --git a/backend/internal/repository/marketing.go b/backend/internal/repository/marketing.go
+index 7ae9b95..1693404 100644
+--- a/backend/internal/repository/marketing.go
++++ b/backend/internal/repository/marketing.go
+@@ -19,7 +19,7 @@ const marketingBarLimit = 8
+ // MarketingTx 是营销工作室业务事务里用到的数据库原语：项目、轮次、环节运行、脚本、出片任务和积分。
+ // 所有读写都带 user_id，别人的资源和不存在一样返回 ErrNotFound。
+ type MarketingTx interface {
+-	// InsertProject 插入项目。
++	// InsertProject 插入项目，创建键重复返回 ErrDuplicate。
+ 	InsertProject(ctx context.Context, p *model.MarketingProject) error
+ 	// Project 按用户读取存活项目，lock 为真时加行锁（串行化同一项目的写请求）。
+ 	Project(ctx context.Context, userID, id uint64, lock bool) (*model.MarketingProject, error)
+@@ -115,9 +115,22 @@ func forUpdate(q *gorm.DB, lock bool) *gorm.DB {
+ 	return q
+ }
+ 
+-// InsertProject 见 MarketingTx。
++// InsertProject 插入项目，事务内由唯一索引仲裁同一用户的并发创建，冲突返回 ErrDuplicate。
+ func (r *MarketingRepository) InsertProject(ctx context.Context, p *model.MarketingProject) error {
+-	return r.db.WithContext(ctx).Create(p).Error
++	err := r.db.WithContext(ctx).Create(p).Error
++	if p.IdempotencyKey != nil && isUniqueViolation(err) {
++		return ErrDuplicate
++	}
++	return err
++}
++
++// ProjectByKey 按用户和创建键读取项目，软删或不存在返回 ErrNotFound。
++func (r *MarketingRepository) ProjectByKey(ctx context.Context, userID uint64, key string) (*model.MarketingProject, error) {
++	var p model.MarketingProject
++	if err := r.db.WithContext(ctx).Where("user_id = ? AND idempotency_key = ?", userID, key).Take(&p).Error; err != nil {
++		return nil, translate(err)
++	}
++	return &p, nil
+ }
+ 
+ // Project 见 MarketingTx。
+diff --git a/backend/internal/service/marketing.go b/backend/internal/service/marketing.go
+index c96c26c..fa6b710 100644
+--- a/backend/internal/service/marketing.go
++++ b/backend/internal/service/marketing.go
+@@ -46,6 +46,8 @@ const (
+ // MarketingRepo 是营销服务依赖的数据访问：事务原语加列表、统计和聚合查询，由 repository.MarketingRepository 实现。
+ type MarketingRepo interface {
+ 	repository.MarketingTx
++	// ProjectByKey 在当前用户下查找创建结果，避免重试重复开轮、冻结积分。
++	ProjectByKey(ctx context.Context, userID uint64, key string) (*model.MarketingProject, error)
+ 	// WithTx 执行营销事务。
+ 	WithTx(ctx context.Context, fn func(repository.MarketingTx) error) error
+ 	ListProjects(ctx context.Context, userID uint64, keyword string, page, size int) ([]model.MarketingProject, int64, error)
+diff --git a/backend/internal/service/marketing_edit.go b/backend/internal/service/marketing_edit.go
+index de95874..3930852 100644
+--- a/backend/internal/service/marketing_edit.go
++++ b/backend/internal/service/marketing_edit.go
+@@ -147,7 +147,7 @@ func (s *MarketingService) productAssetsField(ctx context.Context, userID uint64
+ }
+ 
+ // checkProductSwap 在已锁项目的事务里确认可以换商品图：没有轮次在写脚本（事实卡和脚本正读这些图），
+-// 且每一轮的视频模型都收得下新的参考图张数（模型已下线的轮次跳过，出片时再报）。
++// 纯文到店的旧脚本和事实卡不能补入未经分析的素材；其他项目要求每轮模型收得下新张数。
+ func (s *MarketingService) checkProductSwap(ctx context.Context, tx repository.MarketingTx, userID, projectID uint64, count int) error {
+ 	rounds, err := tx.ProjectRounds(ctx, userID, projectID)
+ 	if err != nil {
+@@ -162,6 +162,9 @@ func (s *MarketingService) checkProductSwap(ctx context.Context, tx repository.M
+ 		if err != nil {
+ 			return err
+ 		}
++		if isTextVisit(st) {
++			return errcode.ErrInvalidParams.WithMsg("纯文字到店项目不能补换参考图，请另建有图项目")
++		}
+ 		snap, err := s.models.Snapshot(ctx, st.VideoModel)
+ 		if err != nil {
+ 			continue
+@@ -179,7 +182,7 @@ func (s *MarketingService) checkProductSwap(ctx context.Context, tx repository.M
+ 
+ // RefreshFacts 按项目当前的商品图重新识别外观锚点：在最新一轮上重跑事实卡环节，按文本模型计费；
+ // 跑完只替换外观锚点，商品名、卖点、禁用说法、引导下单保留（见 mergeRefreshedFacts）。
+-// 还没有事实卡时请走重试；最新一轮写脚本中 68007；积分不足 40001。
++// 纯文到店无图片可识别；还没有事实卡时请走重试；最新一轮写脚本中 68007；积分不足 40001。
+ func (s *MarketingService) RefreshFacts(ctx context.Context, userID, projectID uint64) (*model.MarketingRoundView, error) {
+ 	var roundID uint64
+ 	err := s.repo.WithTx(ctx, func(tx repository.MarketingTx) error {
+@@ -204,6 +207,9 @@ func (s *MarketingService) RefreshFacts(ctx context.Context, userID, projectID u
+ 		if err != nil {
+ 			return err
+ 		}
++		if isTextVisit(st) {
++			return errcode.ErrInvalidParams.WithMsg("纯文字到店没有需要重新识别的图片")
++		}
+ 		roundID = rounds[0].ID
+ 		return s.requeue(ctx, tx, userID, roundID, marketing.StepFacts, st)
+ 	})
+diff --git a/backend/internal/service/marketing_job.go b/backend/internal/service/marketing_job.go
+index ffb3685..6d2b0cb 100644
+--- a/backend/internal/service/marketing_job.go
++++ b/backend/internal/service/marketing_job.go
+@@ -27,18 +27,20 @@ const marketingErrRunes = 300
+ 
+ // stepOutcome 是一个环节运行的结局，finishRun 据此落库、写脚本和结算。
+ type stepOutcome struct {
+-	status   string
+-	errMsg   string
+-	res      *stepkit.Result
+-	snap     *provider.Snapshot
+-	method   stepkit.MethodSnapshot
+-	model    string
+-	warnings []string
+-	basis    []byte // follow 据以写成的拆解（JSON）
+-	runID    uint64 // 产出脚本所属的环节运行
+-	apply    func(ctx context.Context, tx repository.MarketingTx, round *model.MarketingRound) error
+-	charge   bool  // 上游确实被调用并产生了费用
+-	err      error // 原始错误，只进日志（运行收尾行），用户看 errMsg
++	status       string
++	errMsg       string
++	errType      string // 到店出片的故障分类，只进运行日志。
++	res          *stepkit.Result
++	snap         *provider.Snapshot
++	method       stepkit.MethodSnapshot
++	model        string
++	warnings     []string
++	basis        []byte // follow 据以写成的拆解（JSON）
++	runID        uint64 // 产出脚本所属的环节运行
++	apply        func(ctx context.Context, tx repository.MarketingTx, round *model.MarketingRound) error
++	photoCredits *int  // 到店逐图调用的结算总额；普通环节由单次运行结算。
++	charge       bool  // 上游确实被调用并产生了费用
++	err          error // 原始错误，只进日志（运行收尾行），用户看 errMsg
+ }
+ 
+ // HandleMarketingRound 是 River job 的入口：按依赖分两层执行轮次里排队中的环节（第一层 facts、reverse，第二层 follow、create），
+@@ -172,7 +174,7 @@ func (s *MarketingService) produce(ctx context.Context, round *model.MarketingRo
+ 	if skip := s.dependencyGap(run.StepKey, project, round); skip != "" {
+ 		return &stepOutcome{status: model.MarketingRunSkipped, errMsg: skip}
+ 	}
+-	method, err := s.resolver.Method(ctx, step)
++	step, method, err := s.creativeMethod(ctx, step, settings.CreativeMode, isTextVisit(settings))
+ 	if err != nil {
+ 		out := failedOutcome("读取环节方法失败，请重试")
+ 		out.err = fmt.Errorf("读取环节方法失败：%w", err)
+@@ -180,18 +182,40 @@ func (s *MarketingService) produce(ctx context.Context, round *model.MarketingRo
+ 	}
+ 	snap, err := s.pickTextModel(ctx, settings.TextModel, needOf(run.StepKey))
+ 	if err != nil {
++		if settings.CreativeMode == marketing.VisitDiary {
++			return &stepOutcome{status: model.MarketingRunFailed, errMsg: visitConfigError, errType: "no_model", err: err}
++		}
+ 		return failedOutcome("没有可用的文本模型")
+ 	}
+ 	prep, err := s.prepareInput(ctx, round, project, settings, run.StepKey, snap)
+ 	if err != nil {
+-		return &stepOutcome{status: model.MarketingRunFailed, errMsg: userMessage(err), model: snap.Model.Key, method: method.Snapshot(), err: err}
++		out := &stepOutcome{status: model.MarketingRunFailed, errMsg: userMessage(err), model: snap.Model.Key, method: method.Snapshot(), err: err}
++		if settings.CreativeMode == marketing.VisitDiary {
++			out.errMsg, out.errType = visitStepError(run.StepKey, err)
++		}
++		return out
+ 	}
+ 	runCtx, cancel := context.WithTimeout(ctx, marketingStepTimeout)
+ 	defer cancel()
+ 	stopWatch := s.watchCancel(runCtx, cancel, round.ID)
+-	res, err := s.runner.Run(runCtx, step, method, snap, prep.input)
++	var res *stepkit.Result
++	var photoCredits *int
++	if settings.CreativeMode == marketing.VisitDiary && step.Key == marketing.StepFacts {
++		var credits int
++		res, credits, err = s.runVisitPhotos(runCtx, step, method, snap, settings.ReferenceRoles, prep.input.Images)
++		photoCredits = &credits
++	} else {
++		res, err = s.runner.Run(runCtx, step, method, snap, prep.input)
++	}
+ 	stopWatch()
+ 	out := s.classify(ctx, round, project, settings, run.StepKey, snap, res, err)
++	if settings.CreativeMode == marketing.VisitDiary && out.status == model.MarketingRunFailed {
++		out.errMsg, out.errType = visitStepError(run.StepKey, out.err)
++	}
++	out.photoCredits = photoCredits
++	if photoCredits != nil {
++		out.charge = *photoCredits > 0
++	}
+ 	out.model, out.warnings, out.basis, out.runID = snap.Model.Key, prep.warnings, prep.basis, run.ID
+ 	if out.method.SHA256 == "" {
+ 		out.method = method.Snapshot()
+@@ -314,7 +338,9 @@ func userMessage(err error) string {
+ // 轮次已被取消时成功的结果不写入，运行记为取消；已被别处结算的运行（状态迁移冲突）什么都不做。
+ func (s *MarketingService) finishRun(ctx context.Context, round *model.MarketingRound, run *model.MarketingStepRun, out *stepOutcome) error {
+ 	charged := 0
+-	if out.charge && out.res != nil && out.snap != nil {
++	if out.photoCredits != nil {
++		charged = *out.photoCredits
++	} else if out.charge && out.res != nil && out.snap != nil {
+ 		charged = max(stepkit.Cost(out.snap, out.res), 0)
+ 	}
+ 	return s.repo.WithTx(ctx, func(tx repository.MarketingTx) error {
+diff --git a/backend/internal/service/marketing_log.go b/backend/internal/service/marketing_log.go
+index 534940f..f98e7f0 100644
+--- a/backend/internal/service/marketing_log.go
++++ b/backend/internal/service/marketing_log.go
+@@ -27,7 +27,11 @@ func endStepRun(run *logger.Run, stepKey string, out *stepOutcome) {
+ 	case model.MarketingRunReused:
+ 		status = logger.StatusSucceeded
+ 	case model.MarketingRunFailed:
+-		fields = append(fields, zap.String("error_type", stepErrorType(out.err)))
++		kind := out.errType
++		if kind == "" {
++			kind = stepErrorType(out.err)
++		}
++		fields = append(fields, zap.String("error_type", kind))
+ 	}
+ 	if out.err != nil {
+ 		fields = append(fields, zap.String("error", out.err.Error()))
+diff --git a/backend/internal/service/marketing_options.go b/backend/internal/service/marketing_options.go
+index e01db50..df80a90 100644
+--- a/backend/internal/service/marketing_options.go
++++ b/backend/internal/service/marketing_options.go
+@@ -17,10 +17,10 @@ import (
+ 	"video-canvas/internal/stepkit"
+ )
+ 
+-// Options 返回平台与角度预设，以及参考视频时长上限。
++// Options 返回平台与角度预设、参考视频时长上限和可用的建单能力。
+ func (s *MarketingService) Options() *model.MarketingOptions {
+ 	out := &model.MarketingOptions{Platforms: []model.MarketingPlatformOption{}, Angles: []model.MarketingAngleOption{},
+-		RefVideoMaxSecond: MarketingRefMaxSeconds}
++		RefVideoMaxSecond: MarketingRefMaxSeconds, VisitText: true, ProjectIdempotency: true}
+ 	for _, p := range marketing.ActivePlatforms() {
+ 		out.Platforms = append(out.Platforms, model.MarketingPlatformOption{Key: p.Key, Name: p.Name, AspectRatio: p.AspectRatio, Language: p.Language, Style: p.Style})
+ 	}
+@@ -139,7 +139,7 @@ func briefOf(st model.MarketingSettings) marketing.Brief {
+ 	if v, ok := st.Params["aspect_ratio"].(string); ok && v != "" {
+ 		ratio = v
+ 	}
+-	return marketing.Brief{Platform: p.Key, Language: st.Language, Duration: durationOf(st.Params), AspectRatio: ratio, Description: st.Description}
++	return marketing.Brief{CreativeMode: st.CreativeMode, ReferenceRoles: st.ReferenceRoles, Platform: p.Key, Language: st.Language, Duration: durationOf(st.Params), AspectRatio: ratio, Description: st.Description}
+ }
+ 
+ // normalizeSettings 补全空值，让落库和视图里的数组、对象不为 null。
+@@ -183,13 +183,51 @@ func (s *MarketingService) estimateStep(ctx context.Context, key string, snap *p
+ 	if !ok {
+ 		return 0, errcode.ErrStepNotFound
+ 	}
+-	method, err := s.resolver.Method(ctx, step)
++	mode, _ := in.Vars["creative_mode"].(string)
++	roles, _ := in.Vars["reference_roles"].([]string)
++	step, method, err := s.creativeMethod(ctx, step, mode, len(roles) == 0)
+ 	if err != nil {
+ 		return 0, err
+ 	}
+ 	return stepkit.Estimate(snap, step, method, in)
+ }
+ 
++// creativeMethod 用同一个场景契约做预估和实际执行，普通营销仍按绑定技能解析。
++func (s *MarketingService) creativeMethod(ctx context.Context, step stepkit.Step, mode string, noPhotos bool) (stepkit.Step, stepkit.Method, error) {
++	if mode == marketing.VisitDiary && (step.Key == marketing.StepFacts || step.Key == marketing.StepCreate) {
++		if step.Key == marketing.StepCreate && noPhotos {
++			step = marketing.VisitTextStep(step)
++		} else {
++			step = marketing.VisitDiaryStep(step)
++		}
++		return step, stepkit.BuiltinMethod(step), nil
++	}
++	m, err := s.resolver.Method(ctx, step)
++	return step, m, err
++}
++
++// isTextVisit 仅用于已通过用途与图片数量一致性校验的到店设置。
++func isTextVisit(st model.MarketingSettings) bool {
++	return st.CreativeMode == marketing.VisitDiary && len(st.ReferenceRoles) == 0
++}
++
++// validateVisitInputs 仅允许到店模式按纯文字创作；有图时一图一用途，跟拍与模特仍走普通营销。
++func validateVisitInputs(st model.MarketingSettings, photos int, hasExtra bool) error {
++	if st.CreativeMode != marketing.VisitDiary {
++		if photos == 0 {
++			return errcode.ErrMarketingAssets
++		}
++		return nil
++	}
++	if photos == 0 && strings.TrimSpace(st.Description) == "" {
++		return errcode.ErrInvalidParams.WithMsg("到店无图创作需要提供拍摄要求")
++	}
++	if len(st.ReferenceRoles) != photos || hasExtra {
++		return errcode.ErrInvalidParams.WithMsg("到店记录需要每张图片的对应角色，跟拍和模特素材请使用营销模式")
++	}
++	return nil
++}
++
+ // placeholderFacts 是预估时占位的事实卡（只用来估提示词长度）。
+ func placeholderFacts() marketing.ProductFacts {
+ 	return marketing.ProductFacts{Name: "商品", Category: "品类",
+@@ -210,25 +248,46 @@ func placeholderReverse(duration int) marketing.Reverse {
+ 	return r
+ }
+ 
+-// quoteSteps 预估本次设置要跑的各环节积分：无参考 facts、create；有参考再加 reverse、follow。
++// quoteFacts 仅在需要观察图片时选择视觉模型，到店照片逐张计费。
++func (s *MarketingService) quoteFacts(ctx context.Context, st model.MarketingSettings) (int, error) {
++	vision, err := s.pickTextModel(ctx, st.TextModel, needVision)
++	if err != nil {
++		return 0, err
++	}
++	if st.CreativeMode != marketing.VisitDiary {
++		return s.estimateStep(ctx, marketing.StepFacts, vision, marketing.FactsInput(briefOf(st), nil))
++	}
++	total := 0
++	for _, role := range st.ReferenceRoles {
++		n, err := s.estimateStep(ctx, marketing.StepFacts, vision, marketing.VisitPhotoInput(role, ""))
++		if err != nil {
++			return 0, err
++		}
++		total += n
++	}
++	return total, nil
++}
++
++// quoteSteps 预估环节积分，纯文到店只需创意脚本；有图时识别事实，跟拍另加拆解与改编。
+ // hasFacts 为真（项目已有事实卡）时 facts 为 0 但仍列出。
+ func (s *MarketingService) quoteSteps(ctx context.Context, st model.MarketingSettings, hasRef, hasFacts bool, createCount int) (stepCosts, error) {
+ 	var c stepCosts
+ 	brief := briefOf(st)
+-	vision, err := s.pickTextModel(ctx, st.TextModel, needVision)
+-	if err != nil {
+-		return c, err
+-	}
+-	if !hasFacts {
+-		if c.facts, err = s.estimateStep(ctx, marketing.StepFacts, vision, marketing.FactsInput(brief, nil)); err != nil {
++	if !isTextVisit(st) && !hasFacts {
++		cost, err := s.quoteFacts(ctx, st)
++		if err != nil {
+ 			return c, err
+ 		}
++		c.facts = cost
+ 	}
+ 	anyModel, err := s.pickTextModel(ctx, st.TextModel, needAny)
+ 	if err != nil {
+ 		return c, err
+ 	}
+ 	facts, rev := placeholderFacts(), placeholderReverse(brief.Duration)
++	if isTextVisit(st) {
++		facts = marketing.VisitTextFacts()
++	}
+ 	if hasRef {
+ 		vid, err := s.pickTextModel(ctx, st.TextModel, needVideo)
+ 		if err != nil {
+@@ -251,13 +310,18 @@ func (s *MarketingService) quoteSteps(ctx context.Context, st model.MarketingSet
+ 	return c, err
+ }
+ 
+-// Quote 预估写脚本的积分：steps 列出本次会跑的全部环节（项目已有事实卡时 facts 为 0）。
++// Quote 预估写脚本的积分，项目已有事实卡或纯文字到店时 facts 为 0。
+ func (s *MarketingService) Quote(ctx context.Context, userID uint64, req *model.MarketingQuoteReq) (*model.MarketingQuote, error) {
+ 	st := normalizeSettings(req.Settings)
+ 	createCount, err := planOf(st, req.HasRef)
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if st.CreativeMode == marketing.VisitDiary {
++		if err := validateVisitInputs(st, len(st.ReferenceRoles), req.HasRef); err != nil {
++			return nil, err
++		}
++	}
+ 	hasFacts := false
+ 	if req.ProjectID != nil {
+ 		p, err := s.repo.Project(ctx, userID, uint64(*req.ProjectID), false)
+@@ -267,6 +331,9 @@ func (s *MarketingService) Quote(ctx context.Context, userID uint64, req *model.
+ 		if err != nil {
+ 			return nil, err
+ 		}
++		if err := validateVisitInputs(st, productCount(p), req.HasRef || p.ModelAssetID != nil); err != nil {
++			return nil, err
++		}
+ 		hasFacts = len(p.Product) > 0
+ 	}
+ 	c, err := s.quoteSteps(ctx, st, req.HasRef, hasFacts, createCount)
+@@ -281,7 +348,21 @@ func (s *MarketingService) Quote(ctx context.Context, userID uint64, req *model.
+ 	return out, nil
+ }
+ 
+-// checkVideoModel 校验视频模型能出整条有声成片：存在、视频类、支持全能参考（omni）、图片参考上限够、有参考视频时收视频，
++// marketingVideoOp 无图时优先使用明确的文生视频能力，兼容接受纯提示词的全能参考模型。
++func marketingVideoOp(caps modelcfg.Capabilities, textVisit bool) (string, error) {
++	if textVisit && slices.Contains(caps.Ops, modelcfg.OpT2V) {
++		return modelcfg.OpT2V, nil
++	}
++	if slices.Contains(caps.Ops, modelcfg.OpOmni) && (textVisit || caps.Refs.Image.On) {
++		return modelcfg.OpOmni, nil
++	}
++	if textVisit {
++		return "", errcode.ErrMarketingVideoModel.WithMsg("所选视频模型不支持纯文字出片")
++	}
++	return "", errcode.ErrMarketingVideoModel.WithMsg("所选视频模型不支持全能参考，不能用商品图出片")
++}
++
++// checkVideoModel 校验视频模型能出整条有声成片：视频类型、支持所需生成方式、参考素材上限足够，
+ // 以及参数合法。不满足返回 68004，参数不合法返回参数错误。
+ func (s *MarketingService) checkVideoModel(ctx context.Context, key string, params map[string]any, images int, hasRef bool) (*provider.Snapshot, error) {
+ 	snap, err := s.models.Snapshot(ctx, key)
+@@ -292,15 +373,20 @@ func (s *MarketingService) checkVideoModel(ctx context.Context, key string, para
+ 		return nil, err
+ 	}
+ 	caps := snap.Model.Capabilities
++	if snap.Model.Kind != modelcfg.KindVideo {
++		return nil, errcode.ErrMarketingVideoModel
++	}
++	op, err := marketingVideoOp(caps, images == 0 && !hasRef)
++	if err != nil {
++		return nil, err
++	}
+ 	switch {
+-	case snap.Model.Kind != modelcfg.KindVideo, !slices.Contains(caps.Ops, modelcfg.OpOmni):
+-		return nil, errcode.ErrMarketingVideoModel.WithMsg("所选视频模型不支持全能参考，不能用商品图出片")
+-	case !caps.Refs.Image.On || caps.Refs.Image.Max < images:
++	case caps.Refs.Image.Max < images:
+ 		return nil, errcode.ErrMarketingVideoModel.WithMsg(fmt.Sprintf("所选视频模型最多支持 %d 张参考图，本次需要 %d 张", caps.Refs.Image.Max, images))
+ 	case hasRef && (!caps.Refs.Video.On || caps.Refs.Video.Max < 1):
+ 		return nil, errcode.ErrMarketingVideoModel.WithMsg("所选视频模型不支持参考视频")
+ 	}
+-	input := map[string]any{"prompt": "校验", "op": modelcfg.OpOmni}
++	input := map[string]any{"prompt": "校验", "op": op}
+ 	for k, v := range params {
+ 		input[k] = v
+ 	}
+diff --git a/backend/internal/service/marketing_render.go b/backend/internal/service/marketing_render.go
+index 9c9d5ee..7ccd9dc 100644
+--- a/backend/internal/service/marketing_render.go
++++ b/backend/internal/service/marketing_render.go
+@@ -15,14 +15,13 @@ import (
+ 	"video-canvas/internal/pkg/errcode"
+ 	"video-canvas/internal/pkg/idcodec"
+ 	"video-canvas/internal/provider"
+-	"video-canvas/internal/provider/modelcfg"
+ )
+ 
+ // assetIDString 把素材 id 转成任务输入里的十进制字符串。
+ func assetIDString(id uint64) string { return strconv.FormatUint(id, 10) }
+ 
+-// renderInput 组装出片任务的输入：提示词由格式化器拼，op=omni，图片 = 商品图 + 模特图，视频 = 参考视频，generate_audio=true。
+-func (s *MarketingService) renderInput(c *scriptCtx, snap *provider.Snapshot, params map[string]any, prompt string) (map[string]any, error) {
++// renderInput 组装出片任务的输入：提示词由格式化器拼，纯文到店省略附件，其他模式携带商品图、模特图和参考视频。
++func (s *MarketingService) renderInput(c *scriptCtx, snap *provider.Snapshot, params map[string]any, prompt, op string) (map[string]any, error) {
+ 	var ids []uint64
+ 	if err := json.Unmarshal(c.project.ProductAssetIDs, &ids); err != nil {
+ 		return nil, err
+@@ -34,7 +33,10 @@ func (s *MarketingService) renderInput(c *scriptCtx, snap *provider.Snapshot, pa
+ 	if c.round.ModelAssetID != nil {
+ 		images = append(images, assetIDString(*c.round.ModelAssetID))
+ 	}
+-	input := map[string]any{"prompt": prompt, "op": modelcfg.OpOmni, "images": images, "generate_audio": true}
++	input := map[string]any{"prompt": prompt, "op": op, "generate_audio": true}
++	if len(images) > 0 {
++		input["images"] = images
++	}
+ 	if c.round.RefVideoAssetID != nil {
+ 		input["videos"] = []any{assetIDString(*c.round.RefVideoAssetID)}
+ 	}
+@@ -59,7 +61,7 @@ func mergeParams(base, over map[string]any) map[string]any {
+ 	return out
+ }
+ 
+-// Render 给一份脚本出片：格式化器拼提示词 → 用生成任务服务创建 omni 任务（节点 mkt:{脚本id}）。
++// Render 给一份脚本出片：格式化器拼提示词 → 用生成任务服务创建全能参考或文生视频任务（节点 mkt:{脚本id}）。
+ // 旁白有问题（软问题非空）68006；视频模型不可用 68004；提示词超长 68008；积分不足 40001。
+ // 同一个 idempotency_key 重复提交返回第一次的结果。
+ func (s *MarketingService) Render(ctx context.Context, userID, id uint64, req *model.RenderMarketingScriptReq) (*model.MarketingScriptView, error) {
+@@ -98,19 +100,20 @@ func (s *MarketingService) Render(ctx context.Context, userID, id uint64, req *m
+ 	return s.scriptViewByRow(ctx, userID, sc)
+ }
+ 
+-// buildRenderInput 校验模型支持全能参考，拼出片提示词（超长 68008），组装任务输入。
++// buildRenderInput 校验模型支持本次生成方式，拼出片提示词（超长 68008），组装任务输入。
+ // 需要转写的模型（H3）用转写稿：没有或过期时先转写（预检余额时把出片费一起算上）。
+ func (s *MarketingService) buildRenderInput(ctx context.Context, userID uint64, c *scriptCtx, st model.MarketingSettings,
+ 	snap *provider.Snapshot, params map[string]any) (map[string]any, error) {
+ 	caps := snap.Model.Capabilities
+-	if !caps.Refs.Image.On || !hasOp(caps, modelcfg.OpOmni) {
+-		return nil, errcode.ErrMarketingVideoModel.WithMsg("所选视频模型不支持全能参考，不能用商品图出片")
++	op, err := marketingVideoOp(caps, isTextVisit(st))
++	if err != nil {
++		return nil, err
+ 	}
+ 	prompt, err := s.renderPrompt(ctx, userID, c, st, snap)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	return s.renderInput(c, snap, mergeParams(st.Params, params), prompt)
++	return s.renderInput(c, snap, mergeParams(st.Params, params), prompt, op)
+ }
+ 
+ // renderPrompt 返回出片用的提示词：需要转写的模型取转写稿，其余取原稿（手改稿优先）；手改过的可能超长，超了报 68008。
+@@ -164,16 +167,6 @@ func (s *MarketingService) submitRender(ctx context.Context, userID, id uint64,
+ 	return nil
+ }
+ 
+-// hasOp 判断模型是否支持某生成方式。
+-func hasOp(c modelcfg.Capabilities, op string) bool {
+-	for _, o := range c.Ops {
+-		if o == op {
+-			return true
+-		}
+-	}
+-	return false
+-}
+-
+ // flagList 解码脚本的软问题。
+ func flagList(sc *model.MarketingScript) []model.MarketingFlagView {
+ 	var flags []model.MarketingFlagView
+diff --git a/backend/internal/service/marketing_round.go b/backend/internal/service/marketing_round.go
+index a2a58ca..f9ba1f8 100644
+--- a/backend/internal/service/marketing_round.go
++++ b/backend/internal/service/marketing_round.go
+@@ -2,7 +2,10 @@ package service
+ 
+ import (
+ 	"context"
++	"crypto/sha256"
++	"encoding/hex"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 
+ 	"video-canvas/internal/marketing"
+@@ -23,8 +26,21 @@ type roundSpec struct {
+ }
+ 
+ // CreateProject 建营销项目并开第一轮：校验素材、视频模型和文本模型 → 同事务建项目、轮次、环节运行、冻结积分并入队。
+-// 错误：商品图 / 素材无效 68002、没有可用文本模型 68003、视频模型不满足 68004、参考视频超限 68005、积分不足 40001。
++// 错误：同一创建键内容不一致 68009、商品图 / 素材无效 68002、没有可用文本模型 68003、视频模型不满足 68004、参考视频超限 68005、积分不足 40001。
+ func (s *MarketingService) CreateProject(ctx context.Context, userID uint64, req *model.CreateMarketingProjectReq) (*model.MarketingProjectView, error) {
++	// 1. 先按用户和请求摘要查重，响应丢失时即使模型下线也能取回原项目。
++	hash, err := marketingRequestHash(req)
++	if err != nil {
++		return nil, err
++	}
++	if req.IdempotencyKey != "" {
++		v, lookupErr := s.replayProject(ctx, userID, req.IdempotencyKey, hash)
++		if !mktNotFound(lookupErr) {
++			return v, lookupErr
++		}
++	}
++
++	// 2. 新项目才校验素材及模型并预估费用。
+ 	st := normalizeSettings(req.Settings)
+ 	refID := optionalID(req.RefVideoAssetID)
+ 	modelID := optionalID(req.ModelAssetID)
+@@ -36,39 +52,105 @@ func (s *MarketingService) CreateProject(ctx context.Context, userID uint64, req
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	images := len(req.ProductAssetIDs)
+-	if modelID != nil {
+-		images++
++	if err := s.checkRoundMedia(ctx, userID, st, req.ProductAssetIDs, modelID, refID); err != nil {
++		return nil, err
+ 	}
+-	snap, err := s.checkVideoModel(ctx, st.VideoModel, st.Params, images, hasRef)
++	spec, err := s.prepareRound(ctx, st, refID, modelID, isTextVisit(st), createCount)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	if _, err := s.checkAssets(ctx, userID, req.ProductAssetIDs, modelID, refID, snap.Model.Capabilities); err != nil {
++	idsJSON, err := json.Marshal(req.ProductAssetIDs)
++	if err != nil {
+ 		return nil, err
+ 	}
+-	spec, err := s.prepareRound(ctx, st, refID, modelID, false, createCount)
++	p := &model.MarketingProject{UserID: userID, Title: marketingProjectPlaceholder, ProductAssetIDs: idsJSON, ModelAssetID: modelID}
++	// 纯文到店没有可观察的照片，预置无图事实卡，沿用已有事实卡的零费用路径。
++	if isTextVisit(st) {
++		facts := marketing.VisitTextFacts()
++		p.Title = facts.Name
++		p.Product, err = json.Marshal(facts)
++		if err != nil {
++			return nil, err
++		}
++	}
++	// 3. 创建键和首轮共享一个事务，失败回滚后可安全重试。
++	if req.IdempotencyKey != "" {
++		p.IdempotencyKey = &req.IdempotencyKey
++		p.RequestHash = hash
++	}
++	return s.createFirstRound(ctx, p, spec)
++}
++
++// marketingRequestHash 用原始请求生成固定摘要，后续修改项目内容不影响重放。
++func marketingRequestHash(req *model.CreateMarketingProjectReq) (string, error) {
++	if req.IdempotencyKey == "" {
++		return "", nil
++	}
++	body, err := json.Marshal(req)
+ 	if err != nil {
+-		return nil, err
++		return "", errcode.ErrInvalidParams
+ 	}
+-	idsJSON, err := json.Marshal(req.ProductAssetIDs)
++	sum := sha256.Sum256(body)
++	return hex.EncodeToString(sum[:]), nil
++}
++
++// replayProject 重放已有项目，只有第一次查询没有记录才允许继续创建。
++func (s *MarketingService) replayProject(ctx context.Context, userID uint64, key, hash string) (*model.MarketingProjectView, error) {
++	p, err := s.repo.ProjectByKey(ctx, userID, key)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	p := &model.MarketingProject{UserID: userID, Title: marketingProjectPlaceholder, ProductAssetIDs: idsJSON, ModelAssetID: modelID}
++	if p.RequestHash != hash {
++		return nil, errcode.ErrMarketingConflict.WithMsg("创建任务编号已用于其他内容")
++	}
++	return s.GetProject(ctx, userID, p.ID)
++}
++
++// createFirstRound 依赖用户级唯一索引仲裁并发，只有插入成功的一方会冻结积分和入队。
++func (s *MarketingService) createFirstRound(ctx context.Context, p *model.MarketingProject, spec roundSpec) (*model.MarketingProjectView, error) {
+ 	var round *model.MarketingRound
+-	err = s.repo.WithTx(ctx, func(tx repository.MarketingTx) error {
++	err := s.repo.WithTx(ctx, func(tx repository.MarketingTx) error {
+ 		if err := tx.InsertProject(ctx, p); err != nil {
+ 			return err
+ 		}
+-		round, err = s.insertRound(ctx, tx, p, spec)
+-		return err
++		var insertErr error
++		round, insertErr = s.insertRound(ctx, tx, p, spec)
++		return insertErr
+ 	})
++	if p.IdempotencyKey != nil && errors.Is(err, repository.ErrDuplicate) {
++		// PostgreSQL 唯一冲突会使当前事务失效，回滚后才能读取已提交的项目。
++		v, lookupErr := s.replayProject(ctx, p.UserID, *p.IdempotencyKey, p.RequestHash)
++		if mktNotFound(lookupErr) {
++			// 软删的项目保留创建键，迟到的重试不能再次扣费。
++			return nil, errcode.ErrMarketingNotFound
++		}
++		return v, lookupErr
++	}
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	s.pushRound(ctx, userID, round.ID)
+-	return s.GetProject(ctx, userID, p.ID)
++	s.pushRound(ctx, p.UserID, round.ID)
++	return s.GetProject(ctx, p.UserID, p.ID)
++}
++
++// checkRoundMedia 建项目和新开一轮共用校验。只有明确的空列表且到店要求有效时才跳过素材读取。
++func (s *MarketingService) checkRoundMedia(ctx context.Context, userID uint64, st model.MarketingSettings, ids []uint64, modelID, refID *uint64) error {
++	if ids == nil || len(ids) > 4 {
++		return errcode.ErrMarketingAssets
++	}
++	if err := validateVisitInputs(st, len(ids), modelID != nil || refID != nil); err != nil {
++		return err
++	}
++	images := len(ids)
++	if modelID != nil {
++		images++
++	}
++	snap, err := s.checkVideoModel(ctx, st.VideoModel, st.Params, images, refID != nil)
++	if err != nil || isTextVisit(st) {
++		return err
++	}
++	_, err = s.checkAssets(ctx, userID, ids, modelID, refID, snap.Model.Capabilities)
++	return err
+ }
+ 
+ // prepareRound 在事务外算好一轮的预估积分和预选文本模型。
+@@ -219,15 +301,7 @@ func (s *MarketingService) NewRound(ctx context.Context, userID, projectID uint6
+ 	if err := json.Unmarshal(p.ProductAssetIDs, &productIDs); err != nil {
+ 		return nil, fmt.Errorf("解码项目商品图失败：%w", err)
+ 	}
+-	images := len(productIDs)
+-	if modelID != nil {
+-		images++
+-	}
+-	snap, err := s.checkVideoModel(ctx, st.VideoModel, st.Params, images, hasRef)
+-	if err != nil {
+-		return nil, err
+-	}
+-	if _, err := s.checkAssets(ctx, userID, productIDs, req.ModelAssetID, refID, snap.Model.Capabilities); err != nil {
++	if err := s.checkRoundMedia(ctx, userID, st, productIDs, modelID, refID); err != nil {
+ 		return nil, err
+ 	}
+ 	spec, err := s.prepareRound(ctx, st, refID, modelID, len(p.Product) > 0, createCount)
+diff --git a/backend/internal/service/marketing_script.go b/backend/internal/service/marketing_script.go
+index 9de5d24..7b3e83a 100644
+--- a/backend/internal/service/marketing_script.go
++++ b/backend/internal/service/marketing_script.go
+@@ -218,6 +218,10 @@ func (s *MarketingService) formatInput(c *scriptCtx, st model.MarketingSettings,
+ 	in := format.Input{Facts: factsOf(c.project), Script: script, Platform: marketing.PlatformOf(st.Platform), Language: st.Language,
+ 		AspectRatio: brief.AspectRatio, Duration: brief.Duration, ProductImages: productCount(c.project), HasModel: c.round.ModelAssetID != nil,
+ 		HasRefVideo: c.round.RefVideoAssetID != nil, MaxLen: caps.Prompt.MaxLength}
++	if st.CreativeMode == marketing.VisitDiary {
++		in.TextVisit = isTextVisit(st)
++		in.VisitRoles = st.ReferenceRoles
++	}
+ 	raw := c.round.FollowBasis
+ 	if len(raw) == 0 || c.sc.Kind != marketing.KindFollow {
+ 		raw = c.round.Reverse
+diff --git a/backend/internal/service/marketing_view.go b/backend/internal/service/marketing_view.go
+index 6f19bde..b4c232a 100644
+--- a/backend/internal/service/marketing_view.go
++++ b/backend/internal/service/marketing_view.go
+@@ -68,7 +68,11 @@ func (s *MarketingService) renderCredits(ctx context.Context, st model.Marketing
+ 	if err != nil || snap == nil {
+ 		return 0
+ 	}
+-	input := map[string]any{"prompt": "预估", "op": modelcfg.OpOmni}
++	op, err := marketingVideoOp(snap.Model.Capabilities, isTextVisit(st))
++	if err != nil {
++		return 0
++	}
++	input := map[string]any{"prompt": "预估", "op": op}
+ 	for k, v := range st.Params {
+ 		input[k] = v
+ 	}
+diff --git a/backend/internal/service/marketing_visit_error.go b/backend/internal/service/marketing_visit_error.go
+new file mode 100644
+index 0000000..d449ad6
+--- /dev/null
++++ b/backend/internal/service/marketing_visit_error.go
+@@ -0,0 +1,94 @@
++// 到店出片的失败原因会直接展示给顾客。只返回固定提示，诊断信息随原始错误进运行日志。
++package service
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"net"
++	"net/http"
++	"strings"
++
++	"video-canvas/internal/llmgateway"
++	"video-canvas/internal/marketing"
++	"video-canvas/internal/provider/netguard"
++	"video-canvas/internal/stepkit"
++)
++
++const (
++	visitConnectError = "AI 生成服务连接异常，请稍后重试"
++	visitConfigError  = "AI 生成服务配置异常，请联系商家"
++	visitBusyError    = "AI 生成服务繁忙，请稍后重试"
++)
++
++// visitStepError 同时给出顾客提示和运维分类，逐图观察与纯文分镜都能穿透调用层的错误包装。
++func visitStepError(step string, err error) (message, kind string) {
++	var upstream *llmgateway.UpstreamError
++	var network net.Error
++	switch {
++	case errors.Is(err, netguard.ErrBlockedAddress):
++		return visitConnectError, "blocked_address"
++	case netguard.IsGuardError(err):
++		return visitConnectError, "network_policy"
++	case errors.Is(err, stepkit.ErrChannelSecret):
++		return visitConfigError, "channel_secret"
++	case errors.Is(err, stepkit.ErrGatewayMissing), errors.Is(err, llmgateway.ErrInvalidTarget), errors.Is(err, stepkit.ErrModelCapability):
++		return visitConfigError, "model_config"
++	case errors.Is(err, llmgateway.ErrIdleTimeout), errors.Is(err, llmgateway.ErrContentStall), errors.Is(err, context.DeadlineExceeded):
++		return visitConnectError, "timeout"
++	case errors.As(err, &network), errors.Is(err, llmgateway.ErrStreamTruncated):
++		return visitConnectError, "network"
++	case errors.As(err, &upstream):
++		if message, kind = visitUpstreamError(upstream); message != "" {
++			return message, kind
++		}
++	}
++	if step == marketing.StepFacts {
++		return "参考素材分析失败，请更换素材后重试", "photo_analysis"
++	}
++	return "分镜规划失败，请调整拍摄想法后重试", "storyboard"
++}
++
++// visitUpstreamError 先识别欠费和额度耗尽，部分渠道也用 403 或 429 返回这类错误。
++func visitUpstreamError(up *llmgateway.UpstreamError) (message, kind string) {
++	reason := visitUpstreamReason(up)
++	switch {
++	case up.Status == http.StatusPaymentRequired || reason == "quota":
++		return "AI 生成服务额度不足，请联系商家", "quota"
++	case up.Status == http.StatusUnauthorized || up.Status == http.StatusForbidden || reason == "auth":
++		return visitConfigError, "auth"
++	case up.Status == http.StatusTooManyRequests:
++		return visitBusyError, "rate_limit"
++	case up.Status >= http.StatusInternalServerError:
++		return visitBusyError, "upstream"
++	}
++	return "", ""
++}
++
++// visitUpstreamReason 只匹配明确的错误码和说明，避免将按分钟限流误报成欠费。
++func visitUpstreamReason(up *llmgateway.UpstreamError) string {
++	var body struct {
++		Code  string
++		Error struct {
++			Code string
++			Type string
++		}
++	}
++	if json.Unmarshal([]byte(up.Body), &body) == nil {
++		for _, code := range []string{body.Code, body.Error.Code, body.Error.Type} {
++			switch strings.ToLower(code) {
++			case "arrearage", "insufficient_quota", "insufficient_balance", "allocationquota.freetieronly":
++				return "quota"
++			case "invalidapikey", "invalid_api_key", "authentication_error":
++				return "auth"
++			}
++		}
++	}
++	message := strings.ToLower(up.Message)
++	for _, token := range []string{"insufficient_quota", "exceeded your current quota", "insufficient balance", "overdue payment", "余额不足", "额度不足", "欠费"} {
++		if strings.Contains(message, token) {
++			return "quota"
++		}
++	}
++	return ""
++}
+diff --git a/backend/internal/service/marketing_visit_photos.go b/backend/internal/service/marketing_visit_photos.go
+new file mode 100644
+index 0000000..349c9b6
+--- /dev/null
++++ b/backend/internal/service/marketing_visit_photos.go
+@@ -0,0 +1,50 @@
++// 到店照片各自独立观察，所有事实绑定上传顺序后才交给导演。
++package service
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++
++	"video-canvas/internal/marketing"
++	"video-canvas/internal/provider"
++	"video-canvas/internal/stepkit"
++)
++
++// runVisitPhotos 沿用原有的队列环节及事务；每张图的模型请求独立重写、计算费用。
++// 所有照片分析成功才发布事实卡，失败时仍保留已发生的用量和积分。
++func (s *MarketingService) runVisitPhotos(ctx context.Context, step stepkit.Step, method stepkit.Method, snap *provider.Snapshot, roles, images []string) (*stepkit.Result, int, error) {
++	if len(images) == 0 || len(images) != len(roles) {
++		return nil, 0, fmt.Errorf("%w：到店素材与用途不匹配", stepkit.ErrModelCapability)
++	}
++	total := &stepkit.Result{Method: method.Snapshot()}
++	credits := 0
++	photos := make([]marketing.VisitPhotoObservation, 0, len(images))
++	for i, image := range images {
++		res, err := s.runner.Run(ctx, step, method, snap, marketing.VisitPhotoInput(roles[i], image))
++		if res != nil {
++			total.Usage.InputTokens += res.Usage.InputTokens
++			total.Usage.OutputTokens += res.Usage.OutputTokens
++			total.Usage.CachedTokens += res.Usage.CachedTokens
++			total.Attempts += res.Attempts
++			total.PromptChars += res.PromptChars
++			total.Duration += res.Duration
++			total.UsageMissing = total.UsageMissing || res.UsageMissing
++			if err == nil || errors.Is(err, stepkit.ErrOutputInvalid) || res.Usage.InputTokens+res.Usage.OutputTokens > 0 {
++				credits += max(stepkit.Cost(snap, res), 0)
++			}
++		}
++		if err != nil {
++			return total, credits, fmt.Errorf("图%d观察失败：%w", i+1, err)
++		}
++		var observation marketing.VisitPhotoObservation
++		if err := json.Unmarshal(res.Output, &observation); err != nil {
++			return total, credits, err
++		}
++		photos = append(photos, observation)
++	}
++	output, err := json.Marshal(marketing.VisitPhotoFacts(roles, photos))
++	total.Output = output
++	return total, credits, err
++}
+diff --git a/backend/internal/stepkit/gateway.go b/backend/internal/stepkit/gateway.go
+index f18bfb1..e5bd261 100644
+--- a/backend/internal/stepkit/gateway.go
++++ b/backend/internal/stepkit/gateway.go
+@@ -13,6 +13,13 @@ import (
+ 	"video-canvas/internal/provider"
+ )
+ 
++var (
++	// ErrGatewayMissing 表示模型网关未配置。
++	ErrGatewayMissing = errors.New("文本模型网关未配置")
++	// ErrChannelSecret 表示读取渠道凭据失败；密钥存储的原始错误只记日志。
++	ErrChannelSecret = errors.New("模型渠道暂不可用")
++)
++
+ // Streamer 向渠道发一次流式对话请求（*llmgateway.Gateway 实现它）。
+ type Streamer interface {
+ 	// Stream 发起请求并返回完整结果；emit 收增量事件，环节运行不需要，传空函数。
+@@ -28,12 +35,12 @@ type GatewayCaller struct {
+ // Complete 实现 Caller。Key 读取失败只记日志，不把内部原因透给调用方。
+ func (g *GatewayCaller) Complete(ctx context.Context, snap *provider.Snapshot, msgs []llmgateway.Message) (*llmgateway.Result, error) {
+ 	if g.Streamer == nil || g.Secrets == nil {
+-		return nil, errors.New("文本模型网关未配置")
++		return nil, ErrGatewayMissing
+ 	}
+ 	key, err := g.Secrets.Get(ctx, model.ChannelSecretName(snap.Channel.Key))
+ 	if err != nil {
+ 		logger.Warn("环节模型渠道 Key 读取失败", zap.String("channel", snap.Channel.Key), zap.Error(err))
+-		return nil, errors.New("模型渠道暂不可用")
++		return nil, ErrChannelSecret
+ 	}
+ 	target := llmgateway.Target{
+ 		ChannelKey: snap.Channel.Key, BaseURL: snap.Channel.BaseURL, APIKey: key, Headers: snap.Channel.Headers,
+diff --git a/backend/internal/tests/handler/marketing_idempotency_test.go b/backend/internal/tests/handler/marketing_idempotency_test.go
+new file mode 100644
+index 0000000..b8bdeb7
+--- /dev/null
++++ b/backend/internal/tests/handler/marketing_idempotency_test.go
+@@ -0,0 +1,89 @@
++package handler_test
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"net/http"
++	"strings"
++	"testing"
++
++	"github.com/gin-gonic/gin"
++
++	"video-canvas/internal/handler"
++	"video-canvas/internal/middleware"
++	"video-canvas/internal/model"
++	"video-canvas/internal/repository"
++	"video-canvas/internal/service"
++)
++
++// 只提供已建项目的查询入口，若尝试再次建单则测试失败。
++type mktReplayRepo struct {
++	service.MarketingRepo
++	p *model.MarketingProject
++}
++
++func (r mktReplayRepo) ProjectByKey(_ context.Context, user uint64, key string) (*model.MarketingProject, error) {
++	if user != r.p.UserID || key != *r.p.IdempotencyKey {
++		return nil, repository.ErrNotFound
++	}
++	return r.p, nil
++}
++
++func (r mktReplayRepo) Project(_ context.Context, user, id uint64, _ bool) (*model.MarketingProject, error) {
++	if user != r.p.UserID || id != r.p.ID {
++		return nil, repository.ErrNotFound
++	}
++	return r.p, nil
++}
++
++func (mktReplayRepo) ProjectRounds(context.Context, uint64, uint64) ([]model.MarketingRound, error) {
++	return nil, nil
++}
++
++func (mktReplayRepo) RoundRuns(context.Context, ...uint64) ([]model.MarketingStepRun, error) {
++	return nil, nil
++}
++
++func (mktReplayRepo) RoundScripts(context.Context, ...uint64) ([]model.MarketingScript, error) {
++	return nil, nil
++}
++
++func (mktReplayRepo) ScriptTasks(context.Context, uint64, []string) ([]model.GenerationTask, error) {
++	return nil, nil
++}
++
++func TestMarketingProjectIdempotencyHTTP(t *testing.T) {
++	req := model.CreateMarketingProjectReq{
++		IdempotencyKey: "653552c2-2267-4f14-a325-25d90961bac4", ProductAssetIDs: []uint64{},
++		Settings: model.MarketingSettings{CreativeMode: "visit_diary", Platform: "generic", Language: "zh", AutoCount: 1, VideoModel: "video-a", Description: "街角花店"},
++	}
++	body, err := json.Marshal(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	hash := sha256.Sum256(body)
++	p := &model.MarketingProject{UserID: 6, IdempotencyKey: &req.IdempotencyKey, RequestHash: hex.EncodeToString(hash[:]), ProductAssetIDs: []byte("[]")}
++	p.ID = 7
++	svc := service.NewMarketingService(service.MarketingDeps{Repo: mktReplayRepo{p: p}})
++	router := gin.New()
++	router.Use(func(c *gin.Context) { c.Set(middleware.CtxUserIDKey, uint(6)); c.Next() })
++	router.POST("/marketing-projects", handler.NewMarketingHandler(svc).Create)
++	for _, tc := range []struct {
++		name         string
++		body         string
++		status, code int
++	}{
++		{"无图项目重放", string(body), http.StatusCreated, 0},
++		{"无效任务编号", strings.Replace(string(body), req.IdempotencyKey, "invalid", 1), http.StatusBadRequest, 10001},
++		{"创意内容不符", strings.Replace(string(body), "花店", "咖啡店", 1), http.StatusConflict, 68009},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			status, res := characterCall(t, router, http.MethodPost, "/marketing-projects", tc.body)
++			if status != tc.status || responseCode(t, res) != tc.code {
++				t.Fatalf("状态 %d，响应 %+v", status, res)
++			}
++		})
++	}
++}
+diff --git a/backend/internal/tests/marketing/visit_diary_test.go b/backend/internal/tests/marketing/visit_diary_test.go
+new file mode 100644
+index 0000000..c4b5bdb
+--- /dev/null
++++ b/backend/internal/tests/marketing/visit_diary_test.go
+@@ -0,0 +1,33 @@
++// 到店记录的照片用途与可选旁白契约。
++package marketing_test
++
++import (
++	"encoding/json"
++	"strings"
++	"testing"
++
++	"video-canvas/internal/marketing"
++	"video-canvas/internal/marketing/format"
++	"video-canvas/internal/stepkit"
++)
++
++func TestVisitDiaryUsesAssetRolesWithoutAdvertising(t *testing.T) {
++	step := marketing.VisitDiaryStep(stepkit.Step{Key: marketing.StepFacts})
++	if errs := stepkit.CheckSchema(step.Schema, json.RawMessage(`{"name":"牛肉面","visible":"碗口有蓝边","people":"none"}`)); len(errs) > 0 {
++		t.Fatal(errs)
++	}
++	in := format.Input{VisitRoles: []string{"subject", "environment"}, Duration: 12, Script: marketing.Script{Shots: []marketing.ScriptShot{{Start: 0, End: 12, Scene: "图1的面条被筷子提起"}}}}
++	prompt, err := format.For(format.KeyGeneric).Render(in)
++	if err != nil || !strings.Contains(prompt, "图2：门店环境") || !strings.Contains(prompt, "无旁白") || strings.Contains(prompt, "引导下单") {
++		t.Fatalf("unexpected: %v, %s", err, prompt)
++	}
++}
++
++func TestVisitPhotoRejectsMisattributedPeopleAndSelfNumbering(t *testing.T) {
++	step := marketing.VisitDiaryStep(stepkit.Step{Key: marketing.StepFacts})
++	for _, raw := range []string{`{"name":"餐桌","visible":"图2的人物","people":"background"}`, `{"name":"餐厅","visible":"背景有人","people":"subject"}`} {
++		if _, err := step.Validate(json.RawMessage(raw), marketing.VisitPhotoInput("environment", "photo")); err == nil {
++			t.Errorf("接受错误素材归属 %s", raw)
++		}
++	}
++}
+diff --git a/backend/internal/tests/marketing/visit_text_test.go b/backend/internal/tests/marketing/visit_text_test.go
+new file mode 100644
+index 0000000..906a546
+--- /dev/null
++++ b/backend/internal/tests/marketing/visit_text_test.go
+@@ -0,0 +1,26 @@
++// 纯文字到店不能引用虚构的照片，且保留时长、份数与语言的通用校验。
++package marketing_test
++
++import (
++	"testing"
++
++	"video-canvas/internal/marketing"
++)
++
++func TestVisitTextDirectorRejectsImageReferences(t *testing.T) {
++	st := marketing.VisitTextStep(getStep(t, marketing.StepCreate))
++	b := brief("douyin", "zh", 10)
++	b.CreativeMode = marketing.VisitDiary
++	b.Description = "用阳光和茶汤表现午后"
++	in := marketing.CreateInput(b, marketing.VisitTextFacts(), []string{"mood"}, 1, nil)
++	out := marketing.CreateOutput{Scripts: []marketing.Script{script("mood", "午后阳光")}}
++	_, hard := runValidate(t, st, out, in)
++	wantNoHard(t, hard)
++	out.Scripts[0].Shots[0].Scene = "图1中的杯子"
++	_, hard = runValidate(t, st, out, in)
++	wantHard(t, hard, "图号")
++	out.Scripts[0].Shots[0].Scene = "阳光透过杯沿"
++	out.Scripts[0].Shots[0].Start = 4
++	_, hard = runValidate(t, st, out, in)
++	wantHard(t, hard, "0 秒")
++}
+diff --git a/backend/internal/tests/provider/plugin/alibabavideo_visit_text_test.go b/backend/internal/tests/provider/plugin/alibabavideo_visit_text_test.go
+new file mode 100644
+index 0000000..7046c2c
+--- /dev/null
++++ b/backend/internal/tests/provider/plugin/alibabavideo_visit_text_test.go
+@@ -0,0 +1,42 @@
++// 用真实内置插件和本机 HTTP 测试服务器验证到店无图任务的百炼请求。
++package plugin_test
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"video-canvas/internal/provider/modelcfg"
++)
++
++func TestAlibabaVideoWan3VisitTextOmitsMedia(t *testing.T) {
++	up := &alibabavideoUp{handler: func(w http.ResponseWriter, _ *http.Request) {
++		_, _ = w.Write([]byte(`{"output":{"task_id":"visit-text","task_status":"PENDING"}}`))
++	}}
++	srv := httptest.NewServer(up)
++	defer srv.Close()
++	env := newAlibabaVideoEnv(t, nil)
++	const prompt = "到店短片，镜头沿茶杯边缘缓慢推进。"
++	for _, op := range []string{modelcfg.OpT2V, modelcfg.OpOmni} {
++		t.Run(op, func(t *testing.T) {
++			caps := alibabavideoCaps()
++			caps.Ops = []string{op}
++			snap := env.snapshot(srv.URL, modelcfg.KindVideo, "wan3.0-video", caps)
++			sub, err := alibabavideoSubmit(t, env, snap, map[string]any{
++				"prompt": prompt, "op": op, "duration": float64(12), "resolution": "720P", "aspect_ratio": "9:16", "generate_audio": true,
++			})
++			if err != nil || sub.ProviderTaskID != "visit-text" {
++				t.Fatalf("插件提交失败：%v %+v", err, sub)
++			}
++			body := up.last().Body
++			input := alibabavideoSub(body, "input")
++			if _, exists := input["media"]; exists || len(input) != 1 || input["prompt"] != prompt {
++				t.Fatalf("无图百炼 input 只允许出现 prompt：%+v", input)
++			}
++			params := alibabavideoSub(body, "parameters")
++			if params["duration"] != float64(12) || params["resolution"] != "720P" || params["ratio"] != "9:16" || params["audio"] != true {
++				t.Fatalf("无图出片参数丢失：%+v", params)
++			}
++		})
++	}
++}
+diff --git a/backend/internal/tests/service/marketing_helpers_test.go b/backend/internal/tests/service/marketing_helpers_test.go
+index 018bb2e..2f3da3f 100644
+--- a/backend/internal/tests/service/marketing_helpers_test.go
++++ b/backend/internal/tests/service/marketing_helpers_test.go
+@@ -149,6 +149,7 @@ func (c *mktCanvases) Create(_ context.Context, _ uint64, req *model.CreateCanva
+ 
+ // mktCaller 按提示词里的环节职责区分环节，给每个环节脚本化的回复；可让某个环节阻塞直到放行或被取消。
+ type mktCaller struct {
++	inspect func(string, []llmgateway.Part) // 测试入模的实际附件。
+ 	mu      sync.Mutex
+ 	replies map[string]func(call int) (string, error)      // 环节 key → 回复
+ 	byText  map[string]func(prompt string) (string, error) // 环节 key → 按提示词现拼的回复（并发调用时用，优先于 replies）
+@@ -191,10 +192,19 @@ func (c *mktCaller) Complete(ctx context.Context, _ *provider.Snapshot, msgs []l
+ 			step = k
+ 		}
+ 	}
++	if strings.Contains(prompt, "观察唯一附上的静态照片") {
++		step = marketing.StepFacts
++	}
++	if strings.Contains(prompt, "根据顾客要求和图片事实") {
++		step = marketing.StepCreate
++	}
+ 	if strings.HasPrefix(prompt, marketing.AdaptDuty) {
+ 		step = mktAdaptStep // 转写提示词里带着原稿，可能含其他环节的字样，以开头的职责句为准
+ 	}
+ 	c.mu.Lock()
++	if c.inspect != nil {
++		c.inspect(step, msgs[0].Parts)
++	}
+ 	c.calls[step]++
+ 	n := c.calls[step]
+ 	fn := c.replies[step]
+diff --git a/backend/internal/tests/service/marketing_idempotency_test.go b/backend/internal/tests/service/marketing_idempotency_test.go
+new file mode 100644
+index 0000000..7b5837b
+--- /dev/null
++++ b/backend/internal/tests/service/marketing_idempotency_test.go
+@@ -0,0 +1,128 @@
++package service_test
++
++import (
++	"context"
++	"errors"
++	"sync"
++	"testing"
++
++	"video-canvas/internal/model"
++	"video-canvas/internal/pkg/errcode"
++	"video-canvas/internal/service"
++)
++
++const mktJobKey = "591b6c78-c488-40a9-8500-c60a0b92db2a"
++
++// 重放必须先于当前可用模型及素材校验，不得再尝试发起生成。
++type replayProjectRepo struct {
++	service.MarketingRepo
++	readErr error
++}
++
++func (r replayProjectRepo) ProjectByKey(_ context.Context, userID uint64, key string) (*model.MarketingProject, error) {
++	if userID != 7 || key != mktJobKey {
++		return nil, errors.New("查找幂等键时遗漏用户或任务标识")
++	}
++	if r.readErr != nil {
++		return nil, r.readErr
++	}
++	return &model.MarketingProject{RequestHash: "来自另一份创意"}, nil
++}
++
++func TestMarketing_CreateIdempotencyErrors(t *testing.T) {
++	for _, tc := range []struct {
++		name    string
++		readErr error
++	}{
++		{name: "同键不同内容"},
++		{name: "查询失败不能重建", readErr: errors.New("临时不可用")},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			svc := service.NewMarketingService(service.MarketingDeps{Repo: replayProjectRepo{readErr: tc.readErr}})
++			_, err := svc.CreateProject(t.Context(), 7, &model.CreateMarketingProjectReq{IdempotencyKey: mktJobKey})
++			if tc.readErr == nil {
++				wantMktCode(t, err, errcode.ErrMarketingConflict.Code)
++			} else if !errors.Is(err, tc.readErr) {
++				t.Fatalf("查询错误被忽略: %v", err)
++			}
++		})
++	}
++}
++
++func TestMarketing_CreateIdempotencyConcurrent(t *testing.T) {
++	env := newMktEnv(t, 100)
++	req := model.CreateMarketingProjectReq{IdempotencyKey: mktJobKey, ProductAssetIDs: []uint64{}, Settings: textVisitSettings()}
++	var wg sync.WaitGroup
++	var got [6]*model.MarketingProjectView
++	start := make(chan struct{})
++	for i := range got {
++		wg.Go(func() {
++			<-start
++			view, err := env.svc.CreateProject(t.Context(), env.user, &req)
++			if err != nil {
++				t.Errorf("并发创建失败：%v", err)
++			}
++			got[i] = view
++		})
++	}
++	close(start)
++	wg.Wait()
++	for _, v := range got {
++		if v == nil || v.ID != got[0].ID || len(v.Rounds) != 1 {
++			t.Fatalf("应重放同一项目和轮次，实际 %+v", v)
++		}
++	}
++	if env.queue.count() != 1 || env.credit().Frozen != got[0].Rounds[0].Frozen {
++		t.Fatal("重复创建导致多次入队或多次冻结积分")
++	}
++
++	// 无图且提示词完全相同的两份独立订单不能被合并。
++	second := req
++	second.IdempotencyKey = "3e24acf6-087b-4d00-8a56-7a75f48811f7"
++	independent, err := env.svc.CreateProject(t.Context(), env.user, &second)
++	if err != nil || independent.ID == got[0].ID || env.queue.count() != 2 {
++		t.Fatalf("不同任务被错误合并：%+v %v", independent, err)
++	}
++
++	req.Settings.Description += "换一个方向"
++	_, err = env.svc.CreateProject(t.Context(), env.user, &req)
++	wantMktCode(t, err, errcode.ErrMarketingConflict.Code)
++
++	// 同一个键在另一位用户处可以独立使用。
++	other, err := env.svc.CreateProject(t.Context(), env.user+1, &req)
++	if err != nil || other.ID == got[0].ID || env.queue.count() != 3 {
++		t.Fatalf("不同用户的项目未隔离：%+v %v", other, err)
++	}
++}
++
++func TestMarketing_CreateIdempotencySoftDelete(t *testing.T) {
++	env := newMktEnv(t, 100)
++	req := model.CreateMarketingProjectReq{IdempotencyKey: mktJobKey, ProductAssetIDs: []uint64{1}, Settings: mktSettings()}
++	v, err := env.svc.CreateProject(t.Context(), env.user, &req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	// 模拟创建响应丢失，已成功受理的项目在模型下线后仍可恢复。
++	delete(env.models.Snapshots, mktVideoKey)
++	replayed, err := env.svc.CreateProject(t.Context(), env.user, &req)
++	if err != nil || replayed.ID != v.ID {
++		t.Fatalf("无法重放原项目：%+v %v", replayed, err)
++	}
++	env.models.Snapshots[mktVideoKey] = mktVideoSnapshot()
++	if err := env.repo.DeleteProject(t.Context(), env.user, uint64(v.ID)); err != nil {
++		t.Fatal(err)
++	}
++	_, err = env.svc.CreateProject(t.Context(), env.user, &req)
++	wantMktCode(t, err, errcode.ErrMarketingNotFound.Code)
++	if env.queue.count() != 1 {
++		t.Fatal("软删后不能建新项目")
++	}
++}
++
++func TestMarketing_CreateWithoutIdempotencyKey(t *testing.T) {
++	env := newMktEnv(t, 100)
++	a, b := env.createProject(mktSettings()), env.createProject(mktSettings())
++	if a.ID == b.ID || env.queue.count() != 2 {
++		t.Fatal("未携带幂等键的原有请求必须仍能独立创建")
++	}
++}
+diff --git a/backend/internal/tests/service/marketing_visit_diary_test.go b/backend/internal/tests/service/marketing_visit_diary_test.go
+new file mode 100644
+index 0000000..b24923c
+--- /dev/null
++++ b/backend/internal/tests/service/marketing_visit_diary_test.go
+@@ -0,0 +1,99 @@
++// 到店记录接口生产路径验证：校验图号、复用原有异步轮次和模型运行。
++package service_test
++
++import (
++	"context"
++	"encoding/base64"
++	"errors"
++	"strings"
++	"testing"
++
++	"video-canvas/internal/llmgateway"
++
++	"video-canvas/internal/marketing"
++	"video-canvas/internal/model"
++	"video-canvas/internal/pkg/errcode"
++)
++
++func TestMarketing_VisitDiaryReferencesAndPlan(t *testing.T) {
++	env := newMktEnv(t, 100)
++	st := mktSettings()
++	st.CreativeMode = marketing.VisitDiary
++	st.ReferenceRoles = []string{"subject"}
++	req := model.CreateMarketingProjectReq{Settings: st, ProductAssetIDs: []uint64{1, 2}}
++	_, err := env.svc.CreateProject(context.Background(), env.user, &req)
++	wantMktCode(t, err, errcode.ErrInvalidParams.Code)
++	st.ReferenceRoles = []string{"subject", "environment"}
++	st.Description = "拍独自下班后挑起面条的安静午餐"
++	st.Angles = []string{"lifestyle"}
++	env.assets.items[1].data = []byte("actual-bowl-photo")
++	env.assets.items[2].data = []byte("actual-room-photo")
++	var images []string
++	env.caller.inspect = func(step string, parts []llmgateway.Part) {
++		if step != marketing.StepFacts {
++			return
++		}
++		var urls []string
++		for _, part := range parts {
++			if part.ImageURL != "" {
++				urls = append(urls, part.ImageURL)
++			}
++		}
++		if len(urls) != 1 {
++			t.Errorf("每次观察必须且只能有一张附件，得到 %d 张", len(urls))
++			return
++		}
++		images = append(images, urls[0])
++	}
++	env.caller.byText[marketing.StepFacts] = func(prompt string) (string, error) {
++		if strings.Contains(prompt, st.Description) || strings.Contains(prompt, "reference_roles") || strings.Contains(prompt, "引导下单的一句话") {
++			t.Error("逐图观察混入了顾客意图、其他图的角色或营销约束")
++		}
++		if strings.Contains(prompt, `"role": "subject"`) {
++			return `{"name":"牛肉面","visible":"蓝碗中有牛肉面","people":"none"}`, nil
++		}
++		return `{"name":"餐厅","visible":"窗边有餐桌，背景有人","people":"background"}`, nil
++	}
++	env.caller.byText[marketing.StepCreate] = func(prompt string) (string, error) {
++		for _, want := range []string{st.Description, "图1（拍摄主体）｜牛肉面｜人物：未见人物", "图2（门店环境）｜餐厅｜人物：仅有背景路人", "背景路人始终只是背景"} {
++			if !strings.Contains(prompt, want) {
++				t.Errorf("导演输入缺少 %s", want)
++			}
++		}
++		return createReply(15, "lifestyle"), nil
++	}
++	project := env.createProject(st)
++	env.runRound(&project.Rounds[0])
++	got := env.project(project.ID)
++	for i, id := range []uint64{1, 2} {
++		want := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(env.assets.items[id].data)
++		if len(images) != 2 || images[i] != want {
++			t.Fatalf("观察器附件次序或数量错误，图%d", i+1)
++		}
++	}
++	if env.credit().Balance != env.initial-6 {
++		t.Fatal("应结算两次实际观察和一次导演调用")
++	}
++	if got.Product == nil || got.Product.CTA != "" || len(got.Rounds[0].Scripts) != 1 {
++		t.Fatalf("到店剧本未完成：%+v", got.Rounds[0])
++	}
++}
++
++func TestMarketing_VisitDiaryIncompleteObservation(t *testing.T) {
++	env := newMktEnv(t, 100)
++	st := mktSettings()
++	st.CreativeMode = marketing.VisitDiary
++	st.ReferenceRoles = []string{"subject", "environment"}
++	env.caller.on(marketing.StepFacts, func(call int) (string, error) {
++		if call == 1 {
++			return `{"name":"面","visible":"蓝碗","people":"none"}`, nil
++		}
++		return "", errors.New("fixture unavailable")
++	})
++	project := env.createProject(st)
++	env.runRound(&project.Rounds[0])
++	got := env.project(project.ID)
++	if got.Product != nil || env.caller.count(marketing.StepCreate) != 0 || env.credit().Balance != env.initial-2 {
++		t.Fatal("缺图时应终止，不发布部分事实，只结算已完成调用")
++	}
++}
+diff --git a/backend/internal/tests/service/marketing_visit_error_test.go b/backend/internal/tests/service/marketing_visit_error_test.go
+new file mode 100644
+index 0000000..bdcc11c
+--- /dev/null
++++ b/backend/internal/tests/service/marketing_visit_error_test.go
+@@ -0,0 +1,131 @@
++// 到店出片直接展示给顾客，模型和网络的诊断信息只能出现在服务日志中。
++package service_test
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"net/url"
++	"strings"
++	"testing"
++
++	"video-canvas/internal/llmgateway"
++	"video-canvas/internal/marketing"
++	"video-canvas/internal/model"
++	"video-canvas/internal/pkg/logger"
++	"video-canvas/internal/provider/netguard"
++	"video-canvas/internal/stepkit"
++)
++
++func TestMarketing_VisitFailures(t *testing.T) {
++	const (
++		connect = "AI 生成服务连接异常，请稍后重试"
++		config  = "AI 生成服务配置异常，请联系商家"
++		quota   = "AI 生成服务额度不足，请联系商家"
++		busy    = "AI 生成服务繁忙，请稍后重试"
++		photo   = "参考素材分析失败，请更换素材后重试"
++		plan    = "分镜规划失败，请调整拍摄想法后重试"
++	)
++	guard := &url.Error{Op: "Post", URL: "https://internal.test", Err: fmt.Errorf("%w：internal.test 解析到 fd00::1", netguard.ErrBlockedAddress)}
++	for _, tc := range []struct {
++		name, step string
++		err        error
++		want       string
++	}{
++		{"纯文地址拦截", marketing.StepCreate, guard, connect},
++		{"逐图地址拦截", marketing.StepFacts, guard, connect},
++		{"解析失败", marketing.StepCreate, &net.DNSError{Name: "internal.test", Err: "no such host"}, connect},
++		{"读取超时", marketing.StepFacts, llmgateway.ErrIdleTimeout, connect},
++		{"密钥无效", marketing.StepCreate, &llmgateway.UpstreamError{Status: 401, Message: "Invalid API-key sk-test"}, config},
++		{"上游返回密钥错误码", marketing.StepCreate, &llmgateway.UpstreamError{Status: 400, Body: `{"code":"InvalidApiKey"}`}, config},
++		{"模型权限", marketing.StepFacts, &llmgateway.UpstreamError{Status: 403, Message: "denied on internal.test"}, config},
++		{"渠道设置", marketing.StepCreate, llmgateway.ErrInvalidTarget, config},
++		{"欠费", marketing.StepFacts, &llmgateway.UpstreamError{Status: 400, Body: `{"code":"Arrearage"}`}, quota},
++		{"额度优先于限流", marketing.StepCreate, &llmgateway.UpstreamError{Status: 429, Body: `{"error":{"code":"insufficient_quota"}}`}, quota},
++		{"额度不足", marketing.StepCreate, &llmgateway.UpstreamError{Status: 402}, quota},
++		{"免费额度已用尽", marketing.StepCreate, &llmgateway.UpstreamError{Status: 403, Body: `{"error":{"code":"AllocationQuota.FreeTierOnly"}}`}, quota},
++		{"仅返回余额说明", marketing.StepCreate, &llmgateway.UpstreamError{Status: 400, Message: "Insufficient balance"}, quota},
++		{"限流", marketing.StepCreate, &llmgateway.UpstreamError{Status: 429, Message: "rate limit for internal.test"}, busy},
++		{"按分钟限流", marketing.StepFacts, &llmgateway.UpstreamError{Status: 429, Body: `{"error":{"code":"Throttling.RateQuota"}}`}, busy},
++		{"上游故障", marketing.StepFacts, &llmgateway.UpstreamError{Status: 503, Message: "internal.test"}, busy},
++		{"图片分析拒绝", marketing.StepFacts, &llmgateway.UpstreamError{Status: 400, Message: "invalid image internal.test"}, photo},
++		{"分镜生成拒绝", marketing.StepCreate, &llmgateway.UpstreamError{Status: 400, Message: "invalid prompt internal.test"}, plan},
++		{"图片结果非法", marketing.StepFacts, nil, photo},
++		{"分镜结果非法", marketing.StepCreate, nil, plan},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			checkVisitFailure(t, tc.step, tc.err, tc.want)
++		})
++	}
++}
++
++func TestMarketing_VisitPreparationFailures(t *testing.T) {
++	for _, tc := range []struct {
++		name string
++		edit func(*mktEnv)
++		want string
++	}{
++		{"模型被下线", func(e *mktEnv) { delete(e.models.Snapshots, "text-a") }, "AI 生成服务配置异常，请联系商家"},
++		{"参考图被删除", func(e *mktEnv) { delete(e.assets.items, 1) }, "参考素材分析失败，请更换素材后重试"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			env := newMktEnv(t, 100)
++			st := textVisitSettings()
++			st.ReferenceRoles = []string{"subject", "environment"}
++			p := env.createProject(st)
++			tc.edit(env)
++			env.runRound(&p.Rounds[0])
++			got := env.round(p.ID, p.Rounds[0].ID)
++			if got.Status != model.MarketingRoundFailed || got.Error != tc.want || env.caller.count(marketing.StepFacts) != 0 {
++				t.Errorf("准备阶段应直接失败，提示应为 %q，得到 %q", tc.want, got.Error)
++			}
++		})
++	}
++}
++
++func TestMarketing_VisitMissingSecret(t *testing.T) {
++	gateway := &stepkit.GatewayCaller{Streamer: &dramaTextStreamer{}, Secrets: dramaSecrets{}}
++	_, err := gateway.Complete(context.Background(), mktVideoSnapshot(), nil)
++	if err == nil || strings.Contains(err.Error(), "没有这个密钥") {
++		t.Fatalf("渠道凭据缺失应隐藏底层错误：%v", err)
++	}
++	checkVisitFailure(t, marketing.StepCreate, err, "AI 生成服务配置异常，请联系商家")
++}
++
++// checkVisitFailure 模拟模型调用失败或连续两次返回非法输出，核对顾客提示、日志和计费。
++func checkVisitFailure(t *testing.T, step string, cause error, want string) {
++	t.Helper()
++	read := serviceLog(t)
++	env := newMktEnv(t, 100)
++	env.caller.on(step, func(int) (string, error) { return "invalid response internal.test", cause })
++	req := model.CreateMarketingProjectReq{Settings: textVisitSettings(), ProductAssetIDs: []uint64{}}
++	if step == marketing.StepFacts {
++		req.ProductAssetIDs = []uint64{1}
++		req.Settings.ReferenceRoles = []string{"subject"}
++	}
++	p, err := env.svc.CreateProject(context.Background(), env.user, &req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	env.runRound(&p.Rounds[0])
++	r := env.round(p.ID, p.Rounds[0].ID)
++	got := stepOf(r, strings.TrimPrefix(step, "marketing."))
++	if got == nil {
++		t.Fatalf("缺少 %s 环节", step)
++	}
++	if r.Status != model.MarketingRoundFailed || r.Error != want || got.Status != model.MarketingRunFailed || got.Error != want {
++		t.Errorf("轮次提示 %q，环节提示 %q，期望 %q", r.Error, got.Error, want)
++	}
++	if cause != nil && env.credit().Balance != env.initial {
++		t.Error("无用量的失败不应收费")
++	}
++	if errors.Is(cause, netguard.ErrBlockedAddress) {
++		for _, line := range logEvents(read(), logger.EventRunFinish) {
++			if line["step"] == step && line["error_type"] == "blocked_address" && strings.Contains(fmt.Sprint(line["error"]), "fd00::1") {
++				return
++			}
++		}
++		t.Error("日志缺失地址策略分类或原始诊断")
++	}
++}
+diff --git a/backend/internal/tests/service/marketing_visit_http_test.go b/backend/internal/tests/service/marketing_visit_http_test.go
+new file mode 100644
+index 0000000..568a1cc
+--- /dev/null
++++ b/backend/internal/tests/service/marketing_visit_http_test.go
+@@ -0,0 +1,70 @@
++package service_test
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/gin-gonic/gin"
++
++	"video-canvas/internal/handler"
++	"video-canvas/internal/middleware"
++	"video-canvas/internal/model"
++	"video-canvas/internal/pkg/response"
++	"video-canvas/internal/service"
++)
++
++// 在营销测试库上验证 A2 用到的完整 HTTP 契约，包含参数绑定和服务层两道校验。
++func TestMarketing_VisitProjectHTTP(t *testing.T) {
++	env := newMktEnv(t, 100)
++	h := handler.NewMarketingHandler(env.svc)
++	st := mktSettings()
++	st.CreativeMode = "visit_diary"
++	st.Description = "餐饮门店，自由创作"
++	st.AutoCount, st.Angles = 1, []string{}
++	st.ReferenceRoles = []string{}
++	ordinary := st
++	ordinary.CreativeMode = ""
++	for _, tc := range []struct {
++		name         string
++		ids          []uint64
++		settings     model.MarketingSettings
++		status, code int
++	}{
++		{"到店文生视频", []uint64{}, st, 201, 0},
++		{"普通营销需要商品图", []uint64{}, ordinary, 400, 68002},
++		{"空值与明确零图不同", nil, st, 400, 10001},
++		{"图片超限", []uint64{1, 2, 3, 4, 5}, st, 400, 10001},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			raw := mustJSONText(model.CreateMarketingProjectReq{ProductAssetIDs: tc.ids, Settings: tc.settings})
++			w := httptest.NewRecorder()
++			c, _ := gin.CreateTestContext(w)
++			c.Set(middleware.CtxUserIDKey, uint(env.user))
++			c.Request = httptest.NewRequest(http.MethodPost, "/marketing-projects", strings.NewReader(raw))
++			h.Create(c)
++			var res response.Body
++			if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || w.Code != tc.status || res.Code != tc.code {
++				t.Fatalf("HTTP %d, %s", w.Code, w.Body.String())
++			}
++		})
++	}
++}
++
++func TestMarketing_VisitOptionsHTTP(t *testing.T) {
++	w := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(w)
++	c.Request = httptest.NewRequest(http.MethodGet, "/marketing/options", nil)
++	handler.NewMarketingHandler(&service.MarketingService{}).Options(c)
++	var out struct {
++		Data struct {
++			VisitText          bool `json:"visit_text"`
++			ProjectIdempotency bool `json:"project_idempotency"`
++		} `json:"data"`
++	}
++	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != 200 || !out.Data.VisitText || !out.Data.ProjectIdempotency {
++		t.Fatal("缺少到店文生视频或幂等建单能力声明")
++	}
++}
+diff --git a/backend/internal/tests/service/marketing_visit_text_test.go b/backend/internal/tests/service/marketing_visit_text_test.go
+new file mode 100644
+index 0000000..9e9cf7c
+--- /dev/null
++++ b/backend/internal/tests/service/marketing_visit_text_test.go
+@@ -0,0 +1,170 @@
++// 到店纯文链路使用真实营销队列状态和测试数据库，模型与外部素材服务均由 fake 提供。
++package service_test
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"strings"
++	"testing"
++
++	"video-canvas/internal/marketing"
++	"video-canvas/internal/model"
++	"video-canvas/internal/pkg/errcode"
++	"video-canvas/internal/provider/modelcfg"
++)
++
++func textVisitSettings() model.MarketingSettings {
++	st := mktSettings()
++	st.CreativeMode = marketing.VisitDiary
++	st.Angles = []string{"lifestyle"}
++	st.Description = "门店：小院茶室。创作要求：只拍茶汤和午后阳光。"
++	return st
++}
++
++func TestMarketing_VisitTextCreatesAndRendersWithoutVision(t *testing.T) {
++	for _, op := range []string{modelcfg.OpOmni, modelcfg.OpT2V} {
++		t.Run(op, func(t *testing.T) {
++			env := newMktEnv(t, 100)
++			env.models.Snapshots["text-a"].Model.Capabilities.Vision = false
++			video := &env.models.Snapshots[mktVideoKey].Model.Capabilities
++			video.Ops = []string{op}
++			if op == modelcfg.OpT2V {
++				video.Refs = modelcfg.Refs{}
++			}
++			project := env.runTextVisit()
++			sc := project.Rounds[0].Scripts[0]
++			if sc.RenderCredits != 20 {
++				t.Fatalf("无图出片预估错误：%d", sc.RenderCredits)
++			}
++			if _, err := env.render(sc.ID, "visit-text"); err != nil {
++				t.Fatal(err)
++			}
++			tasks := env.scriptTasks(sc.ID)
++			if len(tasks) != 1 {
++				t.Fatalf("应创建一个视频任务，得到 %d", len(tasks))
++			}
++			var input map[string]any
++			if err := json.Unmarshal(tasks[0].InputJSON, &input); err != nil {
++				t.Fatal(err)
++			}
++			if input["op"] != op || input["images"] != nil || input["videos"] != nil || input["generate_audio"] != true {
++				t.Fatalf("无图任务参数异常：%v", input)
++			}
++			prompt, _ := input["prompt"].(string)
++			if !strings.Contains(prompt, "到店短片") || !strings.Contains(prompt, "茶汤") || strings.Contains(prompt, "图号") || strings.Contains(prompt, "@图片") {
++				t.Fatalf("无图提示词错误：%s", prompt)
++			}
++		})
++	}
++}
++
++func (e *mktEnv) runTextVisit() *model.MarketingProjectView {
++	e.t.Helper()
++	ctx := context.Background()
++	st := textVisitSettings()
++	quote, err := e.svc.Quote(ctx, e.user, &model.MarketingQuoteReq{Settings: st})
++	if err != nil || quote.Steps[0].Credits != 0 || quote.Credits == 0 {
++		e.t.Fatalf("纯文到店仅预估导演调用：%+v %v", quote, err)
++	}
++	e.caller.byText[marketing.StepCreate] = func(prompt string) (string, error) {
++		if !strings.Contains(prompt, st.Description) || !strings.Contains(prompt, "纯文字") || strings.Contains(prompt, "每镜写出关联的参考图编号") {
++			e.t.Errorf("导演要求不符：%s", prompt)
++		}
++		return strings.ReplaceAll(createReply(15, "lifestyle"), "手腕喷香水", "茶汤泛起涟漪"), nil
++	}
++	project, err := e.svc.CreateProject(ctx, e.user, &model.CreateMarketingProjectReq{Settings: st, ProductAssetIDs: []uint64{}})
++	if err != nil {
++		e.t.Fatal(err)
++	}
++	e.runRound(&project.Rounds[0])
++	got := e.project(project.ID)
++	if got.Product == nil || len(got.Product.Anchors) > 0 || len(got.Rounds[0].Scripts) != 1 || len(got.ProductAssets) > 0 {
++		e.t.Fatalf("没有完成纯文创作或捏造了图片事实：%+v", got)
++	}
++	if e.caller.count(marketing.StepFacts) != 0 || e.caller.count(marketing.StepCreate) != 1 || e.credit().Balance != e.initial-2 {
++		e.t.Fatal("只能结算一次文字导演调用")
++	}
++	return got
++}
++
++func TestMarketing_VisitTextValidation(t *testing.T) {
++	env := newMktEnv(t, 100)
++	for _, tc := range []struct {
++		name string
++		edit func(*model.CreateMarketingProjectReq)
++		code int
++	}{
++		{"未传列表", func(r *model.CreateMarketingProjectReq) { r.ProductAssetIDs = nil }, errcode.ErrMarketingAssets.Code},
++		{"普通营销", func(r *model.CreateMarketingProjectReq) { r.Settings.CreativeMode = "" }, errcode.ErrMarketingAssets.Code},
++		{"没有输入", func(r *model.CreateMarketingProjectReq) { r.Settings.Description = "   \n " }, errcode.ErrInvalidParams.Code},
++		{"用途悬空", func(r *model.CreateMarketingProjectReq) { r.Settings.ReferenceRoles = []string{"subject"} }, errcode.ErrInvalidParams.Code},
++		{"跟拍视频", func(r *model.CreateMarketingProjectReq) { r.RefVideoAssetID = idp(4) }, errcode.ErrInvalidParams.Code},
++		{"额外模特", func(r *model.CreateMarketingProjectReq) { r.ModelAssetID = idp(3) }, errcode.ErrInvalidParams.Code},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			req := model.CreateMarketingProjectReq{ProductAssetIDs: []uint64{}, Settings: textVisitSettings()}
++			tc.edit(&req)
++			_, err := env.svc.CreateProject(context.Background(), env.user, &req)
++			wantMktCode(t, err, tc.code)
++		})
++	}
++}
++
++func TestMarketing_VisitTextNewRoundAndRefresh(t *testing.T) {
++	env := newMktEnv(t, 100)
++	project := env.runTextVisit()
++	ctx := context.Background()
++	_, err := env.svc.RefreshFacts(ctx, env.user, uint64(project.ID))
++	wantMktCode(t, err, errcode.ErrInvalidParams.Code)
++	_, err = env.svc.UpdateProject(ctx, env.user, uint64(project.ID), &model.UpdateMarketingProjectReq{Revision: project.Revision, ProductAssetIDs: []uint64{1}})
++	wantMktCode(t, err, errcode.ErrInvalidParams.Code)
++	round, err := env.svc.NewRound(ctx, env.user, uint64(project.ID), &model.CreateMarketingRoundReq{Settings: textVisitSettings()})
++	if err != nil {
++		t.Fatal(err)
++	}
++	env.runRound(round)
++	if env.caller.count(marketing.StepFacts) != 0 || env.caller.count(marketing.StepCreate) != 2 {
++		t.Fatal("新开轮次不应重新识别照片")
++	}
++}
++
++func TestMarketing_VisitTextUnsupportedVideo(t *testing.T) {
++	env := newMktEnv(t, 100)
++	env.models.Snapshots[mktVideoKey].Model.Capabilities.Ops = []string{modelcfg.OpI2V}
++	_, err := env.svc.CreateProject(context.Background(), env.user, &model.CreateMarketingProjectReq{ProductAssetIDs: []uint64{}, Settings: textVisitSettings()})
++	wantMktCode(t, err, errcode.ErrMarketingVideoModel.Code)
++	if env.queue.count() != 0 {
++		t.Fatal("不支持纯文出片的模型不能入队")
++	}
++}
++
++func TestMarketing_VisitTextRetryOnlyDirector(t *testing.T) {
++	env := newMktEnv(t, 100)
++	env.models.Snapshots["text-a"].Model.Capabilities.Vision = false
++	env.caller.on(marketing.StepCreate, func(n int) (string, error) {
++		if n == 1 {
++			return "", errors.New("模拟导演调用失败")
++		}
++		return createReply(15, "lifestyle"), nil
++	})
++	ctx := context.Background()
++	project, err := env.svc.CreateProject(ctx, env.user, &model.CreateMarketingProjectReq{ProductAssetIDs: []uint64{}, Settings: textVisitSettings()})
++	if err != nil {
++		t.Fatal(err)
++	}
++	env.runRound(&project.Rounds[0])
++	failed := env.round(project.ID, project.Rounds[0].ID)
++	if failed.Status != model.MarketingRoundFailed {
++		t.Fatal("导演未按预期失败")
++	}
++	retry, err := env.svc.RetryStep(ctx, env.user, uint64(stepOf(failed, marketing.NameCreate).ID))
++	if err != nil {
++		t.Fatal(err)
++	}
++	env.runRound(retry)
++	done := env.round(project.ID, retry.ID)
++	if done.Status != model.MarketingRoundReady || env.caller.count(marketing.StepFacts) != 0 || env.credit().Frozen != 0 {
++		t.Fatalf("重试只应调导演且不留冻结：%+v", done)
++	}
++}
+diff --git a/backend/migrations/0094_marketing_project_idempotency.sql b/backend/migrations/0094_marketing_project_idempotency.sql
+new file mode 100644
+index 0000000..27d6a36
+--- /dev/null
++++ b/backend/migrations/0094_marketing_project_idempotency.sql
+@@ -0,0 +1,4 @@
++-- 历史项目和未指定任务编号的请求均用 NULL，保持每次都能创建独立项目。
++ALTER TABLE marketing_projects
++    ADD COLUMN idempotency_key uuid,
++    ADD COLUMN request_hash varchar(64) NOT NULL DEFAULT '';
+diff --git a/backend/migrations/0095_marketing_project_key.notx.sql b/backend/migrations/0095_marketing_project_key.notx.sql
+new file mode 100644
+index 0000000..0add913
+--- /dev/null
++++ b/backend/migrations/0095_marketing_project_key.notx.sql
+@@ -0,0 +1,2 @@
++CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS uk_mkt_project_key ON marketing_projects (user_id, idempotency_key)
++    WHERE idempotency_key IS NOT NULL;
+diff --git a/scripts/nfc-a2/install-service.sh b/scripts/nfc-a2/install-service.sh
+new file mode 100755
+index 0000000..db735c7
+--- /dev/null
++++ b/scripts/nfc-a2/install-service.sh
+@@ -0,0 +1,74 @@
++#!/usr/bin/env bash
++# 已安装 Go 1.27、PostgreSQL 和 FFmpeg 的 Debian 上安装内网生成服务。
++set -euo pipefail
++umask 077
++repo_dir=$(cd "$(dirname "$0")/../.." && pwd)
++config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/nfc-agent-plaza"
++runtime_dir="${XDG_DATA_HOME:-$HOME/.local/share}/nfc-lianjing"
++mkdir -p "$config_dir" "$runtime_dir" "$HOME/.local/bin"
++chmod 700 "$config_dir" "$runtime_dir"
++go_tool="${GO_BIN:-/usr/lib/go-1.27/bin/go}"
++source_commit=$(git -C "$repo_dir" rev-parse HEAD)
++if [[ -n "$(git -C "$repo_dir" status --porcelain)" ]]; then source_commit+="-dirty"; fi
++build_flags="-X video-canvas/pkg/version.Version=nfc-visit-diary -X video-canvas/pkg/version.GitCommit=$source_commit -X video-canvas/pkg/version.BuildTime=$(date -u +%FT%TZ)"
++(cd "$repo_dir/backend" && "$go_tool" build -p 4 -ldflags "$build_flags" -o "$HOME/.local/bin/nfc-lianjing" ./cmd/server)
++if [[ ! -s "$config_dir/lianjing-server.env" ]]; then
++  db_password=$(openssl rand -hex 32)
++  if sudo -u postgres psql -Atqc "SELECT 1 FROM pg_roles WHERE rolname='nfc_lianjing'" | grep -q 1; then
++    echo "数据库角色已存在，请恢复原有的私有服务配置" >&2
++    exit 1
++  fi
++  sudo -u postgres psql -q -v ON_ERROR_STOP=1 <<< "CREATE ROLE nfc_lianjing LOGIN PASSWORD '$db_password';"
++  sudo -u postgres createdb -O nfc_lianjing nfc_lianjing
++  cat > "$config_dir/lianjing-server.env" <<ENV
++APP_DATABASE_DSN='host=127.0.0.1 user=nfc_lianjing password=$db_password dbname=nfc_lianjing port=5432 sslmode=disable TimeZone=Asia/Shanghai'
++APP_JWT_SECRET=$(openssl rand -hex 32)
++APP_AI_SECRET_KEY=$(openssl rand -hex 32)
++APP_SERVER_HOST=127.0.0.1
++APP_SERVER_PORT=38180
++APP_SERVER_MODE=release
++APP_AI_ALLOW_FAKE_IP=${A2_TUN_FAKE_IP:-false}
++APP_REDIS_ENABLED=false
++APP_LOG_LEVEL=info
++APP_LOG_PAYLOAD_ENABLED=false
++APP_LOG_FILENAME=$runtime_dir/app.log
++APP_STORAGE_LOCAL_DIR=$runtime_dir/assets
++APP_UPDATE_CHECK_ENABLED=false
++ENV
++fi
++for account in admin service; do
++  if [[ "$account" == admin ]]; then name=nfc_operator; file="$config_dir/lianjing-admin.env"; else name=nfc_agent_plaza; file="$config_dir/lianjing.env"; fi
++  if [[ ! -s "$file" ]]; then
++    cat > "$file" <<ENV
++A2_LIANJING_USERNAME=$name
++A2_LIANJING_PASSWORD=$(openssl rand -hex 24)
++A2_LIANJING_BASE_URL=http://127.0.0.1:38180/api/v1
++A2_LIANJING_TEXT_MODEL=a2-vision
++A2_LIANJING_VIDEO_MODEL=wan3.0-video
++ENV
++  fi
++done
++unit=$(mktemp)
++trap 'rm -f "$unit"' EXIT
++cat > "$unit" <<UNIT
++[Unit]
++Description=A2 Lianjing video generation
++After=network-online.target postgresql.service
++Wants=network-online.target
++[Service]
++User=$(id -un)
++Group=$(id -gn)
++UMask=0077
++EnvironmentFile=$config_dir/lianjing-server.env
++WorkingDirectory=$repo_dir/backend
++ExecStart=$HOME/.local/bin/nfc-lianjing -c configs/config.yaml
++Restart=on-failure
++RestartSec=3
++NoNewPrivileges=true
++[Install]
++WantedBy=multi-user.target
++UNIT
++sudo install -m 0644 "$unit" /etc/systemd/system/nfc-lianjing.service
++sudo systemctl daemon-reload
++sudo systemctl enable nfc-lianjing.service
++sudo systemctl restart nfc-lianjing.service
+diff --git a/scripts/nfc-a2/register-accounts.py b/scripts/nfc-a2/register-accounts.py
+new file mode 100644
+index 0000000..0ec54a4
+--- /dev/null
++++ b/scripts/nfc-a2/register-accounts.py
+@@ -0,0 +1,54 @@
++#!/usr/bin/env python3
++"""为本机连镜创建管理和普通服务账号；初始额度仅写入本地积分账本。"""
++import json
++from pathlib import Path
++from urllib.error import HTTPError
++from urllib.request import Request, urlopen
++
++CONFIG = Path.home() / ".config/nfc-agent-plaza"
++
++def config(name):
++    rows=(CONFIG/name).read_text().splitlines()
++    return dict(row.split("=", 1) for row in rows if row and not row.startswith("#"))
++
++def request(cfg, endpoint, body=None, token=None):
++    headers={"Content-Type":"application/json"}
++    if token:
++        headers["Authorization"]="Bearer "+token
++    data=None if body is None else json.dumps(body).encode()
++    req=Request(cfg["A2_LIANJING_BASE_URL"]+endpoint,data=data,headers=headers)
++    try:
++        with urlopen(req,timeout=15) as response:
++            return json.load(response)
++    except HTTPError as error:
++        return json.load(error)
++
++def account(cfg, expected):
++    login={"username":cfg["A2_LIANJING_USERNAME"], "password":cfg["A2_LIANJING_PASSWORD"]}
++    response=request(cfg,"/auth/login",login)
++    if not (response.get("data") or {}).get("token"):
++        response=request(cfg,"/auth/register",{**login,"email":login["username"]+"@nfc.localhost.test"})
++    data=response.get("data") or {}
++    if not data.get("token") or data.get("role")!=expected:
++        raise SystemExit(f"创建 {expected} 账号失败：{response.get('code')} {response.get('msg')}")
++    print(f"{expected} ready")
++    return data["token"]
++
++def seed_credits(cfg, token, user_name):
++    marker=CONFIG/"lianjing-initial-credits-v1"
++    if marker.exists():
++        return
++    users=request(cfg,"/admin/users?keyword="+user_name,token=token)["data"]["list"]
++    user=next(item for item in users if item["username"]==user_name)
++    if user["balance"]<500:
++        result=request(cfg,f"/admin/users/{user['id']}/credits",{"mode":"set","amount":500,"note":"A2 普通服务账户初始内部积分"},token)
++        if result.get("code")!=0:
++            raise SystemExit("积分初始化失败："+str(result.get("msg")))
++    marker.touch(mode=0o600)
++    print("Local credits initialized")
++
++admin=config("lianjing-admin.env")
++operator_token=account(admin,"super_admin")
++service=config("lianjing.env")
++account(service,"user")
++seed_credits(admin,operator_token,service["A2_LIANJING_USERNAME"])
