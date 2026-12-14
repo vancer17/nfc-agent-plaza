@@ -1,0 +1,26 @@
+.row { display:flex;align-items:center;gap:1px;border-radius:.5rem; }
+.row[data-selected=true] { background:#e4edfb; }
+.row:hover,.row:focus-within { background:#e9eff8; }
+.row>button:first-child { min-width:0;flex:1; }
+.row small:has(.fileName) { display:flex;align-items:baseline;gap:.17rem;white-space:nowrap; }
+.row small time { flex:none; }
+.fileName { min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
+.more { flex:none;display:grid;place-items:center;width:1.9rem;height:2rem;opacity:0;color:var(--muted);border-radius:.4rem; }
+.row:hover .more,.row:focus-within .more,.more[aria-expanded=true] { opacity:1; }
+.more:hover,.archiveView:hover { background:#e0e9f5; }
+.archiveView { display:flex;align-items:center;gap:.5rem;color:#435875;font-weight:520;font-size:.83rem;padding:.65rem .5rem;border-top:1px solid var(--line); }
+.menu { position:fixed;z-index:80;min-width:9rem;padding:.28rem;border:1px solid var(--line);border-radius:.65rem;background:white;box-shadow:0 .3rem 1.2rem #1e375124; }
+.menu button { display:flex;align-items:center;gap:.6rem;width:100%;border-radius:.35rem;color:#384e69;text-align:left;font-size:.83rem;padding:.48rem .55rem; }
+.menu button:hover,.menu button:focus-visible { background:#edf2fc;outline:none; }
+.menu .danger,.danger { color:#a43135; }
+.dialog { position:fixed;inset:0;margin:auto;width:min(23rem,calc(100vw - 2rem));max-height:90dvh;overflow:auto;padding:1.25rem;background:#fff;color:var(--ink);border:1px solid var(--line);border-radius:.85rem;box-shadow:0 .5rem 2rem #1e375129; }
+.dialog::backdrop {background:#18274459;}
+.dialog h2 {margin:0 0 .85rem;font-size:1.05rem;font-weight:650;}
+.dialog label,.dialog p {display:block;font-size:.88rem;line-height:1.65;color:#4c5c72;overflow-wrap:anywhere;}
+.dialog input {display:block;margin-top:.3rem;width:100%;border:1px solid #bdcce0;border-radius:.45rem;padding:.45rem .6rem;}
+.dialog .danger {color:#a43135;}
+.actions {display:flex;gap:.5rem;justify-content:flex-end;margin-top:1.1rem;}
+.actions button {padding:.45rem .82rem;font-size:.84rem;border:1px solid #d4ddea;border-radius:.45rem;}
+.actions .primary,.actions .deleteButton {color:white;background:var(--accent-deep);border-color:transparent;}
+.actions .deleteButton {background:#ae373b;}
+@media(hover:none),(pointer:coarse){.more{opacity:1;width:2.6rem;height:2.6rem;}.menu button{min-height:2.6rem;}}

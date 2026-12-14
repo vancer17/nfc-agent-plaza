@@ -1,0 +1,21 @@
+.inline{display:inline;margin:0;padding:0 .08em;color:#325e91;border:0;background:none;font:inherit;text-decoration:underline;text-decoration-color:#aebdcd;text-underline-offset:3px;text-align:start;cursor:pointer}
+.inline svg{display:inline;width:1em;height:1em;vertical-align:-.14em;margin-right:.18em}
+.figure{display:block;width:100%;max-width:100%;min-width:0;margin:.75rem 0 1rem}
+.frame{position:relative;display:grid;place-items:center;width:100%;aspect-ratio:16/9;max-height:min(47dvh,25rem);margin:0;padding:.45rem;overflow:hidden;border:1px solid #dae1e7;border-radius:.75rem;background:#f3f5f7;color:#586b7c;font:inherit}
+button.frame{cursor:zoom-in}
+.frame img{position:absolute;inset:.45rem;width:calc(100% - .9rem);height:calc(100% - .9rem);object-fit:contain}
+.expand{position:absolute;bottom:.45rem;right:.45rem;display:grid;place-items:center;padding:.3rem;border:1px solid #d8dfe7;border-radius:.4rem;background:#fffc;color:#425569}
+.caption{display:flex;align-items:center;justify-content:center;gap:.25rem;min-height:2rem;margin-top:.14rem;color:#506173;font-size:.8rem;text-align:center;line-height:1.4;font-variant-numeric:tabular-nums}
+.caption button,.fileDownload{display:grid;flex:none;place-items:center;min-width:44px;min-height:44px;padding:0;background:transparent;border:0;border-radius:.4rem;cursor:pointer}
+.caption button:disabled{opacity:.3;cursor:default}.caption button:not(:disabled):hover,.fileDownload:hover{background:#eef2f7}
+.gap,.unavailableFile{margin:.25rem 0;color:#776045;font-size:.83rem}
+.unavailableFile{display:flex;align-items:center;gap:.45rem;padding:.4rem 0}
+.unavailable{color:#776045;overflow-wrap:anywhere}.unavailable small{font-size:.9em}
+.unavailable button{display:inline;background:none;border:0;color:inherit;padding:.2rem .3rem;text-decoration:underline;text-underline-offset:2px;cursor:pointer}
+.fileCard{display:flex;align-items:center;width:fit-content;min-width:min(17rem,100%);max-width:100%;margin:.6rem 0;border:1px solid #d9e1e7;border-radius:.65rem;background:#fff;overflow:hidden}
+.fileCard:focus-within{outline:2px solid #7899be}.fileCard a{text-decoration:none!important}
+.fileBody{display:flex;gap:.65rem;align-items:center;min-width:0;flex:1;padding:.6rem .8rem;color:#273c50!important}
+.fileBody:hover{background:#f6f8fb}.fileIcon{display:grid;place-items:center;width:2.3rem;height:2.45rem;border-radius:.45rem;background:#eaf1f7;color:#426583;flex:none}
+.fileInfo{display:grid;gap:.1rem;min-width:0}.fileInfo strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+.fileInfo small{color:#627183;font-size:.75rem}.fileDownload{margin-right:.15rem}.deliveryRef{margin:.35rem 0}
+@media(max-width:639px){.frame{aspect-ratio:1.72}.figure{margin:.55rem 0 .8rem}.fileCard{min-width:min(15rem,100%)}}

@@ -1,0 +1,13 @@
+[Unit]
+Description=B1 workspace map tools on the local interface
+After=network-online.target nfc-agent-plaza.service
+
+[Service]
+ExecStart=/usr/bin/caddy run --config %h/nfc-agent-plaza/scripts/b1-field-tools/map-tools.Caddyfile --adapter caddyfile
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

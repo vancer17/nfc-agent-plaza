@@ -1,0 +1,20 @@
+/* 正式报告按文件呈现，下载选项只在展开时占用正文空间。 */
+.card { display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;width:min(100%,25rem);margin:.7rem 0 .5rem;border:1px solid #d7e1ea;border-radius:.8rem;background:#fff;overflow:hidden; }
+.primary { display:flex;align-items:center;gap:.7rem;min-width:0;padding:.65rem .8rem;color:#26394e;font:inherit;text-decoration:none;text-align:left; }
+.primary:hover,.exportButton:hover,.exports a:hover {background:#f3f6fa}
+.fileIcon { flex:none;display:grid;place-items:center;width:2.4rem;height:2.6rem;border-radius:.55rem;background:#edf3fa;color:#456b97 }
+.fileLabel {display:grid;gap:.12rem;min-width:0}
+.fileLabel strong {white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:.88rem;font-weight:600}
+.fileLabel small {font-size:.73rem;color:#5b6b7c}
+.exportButton {display:grid;place-items:center;min-width:44px;min-height:44px;border-radius:.5rem;color:#526980}
+.exports {display:flex;flex-wrap:wrap;gap:.35rem;grid-column:1/-1;padding:.4rem .65rem;border-top:1px solid #e5ebf1}
+.exports a,.retry {padding:.35rem .45rem;border-radius:.35rem;color:#365b8a;font-size:.8rem}
+.card :is(a,button):focus-visible,.retry:focus-visible {outline:2px solid #537fad;outline-offset:-3px}
+.preview { position:fixed; inset:0; margin:auto; width:min(65rem,96vw); height:min(55rem,91dvh); max-height:94dvh; max-width:96vw; padding:0; border:1px solid #d4e1f0; border-radius:.8rem; background:#fff; color:#233c5f; }
+.preview[open] { display:flex; flex-direction:column; }
+.preview::backdrop { background:rgb(21 38 64 / 45%); }
+.preview header,.preview header :is(a,button) { display:flex;align-items:center; }
+.preview header { flex:none; gap:.65rem; padding:.7rem .85rem; border-bottom:1px solid #d4e1f0; font-size:.9rem; }
+.preview header strong { margin-right:auto; }
+.preview header :is(a,button) { min-width:2rem; min-height:2rem; justify-content:center; border-radius:.4rem; color:#36577e; background:#f1f5fb; }
+.preview iframe { width:100%; flex:1; min-height:0; border:0; }

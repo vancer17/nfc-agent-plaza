@@ -1,0 +1,19 @@
+.view {display:grid;gap:.45rem;padding:.3rem .75rem .85rem;color:var(--ink);font-size:.82rem;line-height:1.5;overflow-wrap:anywhere}
+.view p,.view dl,.view dd,.view ul {margin:0}
+.file {font-weight:650}
+.metrics {display:flex;gap:.55rem}
+.metrics>div {flex:1;min-width:0;padding:.45rem .55rem;border:1px solid var(--line);border-radius:.5rem}
+.metrics dt,.meta,.records li>span,.records code {font-size:.74rem;color:var(--muted)}
+.metrics dd {font-size:1rem;font-weight:650;font-variant-numeric:tabular-nums}
+.link,.records nav button {justify-self:start;color:var(--accent-deep);font-weight:550;min-height:1.9rem}
+.form {display:grid;gap:.45rem}
+.form label {display:grid;gap:.15rem;min-width:0;color:var(--muted);font-size:.75rem}
+.form input,.form select {min-width:0;width:100%;padding:.35rem .4rem;border:1px solid var(--line);border-radius:.4rem;background:var(--surface);color:var(--ink);font:inherit}
+.range {display:flex;gap:.4rem;flex-wrap:wrap}
+.range label {flex:1 1 7rem}
+.records {display:grid;gap:.55rem}
+.records ul {list-style:none;padding:0}
+.records li {padding:.5rem 0;border-top:1px solid var(--line)}
+.records li p {white-space:pre-wrap}
+.records nav {display:flex;align-items:center;justify-content:space-between}
+.view :disabled {opacity:.48}

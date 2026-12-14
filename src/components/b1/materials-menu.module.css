@@ -1,0 +1,26 @@
+/* 工作台输入工具。浮层进入原生顶层，避免被可滚动的编辑框裁切。 */
+.trigger { display:inline-flex; align-items:center; gap:.3rem; border-radius:.45rem; padding:.35rem .48rem; white-space:nowrap; color:#435475; font-size:.78rem; }
+.trigger:hover,.trigger[aria-expanded="true"] { color:var(--accent-deep); background:#edf2ff; }
+.popup { position:fixed; inset:auto; margin:0; width:min(18rem,calc(100vw - 1rem)); max-width:none; max-height:calc(100dvh - 1rem); overflow:auto; padding:.35rem; border:1px solid var(--line); border-radius:.75rem; background:var(--surface); color:var(--ink); box-shadow:0 .5rem 2rem #1a315326; }
+.popup::backdrop { background:transparent; }
+.popup [role="group"] { padding:.18rem; }
+.popup [role="group"] + [role="group"] { border-top:1px solid var(--line); margin-top:.25rem; padding-top:.4rem; }
+.popup p { margin:0; padding:.25rem .54rem; color:var(--muted); font-size:.73rem; font-weight:550; }
+.popup [role="menuitem"] { width:100%; display:flex; align-items:flex-start; gap:.65rem; border-radius:.42rem; padding:.55rem .54rem; text-align:left; line-height:1.45; font-size:.87rem; }
+.popup [role="menuitem"] svg { flex:none; margin-top:.1rem; color:#4d648b; }
+.popup [role="menuitem"]:is(:hover,:focus-visible) { background:#eff4ff; color:var(--accent-deep); }
+.popup small { display:block; margin-top:.16rem; color:var(--muted); font-size:.73rem; }
+.sheetHeader { display:none; }
+.toolsRow { display:flex; flex-wrap:wrap; align-items:center; gap:.2rem .55rem; }
+.footer { flex-wrap:wrap; }
+.quickMeasure { color:var(--accent-deep); font-size:.8rem; font-weight:550; padding:.3rem 0; }
+@media(max-width:639px){
+  .popup { inset:auto 0 0; width:100%; max-height:min(80dvh,32rem); padding:.7rem .9rem max(.9rem,env(safe-area-inset-bottom)); border-radius:1rem 1rem 0 0; }
+  .popup::backdrop { background:#16263f52; }
+  .sheetHeader { display:flex; align-items:center; justify-content:space-between; margin:0 .4rem .4rem; }
+  .sheetHeader strong { font-size:1rem; }
+  .sheetHeader button { display:grid; place-items:center; width:2.5rem; height:2.5rem; color:var(--muted); border-radius:50%; }
+  .popup [role="menuitem"] { min-height:2.75rem; align-items:center; }
+  .trigger { min-height:2.5rem; }
+}
+@media(max-width:399px){ .toolsRow { gap:0 .22rem; } .trigger { font-size:.73rem; padding:.25rem; } }

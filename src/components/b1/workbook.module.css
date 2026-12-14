@@ -1,0 +1,15 @@
+.form { display:grid; gap:12px; color:var(--ink,#29394f); }
+.form label { display:grid; gap:6px; font-size:.91rem; font-weight:600; }
+.form input,.form textarea { box-sizing:border-box; width:100%; min-width:0; font:inherit; border:1px solid #cdd9e8; border-radius:8px; padding:9px; color:inherit; background:#fff; }
+.form button { justify-self:start; }
+.form small,.result p { color:#586a80; font-size:.86rem; line-height:1.55; }
+.form .error { color:#95362d; }
+.result { min-width:0; }
+.result h3 { font-size:1rem; margin-bottom:4px; }
+.result .interpretation { font-size:.98rem; color:#234267; line-height:1.65; }
+.scroll { max-width:100%; overflow:auto; max-height:320px; }
+.scroll table { border-collapse:collapse; width:100%; font-size:.88rem; }
+.scroll td,.scroll th { padding:8px 12px; border-bottom:1px solid #e1e8f1; text-align:left; white-space:nowrap; }
+.result details { margin-top:12px; }
+.result summary { cursor:pointer; font-size:.88rem; }
+.result pre { white-space:pre-wrap; overflow-wrap:anywhere; font-size:.8rem; }
