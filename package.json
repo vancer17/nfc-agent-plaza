@@ -17,6 +17,7 @@
     "@ai-sdk/alibaba": "^2.0.99",
     "@antv/ava": "4.0.7",
     "@baidumap/jsapi-ui-kit": "1.1.2",
+    "@better-auth/utils": "0.5.2",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@shadcn/react": "0.3.1",
     "@types/leaflet": "1.9.21",

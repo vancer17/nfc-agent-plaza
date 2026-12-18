@@ -15,7 +15,8 @@ const lookupSchema = z.union([pinSearchSchema, baiduConversionSchema, mapAreaSch
 export function POST(request: Request, context: Context): Promise<Response> {
   return shopEndpoint(async () => {
     sameShopOrigin(request);
-    requireOwnedShop(shopIdentity(request).owner, (await context.params).id);
+    const { id } = await context.params;
+    requireOwnedShop(shopIdentity(request, "store.manage", id).owner, id);
     const input = lookupSchema.parse(await readShopJson(request));
     if (input.mode === "area") return Response.json(resolveMapArea(input));
     if (input.mode === "convert") return Response.json(await convertBaiduCoordinate(input, request.signal));
@@ -26,8 +27,8 @@ export function POST(request: Request, context: Context): Promise<Response> {
 export function PATCH(request: Request, context: Context): Promise<Response> {
   return shopEndpoint(async () => {
     sameShopOrigin(request);
-    const owner = shopIdentity(request).owner,
-      { id } = await context.params;
+    const { id } = await context.params;
+    const { owner } = shopIdentity(request, "store.manage", id);
     const { version, mapPin } = z
       .object({ version: z.number().int().positive(), mapPin: shopMapPinSchema.nullable() })
       .strict()

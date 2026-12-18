@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { occOperationSchema } from "@/domain/a2/occ";
-import { A2Error, boundedBody, identity, sameOrigin } from "./http";
+import { A2Error, boundedBody, checkContentEntry, identity, sameOrigin } from "./http";
 import { applyEdits, checkVersion, copyEditor, loadEditor, renameEditor } from "./editor-project";
 import { planEdits, selectionSchema } from "./edit-intent";
 const version=z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
@@ -43,6 +43,8 @@ export async function updateEditor(req:Request,id:string) {
   return Response.json({project,name:state.row.name});
 }
 export async function duplicateEditor(req:Request,id:string) {
-  const owner=identity(req).owner;
-  return Response.json({record:await copyEditor(owner,id,await body(req,copy),new URL(req.url).searchParams.get("cardId"))},{status:201});
+  const access = identity(req);
+  const input = await body(req, copy);
+  checkContentEntry(access, input);
+  return Response.json({record:await copyEditor(access.owner,id,input,new URL(req.url).searchParams.get("cardId"))},{status:201});
 }

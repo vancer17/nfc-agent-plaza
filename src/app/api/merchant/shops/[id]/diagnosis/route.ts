@@ -13,7 +13,8 @@ type Context = { params: Promise<{id:string}> };
 
 export function GET(request: Request, ctx: Context): Promise<Response> {
   return shopEndpoint(async () => {
-    const shop = requireOwnedShop(shopIdentity(request).owner, (await ctx.params).id);
+    const { id } = await ctx.params;
+    const shop = requireOwnedShop(shopIdentity(request, "diagnosis.view", id).owner, id);
     const query = new URL(request.url).searchParams;
     return Response.json(await diagnoseShop(shop, validPeriod(query.get("period")), validAsOf(query.get("asOf"))));
   });
@@ -31,7 +32,8 @@ export function PATCH(request: Request, ctx: Context): Promise<Response> {
 function submit(request: Request, ctx: Context, mode: "diagnose" | "save"): Promise<Response> {
   return shopEndpoint(async () => {
     sameShopOrigin(request);
-    const shop = requireOwnedShop(shopIdentity(request).owner, (await ctx.params).id);
+    const { id } = await ctx.params;
+    const shop = requireOwnedShop(shopIdentity(request, "diagnosis.view", id).owner, id);
     const buffer = await boundedBody(request, 8192);
     let body: unknown;
     try { body = JSON.parse(buffer.toString("utf8")) as unknown; }
@@ -45,7 +47,8 @@ function submit(request: Request, ctx: Context, mode: "diagnose" | "save"): Prom
 export function DELETE(request: Request, ctx: Context): Promise<Response> {
   return shopEndpoint(async () => {
     sameShopOrigin(request);
-    const shop = requireOwnedShop(shopIdentity(request).owner, (await ctx.params).id);
+    const { id } = await ctx.params;
+    const shop = requireOwnedShop(shopIdentity(request, "diagnosis.view", id).owner, id);
     const data = await boundedBody(request, 512);
     let body: unknown;
     try { body = JSON.parse(data.toString("utf8")) as unknown; }

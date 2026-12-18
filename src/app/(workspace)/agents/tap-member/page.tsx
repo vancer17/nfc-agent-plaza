@@ -6,14 +6,12 @@ import { AgentExperienceLayout } from "@/components/agent-experience/agent-exper
 import { readWorkspaceEntry, type WorkspaceQuery } from "@/components/agent-experience/workspace-entry";
 import { workspaceAppHref } from "@/components/merchant-shell/navigation-items";
 import { ShopAppDirectory } from "@/components/shops/app-directory";
-import { listPublicShops } from "@/server/shops/store";
 
 export const metadata: Metadata = { title: "碰入会 · AI 超市" };
 export const dynamic = "force-dynamic";
 
 export default async function MemberExperiencePage({ searchParams }: { searchParams: Promise<WorkspaceQuery> }) {
-  const { card, shop, overviewHref } = await readWorkspaceEntry("a3", await searchParams);
-  const shops = listPublicShops("a3");
+  const { card, shop, shops, overviewHref } = await readWorkspaceEntry("a3", await searchParams);
   if (card === undefined) return <ShopAppDirectory app="a3" shops={shops} workspaceEntry={{ shop }} />;
   const points = shops.flatMap(shop => shop.cards.map(point => ({
     cardId: point.cardId, pointLabel: point.pointLabel, shopName: shop.merchant.name, shopId: shop.merchant.id,

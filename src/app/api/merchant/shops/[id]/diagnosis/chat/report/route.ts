@@ -16,8 +16,8 @@ function attachment(data: Buffer, mime: string, filename: string) {
 
 export function GET(request: Request, context: {params: Promise<{id: string}>}) {
   return shopEndpoint(async () => {
-    const {owner} = shopIdentity(request);
     const {id: shop} = await context.params;
+    const { owner } = shopIdentity(request, "diagnosis.view", shop);
     const query = new URL(request.url).searchParams;
     const sessionId = query.get("sessionId") || "";
     const turn = query.get("turnId") || "";

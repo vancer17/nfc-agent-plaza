@@ -1,5 +1,5 @@
 /** A2 资料库入口：从设备会话恢复作品与个人母版。 */
-import { contentJson, A2Error, boundedBody, endpoint, identity, sameOrigin } from "@/server/a2/http";
+import { checkContentEntry, contentJson, A2Error, boundedBody, endpoint, identity, sameOrigin } from "@/server/a2/http";
 import { listLibrary, saveRecord } from "@/server/a2/library";
 
 export const runtime = "nodejs";
@@ -18,10 +18,11 @@ export function GET(request: Request): Promise<Response> {
 export function POST(request: Request): Promise<Response> {
   return endpoint(async () => {
     sameOrigin(request);
-    const { owner } = identity(request);
+    const access = identity(request);
     const raw = await boundedBody(request, 64 * 1024);
     let value: unknown;
     try { value = JSON.parse(raw.toString("utf8")); } catch { throw new A2Error(400, "请求数据格式错误。"); }
-    return contentJson(request, { record: saveRecord(owner, value) });
+    checkContentEntry(access, value);
+    return contentJson(request, { record: saveRecord(access.owner, value) });
   });
 }

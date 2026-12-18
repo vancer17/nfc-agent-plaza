@@ -1,29 +1,31 @@
 /** 工作台的分组导航和窄屏抽屉。原生对话框负责焦点限制、返回焦点与 Escape 关闭。 */
 "use client";
 
-import Link from "next/link";
+import Link, { type LinkProps } from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
 import { Menu, X } from "lucide-react";
-import { Suspense, useEffect, useRef, useState } from "react";
+import { Suspense, useEffect, useRef, useState, type JSX } from "react";
 import { readSource, workspace as studio, workspaceLocation } from "@/components/c1/navigation";
 import { A1_EXPERIENCE_HREF } from "@/domain/agent-catalog";
 import { SHOP_APPLICATIONS } from "@/domain/shops";
-import { MERCHANT_ROUTES, WORKSPACE_GROUPS, workspaceAppHref, workspaceOverviewHref } from "./navigation-items";
+import { accountHome, type AccountSummary, MERCHANT_ROUTES, workspaceGroups, workspaceAppHref, workspaceOverviewHref } from "./navigation-items";
 
 const scopedRoutes = new Set<string>([
-  MERCHANT_ROUTES.OVERVIEW, MERCHANT_ROUTES.REVIEWS, MERCHANT_ROUTES.TOUCHPOINTS,
+  MERCHANT_ROUTES.SYSTEM, MERCHANT_ROUTES.OVERVIEW, MERCHANT_ROUTES.MONITOR, MERCHANT_ROUTES.REVIEWS, MERCHANT_ROUTES.TOUCHPOINTS,
   "/agents/operation-diagnosis", "/agents/review-reply",
   ...Object.values(SHOP_APPLICATIONS).map(app => app.workspace),
 ]);
-type NavigationProps = { onSelect?: () => void; overviewOnly?: boolean };
-type LinksProps = NavigationProps & { pathname: string; shop?: string };
+/** 无账号时保留原演示部署的栏目。 */
+type NavigationProps = { account?: AccountSummary; onSelect?: () => void; overviewOnly?: boolean };
+/** 从当前路由解析选中栏目，系统管理页使用 tab 独立定位。 */
+type LinksProps = NavigationProps & { pathname: string; shop?: string; tab?: string };
 
 function isStudio(pathname: string) {
   return pathname === studio || pathname.startsWith(studio + "/");
 }
 
 /** 从单店配置和统计页面切换经营视图时沿用当前门店。 */
-export function WorkspaceNavigation(props: NavigationProps) {
+export function WorkspaceNavigation(props: NavigationProps): JSX.Element {
   const pathname = usePathname();
   if (scopedRoutes.has(pathname) || isStudio(pathname)) {
     // 查询参数尚未就绪时，不能先渲染会丢失当前门店筛选的可点击入口。
@@ -36,9 +38,12 @@ export function WorkspaceNavigation(props: NavigationProps) {
 }
 
 /** 带门店范围的页面按请求渲染，切换应用时保留当前经营者选择。 */
-function DashboardNavigation({ pathname, ...props }: LinksProps) {
+function DashboardNavigation({ pathname, ...props }: LinksProps): JSX.Element {
   const query = useSearchParams();
-  const single = (key: string) => query.getAll(key).length === 1 ? query.get(key) || undefined : undefined;
+  /** 不使用有歧义的重复查询参数。 */
+  const single = (key: string): string | undefined => query.getAll(key).length === 1 ? query.get(key) || undefined : undefined;
+  if (pathname === MERCHANT_ROUTES.SYSTEM)
+    return <NavigationLinks pathname={pathname} tab={single("tab")} {...props} />;
   let shop = single("shop");
   if (pathname === A1_EXPERIENCE_HREF && single("from") !== "workspace") shop = undefined;
   if (isStudio(pathname)) {
@@ -52,30 +57,36 @@ function DashboardNavigation({ pathname, ...props }: LinksProps) {
 }
 
 /** 导航高亮依据业务地址，门店范围仅用于有对应筛选器的页面。 */
-function NavigationLinks({ pathname, shop: candidate, onSelect, overviewOnly }: LinksProps) {
+function NavigationLinks({ pathname, shop: candidate, tab, onSelect, overviewOnly, account }: LinksProps): JSX.Element {
   const shop = candidate && /^[a-zA-Z0-9_-]{1,90}$/.test(candidate) ? candidate : undefined;
-  function scopedHref(href: string) {
+  /** 监控栏目始终先选店，从单店预览转到其他经营栏目时仍保留门店范围。 */
+  function scopedHref(href: string): LinkProps["href"] {
+    if (href === MERCHANT_ROUTES.MONITOR) return href;
     if (href === MERCHANT_ROUTES.OVERVIEW) return workspaceOverviewHref(shop);
     if (href === A1_EXPERIENCE_HREF) return workspaceAppHref("a1", shop);
     return shop && scopedRoutes.has(href) ? { pathname: href, query: { shop } } : href;
   }
 
   if (overviewOnly) {
-    return <Link href={scopedHref(MERCHANT_ROUTES.OVERVIEW)} title="返回经营总览"
+    const home = account ? accountHome(account) : MERCHANT_ROUTES.OVERVIEW;
+    return <Link href={scopedHref(home)} title={home === MERCHANT_ROUTES.OVERVIEW ? "返回经营总览" : "返回工作台"}
       className="b-workspace-brand-label inline-flex min-h-11 items-center hover:underline">工作台</Link>;
   }
   return (
     <nav aria-label="工作台导航" className="b-workspace-nav">
-      {WORKSPACE_GROUPS.map((group) => (
+      {workspaceGroups(account).map(/** 仅显示当前账号可访问的栏目。 */ (group): JSX.Element => (
         <section key={group.label} aria-label={group.label}>
           <p className="b-nav-group-label">{group.label}</p>
           <ul>
-            {group.items.map(({ href, label, icon: Icon }) => (
+            {group.items.map(/** 按业务路由或管理栏目标识高亮。 */ ({ href, label, icon: Icon }): JSX.Element => (
               <li key={href}>
                 <Link
                   href={scopedHref(href)}
+                  replace={href === MERCHANT_ROUTES.MONITOR && pathname === href}
                   className="b-workspace-nav-link"
-                  aria-current={(pathname === href || (href !== "/merchant" && pathname.startsWith(href + "/"))) ? "page" : undefined}
+                  aria-current={pathname === MERCHANT_ROUTES.SYSTEM
+                    ? (href === pathname + "?tab=" + tab ? "page" : undefined)
+                    : (pathname === href || (href !== "/merchant" && pathname.startsWith(href + "/"))) ? "page" : undefined}
                   onNavigate={onSelect}
                 >
                   <Icon size={17} strokeWidth={1.7} aria-hidden="true" />
@@ -91,7 +102,7 @@ function NavigationLinks({ pathname, shop: candidate, onSelect, overviewOnly }: 
 }
 
 /** 小屏幕以单一抽屉提供全部栏目；切换到桌面宽度时释放模态焦点。 */
-export function WorkspaceDrawer() {
+export function WorkspaceDrawer({ account }: { account?: AccountSummary }): JSX.Element {
   const dialog = useRef<HTMLDialogElement>(null);
   const [open, setOpen] = useState(false);
 
@@ -131,7 +142,7 @@ export function WorkspaceDrawer() {
               <X size={18} aria-hidden="true" />
             </button>
           </div>
-          <WorkspaceNavigation onSelect={close} />
+          <WorkspaceNavigation account={account} onSelect={close} />
         </div>
       </dialog>
     </div>

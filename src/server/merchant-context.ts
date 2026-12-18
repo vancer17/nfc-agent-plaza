@@ -1,25 +1,34 @@
 /**
- * 经营端的数据范围接入点。
- *
- * 当前 Demo 的所有浏览器共享同一经营范围。以后接入商家账户时，
- * 在这里从已验证的登录态解析 owner，页面和业务仓储继续使用相同契约。
- * 顾客的匿名创作、会员及访问会话不通过此入口解析。
+ * 商家经营上下文。已登录用户的经营主体与门店范围只取自服务端会话。
+ * 公开门店和顾客匿名创作不使用工作台身份。
  */
 import "server-only";
+import { can, type AccountIdentity, type Permission } from "@/domain/account";
+import type { ShopConfig } from "@/domain/shops";
+import { legacyOwner } from "./account/legacy";
+import { localAccounts, requireAccount } from "./account/session";
+import { RequestError } from "./request";
+import { listOwnedShops } from "./shops/store";
 
-export interface MerchantContext {
-  /** 服务端经营数据归属键；兼容已有门店、会话与任务的 owner 字段。 */
-  owner: string;
-  /** 当前仅实现共享演示模式。 */
-  mode: "demo";
+/** 演示环境仅在显式启用时使用共享范围。 */
+export type MerchantContext =
+  | { owner: string; mode: "demo"; account?: never }
+  | { owner: string; mode: "authenticated"; account: AccountIdentity };
+
+/** 仅演示模式使用旧归属键，正式环境每次请求重新加载会话和有效权限。 */
+export function resolveMerchantContext(request?: Request | Headers): MerchantContext {
+  if (!localAccounts()) return { owner: legacyOwner(), mode: "demo" };
+  if (!request) throw new RequestError(401, "请先登录工作台。");
+  const account = requireAccount(request);
+  return { owner: account.owner, mode: "authenticated", account };
 }
 
-/** 新安装使用稳定范围；旧安装可显式配置原 owner，避免重写历史关联。 */
-const DEFAULT_DEMO_OWNER = "demo-merchant";
+/** 工作台各栏目及接口通用的功能与门店校验，经营主体归属由仓储复核。 */
+export function hasMerchantPermission(context: MerchantContext, permission: Permission, shop?: string): boolean {
+  return context.mode === "demo" || can(context.account, permission, shop);
+}
 
-/** 仅服务端配置决定 Demo 范围，请求 Cookie 或查询参数不能切换 owner。 */
-export function resolveMerchantContext(request?: Request | Headers): MerchantContext {
-  // 请求参数保留为未来商家登录态的接入位置，当前 Demo 不依赖浏览器身份。
-  void request;
-  return { owner: process.env.DEMO_MERCHANT_OWNER?.trim() || DEFAULT_DEMO_OWNER, mode: "demo" };
+/** 从数据库按经营主体与门店授权取交集，避免下发其他门店资料。 */
+export function scopedShops(context: MerchantContext): ShopConfig[] {
+  return listOwnedShops(context.owner, context.account?.shopIds);
 }

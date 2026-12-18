@@ -8,14 +8,19 @@ type Context = { params: Promise<{ id: string }> };
 
 /** 仅经营者可读取私有草稿、停用的事实和仅后台可见的图片。 */
 export function GET(request: Request, context: Context): Promise<Response> {
-  return shopEndpoint(async () => Response.json({ shop: requireOwnedShop(shopIdentity(request).owner, (await context.params).id) }));
+  return shopEndpoint(async () => {
+    const { id } = await context.params;
+    const { owner } = shopIdentity(request, "store.manage", id);
+    return Response.json({ shop: requireOwnedShop(owner, id) });
+  });
 }
 
 /** 按配置版本处理编辑、启用、暂停及重新启用。 */
 export function PUT(request: Request, context: Context): Promise<Response> {
   return shopEndpoint(async () => {
     sameShopOrigin(request);
-    const shop = saveShop(shopIdentity(request).owner, (await context.params).id, await readShopJson(request));
+    const { id } = await context.params;
+    const shop = saveShop(shopIdentity(request, "store.manage", id).owner, id, await readShopJson(request));
     return Response.json({ shop });
   });
 }

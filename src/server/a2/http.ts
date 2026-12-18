@@ -1,6 +1,8 @@
 /** 共用内容 API 的请求边界：经营内容使用稳定范围，顾客只保留匿名临时会话。 */
 import { RequestError as A2Error } from "@/server/request";
-import { resolveMerchantContext } from "@/server/merchant-context";
+import { hasMerchantPermission, resolveMerchantContext } from "@/server/merchant-context";
+import { legacyContentOwner } from "@/server/account/legacy";
+import { ownsShopCard, requireOwnedShop } from "@/server/shops/store";
 import { resolveAnonymousSession } from "@/server/anonymous-session";
 import { contentAssetUrls, type ContentScope } from "@/domain/a2/content-scope";
 import { withLibrary } from "./library";
@@ -14,11 +16,32 @@ export function requestedContentScope(request: Request): ContentScope {
   return values[0] === "merchant" ? "merchant" : "customer";
 }
 
+/** 作品归属和经营主体在旧安装上可能不同。匿名会话没有经营范围。 */
+interface ContentIdentity {
+  owner: string;
+  merchantOwner?: string;
+  cookie?: string;
+}
+
+/** 校验查询参数及新建、复制作品请求体内的经营点位，顾客继续使用公开入口。 */
+export function checkContentEntry(access: ContentIdentity, input: unknown): void {
+  if (!access.merchantOwner || !input || typeof input !== "object") return;
+  if ("cardId" in input && typeof input.cardId === "string" && !ownsShopCard(access.merchantOwner, input.cardId)) {
+    throw new A2Error(404, "找不到可使用的创作点位。");
+  }
+  if ("shopId" in input && typeof input.shopId === "string") requireOwnedShop(access.merchantOwner, input.shopId);
+}
+
 /** 既有演示内容的归属键仅是兼容配置，不是可由浏览器提交的身份。 */
-export function identity(request: Request, create = false): { owner: string; cookie?: string } {
+export function identity(request: Request, create = false): ContentIdentity {
   if (requestedContentScope(request) === "merchant") {
     const merchant = resolveMerchantContext(request);
-    return { owner: merchant.mode === "demo" ? process.env.DEMO_CONTENT_OWNER?.trim() || merchant.owner : merchant.owner };
+    if (!hasMerchantPermission(merchant, "content.manage")) throw new A2Error(403, "没有经营内容的使用权限。");
+    if (!merchant.account) return { owner: legacyContentOwner() };
+    const access = { owner: merchant.account.contentOwner, merchantOwner: merchant.owner };
+    const query = new URL(request.url).searchParams;
+    checkContentEntry(access, { cardId: query.get("cardId"), shopId: query.get("shopId") });
+    return access;
   }
   return withLibrary(db => resolveAnonymousSession(db, request, {
     cookieName: "a2_device", path: "/api/a2", create,

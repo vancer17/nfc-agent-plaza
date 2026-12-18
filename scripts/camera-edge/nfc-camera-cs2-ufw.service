@@ -1,0 +1,19 @@
+# 米家 CS2 的本地握手响应，独立于无特权的摄像头服务，按需由管理员启动。
+[Unit]
+Description=Camera edge CS2 UDP replies for UFW
+After=ufw.service
+PartOf=ufw.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+RuntimeDirectory=nfc-camera-cs2-ufw nfc-camera-cs2-evidence
+RuntimeDirectoryMode=0700
+ExecStart=/usr/local/libexec/nfc-camera-cs2-ufw start
+ExecStop=/usr/local/libexec/nfc-camera-cs2-ufw stop
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+ProtectSystem=full
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW

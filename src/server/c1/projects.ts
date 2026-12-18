@@ -18,8 +18,9 @@ function projectView(row: ProjectRow): C1Project {
   return { ...recordView(row), sourceJobId: row.sourceJobId };
 }
 
-export function listProjects(owner: string, cardId: string | null): C1ProjectIndex {
-  const shops = listPublicShops("a2");
+/** 作品按内容拥有者查询，经营端的新建入口同时限于对应经营主体。 */
+export function listProjects(owner: string, cardId: string | null, merchantOwner?: string): C1ProjectIndex {
+  const shops = listPublicShops("a2", merchantOwner);
   const cards = shops.flatMap(shop => shop.cards.map(point => ({
     cardId: point.cardId, name: shop.merchant.name + " · " + point.pointLabel,
   })));

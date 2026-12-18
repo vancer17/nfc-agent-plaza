@@ -1,0 +1,24 @@
+# 门店互联试验私有输入与运行输出
+*.sdp
+*.auth
+*.grant
+*.jsonl
+
+# MQTT 专用实验输入和离线台账
+*.csv
+*.bin
+*.key
+*.pub
+account.json
+identity.json
+request.json
+*.link
+pair-state/
+direct-*.lock
+invite.png
+invitation.png
+
+# 本机部署地址与分阶段实验回执
+/broker-host.txt
+/validation.md
+/*-validation.md

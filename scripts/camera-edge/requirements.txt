@@ -1,0 +1,6 @@
+# Linux x86_64、CPython 3.12/3.13，锁定含软件解码器的上游二进制轮子。
+av==19.1.0 --hash=sha256:11b038fd6a842030fb7d2bc9bb43c1fe3fe57009f98fe7c9ac9a5c26e1c4c190
+# 仅解析本机所有者授权网关生成的 YAML 配置。
+PyYAML==6.0.5 \
+    --hash=sha256:16aa9de7f6e3f71936a4bd131b00fe968a35c5964ae7a2af6395c69686860426 \
+    --hash=sha256:7ff4001d34d9ff63ad938638843db68848258d6c7f5d3590b2fd95ace847002e

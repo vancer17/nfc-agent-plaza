@@ -273,3 +273,21 @@ next-env.d.ts
 *.sqlite-journal
 *.sqlite3-journal
 *.db-journal
+
+# 摄像头授权、现场配置及采集数据只在门店系统目录维护
+/scripts/camera-edge/*.json
+!/scripts/camera-edge/example.json
+/scripts/camera-edge/owner/
+/scripts/camera-edge/**/owner.yaml
+/scripts/camera-edge/**/*.source.json
+/scripts/camera-edge/**/*.mkv
+/scripts/camera-edge/**/*.part
+/scripts/camera-edge/**/go2rtc
+
+# 门店分析回放、模型文件和本地验收明细
+/scripts/camera-edge/**/*.jsonl
+/scripts/camera-edge/**/*.csv
+/scripts/camera-edge/**/*.bin
+/scripts/camera-edge/**/*.xml
+/scripts/camera-edge/**/*.sqlite.lock
+/scripts/camera-edge/**/*.db.lock

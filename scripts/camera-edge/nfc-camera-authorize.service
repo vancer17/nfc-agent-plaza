@@ -1,0 +1,14 @@
+# 仅由用户按需启动的米家登录页。到时停止监听，登录结果仅供本账号导入。
+[Unit]
+Description=NFC camera owner login (go2rtc, loopback only)
+After=network.target
+
+[Service]
+WorkingDirectory=%h/.local/share/nfc-camera-edge
+ExecStart=%h/.local/share/nfc-camera-edge/venv/bin/python -B -m camera_edge.owner start --gateway %h/.local/share/nfc-camera-edge/venv/bin/go2rtc --directory %h/.config/nfc-camera-edge/owner
+UMask=0077
+NoNewPrivileges=true
+LimitCORE=0
+RuntimeMaxSec=2h
+TimeoutStopSec=5
+Restart=no

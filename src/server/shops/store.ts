@@ -9,7 +9,7 @@ import {
   isShopAppOpen, publicShop, registerShopSchema, SHOP_CATEGORIES, shopConfigSchema,
   type ShopApp, type ShopConfig, type ShopFact,
 } from "@/domain/shops";
-import { ShopError } from "./http";
+import { RequestError as ShopError } from "@/server/request";
 import { validateShopPhotoFiles } from "./photo-files";
 export { publicShop };
 
@@ -127,16 +127,35 @@ export function findShopByCard(db: DatabaseSync, cardId: string): ShopConfig | n
   return shop.cards.some(card => card.cardId === code) ? shop : null;
 }
 
-/** 仅列出已启用门店并移除私有照片及停用事实。 */
-export function listPublicShops(app: ShopApp = "a1"): ShopConfig[] {
-  return withShopDb((db) => db.prepare("SELECT config FROM shops WHERE owner IS NOT NULL AND json_extract(config,'$.status')='active' ORDER BY rowid DESC")
-    .all().map((row) => readRow(row)!).filter(shop => isShopAppOpen(shop, app)).map(publicShop));
+/** 检查经营创作的点位归属；应用本身仍需验证点位开放状态。 */
+export function ownsShopCard(owner: string, card: string): boolean {
+  return withShopDb(/** 仅核对真实关联，不读取其他主体配置。 */ (db): boolean => !!db.prepare(
+    "SELECT 1 FROM shop_points p JOIN shops s ON s.id=p.shop_id WHERE s.owner=? AND p.card=?",
+  ).get(owner, card.trim().toUpperCase()));
 }
 
-/** 当前经营者可管理的门店；旧公共卡不会被任意设备认领。 */
-export function listOwnedShops(owner: string): ShopConfig[] {
-  return withShopDb((db) => db.prepare("SELECT config FROM shops WHERE owner=? ORDER BY rowid DESC")
-    .all(owner).map((row) => readRow(row)!));
+/** 仅列出已启用门店，移除私有照片及停用事实。经营内容库只列出本主体门店。 */
+export function listPublicShops(app: ShopApp = "a1", owner?: string): ShopConfig[] {
+  return withShopDb((db) => db.prepare(`SELECT config FROM shops WHERE owner IS NOT NULL
+    AND (? IS NULL OR owner=?) AND json_extract(config,'$.status')='active' ORDER BY rowid DESC`)
+    .all(owner ?? null, owner ?? null).map((row) => readRow(row)!).filter(shop => isShopAppOpen(shop, app)).map(publicShop));
+}
+
+/** 未指定范围时读取本经营主体全部门店；空授权列表始终返回空。 */
+export function listOwnedShops(owner: string, shopIds?: readonly string[] | null): ShopConfig[] {
+  return withShopDb((db) => db.prepare(`SELECT config FROM shops WHERE owner=?
+      AND (? IS NULL OR id IN (SELECT value FROM json_each(?))) ORDER BY rowid DESC`)
+    .all(owner, shopIds ? 1 : null, JSON.stringify(shopIds ?? [])).map((row) => readRow(row)!));
+}
+
+/** 经营主体共用的内容未分店，只有覆盖所有现有门店的店员才可接触。 */
+export function coversAllOwnedShops(owner: string, shopIds: readonly string[]): boolean {
+  if (!shopIds.length) return false;
+  return withShopDb(db => {
+    const row = db.prepare(`SELECT count(*) AS total, sum(id NOT IN (SELECT value FROM json_each(?))) AS missing
+      FROM shops WHERE owner=?`).get(JSON.stringify(shopIds), owner);
+    return Boolean(row?.total) && row?.missing === 0;
+  });
 }
 
 function owned(db: DatabaseSync, owner: string, id: string): ShopConfig {

@@ -1,7 +1,7 @@
 /** 上传成功的门店图片文件索引，配置保存事务决定照片何时成为相册内容。 */
 import type { DatabaseSync } from "node:sqlite";
 import type { ShopPhoto } from "@/domain/shops";
-import { ShopError } from "./http";
+import { RequestError as ShopError } from "@/server/request";
 
 /** 草稿文件从上传或移出相册的时间起保留一天，允许取消、重试与并发编辑。 */
 const DRAFT_LIFETIME = 24 * 60 * 60 * 1000;

@@ -1,0 +1,50 @@
+/* 本地账户入口复用工作台品牌与广场背景，窄屏和软键盘弹出时允许自然滚动。 */
+.page {
+  display: grid;
+  place-items: center;
+  min-height: 100dvh;
+  padding: max(1.25rem, env(safe-area-inset-top)) 1rem max(1.25rem, env(safe-area-inset-bottom));
+  background: url("/images/hero-sweep.svg") center bottom / cover no-repeat, linear-gradient(132deg,#f3f7ff,#fcfdff 54%,#eef3ff);
+}
+.card {
+  min-width: 0; width: min(100%, 27rem);
+  padding: clamp(1.35rem, 5vw, 2.25rem);
+  border: 1px solid #e2e8f4; border-radius: 1.2rem;
+  background: white;
+  box-shadow: 0 18px 60px #244aa415;
+}
+.card h1 { margin: 1.7rem 0 .4rem; font-size: 1.55rem; font-weight: 700; letter-spacing: -.025em; }
+.card p { margin-top: .5rem; color: var(--muted); font-size: .86rem; line-height: 1.65; }
+.card .safety { margin-top: -.55rem; font-size: .79rem; }
+.card button { cursor: pointer; }
+.card button:disabled { opacity: .55; cursor: not-allowed; }
+.card fieldset { display: grid; min-width: 0; gap: 1.05rem; margin-top: 1.45rem; }
+.card label { display: block; font-size: .88rem; font-weight: 540; color: #344054; }
+.field {
+  display: flex; align-items: center; gap: .6rem; margin-top: .42rem; padding-left: .85rem; min-height: 2.9rem;
+  background: white; border: 1px solid #d3dbea; border-radius: .6rem; color: #8492a8;
+}
+.field:focus-within { border-color: #6688ff; box-shadow: 0 0 0 3px #315efb12; color: var(--accent); }
+.field input { flex: 1; padding: .6rem .5rem .6rem 0; min-width: 0; color: var(--ink); font-size: .925rem; font-weight: 420; outline: none; }
+.field button { display: grid; place-items: center; min-height: 2.7rem; width: 2.65rem; flex: none; }
+.field input::placeholder { color: #929bad; }
+.options, .card .check, .text, .primary { display: flex; align-items: center; }
+.options { justify-content: space-between; gap: .5rem; }
+.card .check, .text { min-height: 2rem; gap: .45rem; color: #536073; font-weight: 450; font-size: .85rem; }
+.check input { accent-color: var(--accent); width: 1rem; height: 1rem; }
+.text { color: var(--accent-deep); }
+.text:hover { text-decoration: underline; }
+.primary {
+  width: 100%; min-height: 2.95rem; justify-content: center; gap: .5rem; border-radius: .6rem; background: var(--accent);
+  color: white; font-weight: 600; font-size: .95rem; box-shadow: 0 5px 14px #315efb21;
+}
+.card > .primary { margin-top: 1rem; }
+.primary:hover { background: var(--accent-deep); }
+.error { color: #b42318; font-size: .88rem; }
+.code { background: #f4f7ff; border: 1px solid #dae3ff; border-radius: .65rem; padding: 1rem; margin-block: 1.2rem; }
+.code code { display: block; white-space: normal; overflow-wrap: anywhere; user-select: all; color: #243f87; }
+.code .text { margin-top: .45rem; }
+@media (max-width: 570px) {
+  .page { background-image: url("/images/hero-sweep-mobile.svg"); }
+  .field input { font-size: 1rem; }
+}

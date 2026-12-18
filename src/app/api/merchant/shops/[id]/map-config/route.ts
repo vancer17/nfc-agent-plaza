@@ -8,7 +8,8 @@ export const dynamic = "force-dynamic";
 export function GET(request: Request, context: { params: Promise<{ id: string }> }): Promise<Response> {
   return shopEndpoint(async () => {
     sameShopOrigin(request);
-    requireOwnedShop(shopIdentity(request).owner, (await context.params).id);
+    const { id } = await context.params;
+    requireOwnedShop(shopIdentity(request, "store.manage", id).owner, id);
     return Response.json({ baiduBrowserAk: process.env.B1_BAIDU_MAP_AK?.trim() || null });
   });
 }

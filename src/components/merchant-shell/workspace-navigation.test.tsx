@@ -20,8 +20,8 @@ vi.mock("next/navigation", () => ({
 }));
 
 describe("商家工作台入口", () => {
-  it("首屏路由未就绪时不暴露无门店筛选的入口，解析后指向原经营范围",
-    /** 验证浏览器快速点击侧栏和顶栏时只能使用带当前筛选的链接。 */
+  it("首屏路由就绪后保留经营筛选，监控入口始终先选店",
+    /** 避免首屏快速点击丢失筛选，同时验证监控入口不继承门店。 */
     (): void => {
       Object.assign(route, { pathname: "/merchant", search: "shop=shop-one", pending: true });
       try {
@@ -32,6 +32,7 @@ describe("商家工作台入口", () => {
         expect(screen.getByRole("link", { name: "工作台" })).toHaveAttribute("href", "/merchant?shop=shop-one");
         expect(screen.getByRole("link", { name: "碰卡出片" })).toHaveAttribute("href", "/agents/tap-video?shop=shop-one");
         expect(screen.getByRole("link", { name: "碰入会" })).toHaveAttribute("href", "/agents/tap-member?shop=shop-one");
+        expect(screen.getByRole("link", { name: "门店监控" })).toHaveAttribute("href", "/merchant/monitor");
       } finally {
         route.pending = false;
       }
@@ -48,6 +49,8 @@ describe("商家工作台入口", () => {
     ["/merchant/stores/shop-one/experience/point/TABLE1/video", "shop=other", "/merchant?shop=shop-one"],
     ["/merchant/stores/shop-one", "q=keyword", "/merchant?shop=shop-one"],
     ["/merchant/reviews", "shop=shop-one&type=internal", "/merchant?shop=shop-one"],
+    ["/merchant/monitor", "", "/merchant"],
+    ["/merchant/monitor", "shop=shop-one", "/merchant?shop=shop-one"],
     ["/agents/experience-assistant", "from=workspace&shop=shop-one&card=TABLE1", "/merchant?shop=shop-one"],
     ["/agents/tap-member", "shop=shop-one&card=TABLE1", "/merchant?shop=shop-one"],
     ["/agents/tap-video", "shop=shop-one&card=TABLE1&job=29", "/merchant?shop=shop-one"],
@@ -57,11 +60,14 @@ describe("商家工作台入口", () => {
     ["/agents/experience-assistant", "shop=shop-one", "/merchant"],
     ["/agents/tap-video", "shop=shop-one&shop=other", "/merchant"],
     ["/agents/tap-member", "shop=//other.example&returnUrl=https://other.example/", "/merchant"],
-  ])("顶栏与侧栏只恢复当前门店筛选 %s?%s", (pathname, search, expected) => {
-    Object.assign(route, { pathname, search });
-    render(<><TopNavigation workspace /><WorkspaceNavigation /></>);
-    expect(screen.getByRole("link", { name: "工作台" })).toHaveAttribute("href", expected);
-    expect(screen.getByRole("link", { name: "经营总览" })).toHaveAttribute("href", expected);
-    expect(screen.getByRole("link", { name: "返回 AI 超市首页" })).toHaveAttribute("href", "/");
-  });
+  ])("从 %s?%s 进入监控先选店，返回总览仍沿用原店",
+    /** 覆盖从业务页面进入监控以及在单店监控中重新点击本栏目的路径。 */
+    (pathname: string, search: string, expected: string): void => {
+      Object.assign(route, { pathname, search });
+      render(<><TopNavigation workspace /><WorkspaceNavigation /></>);
+      expect(screen.getByRole("link", { name: "门店监控" })).toHaveAttribute("href", "/merchant/monitor");
+      expect(screen.getByRole("link", { name: "工作台" })).toHaveAttribute("href", expected);
+      expect(screen.getByRole("link", { name: "经营总览" })).toHaveAttribute("href", expected);
+      expect(screen.getByRole("link", { name: "返回 AI 超市首页" })).toHaveAttribute("href", "/");
+    });
 });

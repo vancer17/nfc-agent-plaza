@@ -35,7 +35,7 @@ it.runIf(available)("未保存和仅后台可见的照片不公开；共享链�
   vi.stubEnv("SHOP_DATA_DIR", join(temp, "database"));
   vi.stubEnv("DEMO_MERCHANT_OWNER", "demo-photo-owner");
   try {
-    const manager = shopIdentity(req());
+    const manager = shopIdentity(req(), "store.manage");
     const other = { owner: "outside-demo" };
     const cookie = "shop_manager=" + "a".repeat(64);
     const secondCookie = "shop_manager=" + "b".repeat(64);

@@ -17,7 +17,8 @@ function readContext(params:URLSearchParams|FormData){
   return identity.parse(Object.fromEntries(Object.keys(ids).filter(key=>params.has(key)).map(key=>[key,params.get(key)])));
 }
 async function who(request:Request,context:Context) {
-  const {owner}=shopIdentity(request),shop=(await context.params).id;
+  const shop=(await context.params).id;
+  const { owner } = shopIdentity(request, "diagnosis.view", shop);
   requireOwnedShop(owner,shop);
   return {owner,shop};
 }

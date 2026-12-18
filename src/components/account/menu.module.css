@@ -1,0 +1,26 @@
+/* 工作台右侧用户入口。保留小屏抽屉和品牌文字的空间。 */
+.wrap { margin-left: auto; position: relative; min-width: 0; color: #445371; font-size: .875rem; }
+.trigger, .popover a, .popover button, .popover p { display: flex; align-items: center; gap: .6rem; }
+.trigger { max-width: 100%; min-height: 44px; cursor: pointer; }
+.trigger strong { font-weight: 550; max-width: 12rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.trigger svg { flex: none; }
+.avatar { display: grid; place-items: center; flex: none; width: 2rem; height: 2rem; border-radius: 50%; color: var(--accent-deep); font-weight: 650; background: #e9efff; }
+.role { flex: none; font-size: .78rem; color: var(--muted); }
+.popover { position: absolute; top: calc(100% + .35rem); right: 0; width: min(14rem, 90vw); padding: .45rem; background: white; border: 1px solid var(--line); border-radius: .85rem; box-shadow: 0 12px 28px #22345620; }
+.popover p { align-items: baseline; justify-content: space-between; margin: 0 .55rem .3rem; padding-block: .6rem; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.popover p span { font-size: .78rem; flex: none; color: var(--muted); }
+.popover a, .popover button { cursor: pointer; width: 100%; min-height: 42px; padding: .55rem .65rem; border-radius: .45rem; }
+.popover a:hover, .trigger:hover { color: var(--accent-deep); }
+.popover a:hover { background: #f3f6ff; }
+.popover button, .popover div { color: #b42318; }
+.popover div { padding: .5rem; }
+.popover button:hover { background: #fff2ef; }
+@media (max-width: 560px) {
+  .trigger strong, .role { display: none; }
+  .trigger { gap: .25rem; }
+  .wrap { flex-shrink: 0; }
+}
+@media (max-width: 370px) {
+  .trigger svg { display: none; }
+  .wrap { margin-right: -.3rem; }
+}

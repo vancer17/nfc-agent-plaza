@@ -11,7 +11,8 @@ import memberStyles from "./member-panel.module.css";
 
 export interface B1DrillQuery { b1Fact?: string; period?: string; asOf?: string; comparison?: string; page?: string; funnel?: string; stage?: string }
 
-export function B1EvidenceDetail({ shop, view, query }: {
+export function B1EvidenceDetail({ shop, view, query, canReply }: {
+  canReply: boolean;
   shop: ShopConfig; view: "overview" | "touchpoints" | "reviews"; query: B1DrillQuery;
 }) {
   const { period, asOf, b1Fact, comparison } = query;
@@ -48,7 +49,7 @@ export function B1EvidenceDetail({ shop, view, query }: {
         <Link href={fact.href} aria-current={!prior ? "page" : undefined}>本期 <span>{fact.value} {fact.unit}</span></Link>
         <Link href={fact.href + "&comparison=previous"} aria-current={prior ? "page" : undefined}>对照期 <span>{fact.previous} {fact.unit}</span></Link>
       </nav>
-      {feedbacks.length > 0 && <FeedbackRecords key={chosen} feedbacks={feedbacks} />}
+      {feedbacks.length > 0 && <FeedbackRecords key={chosen} feedbacks={feedbacks} canReply={canReply} />}
       {visits.length > 0 && <table className={styles.points}><thead><tr><th>入口点位</th><th>北京时段</th><th>入口访问</th></tr></thead>
         <tbody>{visits.map(row => <tr key={JSON.stringify([row.cardId, row.pointLabel, row.hour])}>
           <th scope="row">{row.pointLabel} · {row.cardId}</th>

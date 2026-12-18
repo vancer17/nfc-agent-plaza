@@ -7,12 +7,16 @@ export const dynamic = "force-dynamic";
 type Context = { params: Promise<{ id: string }> };
 
 export function GET(request: Request, context: Context): Promise<Response> {
-  return b2Endpoint(async () => b2Json({ task: getB2Task(shopIdentity(request).owner, (await context.params).id) }));
+  return b2Endpoint(async () => {
+    const { owner, account } = shopIdentity(request, "reviews.manage");
+    return b2Json({ task: getB2Task(owner, (await context.params).id, account?.shopIds) });
+  });
 }
 
 export function PATCH(request: Request, context: Context): Promise<Response> {
   return b2Endpoint(async () => {
     sameShopOrigin(request);
-    return b2Json({ task: patchB2Task(shopIdentity(request).owner, (await context.params).id, await readB2Json(request)) });
+    const { owner, account } = shopIdentity(request, "reviews.manage");
+    return b2Json({ task: patchB2Task(owner, (await context.params).id, await readB2Json(request), account?.shopIds) });
   });
 }

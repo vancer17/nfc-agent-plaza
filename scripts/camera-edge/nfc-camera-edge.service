@@ -1,0 +1,27 @@
+# 单个用户的门店采集服务，CPU 配额由安装脚本按逻辑处理器数量生成。
+[Unit]
+Description=NFC camera edge (software video decode)
+After=network.target
+
+[Service]
+WorkingDirectory=%h/.local/share/nfc-camera-edge
+ExecStart=%h/.local/share/nfc-camera-edge/venv/bin/python -B -m camera_edge serve
+RuntimeDirectory=nfc-camera-edge
+RuntimeDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+LimitCORE=0
+KillMode=mixed
+TimeoutStopSec=12
+Restart=on-failure
+RestartSec=5
+Nice=5
+CPUAccounting=true
+CPUWeight=20
+MemoryAccounting=true
+TasksMax=512
+LogRateLimitIntervalSec=60
+LogRateLimitBurst=100
+
+[Install]
+WantedBy=default.target

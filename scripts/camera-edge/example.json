@@ -1,0 +1,6 @@
+{
+  "channels": [
+    {"id": "door", "source_id": "camera-a", "fps": 5, "entrance": true},
+    {"id": "area", "source_id": "camera-b", "fps": 5}
+  ]
+}

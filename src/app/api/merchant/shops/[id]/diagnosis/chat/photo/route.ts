@@ -7,8 +7,8 @@ export const dynamic = "force-dynamic";
 
 export function GET(request: Request, context: {params: Promise<{id: string}>}) {
   return shopEndpoint(async () => {
-    const {owner} = shopIdentity(request);
     const {id: shop} = await context.params;
+    const { owner } = shopIdentity(request, "diagnosis.view", shop);
     const params = new URL(request.url).searchParams;
     return readFieldPhoto({owner, shop, sessionId: params.get("sessionId") || ""}, params.get("photoId") || "");
   });

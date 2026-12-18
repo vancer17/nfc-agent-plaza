@@ -1,0 +1,45 @@
+/* 单窗原始宽高比的共同容器，留边不承载热力，常规点击交给视频墙。 */
+.screen { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none;
+  container-type: size; color: #cfdbed; font-size: 13px; background: #0c121e; }
+.source { position: relative; min-width: 0; }
+.source canvas { display: block; position: absolute; inset: 0; width: 100%; height: 100%; }
+.map { pointer-events: none; }
+.grid { position: absolute; inset: 0; pointer-events: none;
+  background-image: linear-gradient(to right, #ffffffe0 1px, transparent 1px),
+    linear-gradient(to bottom, #ffffffe0 1px, transparent 1px);
+  background-size: calc(100% / 3) calc(100% / 3);
+  filter: drop-shadow(0 0 1px #000); }
+.legend { position: absolute; top: 10px; left: 10px; max-width: calc(100% - 20px); padding: 4px 8px;
+  border-radius: 5px; color: white; background: rgb(9 18 33 / 78%); font-size: 12px;
+  line-height: 1.45; font-variant-numeric: tabular-nums; }
+@container (max-width: 390px) {
+  .legend { top: 5px; left: 5px; max-width: calc(100% - 10px); padding: 3px 6px; font-size: 11px; }
+}
+/* 统计层左上角保留摘要，右上角固定展示播放方式，设备名与操作在下方。 */
+.legend[role=status] { max-width: calc(100% - 7rem); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.source video { display: block; position: absolute; inset: 0; width: 100%; height: 100%; }
+.source video[hidden] { display: none; }
+.connecting { position: absolute; inset: 0; display: grid; place-items: center; }
+.mode { position: absolute; right: 10px; top: 10px; font-size: .72rem; line-height: 1.35;
+  padding: .16rem .42rem; border-radius: .3rem; color: white; background: rgb(9 18 33 / 65%); }
+.badge { display: none; }
+/* 小窗左右分开放置热度状态和播放方式，底部只给视频墙的设备名和操作。 */
+@container (max-width: 260px) or (max-height: 155px) {
+  .mode { inset: 4px 4px auto auto; font-size: 11px; padding: 3px 5px; }
+  .legend { left: 4px; top: 4px; padding-inline: 5px; }
+  .legend[role=status] { max-width: calc(100% - 3.25rem); }
+  .badge { display: inline; }
+  .summary { display: none; }
+  .screen > [role=status]:not(.mode) { margin-bottom: min(2.3rem, 40cqh); font-size: 12px; }
+}
+/* 仅重试按钮接收点击，给窗口底部的设备名称和放大操作留出位置。 */
+.busy { position: absolute; inset: 0 0 2.65rem; display: grid; place-items: center; pointer-events: none; }
+.busy button[type=button] { z-index: 1; pointer-events: auto; white-space: nowrap;
+  color: #e0eaff; background: #32425b; font-size: .75rem; }
+.busy button:hover { background: #405675; }
+@media (pointer: coarse) {
+  @container (max-width: 174px) {
+    .busy { inset: 3px 3rem 2rem 3px; }
+    .busy button[type=button] { padding-inline: .25rem; }
+  }
+}
