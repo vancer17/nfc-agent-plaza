@@ -17,7 +17,7 @@ import styles from "./stores.module.css";
 import layout from "./directory-editor.module.css";
 
 /** 读取真实门店，区分初次登记、筛选无结果和读取失败。 */
-export function StoreDirectory() {
+export function StoreDirectory({ canCreate = true }: { canCreate?: boolean }) {
   const router = useRouter();
   const [shops, setShops] = useState<ShopConfig[] | null>(null);
   const [loadingAttempt, setLoadingAttempt] = useState(0);
@@ -100,7 +100,7 @@ export function StoreDirectory() {
   const keyword = filters.name.trim().toLocaleLowerCase();
   const matches = (shops ?? []).filter((shop) => (!filters.status || shop.status === filters.status)
     && shop.merchant.name.toLocaleLowerCase().includes(keyword));
-  const registerButton = <button className="b-button-primary" type="button" onClick={() => dialog.current?.showModal()}>
+  const registerButton = canCreate && <button className="b-button-primary" type="button" onClick={() => dialog.current?.showModal()}>
     <Plus aria-hidden="true" size={17} />注册门店
   </button>;
 
@@ -113,7 +113,7 @@ export function StoreDirectory() {
       : !shops ? <p role="status">正在读取门店…</p>
       : shops.length === 0 ? <section className={styles.empty}>
         <span className={layout.emptyIcon}><Store aria-hidden="true" size={27} /></span>
-        <h2>尚未登记门店</h2><p>注册后，可为门店配置评价对象、照片和顾客入口。</p>{registerButton}
+        <h2>{canCreate ? "尚未登记门店" : "暂无可管理的门店"}</h2><p>{canCreate ? "注册后，可为门店配置评价对象、照片和顾客入口。" : "请联系管理员分配门店。"}</p>{registerButton}
       </section>
       : <section className={layout.directory} aria-labelledby="shop-directory-title">
         <h2 id="shop-directory-title">门店清单 <span>{shops.length}</span></h2>
@@ -142,7 +142,7 @@ export function StoreDirectory() {
         })}</tbody></table> : <div className={layout.noMatches}><p>没有符合条件的门店</p>
           <button type="button" className={styles.textAction} onClick={() => filter({ name: "", status: "" })}>清除筛选</button></div>}
       </section>}
-    <dialog ref={dialog} className={layout.registerDialog} aria-labelledby="register-shop-title"
+    {canCreate && <dialog ref={dialog} className={layout.registerDialog} aria-labelledby="register-shop-title"
       onClose={event => { if (event.target === event.currentTarget) resetRegistration(); }}
       onCancel={(event) => { if (submitting.current) event.preventDefault(); }}>
       <form onSubmit={register}>
@@ -170,6 +170,6 @@ export function StoreDirectory() {
           <button className="b-button-primary" disabled={busy} type="submit">{busy ? "正在保存…" : created ? "重试并继续" : "登记并配置"}</button>
         </div>
       </form>
-    </dialog>
+    </dialog>}
   </div>;
 }

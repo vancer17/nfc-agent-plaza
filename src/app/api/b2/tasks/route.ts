@@ -8,7 +8,7 @@ export const dynamic = "force-dynamic";
 export function POST(request: Request): Promise<Response> {
   return b2Endpoint(async () => {
     sameShopOrigin(request);
-    const { owner } = shopIdentity(request);
-    return b2Json({ task: createB2Task(owner, await readB2Json(request)) }, 201);
+    const { owner, account } = shopIdentity(request, "reviews.manage");
+    return b2Json({ task: createB2Task(owner, await readB2Json(request), account?.shopIds) }, 201);
   });
 }

@@ -1,5 +1,5 @@
 /** 匿名设备专属的生成记录与到店出片入口。 */
-import { contentJson, A2Error, boundedBody, endpoint, identity, sameOrigin } from "@/server/a2/http";
+import { checkContentEntry, contentJson, A2Error, boundedBody, endpoint, identity, sameOrigin } from "@/server/a2/http";
 import { createGeneration, generationGallery, listGenerations } from "@/server/a2/generation-store";
 import { startGenerationWorker } from "@/server/a2/generation-worker";
 
@@ -19,11 +19,12 @@ export function GET(request: Request) {
 export function POST(request: Request) {
   return endpoint(async () => {
     sameOrigin(request);
-    const {owner} = identity(request);
+    const access = identity(request);
     const raw = await boundedBody(request, 16*1024);
     let value: unknown;
     try { value=JSON.parse(raw.toString("utf8")); } catch { throw new A2Error(400,"请求数据格式错误。"); }
-    const job = createGeneration(owner,value);
+    checkContentEntry(access, value);
+    const job = createGeneration(access.owner, value);
     startGenerationWorker();
     return contentJson(request, {job},{status:202});
   });

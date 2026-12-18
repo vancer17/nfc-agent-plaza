@@ -405,15 +405,15 @@ test("草稿按当前表单预览，仅开出片时仍能浏览已发布项目",
   }
 });
 
-test("工作台两组导航覆盖十个入口，高亮随切换、刷新和后退更新",
-  /** 预置门店，验证诊断页补齐会话地址后，进入回复页仍能沿用同一经营范围。 */
+test("工作台两组导航覆盖全部入口，高亮随切换、刷新和后退更新",
+  /** 预置门店，验证从诊断页进入回复页保留门店，再打开监控回到选店页。 */
   async ({ page }): Promise<void> => {
   await registerStore(page, "工作台导航");
   await page.goto("/");
   await page.getByRole("link", { name: "工作台", exact: true }).click();
   await expect(page).toHaveURL("/merchant");
   const nav = page.getByRole("navigation", { name: "工作台导航" });
-  await expect(nav.getByRole("link")).toHaveText(["到店评价", "碰卡出片", "碰入会", "经营诊断", "评价回复", "内容工作台", "经营总览", "门店管理", "顾客反馈", "数据触点"]);
+  await expect(nav.getByRole("link")).toHaveText(["到店评价", "碰卡出片", "碰入会", "经营诊断", "评价回复", "内容工作台", "经营总览", "门店管理", "门店监控", "顾客反馈", "数据触点"]);
   await expect(nav.getByText("Agent 应用", { exact: true })).toBeVisible();
   await expect(nav.getByText("经营管理", { exact: true })).toBeVisible();
   const current = nav.locator('a[aria-current="page"]');
@@ -426,6 +426,7 @@ test("工作台两组导航覆盖十个入口，高亮随切换、刷新和后�
     ["碰入会", "/agents/tap-member"],
     ["经营诊断", "/agents/operation-diagnosis"],
     ["评价回复", "/agents/review-reply"],
+    ["门店监控", "/merchant/monitor"],
     ["内容工作台", "/agents/content-workspace"],
     ["数据触点", "/merchant/touchpoints"],
     ["顾客反馈", "/merchant/reviews"],
@@ -446,6 +447,9 @@ test("工作台两组导航覆盖十个入口，高亮随切换、刷新和后�
     } else {
       await expect(page).toHaveURL(destination);
     }
+    if (label === "门店监控") {
+      await expect(page.getByRole("heading", { name: "选择要查看的门店" })).toBeVisible();
+    }
     await expect(page.getByRole("heading", { name: label, level: 1, exact: true })).toBeVisible();
     await expect(current).toHaveText(label);
   }
@@ -465,7 +469,8 @@ test("手机仅有一套工作台菜单，切换、收起和当前项均可用",
   await expect(menu).toBeHidden();
   await toggle.click();
   await expect(menu).toHaveCount(1);
-  await expect(menu.getByRole("link")).toHaveCount(10);
+  await expect(menu.getByRole("link")).toHaveCount(11);
+  await expect(menu.getByRole("link", { name: "门店监控" })).toHaveAttribute("href", "/merchant/monitor");
   await expect(menu.locator('a[aria-current="page"]')).toHaveText("经营总览");
   await menu.getByRole("link", { name: "内容工作台" }).click();
   await expect(page).toHaveURL("/agents/content-workspace");

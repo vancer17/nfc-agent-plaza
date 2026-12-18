@@ -1,0 +1,142 @@
+/* 账户页面沿用工作台白底内容区。小屏将管理表格改为带字段名的纵向记录。 */
+.page { grid-template-columns: minmax(0, 1fr); font-size: .875rem; color: #36455e; }
+.panel {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: .9rem;
+  background: white;
+  overflow: hidden;
+  scroll-margin-top: 5.5rem;
+}
+.panel > header, .dialog header, .dialog footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .85rem;
+  padding: 1rem 1.35rem;
+}
+.panel > header { min-height: 4.25rem; }
+.panel > header > span { color: var(--muted); font-size: .8125rem; }
+.page h2, .dialog h2 { font-size: 1.04rem; font-weight: 650; color: var(--ink); overflow-wrap: anywhere; }
+.panel small, .group small { font-size: .8125rem; font-weight: 400; color: var(--muted); margin-left: .45rem; }
+.body { padding: 0 1.35rem 1.35rem; display: grid; gap: 1rem; justify-items: start; }
+.body p, .dialog p { font-size: .84375rem; color: var(--muted); line-height: 1.65; overflow-wrap: anywhere; }
+.actions, .labels, .name { display: flex; align-items: center; gap: .65rem; flex-wrap: wrap; min-width: 0; }
+.name { flex-wrap: nowrap; overflow-wrap: anywhere; color: #182641; font-weight: 580; }
+.avatar { flex: none; display: grid; place-items: center; border-radius: 50%; width: 2rem; height: 2rem; color: var(--accent-deep); background: #edf2ff; }
+.labels { gap: .35rem; margin-top: .25rem; }
+.good, .tag, .muted { display: inline-flex; gap: .3rem; align-items: center; font-weight: 500; font-size: .78rem; padding: .16rem .47rem; border-radius: .35rem; }
+.page .good, .page .success { color: #067257; background: #ebfaf3; }
+.page .tag { color: var(--accent-deep); background: #eef3ff; }
+.muted { color: #6c778d; background: #f0f2f6; }
+.empty { text-align: center; color: var(--muted); padding: 2rem 1.25rem; }
+.page .error, .success, .dialog .warning { font-size: .875rem; padding: .65rem 1rem; border-radius: .6rem; }
+.page .error { color: #a5251c; background: #fff2f2; }
+.dialog .warning { color: #875312; background: #fff7e9; }
+.page button, .page a { display: inline-flex; flex: none; align-items: center; justify-content: center; gap: .4rem; font-size: .875rem; font-weight: 550; cursor: pointer; }
+.page button:disabled { opacity: .6; cursor: wait; }
+.primary, .secondary, .danger, .icon { min-height: 2.35rem; padding: .45rem .9rem; border-radius: .55rem; }
+.primary, .danger { color: white; background: var(--accent); }
+.primary:hover { background: var(--accent-deep); }
+.danger { background: #b42318; }
+.danger:hover { background: #901a11; }
+.secondary { color: #445371; background: white; border: 1px solid var(--line); }
+.icon { padding: .55rem; color: #445371; }
+.secondary:hover, .icon:hover { background: #f5f8ff; color: var(--accent-deep); }
+.link, .dangerLink { color: var(--accent-deep); min-height: 2rem; }
+.dangerLink { color: #b42318; }
+.link:hover, .dangerLink:hover { text-decoration: underline; text-underline-offset: 3px; }
+.table, .matrix { width: 100%; border-collapse: collapse; text-align: left; }
+.page th, .page td { padding: .95rem 1.35rem; text-align: left; vertical-align: middle; border-top: 1px solid #edf0f5; overflow-wrap: anywhere; }
+.page th { background: #f8f9fc; color: #5b6981; font-size: .8125rem; font-weight: 550; }
+.page td strong { font-weight: 580; }
+.page tbody tr:hover { background: #fafbff; }
+.matrix :is(td, th):not(:first-child) { text-align: center; width: 24%; }
+.matrix svg { color: #06825f; margin: auto; }
+.page select, .page input:not([type="checkbox"]) {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-height: 2.6rem;
+  border-radius: .55rem;
+  border: 1px solid #dce2ef;
+  background: #fff;
+  padding: .5rem .7rem;
+  font-size: .875rem;
+  color: var(--ink);
+  font-weight: 400;
+}
+.page select { cursor: pointer; }
+.actions select { width: auto; max-width: min(14rem, 72vw); min-height: 2.35rem; }
+.page input[type="checkbox"] { accent-color: var(--accent); width: 1rem; height: 1rem; flex: none; cursor: pointer; }
+.page label { display: grid; gap: .45rem; font-weight: 550; font-size: .84375rem; color: #36455e; min-width: 0; align-content: end; }
+.fields { display: grid; align-items: end; gap: 1rem; width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.body .fields { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.dialog {
+  position: fixed;
+  inset: 0;
+  width: min(46rem, 100vw - 2rem);
+  max-width: none;
+  max-height: min(47.5rem, 90dvh);
+  padding: 0;
+  margin: auto;
+  color: var(--ink);
+  background: white;
+  border-radius: 1rem;
+  border: none;
+  overflow: hidden;
+  box-shadow: 0 18px 60px #20386d2e;
+}
+.dialog::backdrop { background: #17233755; }
+.dialog[open] { display: flex; flex-direction: column; }
+.dialog[data-confirm=true] { width: min(28rem, 100vw - 2rem); }
+.dialog .error { margin: 0 1.4rem .8rem; flex: none; }
+.dialog header, .dialog footer { flex: none; border-bottom: 1px solid var(--line); padding-block: .8rem; }
+.dialog footer { border: none; border-top: 1px solid var(--line); justify-content: flex-end; }
+.scroll { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.dialog[data-confirm=false] .scroll { scrollbar-gutter: stable; }
+.dialog fieldset { display: grid; gap: .8rem; min-width: 0; padding: 1rem 1.4rem; }
+.group { display: grid; gap: .35rem; border-top: 1px solid var(--line); padding-top: .8rem; }
+.group h3 { font-size: .91rem; font-weight: 630; }
+.group p { font-size: .8rem; }
+.summary { display: grid; gap: .35rem; overflow-wrap: anywhere; }
+.summary strong { font-size: .95rem; font-weight: 600; color: var(--ink); }
+.checks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 1rem; }
+.checks label, .page .enabled { display: flex; gap: .55rem; min-height: 2rem; align-items: center; font-weight: 400; overflow-wrap: anywhere; cursor: pointer; }
+.page .enabled { min-height: 2.6rem; }
+.checks label:has(:disabled), .checks input:disabled { color: #8490a7; cursor: not-allowed; }
+
+/* 较矮的桌面窗口仍保留两栏，同一门店的常用选项尽量一屏可见。 */
+@media (min-width: 631px) and (max-height: 850px) and (pointer: fine) {
+  .dialog header, .dialog footer { padding-block: .55rem; }
+  .dialog fieldset { gap: .65rem; padding-block: .75rem; }
+  .group { padding-top: .6rem; }
+  .checks label { min-height: 1.75rem; }
+}
+@media (max-width: 1100px) {
+  .page th, .page td { padding-inline: .8rem; }
+}
+@media (max-width: 880px) {
+  .table, .table tbody, .table tr { display: block; width: 100%; }
+  .table thead { display: none; }
+  .table tr { border-top: 1px solid var(--line); padding: .75rem 1rem; }
+  .table td { display: flex; align-items: center; gap: .75rem; padding: .35rem 0; border: none; }
+  .table td::before { content: attr(data-label); flex: none; width: 4.25rem; color: var(--muted); font-size: .8rem; }
+  .table .labels { margin-top: 0; }
+  .panel > header { padding: .9rem 1rem; }
+  .body { padding-inline: 1rem; }
+}
+@media (max-width: 630px) {
+  .body .fields, .fields, .checks { grid-template-columns: minmax(0, 1fr); gap: .65rem; }
+  .checks { gap: 0; }
+  .dialog[data-confirm=false] { width: 100vw; height: 100dvh; max-height: none; border-radius: 0; }
+  .dialog[data-confirm=false] .scroll { flex: 1; }
+  .dialog fieldset, .dialog header, .dialog footer { padding: .9rem 1rem; }
+  .dialog[data-confirm=false] footer { padding-bottom: max(.9rem, env(safe-area-inset-bottom)); }
+  .dialog .error { margin-inline: 1rem; }
+  .page select, .page input:not([type="checkbox"]) { font-size: 1rem; }
+  .dialog h2, .panel h2 { font-size: 1rem; }
+  .group label, .link, .dangerLink { min-height: 2.5rem; }
+  .matrix td, .matrix th { padding-inline: .55rem; font-size: .8125rem; }
+}

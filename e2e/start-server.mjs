@@ -11,6 +11,7 @@ const child = spawn(process.execPath, [require.resolve("next/dist/bin/next"), "d
   stdio: "inherit",
   env: {
     ...process.env, SHOP_DATA_DIR: join(root, "shops"), A2_DATA_DIR: join(root, "a2"), ALIBABA_API_KEY: "", B2_LLM_API_KEY: "",
+    MERCHANT_ACCESS_DIR: undefined, MERCHANT_ORIGIN: undefined, MERCHANT_DEMO: "1",
     DEMO_MERCHANT_OWNER: "demo-e2e-merchant", DEMO_CONTENT_OWNER: "demo-e2e-content",
     B1_HOST_SHOP_ID: "", B1_HOST_DATASOURCE_ID: "", QWENPAW_DATA_API_TOKEN: "", B1_REME_SHOP_ID: "",
     B1_BAIDU_MAP_AK: "",

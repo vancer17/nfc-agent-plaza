@@ -1,0 +1,33 @@
+/* 监控授权前仅展示工作台内的门店和配对状态，沿用现有主题。 */
+.gate, .selection { padding: clamp(1.25rem, 4vw, 2.25rem); border: 1px solid #dce4f1;
+  border-radius: 18px; background: var(--surface); }
+.gate {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: center;
+  align-content: center;
+  text-align: center;
+  gap: 16px;
+  min-height: clamp(22rem, 46vw, 34rem);
+}
+.task { display: grid; gap: 1.25rem; width: min(100%, 38rem); margin: auto;
+  padding: clamp(1rem, 5vw, 2rem); padding-top: max(2rem, env(safe-area-inset-top)); }
+.gate h2, .selection h2 { font-size: 1.25rem; font-weight: 650; overflow-wrap: anywhere; }
+.task .gate { min-height: 0; }
+.gate p { color: var(--muted); line-height: 1.65; font-size: .925rem; max-width: 30em; overflow-wrap: anywhere; }
+.gate .hint { font-size: .825rem; }
+.icon { padding: 15px; border-radius: 17px; background: #edf3ff; color: #2955dc; }
+.gate form, .actions { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; max-width:100%; }
+.gate input { flex: 1; min-width: 0; border-radius: 10px; border: 1px solid #c8d5e8; padding: .625rem .875rem; }
+.gate button { cursor: pointer; }
+.cancel, .actions button + button { color: var(--accent-deep); font-size: .9rem; padding: 8px; min-height: 44px; }
+.selection h2 { margin-bottom: 8px; }
+.selection .row { display: flex; align-items: center; gap: 14px; padding: 16px 0; }
+.selection > a { border-bottom: 1px solid #e8ecf5; }
+.selection a:hover { color: var(--accent-deep); }
+.row span { flex: 1; overflow-wrap: anywhere; }
+.row svg { flex: none; }
+.notice { color: var(--muted); font-size: .925rem; }
+@media (max-width: 540px) {
+  .gate form { flex-direction: column; width: 100%; }
+}

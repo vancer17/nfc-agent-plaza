@@ -11,7 +11,8 @@ const actionSchema=z.object({
   sessionId:z.uuid(),action:z.enum(["pin","unpin","rename","archive","restore"]),title:z.string().max(72).optional(),
 }).strict();
 async function scope(request:Request,context:Context) {
-  const {owner}=shopIdentity(request),shop=(await context.params).id;
+  const shop=(await context.params).id;
+  const { owner } = shopIdentity(request, "diagnosis.view", shop);
   requireOwnedShop(owner,shop);
   return {owner,shop};
 }

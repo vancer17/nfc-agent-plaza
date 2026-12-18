@@ -16,8 +16,8 @@ const edit=z.object({requestId:z.uuid(),id:z.uuid(),revision:z.number().int().mi
 const settings=z.object({sessionId:z.uuid(),autoCapture:z.boolean()}).strict();
 async function access(request:Request,ctx:Context) {
   if (request.method!=="GET") sameShopOrigin(request);
-  const {owner}=shopIdentity(request);
   const {id:shop}=await ctx.params;
+  const { owner } = shopIdentity(request, "diagnosis.view", shop);
   requireOwnedShop(owner,shop);
   return {owner,shop};
 }

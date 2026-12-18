@@ -1,0 +1,74 @@
+/* 监控页门店选择与授权管理。列表限高并独立滚动，不改变视频墙位置。 */
+.actions {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  max-width: 100%;
+  min-width: 0;
+  margin-left: auto;
+  font-size: .875rem;
+  color: #41516a;
+}
+.actions svg { flex: none; }
+.name, .actions button {
+  display: flex;
+  align-items: center;
+  gap: .6rem;
+  min-width: 0;
+  min-height: 2.5rem;
+  padding: .5rem .75rem;
+  overflow-wrap: anywhere;
+}
+.name { padding-inline: 0 .4rem; }
+.actions button { border-radius: .55rem; cursor: pointer; }
+.actions button:disabled { cursor: not-allowed; opacity: .48; }
+.trigger, .confirm button { border: 1px solid var(--line); background: var(--surface); }
+.trigger:has(svg:only-child) { flex: none; width: 2.5rem; padding: 0; justify-content: center; }
+.trigger span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 20rem; }
+.actions button:is(:hover:not(:disabled), [aria-expanded=true], [aria-current=true]) { background: #ebf1ff; color: var(--accent-deep); }
+.menu {
+  position: absolute;
+  z-index: 8;
+  right: 0;
+  top: calc(100% + .375rem);
+  width: min(17rem, 100vw - 3rem);
+  max-height: min(24rem, 55dvh);
+  overflow-y: auto;
+  padding: .375rem;
+  border: 1px solid var(--line);
+  border-radius: .75rem;
+  background: var(--surface);
+  box-shadow: 0 6px 24px rgb(17 36 70 / 14%);
+}
+.menu button { width: 100%; text-align: left; }
+.menu span { flex: 1; }
+/* 原生全屏下菜单随视频墙置于深色工具栏，不遮住单窗的播放方式。 */
+.actions[data-wide=true] { flex: none; color: var(--light); }
+.actions[data-wide=true] .trigger { border: 0; background: transparent; }
+.actions[data-wide=true] .menu {
+  width: min(17rem, 100cqi - 1rem);
+  white-space: normal;
+  background: var(--bar);
+  border-color: var(--divider);
+}
+.actions[data-wide=true] .menu button { justify-content: flex-start; }
+.actions[data-wide=true] button:is(:hover:not(:disabled), [aria-expanded=true]) { background: var(--active); color: white; }
+.actions .end { color: #af2f2a; }
+.actions .end:hover:not(:disabled) { background: #fff1ee; color: #95251c; }
+.confirm {
+  width: min(25rem, 100vw - 2rem);
+  padding: 1.4rem;
+  margin: auto;
+  color: var(--ink);
+  border-radius: 1rem;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.confirm::backdrop { background: rgb(13 23 39 / 48%); }
+.confirm h2 { font-size: 1.1rem; font-weight: 650; }
+.confirm p { color: var(--muted); margin: .75rem 0 1.4rem; overflow-wrap: anywhere; line-height: 1.7; }
+.confirm footer { display: flex; justify-content: flex-end; gap: .6rem; flex-wrap: wrap; }
+@media (pointer: coarse) {
+  .actions button { min-height: 44px; min-width: 44px; }
+}

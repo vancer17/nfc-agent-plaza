@@ -10,8 +10,8 @@ import { validAsOf, validPeriod } from "@/server/b1/validation";
 export function POST(request: Request, context: {params: Promise<{id: string}>}) {
   return shopEndpoint(async () => {
     sameShopOrigin(request);
-    const { owner } = shopIdentity(request);
     const { id: shop } = await context.params;
+    const { owner } = shopIdentity(request, "diagnosis.view", shop);
     requireOwnedShop(owner, shop);
     const form = await uploadedForm(request);
     const question = form.get("question");

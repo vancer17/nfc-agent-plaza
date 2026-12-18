@@ -1,6 +1,5 @@
 import type { ReactNode } from "react";
 import Link from "next/link";
-import { headers } from "next/headers";
 import { notFound } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
 import { TapRecorder } from "@/components/a1/tap-recorder";
@@ -16,7 +15,7 @@ import { ProjectPage } from "@/components/c1/project-page";
 import { workspaceAppHref, workspaceOverviewHref } from "@/components/merchant-shell/navigation-items";
 import { Storefront } from "@/components/shops/storefront";
 import { isShopAppOpen, publicShop, SHOP_APPLICATIONS } from "@/domain/shops";
-import { resolveMerchantContext } from "@/server/merchant-context";
+import { requireWorkspacePath } from "@/server/workspace-page";
 import { ShopError } from "@/server/shops/http";
 import { getShopStorefrontEntry, requireOwnedShop } from "@/server/shops/store";
 import styles from "@/components/agent-experience/experience.module.css";
@@ -25,7 +24,7 @@ export const metadata = { title: "工作台体验 · AI 超市", robots: { index
 type Props = { params: Promise<{ id: string; path?: string[] }>; searchParams: Promise<StudioSearch> };
 
 async function ownedShop(id: string) {
-  const { owner } = resolveMerchantContext(await headers());
+  const { owner } = await requireWorkspacePath("/merchant/stores/" + encodeURIComponent(id), id);
   try {
     return requireOwnedShop(owner, id);
   } catch (error) {

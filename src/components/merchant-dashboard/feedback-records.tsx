@@ -20,7 +20,7 @@ function FeedbackMeta({ row }: { row: FeedbackRow }) {
 }
 
 /** 列表直接显示正文摘要，只在读者展开时挂载该次反馈的完整记录。 */
-export function FeedbackRecords({ feedbacks }: { feedbacks: FeedbackRow[] }) {
+export function FeedbackRecords({ feedbacks, canReply = true }: { feedbacks: FeedbackRow[]; canReply?: boolean }) {
   const [selected, setSelected] = useState<FeedbackRow | null>(null);
   const dialog = useRef<HTMLDialogElement>(null);
 
@@ -36,7 +36,7 @@ export function FeedbackRecords({ feedbacks }: { feedbacks: FeedbackRow[] }) {
       <div className={styles.recordFoot}>
         <span>{row.shopName} · {row.pointLabel}</span>
         <div className={styles.recordActions}>
-          {row.score < 3 && <Link className={styles.replyLink} href={"/agents/review-reply?" + new URLSearchParams({ shop: row.shopId, feedback: row.feedbackId })}>
+          {canReply && row.score < 3 && <Link className={styles.replyLink} href={"/agents/review-reply?" + new URLSearchParams({ shop: row.shopId, feedback: row.feedbackId })}>
             <MessageSquareReply size={14} aria-hidden="true" />起草回复
           </Link>}
           <button type="button" aria-haspopup="dialog" onClick={() => showDetails(row)}>
@@ -65,7 +65,7 @@ export function FeedbackRecords({ feedbacks }: { feedbacks: FeedbackRow[] }) {
               {selected.facts.map(fact => <li key={fact.id}>{fact.dimension && <span>{fact.dimension} · </span>}{fact.label}</li>)}
             </ul></dd></>}
           </dl>
-          {selected.score < 3 && <Link className={styles.drawerReply} href={"/agents/review-reply?" + new URLSearchParams({ shop: selected.shopId, feedback: selected.feedbackId })}>
+          {canReply && selected.score < 3 && <Link className={styles.drawerReply} href={"/agents/review-reply?" + new URLSearchParams({ shop: selected.shopId, feedback: selected.feedbackId })}>
             <MessageSquareReply size={16} aria-hidden="true" />起草回复
           </Link>}
         </div>}

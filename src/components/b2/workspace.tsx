@@ -14,6 +14,7 @@ import { TaskEditor } from "./task-editor";
 import styles from "./workspace.module.css";
 
 interface WorkspaceProps {
+  canViewFeedback?: boolean;
   shop: B2ShopOption; shops: B2ShopOption[]; initialTaskId?: string; initialFeedbackId?: string; initialMode: B2Mode;
 }
 type ListFilter = "all" | "pending" | "draft" | "resolved";
@@ -29,7 +30,7 @@ function TaskStatus({ task }: { task?: B2Task }) {
 }
 
 /** 沿用外层工作台导航；页内列表在窄屏可展开，正文保留完整可读宽度。 */
-export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId, initialMode }: WorkspaceProps) {
+export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId, initialMode, canViewFeedback = true }: WorkspaceProps) {
   const router = useRouter();
   const [data, setData] = useState<WorkspaceData | null>(null);
   const [task, setTask] = useState<B2Task | null>(null);
@@ -240,7 +241,7 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId, ini
               <p>{loading ? "正在读取当前门店的反馈和处理记录。" : entries.length ? "直接起草可编辑的回复，需要时再补充情况或调整语气。" : "有反馈时可以从左侧开始；也可以先用模拟场景，练习沟通与处理方式。"}</p>
               {!loading && <div className={styles.emptyActions}>
                 <button type="button" className={styles.primary} onClick={startScenario}><FlaskConical size={16} aria-hidden />开始场景预演</button>
-                <Link className={styles.secondary} href={"/merchant/reviews?" + new URLSearchParams({ shop: shop.id })}><List size={15} aria-hidden />查看顾客反馈</Link>
+                {canViewFeedback && <Link className={styles.secondary} href={"/merchant/reviews?" + new URLSearchParams({ shop: shop.id })}><List size={15} aria-hidden />查看顾客反馈</Link>}
               </div>}
             </div>}
       </section>

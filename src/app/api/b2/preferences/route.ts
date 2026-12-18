@@ -8,6 +8,7 @@ export const dynamic = "force-dynamic";
 export function PUT(request: Request): Promise<Response> {
   return b2Endpoint(async () => {
     sameShopOrigin(request);
-    return b2Json({ preferences: saveB2Preferences(shopIdentity(request).owner, await readB2Json(request)) });
+    const { owner, account } = shopIdentity(request, "reviews.manage");
+    return b2Json({ preferences: saveB2Preferences(owner, await readB2Json(request), account?.shopIds) });
   });
 }

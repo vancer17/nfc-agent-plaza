@@ -1,0 +1,98 @@
+/* 独立的现场维护任务。横屏和竖屏共用原始画幅的播放器，控件始终在画面外。 */
+.install {
+  width: min(100%, 62rem);
+  margin-inline: auto;
+  padding: max(.75rem, env(safe-area-inset-top)) 1rem max(1rem, env(safe-area-inset-bottom));
+  font-size: .9rem;
+}
+.install :is(header, button), .devices, .notice { display: flex; align-items: center; gap: .65rem; }
+.install svg { flex: none; }
+.install header > svg { color: var(--accent); }
+.install header > div { min-width: 0; overflow-wrap: anywhere; }
+.install h1 { font-weight: 680; font-size: 1.13rem; }
+.install header p { font-size: .83rem; color: #52617a; }
+.install :is(button, select) {
+  cursor: pointer;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  min-height: 44px;
+  border-radius: .6rem;
+  padding: .4rem .75rem;
+}
+.install button { justify-content: center; color: #324361; gap: .4rem; }
+.install header button { margin-left: auto; flex-shrink: 0; }
+.notice {
+  padding: .7rem .9rem;
+  margin-top: .9rem;
+  border-radius: .65rem;
+  background: #fff0cf;
+  color: #734500;
+  font-size: .84rem;
+}
+.notice strong { margin-right: .65rem; }
+.devices { padding: .6rem .1rem; min-height: 4rem; }
+.devices > svg { color: #586884; }
+.devices strong { overflow-wrap: anywhere; }
+.devices select { flex: 1; min-width: 0; font-size: 1rem; }
+.devices span { color: #667085; font-size: .81rem; flex: none; margin-left: auto; }
+.devices span[data-online=true] { color: #08754e; }
+.unavailable { display: grid; justify-items: center; gap: .85rem; padding: 3rem .6rem; color: #44526a; }
+.stage { border-radius: .8rem; overflow: hidden; background: #101827; color: #e5edf9; }
+.picture { position: relative; width: 100%; aspect-ratio: 16/9; min-height: 11rem; max-height: calc(100dvh - 18rem); }
+.toolbar { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .35rem; background: #202d41; padding: .45rem; }
+.toolbar button { padding-inline: .2rem; font-size: .88rem; color: #e5edf9; border: none; background: transparent; }
+.toolbar button:hover, .toolbar button[aria-pressed=true] { background: #405068; color: white; }
+.toolbar button[aria-pressed=true] { box-shadow: inset 0 -2px #ffd160; }
+.toolbar button:focus-visible { outline-color: white; }
+.install footer { color: #53637d; font-size: .85rem; line-height: 1.7; padding-block: 1rem; }
+.install footer p + p { margin-top: .5rem; }
+.stage[data-full=true] {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  border-radius: 0;
+  height: 100dvh;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+.stage[data-full=true] .picture { flex: 1; min-height: 0; max-height: none; aspect-ratio: auto; }
+.caption { padding: .25rem .8rem; color: #e2ebfc; font-size: .78rem; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.install:has(.stage[data-full=true]) > :not(.stage) { display: none; }
+@media (max-width: 480px) {
+  .install { padding-inline: .7rem; }
+  .install header { gap: .5rem; }
+  .install header button { padding-inline: .5rem; }
+  .notice { padding-inline: .6rem; gap: .45rem; }
+  .notice strong { margin-right: .35rem; }
+  .toolbar { gap: .13rem; padding-inline: .25rem; }
+  .toolbar button { font-size: .82rem; gap: .25rem; }
+}
+@media (orientation: landscape) and (max-height: 520px) {
+  .picture { min-height: 50dvh; }
+  .stage[data-full=true] .toolbar { padding-block: .15rem; }
+}
+@media (min-width: 640px) and (orientation: landscape) and (max-height: 520px) {
+  .install {
+    display: grid;
+    height: 100dvh;
+    grid-template-columns: clamp(14rem, 31vw, 18rem) minmax(0, 1fr);
+    grid-template-rows: auto auto auto minmax(0, 1fr);
+    column-gap: .85rem;
+    padding: .5rem max(.7rem, env(safe-area-inset-right)) .5rem max(.7rem, env(safe-area-inset-left));
+  }
+  .install :is(header, .notice, .devices, footer) { grid-column: 1; }
+  .install header { gap: .4rem; }
+  .install h1 { font-size: 1rem; }
+  .install header button, .notice { padding-inline: .5rem; }
+  .notice { margin-top: .5rem; }
+  .notice strong { display: block; }
+  .devices { min-height: 0; padding-block: .5rem; }
+  .install footer { padding-block: 0; font-size: .81rem; }
+  .stage[data-full=false], .unavailable { grid-area: 1 / 2 / 5 / 3; }
+  .stage[data-full=false] { display: flex; flex-direction: column; height: calc(100dvh - 1rem); }
+  .stage[data-full=false] .picture { flex: 1; min-height: 0; max-height: none; aspect-ratio: auto; }
+}
+@media (min-width: 640px) and (max-width: 700px) and (max-height: 520px) {
+  .install header > svg, .notice > svg { display: none; }
+  .notice, .install footer { font-size: .77rem; }
+}

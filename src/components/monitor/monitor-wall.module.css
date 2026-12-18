@@ -1,0 +1,242 @@
+/* 门店监控嵌入经营页。设备栏和视频窗口按卡片可用宽度排列，公共导航由工作台控制。 */
+.wall {
+  --night: #111927;
+  --bar: #192436;
+  --active: #35475e;
+  --divider: #37465a;
+  --bar-size: 3.25rem;
+  --selection: #ffd160;
+  --soft: #ebf1ff;
+  --sheet: #f6f8fc;
+  --light: #dbe5f6;
+  container-type: inline-size;
+  border: 1px solid var(--line);
+  border-radius: .9rem;
+  overflow: hidden;
+  min-width: 0;
+  background: var(--surface);
+  font-size: .875rem;
+}
+.wall :is(button, select, input) { font: inherit; }
+.wall :is(button, select):not(:disabled) { cursor: pointer; }
+.wall button:disabled { cursor: not-allowed; opacity: .48; }
+.wall button, .listTitle, .pager, .layouts {
+  display: inline-flex;
+  min-height: 2.25rem;
+  align-items: center;
+  justify-content: center;
+  gap: .4rem;
+}
+.wall svg { flex: none; }
+.wall button { padding: .4rem .65rem; border-radius: .45rem; font-weight: 500; }
+.sidebar :is(input, select) {
+  border: 1px solid #dce2ec;
+  border-radius: .45rem;
+  background: var(--surface);
+  color: #26354c;
+  padding: .35rem .5rem;
+  min-height: 2.25rem;
+  min-width: 0;
+}
+.controls, .views, .confirm {
+  display: flex;
+  gap: .6rem;
+  align-items: center;
+  flex: none;
+  padding: 0 .7rem;
+  background: var(--bar);
+  color: var(--light);
+  white-space: nowrap;
+}
+.sidebar button:hover { background: var(--sheet); color: var(--accent-deep); }
+
+.body { display: flex; min-height: 0; min-width: 0; }
+.sidebar {
+  flex: 0 0 clamp(13rem, 17cqi, 15rem);
+  display: flex;
+  gap: .6rem;
+  flex-direction: column;
+  min-width: 0;
+  padding: .65rem .65rem 1rem;
+  border-right: 1px solid var(--line);
+}
+.listTitle { justify-content: start; gap: .2rem; padding: 0 0 .55rem .4rem; border-bottom: 1px solid var(--line); }
+.listTitle h2 { font-size: .92rem; font-weight: 650; }
+.listTitle span { margin-left: .25rem; margin-right: auto; font-size: .75rem; color: var(--muted); }
+.listTitle button { padding-inline: .4rem; color: var(--muted); }
+.devices { display: flex; flex-direction: column; gap: .2rem; flex: 1 1 0; min-height: 3rem; overflow-y: auto; }
+.devices button { justify-content: flex-start; gap: .6rem; min-height: 2.8rem; text-align: left; color: #32425b; }
+.devices span { overflow-wrap: anywhere; }
+.devices small { margin-left: auto; flex-shrink: 0; color: var(--muted); }
+.devices small[data-online=true] { color: #08754e; }
+.devices p { padding: .6rem .3rem; color: var(--muted); }
+.sidebar .manage { border: 1px solid var(--line); color: #516179; }
+.devices button[aria-pressed=true] { color: var(--accent-deep); background: var(--soft); font-weight: 600; }
+.monitor { flex: 1; min-width: 0; min-height: 0; background: var(--night); display: flex; flex-direction: column; container: video / inline-size; position: relative; }
+
+/* 实时与热力共用等高操作栏，只在热度开启时平铺两个实时指标。 */
+.views, .controls { height: var(--bar-size); gap: .25rem; }
+.views { border-bottom: 1px solid var(--divider); }
+.views button { padding-inline: .75rem; }
+.views button:is([aria-pressed=true], :hover:not(:disabled)),
+.controls button:is([aria-pressed=true], :hover:not(:disabled)) { background: var(--active); color: white; }
+.views button[aria-pressed=true], .controls button[aria-pressed=true] { box-shadow: inset 0 -2px var(--selection); font-weight: 600; }
+.views :focus-visible, .controls :focus-visible { outline-color: white; }
+.heatTools, .legend { display: flex; align-items: center; }
+.heatTools { margin-left: auto; gap: .2rem; }
+.heatTools + [data-wide=true] { margin-left: .25rem; }
+.legend { font-size: .75rem; gap: .35rem; margin-right: .75rem; }
+.legend i { width: 4.5rem; height: .4rem; border-radius: 3rem; background: linear-gradient(to right, #248596, #44c8b7, #f3e99c, #ffb624, #ff6426, #e9233f); }
+.heatTools button { font-size: .825rem; }
+.confirm {
+  position: absolute;
+  inset: auto 0 0;
+  z-index: 2;
+  flex-wrap: wrap;
+  padding: .6rem 1rem;
+  white-space: normal;
+  color: white;
+  border-top: 1px solid #536179;
+  max-height: 100%;
+  overflow-y: auto;
+  justify-content: center;
+}
+.confirm span { overflow-wrap: anywhere; }
+.confirm button { background: #354765; }
+.confirm button:first-of-type { background: var(--accent); }
+
+.stage {
+  position: relative;
+  flex: 1 0 auto;
+  width: 100%;
+  aspect-ratio: 16/9;
+  max-height: max(22rem, calc(100dvh - 19rem));
+  min-height: 0;
+}
+.grid {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  gap: 2px;
+  grid-template: repeat(var(--side, 1), minmax(0,1fr)) / repeat(var(--side, 1), minmax(0,1fr));
+  background: #344057;
+}
+.grid[data-count="4"] { --side: 2; }
+.grid[data-count="8"], .grid[data-count="16"] { --side: 4; }
+.grid[data-count="8"] > :first-child { grid-area: 1 / 1 / 4 / 4; }
+.grid > div.empty:only-child { grid-area: 1 / 1 / -1 / -1; }
+.cell { position: relative; isolation: isolate; background: #080e18; container-type: inline-size; overflow: hidden; }
+.cell[hidden] { display: none; }
+.status { position: absolute; inset: 0 0 2.2rem; display: flex; justify-content: center; gap: .35rem; align-items: center; color: var(--light); }
+.cell[data-active=true]::after { content: ""; position: absolute; inset: 0; box-shadow: inset 0 0 0 2px var(--selection); pointer-events: none; }
+.wall .pick, .picture { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 0; overflow: hidden; }
+.picture { pointer-events: none; }
+.wall .pick:focus-visible { outline-offset: -6px; outline-color: white; }
+.caption {
+  position: absolute;
+  inset: auto 0 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  pointer-events: none;
+  padding: 1rem .6rem .45rem .95rem;
+  color: white;
+  background: linear-gradient(transparent, rgb(3 8 17 / 76%));
+}
+.label { margin-right: auto; min-width: 0; font-size: .825rem; text-shadow: 0 1px 4px black; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.caption button { flex: none; background: rgb(8 16 28 / 60%); pointer-events: none; opacity: 0; }
+.cell:is(:focus-within, [data-active=true]) .caption button { pointer-events: auto; opacity: 1; }
+@media (hover: hover) {
+  .cell:hover .caption button { pointer-events: auto; opacity: 1; }
+}
+.caption button:hover { background: var(--bar); }
+.caption button:focus-visible { outline-color: white; }
+.wall .empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+  min-width: 0;
+  padding: .25rem;
+  gap: .35rem;
+  background: #202c40;
+  color: #a6b6cc;
+  font-size: .8rem;
+  border-radius: 0;
+}
+.wall button.empty:hover { background: #304157; color: white; }
+.wall button.empty[aria-pressed=true] { box-shadow: inset 0 0 0 2px var(--selection); }
+/* 交换主窗仅出现在选中辅窗的放大入口旁，右上角留给播放方式。 */
+.caption .promote { font-size: .75rem; padding-inline: .55rem; }
+/* 翻页靠左，分屏与全屏始终靠右。 */
+.controls { justify-content: flex-end; border-top: 1px solid var(--divider); font-size: .825rem; }
+.controls button { position: relative; min-width: 2.25rem; padding: .25rem; }
+.layouts { gap: .2rem; }
+.layouts svg { width: 1.2rem; height: 1.2rem; stroke: currentColor; stroke-width: 1.5; fill: none; }
+.fullscreen { margin-left: .45rem; }
+.pager { margin-right: auto; font-variant-numeric: tabular-nums; }
+.pager[hidden] { display: none; }
+.controls button::after {
+  content: attr(aria-label);
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(100% + .6rem);
+  background: #0b1527;
+  color: white;
+  font-weight: 500;
+  font-size: .75rem;
+  border-radius: .3rem;
+  padding: .3rem .6rem;
+  z-index: 3;
+  pointer-events: none;
+  visibility: hidden;
+}
+.controls .fullscreen::after { left: auto; right: 0; transform: none; }
+.pager button:first-child::after { left: 0; transform: none; }
+.controls button:focus-visible::after { visibility: visible; }
+@media (hover: hover) {
+  .controls button:hover::after { visibility: visible; transition: visibility 0s .35s; }
+}
+/* 全屏只改变视频墙。浏览器拒绝时在原卡片内收起工具区，保留退出操作。 */
+.wall:fullscreen { border: 0; border-radius: 0; background: var(--night); }
+.wall:fullscreen .body { height: 100%; }
+.wall:fullscreen .stage { flex: 1; aspect-ratio: auto; max-height: none; }
+
+@media (pointer: coarse), (max-width: 760px) {
+  .wall { --bar-size: 3.5rem; }
+  .wall :is(button, input, select) { min-height: 44px; }
+  .wall button { min-width: 44px; }
+  .wall :is(input, select) { font-size: 1rem; }
+  .sidebar { flex-basis: 14.5rem; }
+  .listTitle { flex-wrap: wrap; }
+}
+.wall[data-mobile=true] .body { flex-direction: column-reverse; }
+.wall[data-mobile=true] .sidebar { flex: none; border: none; }
+.wall[data-mobile=true] .devices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); max-height: 12rem; flex: none; }
+.wall[data-mobile=true] .monitor { flex: auto; }
+@container (max-width: 840px) {
+  .caption { padding: .5rem .3rem .2rem .6rem; }
+  .label { font-size: .77rem; }
+}
+@container video (max-width: 610px) {
+  .heatTools > .legend { display: none; }
+  .views, .controls { padding-inline: .4rem; gap: .15rem; }
+  .views > button { padding-inline: .5rem; }
+  .pager, .layouts { gap: .15rem; }
+}
+@container video (max-width: 465px) {
+  .views button { padding-inline: .4rem; font-size: .8rem; gap: .25rem; }
+  .pager { gap: 0; font-size: .75rem; }
+  .fullscreen { margin-left: .15rem; }
+}
+@container video (max-width: 390px) {
+  .views > button svg { display: none; }
+}
+@container (max-width: 240px) {
+  .caption { padding: .4rem .2rem .2rem .4rem; gap: .15rem; }
+  .caption button { padding-inline: .3rem; }
+  .label, .status { font-size: .75rem; }
+  .promote span { display: none; }
+}

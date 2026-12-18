@@ -8,7 +8,7 @@ export const dynamic = "force-dynamic";
 export function GET(request: Request): Promise<Response> {
   return b2Endpoint(() => {
     sameShopOrigin(request);
-    const { owner } = shopIdentity(request);
-    return b2Json(getB2Workspace(owner, new URL(request.url).searchParams.get("shop")));
+    const { owner, account } = shopIdentity(request, "reviews.manage");
+    return b2Json(getB2Workspace(owner, new URL(request.url).searchParams.get("shop"), account?.shopIds));
   });
 }

@@ -1,15 +1,15 @@
 /** 经营总览、顾客反馈和数据触点，按经营者有权访问的门店统计。 */
 import type { ReactNode } from "react";
 import Link from "next/link";
-import { headers } from "next/headers";
-import { notFound } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import { ArrowRight, ClipboardCheck, MessageSquareWarning, Nfc, Tags } from "lucide-react";
 import type { ShopConfig } from "@/domain/shops";
 import { formatDateTime } from "@/lib/format";
-import { resolveMerchantContext } from "@/server/merchant-context";
-import { listOwnedShops } from "@/server/shops/store";
+import { hasMerchantPermission, scopedShops } from "@/server/merchant-context";
+import { requireWorkspacePage } from "@/server/workspace-page";
+import { workspacePermission } from "@/domain/workspace-access";
 import { readActivity, type StoreVisit } from "@/server/shops/activity";
-import { MERCHANT_ROUTES } from "@/components/merchant-shell/navigation-items";
+import { accountHome, MERCHANT_ROUTES } from "@/components/merchant-shell/navigation-items";
 import { B1FunnelDetail } from "./b1-funnel-detail";
 import { B1EvidenceDetail, type B1DrillQuery } from "./b1-detail";
 import { FeedbackRecords } from "./feedback-records";
@@ -71,8 +71,15 @@ function TouchpointTable({ shops, visits, total, members }: {
 
 /** 共用当前门店范围，并为三类经营任务展示对应内容。 */
 export async function StoreDashboard({ view, query }: { view: View; query: DashboardQuery }) {
-  const { owner } = resolveMerchantContext(await headers());
-  const shops = listOwnedShops(owner);
+  const { title, path } = views[view];
+  const context = await requireWorkspacePage(undefined, undefined, path);
+  // 诊断证据和漏斗详情需要单独授权，不能借经营总览的查询参数进入。
+  const permission = query.funnel || query.b1Fact ? "diagnosis.view" : workspacePermission(path);
+  if (!permission || !hasMerchantPermission(context, permission)) {
+    if (context.account && view === "overview" && permission === "store.view") redirect(accountHome(context.account));
+    notFound();
+  }
+  const shops = scopedShops(context);
   const selected = query.shop ? shops.filter(shop => shop.merchant.id === query.shop) : shops;
   if (query.shop && !selected.length) notFound();
 
@@ -82,9 +89,9 @@ export async function StoreDashboard({ view, query }: { view: View; query: Dashb
   }
   if (query.b1Fact) {
     if (!query.shop || selected.length !== 1) notFound();
-    return <B1EvidenceDetail shop={selected[0]} view={view} query={query} />;
+    return <B1EvidenceDetail shop={selected[0]} view={view} query={query}
+      canReply={hasMerchantPermission(context, "reviews.manage")} />;
   }
-  const { title, path } = views[view];
   const feedbackType = view === "reviews" && (query.type === "public" || query.type === "internal") ? query.type : "all";
   const header = <MerchantPageHeader title={title}>
     {shops.length > 0 && <ShopFilter action={path} shops={shops.map(({ merchant }) => ({ id: merchant.id, name: merchant.name }))} selected={query.shop}
@@ -92,7 +99,7 @@ export async function StoreDashboard({ view, query }: { view: View; query: Dashb
   </MerchantPageHeader>;
 
   const noShops = <EmptyState title="尚未登记门店"><p>登记门店并开放顾客入口后，可在这里查看经营数据。</p>
-    <Link href={MERCHANT_ROUTES.STORES}>前往门店管理<ArrowRight size={14} aria-hidden="true" /></Link>
+    {hasMerchantPermission(context, "store.manage") && <Link href={MERCHANT_ROUTES.STORES}>前往门店管理<ArrowRight size={14} aria-hidden="true" /></Link>}
   </EmptyState>;
   const { visits, feedbacks } = selected.length ? readActivity(selected) : { visits: [], feedbacks: [] };
   const memberRecords = selected.length && view !== "reviews" ? readMemberRecords(selected) : [];
@@ -122,7 +129,7 @@ export async function StoreDashboard({ view, query }: { view: View; query: Dashb
       <MetricCard label="内部反馈" value={counts.internal} detail="仅对门店可见的反馈" icon={MessageSquareWarning} tone="amber" />
       <MetricCard label="评价维度" value={dimensions.size} detail="顾客已选择的不同维度" icon={Tags} tone="violet" />
     </section>}
-    {view === "overview" && selected.length > 0 && <div>
+    {view === "overview" && selected.length > 0 && hasMerchantPermission(context, "diagnosis.view") && <div>
       <Link className="b-button-secondary" href={"/agents/operation-diagnosis" +
         (selected.length === 1 ? "?" + new URLSearchParams({ shop: selected[0].merchant.id }) : "")}>打开经营诊断</Link>
     </div>}
@@ -139,7 +146,7 @@ export async function StoreDashboard({ view, query }: { view: View; query: Dashb
           {feedbackTypes[key]} <span>{counts[key]}</span>
         </Link>)}
       </nav>}
-      {rows.length ? <FeedbackRecords key={query.shop + ":" + feedbackType}
+      {rows.length ? <FeedbackRecords canReply={hasMerchantPermission(context, "reviews.manage")} key={query.shop + ":" + feedbackType}
         feedbacks={rows.map(row => ({ ...row, displayTime: formatDateTime(row.submitted) }))} />
         : !shops.length ? noShops : feedbacks.length > 0 ? <EmptyState title={"暂无" + feedbackTypes[feedbackType]}>
           <Link href={feedbackUrl(query.shop)}>查看全部类型<ArrowRight size={14} aria-hidden="true" /></Link>

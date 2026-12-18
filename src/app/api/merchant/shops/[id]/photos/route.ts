@@ -6,8 +6,9 @@ export const runtime = "nodejs";
 export async function POST(request: Request, context: { params: Promise<{ id: string }> }) {
   return shopEndpoint(async () => {
     sameShopOrigin(request);
-    const { owner } = shopIdentity(request);
-    const photo = await uploadShopImage(owner, (await context.params).id, request);
+    const { id } = await context.params;
+    const { owner } = shopIdentity(request, "store.manage", id);
+    const photo = await uploadShopImage(owner, id, request);
     return Response.json({ photo }, { status: 201 });
   });
 }

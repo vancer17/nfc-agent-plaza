@@ -1,0 +1,84 @@
+/* 门店摄像头管理。只滚动设备清单，状态、授权操作和标签输入各自独立。 */
+.dialog {
+  width: min(43rem, calc(100% - 1.5rem));
+  max-width: none;
+  max-height: 92dvh;
+  margin: auto;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  padding: 1.1rem 1.25rem 1.25rem;
+  background: white;
+  color: var(--ink);
+  font-size: .875rem;
+}
+.dialog[open] { display: flex; flex-direction: column; gap: .65rem; }
+.dialog:has(.confirm) { width: min(27rem, calc(100% - 1.5rem)); }
+.dialog::backdrop { background: rgb(13 23 39 / 48%); }
+.dialog form { display: flex; flex-direction: column; gap: .9rem; min-height: 0; }
+.dialog .confirm { overflow-y: auto; padding: .15rem; }
+.dialog header, .dialog footer { display: flex; align-items: center; justify-content: space-between; }
+.dialog footer { justify-content: flex-end; gap: .5rem; }
+.dialog h2 { font-size: 1.1rem; font-weight: 650; }
+.dialog p { color: var(--muted); line-height: 1.6; font-size: .84rem; }
+.dialog p[role=alert] { color: #b1271f; }
+.dialog p[role=status] { color: #08754e; }
+.entries { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-inline: .1rem; }
+.entries fieldset { min-width: 0; }
+.dialog strong { font-weight: 600; overflow-wrap: anywhere; }
+.row { padding: .85rem; border: 1px solid var(--line); border-radius: .7rem; }
+.row + .row { margin-top: .7rem; }
+.summary, .actions, .order { display: flex; align-items: center; gap: .45rem; }
+.summary, .actions { flex-wrap: wrap; }
+.summary span, .summary small { font-size: .76rem; color: var(--muted); }
+.summary span { padding: .15rem .5rem; border-radius: .3rem; background: #f0f3f8; }
+.summary span[data-online=true] { color: #08754e; background: #def7ef; }
+.summary small { margin-left: auto; }
+.labels { margin-top: .7rem; display: grid; grid-template-columns: 1.2fr 1fr auto; align-items: end; gap: .65rem; }
+.dialog label { min-width: 0; color: #47546b; font-size: .8rem; font-weight: 550; }
+.dialog input {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-height: 2.25rem;
+  margin-top: .35rem;
+  padding: .35rem .6rem;
+  border: 1px solid #dce2ec;
+  border-radius: .45rem;
+  color: var(--ink);
+  font-size: .86rem;
+  font-weight: 400;
+}
+.dialog button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.25rem;
+  padding-inline: .75rem;
+  border-radius: .45rem;
+  border: 1px solid var(--line);
+}
+.dialog button:not(:disabled) { cursor: pointer; }
+.dialog button:disabled { opacity: .5; cursor: not-allowed; }
+.dialog button:hover:not(:disabled) { background: #f2f6ff; }
+.dialog header button, .order button { width: 2.25rem; padding: 0; color: #52607a; }
+.dialog header button { border-color: transparent; }
+.actions { margin: .6rem -.4rem -.35rem; gap: .2rem; }
+.actions button { color: var(--accent-deep); border: 0; padding-inline: .45rem; font-size: .8rem; }
+.actions button[data-action=remove] { color: #b1271f; margin-left: auto; }
+.actions button[data-action=remove]:hover { background: #fff2ef; }
+.dialog button[type=submit] { background: var(--accent); border-color: transparent; color: white; padding-inline: 1rem; }
+.dialog button[type=submit]:hover:not(:disabled) { background: var(--accent-deep); }
+.dialog button[data-danger=true],
+.dialog button[data-danger=true]:hover:not(:disabled) { background: #b1271f; }
+@media (max-width: 600px), (pointer: coarse) {
+  .dialog button { min-height: 44px; min-width: 44px; }
+  .dialog input { min-height: 44px; font-size: 1rem; }
+}
+@media (max-width: 600px) {
+  .dialog { padding: .8rem; }
+  .row { padding: .65rem; }
+  .summary small { width: 100%; }
+  .labels { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+  .order { grid-area: 1 / 2 / span 2; flex-direction: column; }
+  .actions button[data-action=remove] { margin-left: 0; }
+}

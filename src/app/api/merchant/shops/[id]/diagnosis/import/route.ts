@@ -12,7 +12,8 @@ function formKind(value: unknown) {
 
 export function GET(request: Request, context: Context) {
   return shopEndpoint(async () => {
-    requireOwnedShop(shopIdentity(request).owner, (await context.params).id);
+    const { id } = await context.params;
+    requireOwnedShop(shopIdentity(request, "diagnosis.view", id).owner, id);
     const kind = formKind(new URL(request.url).searchParams.get("kind"));
     return new Response(template(kind), { headers: { "Content-Type":"text/csv; charset=utf-8", "Content-Disposition": 'attachment; filename="b1-' + kind + '-example.csv"' } });
   });
@@ -20,7 +21,8 @@ export function GET(request: Request, context: Context) {
 export function POST(request: Request, context: Context) {
   return shopEndpoint(async () => {
     sameShopOrigin(request);
-    requireOwnedShop(shopIdentity(request).owner, (await context.params).id);
+    const { id } = await context.params;
+    requireOwnedShop(shopIdentity(request, "diagnosis.view", id).owner, id);
     const form = await uploadedForm(request);
     return Response.json(asComparison(formKind(form.get("kind")), await readWorkbook(form.get("file"))));
   });

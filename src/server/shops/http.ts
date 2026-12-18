@@ -1,12 +1,18 @@
 /** 统一经营上下文和门店管理 API 的错误响应。 */
-import { resolveMerchantContext } from "@/server/merchant-context";
+import type { Permission } from "@/domain/account";
+import { hasMerchantPermission, resolveMerchantContext, type MerchantContext } from "@/server/merchant-context";
 import { ZodError } from "zod";
 import { boundedBody, RequestError, sameOrigin } from "@/server/request";
 export { RequestError as ShopError, sameOrigin as sameShopOrigin };
 
-/** 兼容既有经营 API 的上下文入口；Demo 不签发或读取经营者浏览器凭据。 */
-export function shopIdentity(request: Request): { owner: string } {
-  return resolveMerchantContext(request);
+/** 先鉴别功能，再复核路由参数中的门店；越权门店与不存在的门店使用相同响应。 */
+export function shopIdentity(request: Request, permission: Permission, shop?: string): MerchantContext {
+  const context = resolveMerchantContext(request);
+  if (!hasMerchantPermission(context, permission)) throw new RequestError(403, "没有此功能的使用权限。");
+  if (shop !== undefined && !hasMerchantPermission(context, permission, shop)) {
+    throw new RequestError(404, "找不到可管理的门店。");
+  }
+  return context;
 }
 
 /** 保留业务状态码，不把店铺资料、凭据及内部查询细节写到日志。 */

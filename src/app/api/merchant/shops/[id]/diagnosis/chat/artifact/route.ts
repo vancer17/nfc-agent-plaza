@@ -9,8 +9,8 @@ export const dynamic = "force-dynamic";
 
 export function GET(request: Request, context: {params: Promise<{id: string}>}) {
   return shopEndpoint(async () => {
-    const { owner } = shopIdentity(request);
     const { id } = await context.params;
+    const { owner } = shopIdentity(request, "diagnosis.view", id);
     const query = new URL(request.url).searchParams;
     const sessionId=query.get("sessionId")??"",turnId=query.get("turnId");
     const path = query.get("path");

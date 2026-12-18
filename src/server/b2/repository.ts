@@ -53,9 +53,21 @@ function storedTask(payload: string): B2Task {
   };
 }
 
-function taskRow(db: DatabaseSync, owner: string, id: string): B2Task {
+/** 店员的具体授权范围。演示及管理员不另加门店限制。 */
+type ShopScope = readonly string[] | null;
+
+/** 请求体中的门店在解析后单独校验，禁止凭其他门店 ID 切换上下文。 */
+function scopedShop(owner: string, id: string, shopIds?: ShopScope): ShopConfig {
+  if (shopIds && !shopIds.includes(id)) throw new ShopError(404, "找不到可管理的门店。");
+  return requireOwnedShop(owner, id);
+}
+
+/** 直达任务按库中实际门店鉴权，避免在拒绝访问前触发任务状态修复。 */
+function taskRow(db: DatabaseSync, owner: string, id: string, shopIds?: ShopScope): B2Task {
   const row = db.prepare(`SELECT t.payload FROM b2_reply_tasks t
-    JOIN shops s ON s.id=t.shop AND s.owner=t.owner WHERE t.id=? AND t.owner=?`).get(id, owner);
+    JOIN shops s ON s.id=t.shop AND s.owner=t.owner WHERE t.id=? AND t.owner=?
+    AND (? IS NULL OR t.shop IN (SELECT value FROM json_each(?)))`)
+    .get(id, owner, shopIds ? 1 : null, JSON.stringify(shopIds ?? []));
   if (!row) throw new ShopError(404, "找不到可处理的评价任务。");
   return storedTask(String(row.payload));
 }
@@ -108,9 +120,9 @@ export function getB2Preferences(owner: string, shopId: string): B2Preferences {
 }
 
 /** 同一门店的偏好按版本保存，防止另一窗口静默覆盖。 */
-export function saveB2Preferences(owner: string, input: unknown): B2Preferences {
+export function saveB2Preferences(owner: string, input: unknown, shopIds?: ShopScope): B2Preferences {
   const parsed = b2SavePreferencesSchema.parse(input);
-  requireOwnedShop(owner, parsed.shopId);
+  scopedShop(owner, parsed.shopId, shopIds);
   return withB2Db(db => transaction(db, () => {
     const prior = preferencesFromDb(db, owner, parsed.shopId);
     if (prior.version !== parsed.version) throw new ShopError(409, "回复设置已更新，请重新载入后再保存。");
@@ -143,8 +155,8 @@ export function saveB2Preferences(owner: string, input: unknown): B2Preferences 
 }
 
 /** 返回当前经营者可管理的店铺和所选门店的任务；指定无权限门店不会静默切换。 */
-export function getB2Workspace(owner: string, shopId?: string | null): B2Workspace {
-  const owned = listOwnedShops(owner);
+export function getB2Workspace(owner: string, shopId?: string | null, shopIds?: ShopScope): B2Workspace {
+  const owned = listOwnedShops(owner, shopIds);
   const selected = shopId ? owned.find(shop => shop.merchant.id === shopId) : owned[0];
   if (shopId && !selected) throw new ShopError(404, "找不到可管理的门店。");
   const option = (shop: ShopConfig) => ({ id: shop.merchant.id, name: shop.merchant.name, categoryLabel: shop.merchant.categoryLabel });
@@ -160,9 +172,9 @@ export function getB2Workspace(owner: string, shopId?: string | null): B2Workspa
 }
 
 /** 同一条真实反馈只创建一个处理任务；预演始终拥有自己的任务 ID。 */
-export function createB2Task(owner: string, input: unknown): B2Task {
+export function createB2Task(owner: string, input: unknown, shopIds?: ShopScope): B2Task {
   const parsed = b2CreateTaskSchema.parse(input);
-  const shop = requireOwnedShop(owner, parsed.shopId);
+  const shop = scopedShop(owner, parsed.shopId, shopIds);
   let feedback: B2Review | undefined;
   if (parsed.mode === "feedback") {
     feedback = listB2Feedback(owner, parsed.shopId).find(item => item.id === parsed.feedbackId);
@@ -172,7 +184,7 @@ export function createB2Task(owner: string, input: unknown): B2Task {
     const sourceKey = parsed.mode === "feedback" ? "feedback:" + parsed.feedbackId : null;
     if (sourceKey) {
       const prior = db.prepare("SELECT id FROM b2_reply_tasks WHERE owner=? AND shop=? AND source_key=?").get(owner, parsed.shopId, sourceKey);
-      if (prior) return recoverExpired(db, owner, taskRow(db, owner, String(prior.id)));
+      if (prior) return recoverExpired(db, owner, taskRow(db, owner, String(prior.id), shopIds));
     }
     const id = randomUUID();
     const now = new Date().toISOString();
@@ -200,15 +212,15 @@ export function createB2Task(owner: string, input: unknown): B2Task {
   }));
 }
 
-export function getB2Task(owner: string, id: string): B2Task {
-  return withB2Db(db => transaction(db, () => recoverExpired(db, owner, taskRow(db, owner, id))));
+export function getB2Task(owner: string, id: string, shopIds?: ShopScope): B2Task {
+  return withB2Db(db => transaction(db, () => recoverExpired(db, owner, taskRow(db, owner, id, shopIds))));
 }
 
 /** 业务编辑只替换明确指定的字段，不允许客户端直接写批准或模型运行状态。 */
-export function patchB2Task(owner: string, id: string, input: unknown): B2Task {
+export function patchB2Task(owner: string, id: string, input: unknown, shopIds?: ShopScope): B2Task {
   const patch = b2TaskPatchSchema.parse(input);
   return withB2Db(db => transaction(db, () => {
-    const task = recoverExpired(db, owner, taskRow(db, owner, id));
+    const task = recoverExpired(db, owner, taskRow(db, owner, id, shopIds));
     // 复制只登记浏览器已完成的事件，按正文版本核对，不与生成启动争抢编辑版本。
     if (patch.action !== "copied" && patch.revision !== task.revision) throw new ShopError(409, "任务已有更新，请重新载入后再操作。");
     if (task.run && !["save_draft", "save_facts", "cancel_run", "copied"].includes(patch.action)) {
@@ -273,10 +285,10 @@ export function patchB2Task(owner: string, id: string, input: unknown): B2Task {
 }
 
 /** 将商家本轮输入先持久保存，再取得短期运行租约；调用者在返回后执行模型。 */
-export function beginB2Run(owner: string, id: string, input: unknown): B2Task {
+export function beginB2Run(owner: string, id: string, input: unknown, shopIds?: ShopScope): B2Task {
   const parsed = b2SendMessageSchema.parse(input);
   return withB2Db(db => transaction(db, () => {
-    const task = recoverExpired(db, owner, taskRow(db, owner, id));
+    const task = recoverExpired(db, owner, taskRow(db, owner, id, shopIds));
     if (parsed.revision !== task.revision) throw new ShopError(409, "任务已有更新，请重新载入后再发送。");
     if (task.run) throw new ShopError(409, "正在生成这条回复，请等待完成或先停止。");
     if (task.messages.length >= 160) throw new ShopError(422, "当前任务的讨论已较长，请保存需要的内容后继续人工编辑。");
