@@ -1,0 +1,8 @@
+# CPython 3.13 / Linux x86_64。仅供隔离的门店互联试验环境使用。
+cffi==2.1.1 --hash=sha256:a931079504ecc49efed7744c476a5c343a92fabf66dec2db95edb1b2fdc770e2
+cryptography==51.0.1 --hash=sha256:17805e0fa1d90997b0841d4091e7f96b333af9ad5807f6dfee3ea2e630f5ed54
+deltachat-rpc-client==2.71.0 --hash=sha256:bffb75d97f027357ed6829ad424561978edb911720e5571f2dc54a16a1a793bb
+deltachat-rpc-server==2.71.0 --hash=sha256:b7f938c00ff6920513d8e2eb60f74eb423b3a3e4eb55351f2d092e99afe5c6b4
+IMAPClient==3.0.1 --hash=sha256:d77d77caa4123e0233b5cf2b9c54a078522e63270b88d3f48653a28637fd8828
+pycparser==3.12 --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e
+-r requirements-rtc.txt

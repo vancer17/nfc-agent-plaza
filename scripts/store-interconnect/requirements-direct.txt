@@ -1,0 +1,3 @@
+# P2-R0-M3。MQTT 与直连验证无需安装邮件组件。
+-r requirements-mqtt.txt
+-r requirements-rtc.txt
