@@ -43,6 +43,76 @@ jobs:
         run: python3 -m unittest discover -s scripts/a2-generation
       - run: npm run build
 
+  camera-edge:
+    name: 摄像头边缘服务（CPU 回环）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: scripts/camera-edge
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: 校验固定版本的 CPU 运行时
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-venv ffmpeg iproute2 acl
+          bash -n cs2-ufw.sh
+          PATH=/usr/bin:/bin bash bootstrap.sh "$RUNNER_TEMP/edge-venv"
+      - name: 离线测试授权、时间轴、故障隔离和回放
+        run: |
+          sudo unshare --net -- bash -ec '
+            ip link set lo up
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
+              bash -e -s -- "$3"
+          ' _ "$(id -u)" "$(id -g)" "$RUNNER_TEMP/edge-venv" <<'TESTS'
+          "$1/bin/python" -B -m unittest discover -s tests
+          "$1/bin/python" -B smoke.py "$1/bin/go2rtc"
+          "$1/bin/python" -B recovery_smoke.py "$1/bin/go2rtc"
+          TESTS
+
+  camera-traffic:
+    name: 门店客流（离线 CPU）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: scripts/camera-edge
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: 只在准备阶段获取锁定的分析运行时和模型
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-venv python3-tk ffmpeg libgl1 iproute2 xvfb xauth
+          for script in traffic-*.sh; do bash -n "$script"; done
+          /usr/bin/python3 -m venv "$RUNNER_TEMP/traffic"
+          "$RUNNER_TEMP/traffic/bin/pip" install --require-hashes --only-binary=:all: -r monitor-requirements.txt
+          for model in person-detection-retail-0013 person-reidentification-retail-0288; do
+            for ext in xml bin; do
+              curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 --retry 2 \
+                "https://storage.openvinotoolkit.org/repositories/open_model_zoo/2023.0/models_bin/1/$model/FP32/$model.$ext" \
+                -o "$RUNNER_TEMP/$model.$ext"
+            done
+          done
+      - name: 隔离回放、跨镜、补传和标定窗口验收
+        run: |
+          sudo unshare --net -- bash -ec '
+            ip link set lo up
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
+              bash -e -s -- "$3"
+          ' _ "$(id -u)" "$(id -g)" "$RUNNER_TEMP" <<'TESTS'
+          export HOME="$1" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MPLBACKEND=Agg
+          export TRAFFIC_TEST_MODELS="$1"
+          py="$1/traffic/bin/python"
+          "$py" -B -m unittest discover -s tests -p 'test_traffic_*.py'
+          "$py" -B -m unittest tests.test_native tests.test_operations
+          xvfb-run -a "$py" -B -m unittest tests.calibration_xvfb
+          "$py" -B traffic_smoke.py "$1/person-detection-retail-0013.xml"
+          TESTS
+
   browser:
     name: 浏览器回归
     runs-on: ubuntu-24.04

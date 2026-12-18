@@ -1,0 +1,32 @@
+# 门店客流分析只消费采集端的有效帧。依赖已启动的供帧服务，不代为启动摄像头。
+[Unit]
+Description=NFC camera local traffic analysis (CPU)
+Requisite=nfc-camera-edge.service
+After=nfc-camera-edge.service
+ConditionPathExists=%h/.config/nfc-camera-edge/traffic.json
+
+[Service]
+Slice=nfccamera.slice
+WorkingDirectory=%h/.local/share/nfc-camera-traffic
+# 校验实际控制组与内核配额，避免 P0 仍在旧组或用户层无权限流时单独开启分析。
+ExecStartPre=%h/.local/share/nfc-camera-traffic/traffic-budget.sh
+ExecStart=%h/.local/share/nfc-camera-traffic/venv/bin/python -B -m traffic serve
+Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+Environment=PYTHONNOUSERSITE=1
+UMask=0077
+NoNewPrivileges=true
+LimitCORE=0
+KillMode=mixed
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=15
+Nice=10
+CPUAccounting=true
+CPUWeight=10
+MemoryAccounting=true
+TasksMax=128
+LogRateLimitIntervalSec=60
+LogRateLimitBurst=80
+
+[Install]
+WantedBy=default.target
