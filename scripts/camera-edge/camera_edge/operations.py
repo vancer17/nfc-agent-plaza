@@ -13,11 +13,13 @@ from .config import (
     _binding_lock,
     _publish,
     binding,
+    inspect_bindings,
     load_settings,
     read_private,
     slug,
     validate_binding,
 )
+from .sources import device_key, parse_source
 
 
 @dataclass(frozen=True)
@@ -136,3 +138,28 @@ def operate(home: Path, key: str, source_id: str, action: str, revision: str, co
         else:
             raise ValueError("操作无效")
         logging.getLogger(__name__).info("已执行设备操作 %s %s", key, action)
+
+
+def active_inputs(home: Path) -> dict[str, tuple[str, str]]:
+    """核实 P0 的有效机位，给客流域返回来源标识及授权绑定摘要。
+
+    :param home: 登记机位、来源绑定和独立分析开关所在的私有目录。
+    :returns: 有权限、无冲突且采集与分析均开启的机位，不含连接地址和凭据。
+    """
+    settings = load_settings(home)
+    result: dict[str, tuple[str, str]] = {}
+    for key, access in inspect_bindings(settings).items():
+        if access.state != "bound" or not read_state(home, key).analysis:
+            continue
+        source = parse_source(access.data)
+        if source.kind == "xiaomi":
+            # 绑定账号、主设备和镜头，允许 P0 自动刷新同一设备的局域网地址。
+            generation = device_key(source)
+        else:
+            # 普通 RTSP/ONVIF 端点可被其他设备复用，重新登记后必须重新授权。
+            identity = binding(settings, key).lstat()
+            if str(identity.st_ctime_ns) != access.revision:
+                continue
+            generation = f"{identity.st_ino}:{access.revision}"
+        result[key] = (settings.channels[key].source_id, _hash((source.identity, generation)))
+    return result
