@@ -1,6 +1,6 @@
 /** 在工作台布局与子页并行渲染前保留站内登录回跳目标。此标头只用于导航，不能授予任何权限。 */
 import { NextResponse, type NextRequest } from "next/server";
-import { workspacePermission } from "@/domain/workspace-access";
+import { federationReturn, workspacePermission } from "@/domain/workspace-access";
 
 /** 顾客与工作台共用旧 HTTP 入口时，仅将经营页面的读取请求引导至已配置的 HTTPS 站点。 */
 function workspaceRedirect(request: NextRequest): NextResponse | undefined {
@@ -11,8 +11,16 @@ function workspaceRedirect(request: NextRequest): NextResponse | undefined {
   const { pathname, searchParams, search } = request.nextUrl;
   if (pathname === "/agents/experience-assistant" && searchParams.get("from") !== "workspace") return;
   if (pathname !== "/login" && pathname !== "/merchant/system" && !workspacePermission(pathname)) return;
+  const entry = federationReturn(pathname + search);
+  if (entry) return NextResponse.redirect(new URL(entry, target));
   target.pathname = pathname;
   target.search = search;
+  if (pathname === "/login") {
+    const next = searchParams.getAll("next");
+    if (next.length > 1) target.searchParams.delete("next");
+    const safe = next.length === 1 && federationReturn(next[0]);
+    if (safe) target.search = new URLSearchParams({ next: safe }).toString();
+  }
   return NextResponse.redirect(target);
 }
 
@@ -29,7 +37,8 @@ export function proxy(request: NextRequest): NextResponse {
       const values = searchParams.getAll(key);
       if (values.length === 1 && /^[A-Za-z0-9_-]{1,90}$/.test(values[0])) query.set(key, values[0]);
     }
-    headers.set("x-plaza-return", pathname + (query.size ? "?" + query : ""));
+    const entry = federationReturn(pathname + request.nextUrl.search);
+    headers.set("x-plaza-return", entry ?? pathname + (query.size ? "?" + query : ""));
   }
   return NextResponse.next({ request: { headers } });
 }

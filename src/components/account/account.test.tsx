@@ -57,6 +57,19 @@ describe("工作台登录落点和菜单", /** 新登录身份不得复用旧用
     expect(nextPage(admin, "/merchant/system?tab=users")).toBe("/merchant/system?tab=users");
     expect(nextPage({ ...staff, permissions: ["store.view", "store.manage"] }, "/merchant/stores/west?shop=east")).toBe("/merchant");
   });
+
+  it.each([
+    ["/merchant/federation?invite=private", "/merchant/federation"],
+    ["/merchant/system?tab=services&code=private", "/merchant/system?tab=services"],
+    ["/merchant/stores?tab=federation&shop=west&card=private#private", "/merchant/stores?tab=federation"],
+  ])("互联书签 %s 只为管理员恢复固定入口",
+    /** 店员即便获准编辑门店也没有互联授权。 */
+    (path: string, expected: string): void => {
+      expect(nextPage(admin, path)).toBe(expected);
+      expect(nextPage(staff, path)).toBe("/merchant/monitor");
+      expect(nextPage({ ...staff, permissions: ["store.view", "store.manage"] }, path)).toBe("/merchant");
+    },
+  );
 });
 
 describe("工作台管理范围", /** 管理员操作草稿仅在已授权门店范围内生效。 */ (): void => {

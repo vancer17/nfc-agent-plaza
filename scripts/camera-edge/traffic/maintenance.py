@@ -60,6 +60,27 @@ def _save(path: Path, records: dict[str, _Revision]) -> None:
         os.close(parent)
 
 
+def review(config: Path, plan: Plan, task: str | None = None) -> tuple[dict[str, _Revision], str | None]:
+    """核对计划与已批准修订，使独立只读查询同样拒绝未复核机位。
+
+    :param config: 补充维护记录所对应的私有计划路径。
+    :param plan: 调用方本轮解析并核准的计划。
+    :param task: 只有现场维护可以进入对应的待复核机位。
+    :returns: 已验证的修订记录及当前维护任务，供维护流程提交变更。
+    """
+    path = config.parent / f".maintenance.{plan.shop}.{plan.gateway}.json"
+    records = _load(path)
+    pending = next((key for key, item in records.items() if item.fingerprint is None), None)
+    if pending is not None and pending != task:
+        raise PermissionError("维护后须确认遮挡、画幅、分区和机位新修订")
+    for key, old in records.items():
+        current = plan.channels.get(key)
+        if current and (current.revision < old.revision or (
+                old.fingerprint and current.revision == old.revision and current.fingerprint != old.fingerprint)):
+            raise PermissionError("机位修订已回退或同版规则已变化")
+    return records, pending
+
+
 @contextmanager
 def camera_access(runtime: Path, config: Path, plan: Plan, *, task: str | None = None,
                   approval: int | None = None) -> Iterator[None]:
@@ -76,15 +97,7 @@ def camera_access(runtime: Path, config: Path, plan: Plan, *, task: str | None =
         if load_plan(config) != plan or not os.path.samestat(os.fstat(plan_fd), config.lstat()):
             raise PermissionError("授权计划已更新")
         path = config.parent / f".maintenance.{plan.shop}.{plan.gateway}.json"
-        records = _load(path)
-        pending = next((key for key, item in records.items() if item.fingerprint is None), None)
-        if pending is not None and pending != task:
-            raise PermissionError("维护后须确认遮挡、画幅、分区和机位新修订")
-        for key, old in records.items():
-            current = plan.channels.get(key)
-            if current and (current.revision < old.revision or (
-                    old.fingerprint and current.revision == old.revision and current.fingerprint != old.fingerprint)):
-                raise PermissionError("机位修订已回退或同版规则已变化")
+        records, pending = review(config, plan, task)
         if task is not None:
             if task not in plan.channels:
                 raise PermissionError("维护通道未获授权")

@@ -6,13 +6,11 @@
 
 import argparse
 import asyncio
-import ctypes
 import fcntl
 import logging
 import os
 import re
 import stat
-import sys
 import time
 from collections.abc import Callable
 from contextlib import ExitStack, suppress
@@ -29,6 +27,7 @@ from .identity import MAX_SDP_BYTES, Identity
 from .negotiation import Negotiation
 from .pairing import Pairing
 from .recovery import Recovery
+from .rendezvous import synchronized
 from .signals import Signal, SignalSession
 from .transport import Failure, Route
 
@@ -237,38 +236,6 @@ def _elapsed(start: float) -> int:
     return round((time.monotonic() - start) * 1000)
 
 
-class _NtpTime(ctypes.Structure):
-    """Linux x86_64 的 glibc sys/timex.h 只读 ntptimeval，保留全部 ABI 字段。"""
-
-    _fields_ = [
-        ("seconds", ctypes.c_long),
-        ("micros", ctypes.c_long),
-        ("max_error", ctypes.c_long),
-        ("estimated_error", ctypes.c_long),
-        ("tai", ctypes.c_long),
-        ("reserved", ctypes.c_long * 4),
-    ]
-
-
-def _synchronized() -> bool:
-    """直接只读查询内核校时状态，隔离网络无需访问宿主机的 D-Bus 套接字。"""
-    if (
-        sys.platform != "linux"
-        or os.uname().machine != "x86_64"
-        or ctypes.sizeof(_NtpTime) != 72
-    ):
-        return False
-    try:
-        read = ctypes.CDLL(None).ntp_gettimex
-        read.argtypes = [ctypes.POINTER(_NtpTime)]
-        read.restype = ctypes.c_int
-        state: int = read(ctypes.byref(_NtpTime()))
-    except (AttributeError, OSError):
-        return False
-    # TIME_OK 与闰秒过渡状态有效，TIME_ERROR (5) 或系统调用失败均拒绝。
-    return 0 <= state < 5
-
-
 async def _barrier(root: Path, side: str) -> None:
     """仅供隔离用例在双方断开后停止临时代理及测试 Broker。
 
@@ -454,7 +421,7 @@ def _run(args: argparse.Namespace) -> None:
                 rounds=args.rounds,
                 age=args.outage_age,
                 probe=args.probe_dir,
-                synchronized=_synchronized,
+                synchronized=synchronized,
             )
 
             async def reconnect() -> None:

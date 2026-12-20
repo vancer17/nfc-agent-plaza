@@ -1,0 +1,4 @@
+# Python 3.13，Linux x86_64。复用已锁定的 R0 加密、二维码和直连依赖。
+-r ../store-interconnect/requirements-direct.txt
+sqlalchemy==2.0.59 --hash=sha256:2575064cf25c0860d9a49cb29bc732f465c696782014a892f5778c5cca2d9dc4
+greenlet==3.5.6 --hash=sha256:f98e8215e172f567ce80eeaed9107fb4d32b6c44f26983d9b8334658136a205a

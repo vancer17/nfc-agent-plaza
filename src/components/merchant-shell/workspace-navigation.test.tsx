@@ -20,6 +20,19 @@ vi.mock("next/navigation", () => ({
 }));
 
 describe("商家工作台入口", () => {
+  it("管理员查看互联时只高亮门店管理，其他栏目没有互联参数",
+    /** 桌面与抽屉都使用本组件。未启用时仅显示系统开关。 */
+    (): void => {
+      Object.assign(route, { pathname: "/merchant/stores", search: "tab=federation&invite=private" });
+      render(<WorkspaceNavigation account={{ role: "admin", username: "店长", permissions: [], sessionId: "test" }} />);
+      expect(screen.getByRole("link", { current: "page" })).toHaveAccessibleName("门店管理");
+      expect(screen.queryByRole("link", { name: "门店互联" })).not.toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "服务管理" })).toHaveAttribute("href", "/merchant/system?tab=services");
+      expect(screen.getByRole("link", { name: "用户管理" })).toHaveAttribute("href", "/merchant/system?tab=users");
+      expect(screen.getByRole("link", { name: "门店管理" })).toHaveAttribute("href", "/merchant/stores");
+    },
+  );
+
   it("首屏路由就绪后保留经营筛选，监控入口始终先选店",
     /** 避免首屏快速点击丢失筛选，同时验证监控入口不继承门店。 */
     (): void => {

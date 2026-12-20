@@ -33,6 +33,7 @@ class Negotiation:
         manual: bool = False,
         control: bool = False,
         recovery: bool = False,
+        federation: bool = False,
     ) -> None:
         """锁定授权方向和唯一发起者，独立生成本端挑战。
 
@@ -42,6 +43,7 @@ class Negotiation:
         :param manual: 将文件交换与 MQTT 的协商上下文分开。
         :param control: 用不同握手摘要隔离 M4 控制连接与 M3 一次性问答。
         :param recovery: M5 禁止复用普通 M4 试验的协商证明。
+        :param federation: R1 只接受已确认关系，隔离实际业务和试验通道。
         """
         self._node = node
         self._recovery = recovery
@@ -54,6 +56,10 @@ class Negotiation:
             if manual or not control:
                 raise ValueError("恢复仅接受 MQTT 控制连接")
             self._carrier += "-recovery-v1"
+        if federation:
+            if lab or not recovery:
+                raise ValueError("互联仅接受持续核验身份的正式网络连接")
+            self._carrier += "-federation-v1"
         self._remote_nonce = ""
         peer = node._peer(self._row)
         self.peer = peer

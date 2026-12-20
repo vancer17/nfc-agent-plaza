@@ -7,6 +7,8 @@ import { Menu, X } from "lucide-react";
 import { Suspense, useEffect, useRef, useState, type JSX } from "react";
 import { readSource, workspace as studio, workspaceLocation } from "@/components/c1/navigation";
 import { A1_EXPERIENCE_HREF } from "@/domain/agent-catalog";
+import { useLocalService } from "@/components/federation/navigation-sync";
+import { isEnabled } from "@/domain/federation";
 import { SHOP_APPLICATIONS } from "@/domain/shops";
 import { accountHome, type AccountSummary, MERCHANT_ROUTES, workspaceGroups, workspaceAppHref, workspaceOverviewHref } from "./navigation-items";
 
@@ -58,6 +60,8 @@ function DashboardNavigation({ pathname, ...props }: LinksProps): JSX.Element {
 
 /** 导航高亮依据业务地址，门店范围仅用于有对应筛选器的页面。 */
 function NavigationLinks({ pathname, shop: candidate, tab, onSelect, overviewOnly, account }: LinksProps): JSX.Element {
+  const service = useLocalService();
+  const viewer = account && service ? { ...account, federation: isEnabled(service.status) } : account;
   const shop = candidate && /^[a-zA-Z0-9_-]{1,90}$/.test(candidate) ? candidate : undefined;
   /** 监控栏目始终先选店，从单店预览转到其他经营栏目时仍保留门店范围。 */
   function scopedHref(href: string): LinkProps["href"] {
@@ -74,7 +78,7 @@ function NavigationLinks({ pathname, shop: candidate, tab, onSelect, overviewOnl
   }
   return (
     <nav aria-label="工作台导航" className="b-workspace-nav">
-      {workspaceGroups(account).map(/** 仅显示当前账号可访问的栏目。 */ (group): JSX.Element => (
+      {workspaceGroups(viewer).map(/** 仅显示当前账号可访问的栏目。 */ (group): JSX.Element => (
         <section key={group.label} aria-label={group.label}>
           <p className="b-nav-group-label">{group.label}</p>
           <ul>
@@ -82,6 +86,7 @@ function NavigationLinks({ pathname, shop: candidate, tab, onSelect, overviewOnl
               <li key={href}>
                 <Link
                   href={scopedHref(href)}
+                  prefetch={href === MERCHANT_ROUTES.FEDERATION ? false : undefined}
                   replace={href === MERCHANT_ROUTES.MONITOR && pathname === href}
                   className="b-workspace-nav-link"
                   aria-current={pathname === MERCHANT_ROUTES.SYSTEM
@@ -91,6 +96,8 @@ function NavigationLinks({ pathname, shop: candidate, tab, onSelect, overviewOnl
                 >
                   <Icon size={17} strokeWidth={1.7} aria-hidden="true" />
                   {label}
+                  {href === MERCHANT_ROUTES.FEDERATION &&
+                    <span aria-hidden="true" className="ml-auto rounded bg-amber-50 px-1.5 py-0.5 text-xs text-amber-800">试验性</span>}
                 </Link>
               </li>
             ))}

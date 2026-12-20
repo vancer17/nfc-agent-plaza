@@ -5,7 +5,10 @@
 网络请求，且不能用计算结果代替本地授权或消息时效校验。
 """
 
+import ctypes
 import math
+import os
+import sys
 from dataclasses import dataclass
 
 from .credentials import BEIJING
@@ -15,6 +18,66 @@ from .relations import SKEW
 _BEIJING_MINUTES = int(BEIJING.utcoffset(None).total_seconds() // 60)
 _WIDTH = 30
 _FIRST = 60
+
+
+RETRYABLE = frozenset(
+    {
+        "closed",
+        "path",
+        "network",
+        "heartbeat",
+        "control_timeout",
+        "expired",
+        "ice",
+        "ready",
+        "dtls",
+        "no_candidate",
+        "stun_dns",
+        "contact",
+        "window",
+    }
+)
+_BACKOFF = (1, 2, 4, 8, 12)
+
+
+def backoff(failures: int) -> float:
+    """在同一次故障内逐步放缓重连，调用者按本轮剩余窗口截断。
+
+    :param failures: 本次故障内已结束的退避次数。
+    """
+    return _BACKOFF[min(failures, len(_BACKOFF) - 1)]
+
+
+class _NtpTime(ctypes.Structure):
+    """Linux x86_64 的 glibc sys/timex.h 只读 ntptimeval，保留全部 ABI 字段。"""
+
+    _fields_ = [
+        ("seconds", ctypes.c_long),
+        ("micros", ctypes.c_long),
+        ("max_error", ctypes.c_long),
+        ("estimated_error", ctypes.c_long),
+        ("tai", ctypes.c_long),
+        ("reserved", ctypes.c_long * 4),
+    ]
+
+
+def synchronized() -> bool:
+    """直接只读查询内核校时状态，隔离网络无需访问宿主机的 D-Bus 套接字。"""
+    if (
+        sys.platform != "linux"
+        or os.uname().machine != "x86_64"
+        or ctypes.sizeof(_NtpTime) != 72
+    ):
+        return False
+    try:
+        read = ctypes.CDLL(None).ntp_gettimex
+        read.argtypes = [ctypes.POINTER(_NtpTime)]
+        read.restype = ctypes.c_int
+        state: int = read(ctypes.byref(_NtpTime()))
+    except (AttributeError, OSError):
+        return False
+    # TIME_OK 与闰秒过渡状态有效，TIME_ERROR (5) 或系统调用失败均拒绝。
+    return 0 <= state < 5
 
 
 def _period(age: float) -> int:

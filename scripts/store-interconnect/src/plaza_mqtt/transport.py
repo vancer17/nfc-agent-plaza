@@ -156,6 +156,17 @@ class _Client(mqtt.Client):
         if route.wss:
             self.ws_set_options(path="/mqtt")
 
+    def close(self) -> None:
+        """退出 I/O 线程后立即释放 Paho 2.1 的传输和回环唤醒套接字。
+
+        loop_stop 只等待线程。Session 与回调存在循环引用，不能等待析构时才释放。
+        """
+        try:
+            self.disconnect()
+        finally:
+            self.loop_stop()
+            self._reset_sockets()
+
     def _sock_recv(self, bufsize: int) -> bytes:
         """累计 Paho 从传输层成功读取的 MQTT 报文字节，不含 TLS 和 WebSocket 封装。
 
@@ -506,8 +517,7 @@ class Session:
 
     def __exit__(self, exc_type: object, *_: object) -> None:
         """关闭短会话并等待网络线程回收。"""
-        self._client.disconnect()
-        self._client.loop_stop()
+        self._client.close()
         if exc_type is None and self._breach:
             raise Failure("late_unauthorized_delivery")
         if exc_type is None and self._overflow:

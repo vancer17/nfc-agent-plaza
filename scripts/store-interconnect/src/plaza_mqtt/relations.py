@@ -136,16 +136,26 @@ class _Status:
 class Relations:
     """私有、单机的实验账本，使用独立密钥认证快照并原子替换。"""
 
-    def __init__(self, root: Path, identity: Identity, pin: Path, status: Path) -> None:
+    def __init__(
+        self,
+        root: Path,
+        identity: Identity,
+        pin: Path,
+        status: Path,
+        *,
+        persistent: bool = False,
+    ) -> None:
         """绑定签发根、本机身份和离线状态清单。
 
         :param root: 每个节点独占的 0700 状态目录。
         :param identity: 本机已激活的签名身份。
         :param pin: 受信签发公钥路径。
         :param status: 当前有效身份清单路径。
+        :param persistent: 产品关系在授权到期后仅用于身份核验，业务权限由来源端另行检查。
         """
         root.mkdir(mode=0o700, exist_ok=True)
         self._root = root
+        self._persistent = persistent
         self._identity = identity
         self._verifier = Ed25519PublicKey.from_public_bytes(read_file(pin))
         self._status_file = status
@@ -158,6 +168,11 @@ class Relations:
         with self._locked(refresh=True):
             pass
         self._status.check(identity.peer)
+
+    @property
+    def valid_until_ms(self) -> int:
+        """返回当前签名清单的最晚使用时间，不向浏览器传递纳秒序号。"""
+        return self._status.serial // 1_000_000 + _STATUS_SECONDS * 1000
 
     def refresh(self) -> None:
         """持续恢复时核验新签名清单，仍只接受初始信任根和不回退的版本。"""
@@ -230,7 +245,10 @@ class Relations:
             serial, entries = self._read(cipher, path) if path.exists() else (0, {})
             before = entries.copy()
             now = int(time.time())
-            entries = {k: v for k, v in entries.items() if v.relation.grant.until > now}
+            if not self._persistent:
+                entries = {
+                    k: v for k, v in entries.items() if v.relation.grant.until > now
+                }
             yield entries
             if before != entries or serial != self._status.serial:
                 payload = canonical(

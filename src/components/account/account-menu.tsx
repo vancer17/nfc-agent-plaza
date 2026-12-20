@@ -7,6 +7,7 @@ import Link from "next/link";
 import { useEffect, useLayoutEffect, useId, useRef, useState, type JSX } from "react";
 import { ChevronDown, CircleUserRound, KeyRound, LogOut, MonitorSmartphone } from "lucide-react";
 import { accountHome, systemHref, type AccountSummary } from "@/components/merchant-shell/navigation-items";
+import { federationReturn } from "@/domain/workspace-access";
 import { accountRequest, notice, signedOut } from "./client";
 import { activateWorkspace, clearWorkspaceStorage } from "./workspace-storage";
 import styles from "./menu.module.css";
@@ -33,7 +34,8 @@ function useSessionCheck(sessionId: string): void {
           const { account } = await accountRequest("status", undefined, request.signal);
           if (request.signal.aborted || account?.sessionId === sessionId) return;
           clearWorkspaceStorage();
-          const next = encodeURIComponent(location.pathname + location.search);
+          const path = location.pathname + location.search;
+          const next = encodeURIComponent(federationReturn(path) ?? path);
           window.location.replace(account ? accountHome(account) : "/login?next=" + next);
         } catch { /* 网络异常时保留当前草稿，各业务 API 独立核验权限。 */ }
       }

@@ -23,27 +23,8 @@ from .control import ControlSession, require
 from .control_trial import query_sample
 from .credentials import write_file
 from .negotiation import Negotiation
-from .rendezvous import Rendezvous, Window
+from .rendezvous import RETRYABLE, Rendezvous, Window, backoff
 from .transport import Failure
-
-_RETRYABLE = frozenset(
-    {
-        "closed",
-        "path",
-        "network",
-        "heartbeat",
-        "control_timeout",
-        "expired",
-        "ice",
-        "ready",
-        "dtls",
-        "no_candidate",
-        "stun_dns",
-        "contact",
-        "window",
-    }
-)
-_BACKOFF = (1, 2, 4, 8, 12)
 
 
 class Recovery:
@@ -225,7 +206,7 @@ class Recovery:
         try:
             await connect()
         except DirectError as exc:
-            if exc.stage not in _RETRYABLE:
+            if exc.stage not in RETRYABLE:
                 raise
             return exc.stage
         except Failure as exc:
@@ -278,7 +259,7 @@ class Recovery:
                 continue
             if stage == "window" and not self.remaining():
                 continue
-            delay: float = _BACKOFF[min(failures, len(_BACKOFF) - 1)]
+            delay = backoff(failures)
             failures += 1
             delay = min(float(delay), self.remaining())
             self.record(

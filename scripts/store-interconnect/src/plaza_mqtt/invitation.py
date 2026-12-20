@@ -49,6 +49,21 @@ def parse_invitation(link: str) -> str:
     return token
 
 
+def invitation_png(token: str) -> bytes:
+    """在内存中生成单码 PNG，工作台不落地保存一次性邀请。
+
+    :param token: 本机签出的邀请。
+    """
+    data = invitation_link(token).encode("ascii")
+    buffer = BytesIO()
+    try:
+        code = segno.make_qr(data, mode="byte", error="m")
+    except segno.DataOverflowError:
+        code = segno.make_qr(data, mode="byte", error="l")
+    code.save(buffer, kind="png", scale=6, border=4)
+    return buffer.getvalue()
+
+
 def write_invitation(path: Path, token: str) -> None:
     """仅在本地原子创建私有邀请文件，已有不同内容时拒绝覆盖。
 
@@ -57,13 +72,7 @@ def write_invitation(path: Path, token: str) -> None:
     """
     data = invitation_link(token).encode("ascii")
     if path.suffix == ".png":
-        buffer = BytesIO()
-        try:
-            code = segno.make_qr(data, mode="byte", error="m")
-        except segno.DataOverflowError:
-            code = segno.make_qr(data, mode="byte", error="l")
-        code.save(buffer, kind="png", scale=6, border=4)
-        data = buffer.getvalue()
+        data = invitation_png(token)
     elif path.suffix != ".link":
         raise ValueError("邀请文件需使用 .link 或 .png 扩展名")
     write_file(path, data)

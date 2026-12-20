@@ -31,3 +31,23 @@ it("回环开发和共享演示保持原入口", /** 不给演示站点附加固
   vi.stubEnv("MERCHANT_ORIGIN", "http://127.0.0.1:3000");
   expect(location("/merchant")).toBeNull();
 });
+
+it.each([
+  ["/merchant/federation?token=private&tab=services", "/merchant/federation"],
+  ["/merchant/system?tab=services&code=private", "/merchant/system?tab=services"],
+  ["/merchant/stores?tab=federation&invite=private", "/merchant/stores?tab=federation"],
+  ["/merchant/stores?tab=federation&tab=other", "/merchant/stores"],
+])("互联入口 %s 不向 HTTPS 站点或重新登录流程传递邀请",
+  /** 既检查跨站点重定向，又检查统一布局和独立页面使用的回跳标头。 */
+  (path: string, expected: string): void => {
+    vi.stubEnv("MERCHANT_ORIGIN", origin);
+    const original = path + "&shop=private&card=private&from=private";
+    expect(location(original)).toBe(origin + expected);
+    const login = "/login?" + new URLSearchParams({ next: original });
+    expect(location(login)).toBe(origin + "/login?" + new URLSearchParams({ next: expected }));
+    const request = new NextRequest(origin + original, {
+      headers: { host: "plaza.test:8443", "x-plaza-return": "/merchant/federation?invite=private" },
+    });
+    expect(proxy(request).headers.get("x-middleware-request-x-plaza-return")).toBe(expected);
+  },
+);

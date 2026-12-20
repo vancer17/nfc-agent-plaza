@@ -8,6 +8,7 @@ from .fairness import FairQueue, PublishPacer
 from .identity import Identity, PeerIdentity
 from .invitation import (
     invitation_link,
+    invitation_png,
     parse_invitation,
     read_invitation,
     write_invitation,
@@ -16,7 +17,7 @@ from .multiplex import Multiplex
 from .negotiation import Negotiation
 from .pairing import Applicant, Confirmation, Invitation, Pairing, Review
 from .relations import Grant, Relation
-from .rendezvous import Rendezvous, Window
+from .rendezvous import RETRYABLE, Rendezvous, Window, backoff, synchronized
 from .signals import Signal, SignalSession
 from .transport import Failure, Inbox, Receipt, Route, Session
 
@@ -47,6 +48,7 @@ def __getattr__(name: str) -> object:
 
 
 __all__ = [
+    "RETRYABLE",
     "Account",
     "Applicant",
     "Confirmation",
@@ -75,10 +77,13 @@ __all__ = [
     "Signal",
     "SignalSession",
     "Window",
+    "backoff",
     "enroll",
     "generate",
     "invitation_link",
+    "invitation_png",
     "parse_invitation",
     "read_invitation",
+    "synchronized",
     "write_invitation",
 ]

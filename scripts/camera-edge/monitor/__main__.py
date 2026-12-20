@@ -6,15 +6,13 @@ import logging
 import os
 import signal
 import socket
-import stat
 import struct
-from collections.abc import Iterator
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import AsyncExitStack
 from pathlib import Path
 
 import cv2
 
-from camera_edge.config import private_dir
+from camera_edge import bind_local as _bind
 from traffic.config import load_plan
 from traffic.maintenance import camera_access
 
@@ -24,32 +22,6 @@ from .rtc_udp import media_loop_factory
 
 _LOG = logging.getLogger(__name__)
 _LIMIT = 8  # 有界并发，限制工作台慢连接和同时提交的 CPU 任务数量。
-
-
-@contextmanager
-def _bind(path: Path, uid: int) -> Iterator[socket.socket]:
-    """自用时要求独占目录，跨账号时仅允许受控组穿行，按本机账号核验每次连接。"""
-    info = path.parent.lstat()
-    shared = uid != os.getuid()
-    if shared:
-        if (uid <= 0 or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_mode & 0o777 != 0o710 or info.st_gid not in {*os.getgroups(), os.getgid()}):
-            raise PermissionError("跨账号的套接字需独立的 0710 共享组目录和非特权 Web 账号")
-    else:
-        private_dir(path.parent)
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-        listener.bind(str(path))
-        original = path.lstat()
-        try:
-            if shared:
-                os.chown(path, -1, info.st_gid)
-            path.chmod(0o660 if shared else 0o600)
-            listener.listen(_LIMIT)
-            listener.setblocking(False)
-            yield listener
-        finally:
-            if path.is_socket() and os.path.samestat(path.lstat(), original):
-                path.unlink()
 
 
 async def serve(bridge: Bridge, listener: socket.socket, uid: int, stream: socket.socket | None = None,

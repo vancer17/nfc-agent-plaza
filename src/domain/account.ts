@@ -13,6 +13,8 @@ export const permissionLabels = {
   "monitor.analysis.manage": "启停客流分析",
   "system.user.manage": "管理用户和权限",
   "system.terminal.manage": "管理登录终端",
+  /** 管理本机互联服务、方向授权和只读协作目录。 */
+  "system.federation.manage": "管理门店互联",
   "system.audit.view": "查看操作日志",
 } as const;
 
