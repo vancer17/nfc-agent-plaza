@@ -143,7 +143,14 @@ class Pairing:
     """独立节点的短会话处理器。本地账本与身份清单跨进程保留，未完成邀请仅驻留内存。"""
 
     def __init__(
-        self, device: Path, state: Path, issuer: Path, status: Path, broker: str
+        self,
+        device: Path,
+        state: Path,
+        issuer: Path,
+        status: Path,
+        broker: str,
+        *,
+        persistent: bool = False,
     ) -> None:
         """加载受信配置，不从二维码接受部署地址或签发公钥。
 
@@ -152,11 +159,28 @@ class Pairing:
         :param issuer: 受信签发公钥。
         :param status: 发证端签名的当前清单。
         :param broker: 本机受信部署名。
+        :param persistent: 长期保留节点配对，产品必须独立校验每次业务授权。
         """
         self._identity = Identity.load(device, issuer, broker)
         self.peer = self._identity.peer
-        self._book = Relations(state, self._identity, issuer, status)
+        self._book = Relations(
+            state, self._identity, issuer, status, persistent=persistent
+        )
         self._seen: dict[str, int] = {}
+
+    def refresh(self) -> int:
+        """重新核对节点身份和签名清单，返回有效期上界（Unix 毫秒）。"""
+        self._book.refresh()
+        return self._book.valid_until_ms
+
+    def remote(self, relation: Relation) -> PeerIdentity:
+        """验证关系对应的对端证书和当前成员资格。
+
+        :param relation: 双端核对过的关系。
+        """
+        peer = self._peer(relation)
+        self._book.check_peer(peer)
+        return peer
 
     def _send(
         self, peer: PeerIdentity, tag: str, rid: str, kind: str, body: dict[str, object]
@@ -391,6 +415,13 @@ class Pairing:
         row = self._book.find(reference, source=source)
         return row.tag, self._peer(row).username
 
+    def confirmed(self, reference: str) -> Relation:
+        """通过非敏感恢复编号重新核实已完成关系。
+
+        :param reference: 正式业务提交时保存的双方配对编号。
+        """
+        return self._book.find(reference)
+
     def active(self, tag: str) -> Relation:
         """取得本机已确认且未撤销的配对，不提供任意业务调用。
 
@@ -436,6 +467,11 @@ class Invitation:
         self._reviews: dict[str, Review] = {}
         self._selected: Relation | None = None
         self._closed = False
+
+    @property
+    def deadline(self) -> int:
+        """签名邀请到期的 Unix 秒。"""
+        return self._deadline
 
     def _live(self) -> None:
         """过期、已取消或已消费的邀请不再接受状态变更。"""
@@ -552,6 +588,16 @@ class Applicant:
         self._review: Review | None = None
         self._receipt: str | None = None
         self._closed = False
+
+    @property
+    def source(self) -> PeerIdentity:
+        """已核验邀请的签发节点，供产品检查同主体配对清单。"""
+        return self._attempt.source
+
+    @property
+    def deadline(self) -> int:
+        """已核验邀请的截止时间（Unix 秒）。"""
+        return self._attempt.deadline
 
     def _matches(self, packet: Signal) -> None:
         """拒绝切换邀请、跨申请及晚到的批准。
