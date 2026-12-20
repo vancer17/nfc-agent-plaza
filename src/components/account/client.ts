@@ -3,7 +3,7 @@
  * 浏览器不保存口令、初始化凭证或离线恢复码。
  */
 import { can, type AccountDashboard, type AccountProfile, type AccountUser } from "@/domain/account";
-import { workspacePermission } from "@/domain/workspace-access";
+import { federationReturn, workspacePermission } from "@/domain/workspace-access";
 import { accountHome, MERCHANT_ROUTES, systemSections } from "@/components/merchant-shell/navigation-items";
 import { clearWorkspaceStorage } from "./workspace-storage";
 
@@ -73,6 +73,11 @@ export function nextPage(account: AccountProfile, next?: string): string {
   if (!next || !next.startsWith("/") || /[\\\t\r\n]/.test(next) || next.startsWith("//")) return home;
   const target = new URL(next, "https://workspace.invalid");
   if (target.origin !== "https://workspace.invalid" || target.pathname.startsWith("//")) return home;
+  const entry = federationReturn(target.pathname + target.search);
+  if (entry) {
+    if (target.searchParams.getAll("tab").length > 1 || !can(account, "system.federation.manage")) return home;
+    return entry;
+  }
   if (target.pathname === MERCHANT_ROUTES.SYSTEM) {
     const tabs = target.searchParams.getAll("tab");
     if (tabs.length > 1 || (tabs[0] && tabs[0] !== "profile" && !systemSections(account).some(

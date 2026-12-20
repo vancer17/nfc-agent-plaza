@@ -3,10 +3,11 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent, type JSX, type KeyboardEvent } from "react";
 import { ChevronRight, ImagePlus, Plus, Search, Store, X } from "lucide-react";
 import type { CoverView, ShopConfig } from "@/domain/shops";
 import type { MerchantCategory } from "@/domain/a1/schema";
+import { useStoreLink } from "@/components/federation/store-link";
 import { uploadShopPhoto } from "./photo-editor";
 import { CoverEditor } from "./cover-editor";
 import { CoverFrame } from "./cover-frame";
@@ -16,8 +17,15 @@ import { directoryQuery, getDirectoryFilters, type DirectoryFilters } from "./st
 import styles from "./stores.module.css";
 import layout from "./directory-editor.module.css";
 
+/** 权限由工作台账号决定。互联目录只接受显式的正式管理员授权。 */
+interface StoreDirectoryProps {
+  canCreate?: boolean;
+  canFederate?: boolean;
+  initialFederation?: boolean;
+}
+
 /** 读取真实门店，区分初次登记、筛选无结果和读取失败。 */
-export function StoreDirectory({ canCreate = true }: { canCreate?: boolean }) {
+export function StoreDirectory({ canCreate = true, canFederate = false, initialFederation = false }: StoreDirectoryProps): JSX.Element {
   const router = useRouter();
   const [shops, setShops] = useState<ShopConfig[] | null>(null);
   const [loadingAttempt, setLoadingAttempt] = useState(0);
@@ -32,6 +40,8 @@ export function StoreDirectory({ canCreate = true }: { canCreate?: boolean }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const dialog = useRef<HTMLDialogElement>(null);
+  const federation = useStoreLink(canFederate, initialFederation,
+    /** 仅登记本地门店，沿用原草稿和封面重试流程。 */ (): void => dialog.current?.showModal());
   const submitting = useRef(false);
 
   useEffect(() => {
@@ -97,23 +107,44 @@ export function StoreDirectory({ canCreate = true }: { canCreate?: boolean }) {
     if (created) setLoadingAttempt((value) => value + 1);
   }
 
+  /** 两个目录的键盘焦点和当前选中项保持一致。 */
+  function navigateTabs(event: KeyboardEvent<HTMLDivElement>): void {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const remote = event.key === "End" || (event.key !== "Home" && !federation.active);
+    event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')[remote ? 1 : 0]?.focus();
+    federation.select(remote);
+  }
+
   const keyword = filters.name.trim().toLocaleLowerCase();
   const matches = (shops ?? []).filter((shop) => (!filters.status || shop.status === filters.status)
     && shop.merchant.name.toLocaleLowerCase().includes(keyword));
-  const registerButton = canCreate && <button className="b-button-primary" type="button" onClick={() => dialog.current?.showModal()}>
-    <Plus aria-hidden="true" size={17} />注册门店
+  const registerButton = canCreate && <button className="b-button-primary" type="button" onClick={federation.add}>
+    <Plus aria-hidden="true" size={17} />添加门店
   </button>;
 
   return <div className="b-workspace-page">
     <header className="b-page-header"><div>
       <p className={layout.breadcrumb}>经营管理<ChevronRight size={13} aria-hidden="true" />门店管理</p>
       <h1 className={styles.pageTitle}>门店管理</h1>
-    </div>{!!shops?.length && !loadError && registerButton}</header>
-    {loadError ? <div role="alert" className={styles.error}>{loadError} <button className={styles.textAction} onClick={() => setLoadingAttempt((n) => n + 1)}>重新读取</button></div>
+    </div>
+      <div className={layout.storeActions}>
+        {registerButton}
+      </div>
+    </header>
+    {federation.enabled && <div className={layout.tabs} role="tablist" aria-label="门店类型" onKeyDown={navigateTabs}>
+      <button type="button" role="tab" tabIndex={federation.active ? -1 : 0} aria-selected={!federation.active}
+        onClick={/** 返回上次筛选的本地门店。 */ (): void => federation.select(false)}>本地门店</button>
+      <button type="button" role="tab" tabIndex={federation.active ? 0 : -1} aria-selected={federation.active}
+        onClick={/** 单独核对协作授权。 */ (): void => federation.select(true)}>互联门店</button>
+    </div>}
+    {federation.warning}
+    {federation.panel ?? (loadError ? <div role="alert" className={styles.error}>{loadError} <button className={styles.textAction} onClick={() => setLoadingAttempt((n) => n + 1)}>重新读取</button></div>
       : !shops ? <p role="status">正在读取门店…</p>
       : shops.length === 0 ? <section className={styles.empty}>
         <span className={layout.emptyIcon}><Store aria-hidden="true" size={27} /></span>
-        <h2>{canCreate ? "尚未登记门店" : "暂无可管理的门店"}</h2><p>{canCreate ? "注册后，可为门店配置评价对象、照片和顾客入口。" : "请联系管理员分配门店。"}</p>{registerButton}
+        <h2>{canCreate ? "尚未登记门店" : "暂无可管理的门店"}</h2>
+        <p>{federation.enabled ? "点击「添加门店」登记本地门店，或接收其他门店的邀请。" : canCreate ? "注册后，可为门店配置评价对象、照片和顾客入口。" : "请联系管理员分配门店。"}</p>
       </section>
       : <section className={layout.directory} aria-labelledby="shop-directory-title">
         <h2 id="shop-directory-title">门店清单 <span>{shops.length}</span></h2>
@@ -136,17 +167,21 @@ export function StoreDirectory({ canCreate = true }: { canCreate?: boolean }) {
             <td><span className={styles.status} data-state={shop.status}>{STATUS_LABELS[shop.status]}</span></td>
             <td data-label="已选应用">{APPLICATIONS.filter((app) => shop.enabledApps.includes(app.id)).map((app) => app.name).join("、") || "未选择"}</td>
             <td data-label="点位数">{shop.cards.length}</td>
-            <td><Link className={styles.textAction} aria-label={"管理" + shop.merchant.name}
-              href={"/merchant/stores/" + shop.merchant.id + directoryQuery(filters)}>管理<ChevronRight size={14} aria-hidden="true" /></Link></td>
+            <td><div className={layout.rowActions}>
+              {federation.enabled && <button type="button" className={styles.textAction}
+                onClick={/** 按该行真实门店 ID 核对来源。 */ (): void => federation.share(shop.merchant.id)}>共享客流</button>}
+              <Link className={styles.textAction} aria-label={"管理" + shop.merchant.name}
+              href={"/merchant/stores/" + shop.merchant.id + directoryQuery(filters)}>管理<ChevronRight size={14} aria-hidden="true" /></Link></div></td>
           </tr>;
         })}</tbody></table> : <div className={layout.noMatches}><p>没有符合条件的门店</p>
           <button type="button" className={styles.textAction} onClick={() => filter({ name: "", status: "" })}>清除筛选</button></div>}
-      </section>}
+      </section>)}
+    {federation.overlay}
     {canCreate && <dialog ref={dialog} className={layout.registerDialog} aria-labelledby="register-shop-title"
       onClose={event => { if (event.target === event.currentTarget) resetRegistration(); }}
       onCancel={(event) => { if (submitting.current) event.preventDefault(); }}>
       <form onSubmit={register}>
-        <div className={layout.dialogHead}><h2 id="register-shop-title">注册门店</h2>
+        <div className={layout.dialogHead}><h2 id="register-shop-title">注册本地门店</h2>
           <button type="button" disabled={busy} aria-label="关闭注册面板" onClick={() => dialog.current?.close()}><X size={19} /></button></div>
         <fieldset disabled={busy} className={layout.dialogFields}>
           <label className={styles.field}>门店名称<input autoFocus readOnly={!!created} required maxLength={80} placeholder="填写顾客熟悉的店名" value={name} onChange={(e) => setName(e.target.value)} /></label>

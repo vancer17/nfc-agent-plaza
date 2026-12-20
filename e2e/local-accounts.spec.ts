@@ -80,6 +80,10 @@ test("从监控深链初始化，分店授权与终端撤销不影响顾客或�
       await form.getByRole("button", { name: "确认保存" }).click();
       await expect(form).toBeHidden();
       const staff = await worker.newPage();
+      let federationRequests = 0;
+      staff.on("request", /** 店员访问门店清单不应读取节点状态。 */ (request): void => {
+        if (new URL(request.url()).pathname === "/api/federation") federationRequests++;
+      });
       await staff.goto("/merchant/stores");
       await staff.locator("[name=username]").fill("试验店员");
       await staff.locator("[name=password]").fill(password);
@@ -88,6 +92,15 @@ test("从监控深链初始化，分店授权与终端撤销不影响顾客或�
       await expect(staff.getByText("第一家门店").first()).toBeVisible();
       await expect(staff.getByText("第二家门店")).toHaveCount(0);
       await expect(staff.getByText("用户管理")).toHaveCount(0);
+      // 能管理已分配门店的店员即使指定互联页签，也只能访问本地清单。
+      await staff.goto("/merchant/stores?tab=federation");
+      await expect(staff.getByRole("rowheader", { name: /第一家门店/ })).toBeVisible();
+      await expect(staff.getByRole("button", { name: /添加门店|共享客流|关闭互联/ })).toHaveCount(0);
+      await expect(staff.getByRole("tab", { name: "互联门店" })).toHaveCount(0);
+      await expect(staff.getByRole("link", { name: /门店互联|服务管理/ })).toHaveCount(0);
+      expect(federationRequests).toBe(0);
+      const access = await staff.request.post("/api/federation", { headers, data: { op: "status" } });
+      expect(access.status()).toBe(403);
       const denied = await staff.request.get("/api/merchant/shops/" + stores[1]);
       expect([403, 404]).toContain(denied.status());
       expect((await staff.request.get("/api/monitor/channels?shop=" + stores[0])).status()).toBe(403);

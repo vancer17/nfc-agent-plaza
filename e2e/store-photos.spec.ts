@@ -23,11 +23,13 @@ async function save(page: Page, name: string): Promise<ShopConfig> {
   return (await received.json()).shop;
 }
 
-test("门店照片按店铺、对象与公开范围展示，顾客可独立完成评价", async ({ browser, page }) => {
+test("门店照片按店铺、对象与公开范围展示，顾客可独立完成评价",
+  /** 从本地登记入口创建真实门店并检查顾客可见范围。 */
+  async ({ browser, page }): Promise<void> => {
   test.setTimeout(75_000);
   const name = "青禾相册-" + crypto.randomUUID().slice(0, 8);
   await page.goto("/merchant/stores");
-  await page.getByRole("button", { name: "注册门店" }).click();
+  await page.getByRole("button", { name: "添加门店", exact: true }).click();
   await page.getByLabel("门店名称", { exact: true }).fill(name);
   await page.getByRole("button", { name: "登记并配置" }).click();
   await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
@@ -171,12 +173,14 @@ test("门店照片按店铺、对象与公开范围展示，顾客可独立完�
   }
 });
 
-test("注册封面和相册复用取景，取消不改图，应用保存后顾客首页与预览一致", async ({page}) => {
+test("注册封面和相册复用取景，取消不改图，应用保存后顾客首页与预览一致",
+  /** 本地登记和相册编辑应共享封面取景结果。 */
+  async ({ page }): Promise<void> => {
   test.setTimeout(85_000);
   const name = "取景验收-" + crypto.randomUUID().slice(0, 8);
   await page.goto("/merchant/stores");
-  await page.getByRole("button", { name: "注册门店" }).click();
-  const registration = page.getByRole("dialog", { name: "注册门店" });
+  await page.getByRole("button", { name: "添加门店", exact: true }).click();
+  const registration = page.getByRole("dialog", { name: "注册本地门店", exact: true });
   await registration.getByLabel("门店名称").fill(name);
   await registration.locator('input[type="file"]').setInputFiles({ name: "shop.png", mimeType: "image/png", buffer: png });
   await registration.getByRole("button", {name:"调整封面取景"}).click();

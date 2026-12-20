@@ -49,8 +49,8 @@ test("同一门店分别开通评价和出片，独立顾客确认评论并保�
   try {
     const name = "青禾相册面馆·" + Date.now();
     await page.goto("/merchant/stores");
-    await page.getByRole("button", { name: "注册门店" }).click();
-    const registration = page.getByRole("dialog", { name: "注册门店", exact: true });
+    await page.getByRole("button", { name: "添加门店", exact: true }).click();
+    const registration = page.getByRole("dialog", { name: "注册本地门店", exact: true });
     await registration.getByRole("textbox", { name: "门店名称", exact: true }).fill(name);
     await registration.getByLabel(/门店封面/).setInputFiles(picture("门头"));
     await registration.getByRole("button", { name: "登记并配置" }).click();
@@ -226,15 +226,25 @@ test("同一门店分别开通评价和出片，独立顾客确认评论并保�
   } finally { await guest.close(); }
 });
 
-test("手机共享门店清单正确显示筛选无结果，返回后保留门店和对象筛选", async ({ page }) => {
+test("手机共享门店清单正确显示筛选无结果，返回后保留门店和对象筛选",
+  /** 验证演示账户直接登记本地门店，并在进入详情后保留筛选。 */
+  async ({ page }): Promise<void> => {
   await page.setViewportSize({ width: 390, height: 844 });
+  let federationRequests = 0;
+  page.on("request", /** 演示部署不探测本机互联节点。 */ (request): void => {
+    if (new URL(request.url()).pathname === "/api/federation") federationRequests++;
+  });
   await page.goto("/merchant/stores");
-  const register = page.getByRole("button", { name: "注册门店" });
+  const register = page.getByRole("button", { name: "添加门店", exact: true });
   await expect(register).toHaveCount(1);
+  await expect(page.getByRole("tab", { name: "互联门店" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "共享客流" })).toHaveCount(0);
   await register.click();
-  await expect(page.getByRole("dialog", { name: "注册门店" })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "注册本地门店", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: /连接已有门店/ })).toHaveCount(0);
   await page.keyboard.press("Escape");
   await expect(register).toBeFocused();
+  expect(federationRequests).toBe(0);
 
   const prefix = "移动端-" + crypto.randomUUID().slice(0, 8);
   const name = prefix + "-门店一";
