@@ -32,11 +32,11 @@ export MPLBACKEND=Agg OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 unshare -Urn -- bash -ec 'ip link set lo up; exec "$1" -B -m unittest discover -s tests -p "test_traffic_*.py"' _ "$host"
 unshare -Urn -- "$host" -B -m unittest tests.test_native tests.test_operations
 xvfb-run -a "$host" -B -m unittest tests.calibration_xvfb
-TRAFFIC_TEST_MODELS="$assets" unshare -Urn -- "$py" -B -m unittest tests.test_traffic_cli tests.test_traffic_detector tests.test_traffic_pipeline
+TRAFFIC_TEST_MODELS="$assets" unshare -Urn -- "$py" -B -m unittest tests.test_traffic_cli tests.test_traffic_detector tests.test_traffic_detector_contract tests.test_traffic_pipeline
 unshare -Urn -- "$py" -B traffic_smoke.py "$models/yolox_s.xml"
 ```
 
-`TRAFFIC_TEST_MODELS` 指向完整的测试资源目录。公开图检查真实插件在不同画幅的多人检测。`traffic_smoke.py` 使用独立回环网络和双路纯色原画幅输入，验证订阅、断流、恢复、空结果提交和测试计划结束时的退出。两者均不能证明门店精度。若禁用用户命名空间，请使用 CI 中的非特权用户回环隔离方式。
+`TRAFFIC_TEST_MODELS` 指向完整的测试资源目录。公开图检查真实插件在不同画幅的多人检测。`traffic_smoke.py` 使用独立回环网络和双路纯色原画幅输入，合成源与临时计划明确固定为每路 1 fps，适配低核数 CPU CI，实际加载相同正式模型并验证订阅、断流、恢复、有效秒数、空结果提交和计划结束退出。它不修改生产帧率，也不证明正式双路各 5 fps 的现场容量；真实编解码由采集回环和录像回放测试覆盖。上述功能检查均不能证明门店精度。若禁用用户命名空间，请使用 CI 中的非特权用户回环隔离方式。
 
 ## 全店统一检测器
 

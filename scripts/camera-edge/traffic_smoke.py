@@ -1,4 +1,7 @@
-"""P1 离线双路黑盒验收。临时 Unix 套接字模拟 P0 的长订阅协议，服务实际加载 CPU 检测器。"""
+"""P1 双路功能烟测。合成源与临时计划固定各1fps，服务实际加载 CPU 检测器。
+
+临时 Unix 套接字模拟 P0 长订阅；此测试不承担正式双路各5fps的现场容量验收。
+"""
 
 import argparse
 import asyncio
@@ -16,7 +19,7 @@ from traffic import Store
 
 _SIZE = (1280, 720)  # P0 授权原画幅，与订阅响应一致。
 _SECONDS = 16  # 完整计划秒，预留两秒供子进程加载模型。
-_FPS = 5  # 每路目标帧率。
+_FPS = 1  # 合成源及测试计划的固定采样率，适用于低核数 CPU CI；不修改生产规格。
 _STEP = 1_000_000_000 // _FPS  # 两个合成样本之间的纳秒数。
 _OFF, _BACK = 7, 10  # 故障路暂停和切代恢复的相对计划秒。
 _COLORS = {
@@ -106,6 +109,9 @@ async def _run(root: Path, model: Path, start: int) -> None:
                     after = meta["cursor"]
                     observed.add((key, str(meta["epoch"])))
                 await asyncio.sleep((_STEP - (time.time_ns() - start * 10**9) % _STEP) / 1e9)
+            else:
+                # 正常源保持连接，由消费者按计划结束主动退出，避免模拟 EOF 与截止点竞态。
+                await reader.read()
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:
@@ -147,7 +153,8 @@ def _verify(path: Path, start: int) -> None:
                 row = bucket.report(store.shop, store.gateway)
                 _require(row["average"] == (0. if bucket.valid_seconds else None), "缺测和零人数混淆")
                 _require(row["in"] is None and row["dwell_count"] is None, "默认视野产生未标定事件")
-            _require(not sum(quality[name] for name in ("failed", "invalid", "clock")), "分析链发生异常")
+            _require(not sum(quality[name] for name in ("failed", "invalid", "clock")),
+                     f"分析链发生异常 channel={key} quality={dict(quality)}")
             _require(quality["frames"] >= _FPS * (expected_seconds - 4), "未完成真实帧分析")
             if key == "interrupted":
                 _require(quality["unavailable"] > 0, "缺少断流质量记录")
@@ -155,7 +162,7 @@ def _verify(path: Path, start: int) -> None:
             expected = "first." if key == "steady" else "second."
             _require(final is not None and final[0] == start + _SECONDS - 1 and final[1].startswith(expected),
                      "没有提交到计划末尾或使用了过期游标")
-            print(json.dumps({"channel": key, "valid_seconds": valid[key], "quality": quality}))
+            print(json.dumps({"channel": key, "test_fps": _FPS, "valid_seconds": valid[key], "quality": quality}))
         _require(valid["interrupted"] <= _SECONDS - (_BACK - _OFF)
                  and valid["steady"] >= valid["interrupted"] + 1, "故障被补零或影响了正常通道")
 

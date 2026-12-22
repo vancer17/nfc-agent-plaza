@@ -81,17 +81,22 @@ class Meter:
         return events
 
     def gap(self, at: float) -> None:
-        """记录短时缺测边界，按源顺序结算已有观测后暂停，不直接清掉会话。"""
+        """记录缺测首末边界，实测之间的重复通知不增加缺口或伪报无效帧。
+
+        :param at: 缺测业务时刻；首点阻断积分，末点推进会话到期。
+        """
         if not math.isfinite(at):
             self.quality["clock"] += 1
             return
         if at < self.second or self._accepted_at is not None and at < self._accepted_at:
             return
         if not self._gaps or at != self._gaps[-1]:
-            self._gaps.append(at)
-            if len(self._gaps) > self.channel.fps * 2:
-                self.quality["invalid"] += 1
-                self._gaps = [self._gaps[0], self._gaps[-1]]
+            # 相等边界先于同刻实测消费；只有严格位于最近实测之后的两点才能合并。
+            # 每个实测间隔至多两点，内存界限由 observe 的单秒实测上限派生。
+            if len(self._gaps) >= 2 and (self._accepted_at is None or self._gaps[-2] > self._accepted_at):
+                self._gaps[-1] = max(self._gaps[-1], at)
+            else:
+                self._gaps.append(at)
 
     def _suspend(self, at: float) -> list[Event]:
         """缺测不延长最后人数、脚点或门线，保留期限由业务记忆单独控制。"""

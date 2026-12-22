@@ -199,6 +199,64 @@ class PolicyMeterTests(unittest.TestCase):
         self.assertEqual(meter.quality["clock"], 2)
         self.assertEqual(len(meter.observations), 1)
 
+    def test_repeated_gap_notifications_are_bounded_between_observations(self) -> None:
+        """低采样下的重连通知只保留首末，等时刻实测仍分隔后续独立缺口。"""
+        meter = Meter(_plan(fps=1).channels["a"], self.store, _START, _START + 3, None)
+        meter.observe(_START, [])
+        for tick in range(1000):
+            meter.gap(_START + .1 + tick / 2000)
+        self.assertEqual(meter._gaps, [_START + .1, _START + .5995])
+        meter.gap(_START + .7)
+        meter.observe(_START + .7, [])
+        for tick in range(1000):
+            meter.gap(_START + .71 + tick / 10000)
+        self.assertEqual(meter._gaps, [_START + .1, _START + .7, _START + .71, _START + .8099])
+        self.assertEqual(meter.quality["invalid"], 0)
+        meter.advance(_START + 1)
+        for second in (1, 2):
+            for tick in range(1000):
+                meter.gap(_START + second + .1 + tick / 2000)
+            self.assertLessEqual(len(meter._gaps), 2)
+            self.assertEqual(meter.quality["invalid"], 0)
+            meter.advance(_START + second + 1)
+        self.assertTrue(all(not bucket.quality.get("invalid") for bucket in self.store.batch(8)))
+
+    def test_distinct_gaps_do_not_integrate_across_buffered_observations(self) -> None:
+        """多段真实观测间的缺口不能折叠成全秒首末而补算中间缺测时长。"""
+        meter = Meter(_plan().channels["a"], self.store, _START, _START + 1, None)
+        for pair in range(4):
+            for offset in (0., .1):
+                meter.quality["supplied_frames"] += 1
+                meter.observe(_START + pair / 5 + offset, [_track()])
+            if pair < 3:
+                for tick in range(100):
+                    meter.gap(_START + pair / 5 + .15 + tick / 10000)
+        self.assertEqual(len(meter._gaps), 6)
+        self.assertEqual(meter.quality["invalid"], 0)
+        meter.cut()
+        meter.advance(_START + 1)
+        view, = [row for row in self.store.rows(_START, _START + 1) if row["key"] == "view-a"]
+        self.assertAlmostEqual(float(str(view["valid_seconds"])), .4, places=5)
+        self.assertAlmostEqual(float(str(view["person_seconds"])), .4, places=5)
+
+    def test_last_gap_boundary_expires_visit_without_waiting_for_observation(self) -> None:
+        """缺口首点暂停计量，合并后的末点仍须结算已经到期的区域会话。"""
+        c = _plan(fps=3, position_regions=[_FULL], visit_memory_seconds=.6).channels["a"]
+        log = io.StringIO()
+        meter = Meter(c, self.store, _START, _START + 1, log)
+        for tick, x in enumerate((.3, .7, .7)):
+            meter.quality["supplied_frames"] += 1
+            meter.observe(_START + tick / 10, [_track(x)])
+        for tick in range(701):
+            meter.gap(_START + .25 + tick / 1000)
+        self.assertEqual(len(meter._gaps), 2)
+        meter.advance(_START + 1, contiguous=True)
+        entries = [json.loads(line) for line in log.getvalue().splitlines()]
+        expired, = [row for row in entries if row["key"] == "shelf" and row.get("evidence")]
+        self.assertEqual(expired["evidence"]["reason"], "expired")
+        self.assertAlmostEqual(expired["evidence"]["triggeredAt"], _START + .95, places=5)
+        self.assertEqual(meter.rules.open_counts()["shelf"], 0)
+
     def test_same_second_hard_cut_separates_reused_identity(self) -> None:
         c = _plan(position_regions=[_FULL], door={
             "key": _DOOR.key, "line": [list(p) for p in _DOOR.line],
