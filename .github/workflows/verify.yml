@@ -62,15 +62,18 @@ jobs:
           PATH=/usr/bin:/bin bash bootstrap.sh "$RUNNER_TEMP/edge-venv"
       - name: 离线测试授权、时间轴、故障隔离和回放
         run: |
-          sudo unshare --net -- bash -ec '
-            ip link set lo up
-            exec setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
-              bash -e -s -- "$3"
-          ' _ "$(id -u)" "$(id -g)" "$RUNNER_TEMP/edge-venv" <<'TESTS'
+          # 测试脚本与子进程stdin分离，媒体工具不能消费尚未执行的CI命令。
+          script="$RUNNER_TEMP/edge-tests.sh"
+          cat > "$script" <<'TESTS'
           "$1/bin/python" -B -m unittest discover -s tests
           "$1/bin/python" -B smoke.py "$1/bin/go2rtc"
           "$1/bin/python" -B recovery_smoke.py "$1/bin/go2rtc"
           TESTS
+          sudo unshare --net -- bash -ec '
+            ip link set lo up
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
+              bash -e "$3" "$4"
+          ' _ "$(id -u)" "$(id -g)" "$script" "$RUNNER_TEMP/edge-venv" < /dev/null
 
   camera-traffic:
     name: 门店客流（离线 CPU）
@@ -92,11 +95,8 @@ jobs:
           PATH="/usr/bin:$PATH" bash traffic-models.sh "$RUNNER_TEMP/assets" --test
       - name: 隔离回放、跨镜、补传和标定窗口验收
         run: |
-          sudo unshare --net -- bash -ec '
-            ip link set lo up
-            exec setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
-              bash -e -s -- "$3"
-          ' _ "$(id -u)" "$(id -g)" "$RUNNER_TEMP" <<'TESTS'
+          script="$RUNNER_TEMP/traffic-tests.sh"
+          cat > "$script" <<'TESTS'
           export HOME="$1" LC_ALL=C.UTF-8 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MPLBACKEND=Agg
           PATH="/usr/bin:$PATH" bash traffic-runtime.sh "$1/traffic" "$1/assets" --appearance
           host="$1/traffic/venv/bin/python"
@@ -108,6 +108,11 @@ jobs:
           "$py" -B -m unittest tests.test_traffic_cli tests.test_traffic_detector tests.test_traffic_pipeline
           "$py" -B traffic_smoke.py "$1/traffic/models/yolox_s.xml"
           TESTS
+          sudo unshare --net -- bash -ec '
+            ip link set lo up
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
+              bash -e "$3" "$4"
+          ' _ "$(id -u)" "$(id -g)" "$script" "$RUNNER_TEMP" < /dev/null
 
   browser:
     name: 浏览器回归

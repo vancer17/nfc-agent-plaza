@@ -249,7 +249,7 @@ class PipelineTest(unittest.TestCase):
         path.write_text(json.dumps({"channel": "a", "ms": 0, "epoch": "sim", "seq": 1, "boxes": []}))
         self.assertEqual(next(synthetic(plan, path)).boxes, ())
         clip = self.root / "test.mkv"
-        subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+        subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i",
                         "color=blue:size=1280x720:rate=20", "-t", "2", "-threads", "1", "-c:v", "libx264",
                         str(clip)], check=True, timeout=15)
         doc = {"clips": [{"channel": "a", "source_id": "cam-a", "file": clip.name, "epoch": "sim",
