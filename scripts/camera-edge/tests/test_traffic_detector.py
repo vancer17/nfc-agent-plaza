@@ -5,12 +5,15 @@ CI 另以公开实拍照片和真实插件验证安装产物。店内录像只�
 
 import argparse
 import os
+import subprocess
+import sys
 import unittest
 from dataclasses import replace
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
+from xml.etree import ElementTree
 
 if find_spec("trackers") is None:
     raise unittest.SkipTest("需安装客流运行时")
@@ -162,6 +165,27 @@ class DetectorTests(unittest.TestCase):
                 detector.detect(first[:-1], size=sizes[0])
         with self.assertRaisesRegex(RuntimeError, "关闭"):
             detector.detect(first, size=sizes[0])
+
+    @unittest.skipUnless(os.environ.get("TRAFFIC_TEST_MODELS"), "需固定浮点权重与原生 CPU 插件")
+    def test_float_artifact_has_no_quantization_warning(self) -> None:
+        """核验官方浮点图及新进程真实加载，不靠修改量化元数据隐藏版本告警。"""
+        model = Path(os.environ["TRAFFIC_TEST_MODELS"]) / "yolox_s.xml"
+        graph = ElementTree.parse(model)
+        self.assertFalse(any(layer.get("type") == "FakeQuantize" for layer in graph.iter("layer")))
+        self.assertIsNone(graph.find("./rt_info/nncf/quantization"))
+        parameter = graph.find("./layers/layer/data")
+        self.assertIsNotNone(parameter)
+        assert parameter is not None
+        self.assertEqual(parameter.get("shape"), "?,3,640,640")
+        script = (
+            "from pathlib import Path; import sys; from traffic import Detector\n"
+            "with Detector(Path(sys.argv[1]), sizes=[(1280,720)]) as detector:\n"
+            "    assert detector.detect(bytes(1280*720*3), size=(1280,720)) == []\n"
+        )
+        checked = subprocess.run([sys.executable, "-B", "-c", script, str(model)],
+                                 capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertNotIn("Model quantization runtime", checked.stderr)
 
     @unittest.skipUnless(os.environ.get("TRAFFIC_TEST_MODELS"), "需离线工件")
     def test_bad_weight_pair(self) -> None:

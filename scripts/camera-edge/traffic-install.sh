@@ -5,6 +5,7 @@ umask 077
 offline=""
 optional=()
 peak=50
+cpu_quota=""
 while (( $# )); do
   case "$1" in
     --offline)
@@ -13,7 +14,8 @@ while (( $# )); do
       shift 2 ;;
     --appearance) optional=(--appearance); shift ;;
     --peak-p95) peak=${2:?需要整机其他业务的峰值 P95 百分比}; shift 2 ;;
-    *) echo "用法：bash traffic-install.sh --offline DIR [--appearance] [--peak-p95 50]" >&2; exit 2 ;;
+    --cpu-quota) cpu_quota=${2:?需要 CPUQuota 正整数百分数}; shift 2 ;;
+    *) echo "用法：bash traffic-install.sh --offline DIR [--appearance] [--peak-p95 50] [--cpu-quota 500]" >&2; exit 2 ;;
   esac
 done
 if [[ -z "$offline" ]]; then
@@ -45,16 +47,31 @@ require_stopped_capture() {
   fi
 }
 require_stopped_capture
-quota=$(python3 -I - "$peak" "$(getconf _NPROCESSORS_ONLN)" <<'PY'
+quota=$(python3 -I - "$peak" "$(getconf _NPROCESSORS_ONLN)" "$cpu_quota" <<'PY'
 import math
 import platform
 import sys
 if platform.machine() != "x86_64" or not (3, 12) <= sys.version_info < (3, 14):
     sys.exit("需要 Linux x86_64 和 Python 3.12 或 3.13")
-peak = float(sys.argv[1])
-if not 0 <= peak < 70:
+try:
+    peak = float(sys.argv[1])
+except ValueError:
+    sys.exit("业务峰值 P95 百分比无效")
+if not math.isfinite(peak) or not 0 <= peak < 70:
     sys.exit("业务占用无可用余量或参数无效")
-limit = math.floor(min(20, 70 - peak) * int(sys.argv[2]))
+cores = int(sys.argv[2])
+remaining = math.floor((70 - peak) * cores)
+limit = min(20 * cores, remaining)
+requested = sys.argv[3]
+if requested:
+    if not requested.isascii() or not requested.isdecimal() or requested.startswith("0"):
+        sys.exit("CPUQuota 必须为不带百分号的正整数")
+    try:
+        limit = int(requested)
+    except ValueError:
+        sys.exit("CPUQuota 正整数过长")
+    if limit > remaining:
+        sys.exit(f"CPUQuota 超过剩余预算上限 {remaining}%")
 if limit < 1:
     sys.exit("可用 CPU 预算过低")
 print(limit)

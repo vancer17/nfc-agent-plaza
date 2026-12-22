@@ -58,7 +58,7 @@ fetch() {
     --retry 3 --retry-all-errors --retry-max-time 240 \
     "$1/$2" --output "$stage/files/$2"
 }
-source=https://huggingface.co/OpenVINO/yolox_s-int8-ov/resolve/1c588ffa29d1e23a3a9c91713f4e9700f3b8f86f
+source=https://huggingface.co/OpenVINO/yolox_s-fp16-ov/resolve/705ebdde51846a8f4d04a0d5d263bad72423440e
 optional=()
 for ext in xml bin; do
   fetch "$source" "yolox_s.$ext"

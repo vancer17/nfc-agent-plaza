@@ -46,7 +46,7 @@ install_wheels "$app/venv" monitor-requirements.txt
 install_wheels "$cpu/venv" traffic-requirements.txt
 # 路径相对于此虚拟环境的 site-packages，子进程也能直接使用同一套 GI 绑定。
 printf '%s\n' '../../../../python' > "$cpu/venv/lib/python3.12/site-packages/dlstreamer.pth"
-(
+if ! (
   cd "$app"
   ./traffic-python.sh -EB - "${3:-}" <<'PY'
 from pathlib import Path
@@ -60,5 +60,14 @@ with Detector(Path("models/yolox_s.xml"), sizes=[size]) as detector:
         from traffic import RetailEncoder
         RetailEncoder(Path("models/person-reidentification-retail-0288.xml"))
 PY
-)
+) 2> "$app/runtime-check.log"; then
+  cat "$app/runtime-check.log" >&2
+  exit 1
+fi
+cat "$app/runtime-check.log" >&2
+if grep -Fq 'Model quantization runtime' "$app/runtime-check.log"; then
+  echo '检测制品与原生运行时不匹配，拒绝安装；不能通过屏蔽告警发布。' >&2
+  exit 1
+fi
+rm -- "$app/runtime-check.log"
 trap - EXIT

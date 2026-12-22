@@ -105,7 +105,7 @@ jobs:
           xvfb-run -a "$host" -B -m unittest tests.calibration_xvfb
           py="$1/traffic/traffic-python.sh"
           export TRAFFIC_TEST_MODELS="$1/assets"
-          "$py" -B -m unittest tests.test_traffic_cli tests.test_traffic_detector tests.test_traffic_pipeline
+          "$py" -B -m unittest tests.test_traffic_cli tests.test_traffic_detector tests.test_traffic_detector_contract tests.test_traffic_pipeline
           "$py" -B traffic_smoke.py "$1/traffic/models/yolox_s.xml"
           TESTS
           sudo unshare --net -- bash -ec '

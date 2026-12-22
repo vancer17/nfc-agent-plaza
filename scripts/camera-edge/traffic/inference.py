@@ -25,9 +25,10 @@ from .types import LOW_CONFIDENCE
 if TYPE_CHECKING:
     from gi.repository import Gst
 
+# 官方 FP16 工件；来源提交与准备脚本相同，不能用重写旧量化元数据替代。
 _FILES = {
-    "yolox_s.xml": (708079, "3d8830a2bbd01cc5684f3fc982d7cfa1f1964f65c08d74c7c6aac49e66f0c690"),
-    "yolox_s.bin": (9016734, "7117edee4a6fea324e176d4f6a1eb02575b82b139ed517fbd5c6b5cf86d10911"),
+    "yolox_s.xml": (443762, "71d3e0f2fa81e58e22fbc785ee36fa57399c7da90f6b01c344ec9ccbc3f2b36f"),
+    "yolox_s.bin": (17913938, "8ccdb0f08d77ebd6acf5b5f672eef42faec1b4f26485359fb16c9bf9d4e245d5"),
 }
 type Box = tuple[float, float, float, float, float]  # 送交跟踪器的 xyxy 及人体置信度。
 
@@ -132,7 +133,7 @@ class _Pipeline:
             "appsrc name=source format=time is-live=true max-buffers=1 max-bytes=0 ! "
             "gvadetect name=detect device=CPU inference-region=full-frame inference-interval=1 "
             "scheduling-policy=latency batch-size=1 nireq=1 "
-            "ie-config=INFERENCE_NUM_THREADS=2,NUM_STREAMS=1,ENABLE_CPU_PINNING=NO ! "
+            "ie-config=INFERENCE_NUM_THREADS=6,NUM_STREAMS=1,ENABLE_CPU_PINNING=NO ! "
             "appsink name=sink async=false sync=false emit-signals=true max-buffers=1 enable-last-sample=false"
         )
         if not isinstance(graph, Gst.Pipeline):
@@ -233,7 +234,7 @@ class _Pipeline:
 class Detector:
     """由单写入者顺序调用的全店共享 CPU 检测器。"""
 
-    name = "yolox-s-int8"
+    name = "yolox-s-fp16"
 
     def __init__(self, xml: Path, *, sizes: Iterable[tuple[int, int]] = ()) -> None:
         """验证固定模型及实际插件，未安装或错误版本直接拒绝启动。
