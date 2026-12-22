@@ -195,6 +195,29 @@ it("HTTP抽帧保留第二版弱框，协议残缺不能显示为强框", async 
   expect(screen.getByText("分析暂不可用")).toBeVisible();
 });
 
+it("HTTP等待响应不清新帧或续期，原帧满一秒仍清除并保持下一次请求", async () => {
+  const props = setup();
+  let sent = 0;
+  vi.stubGlobal("fetch", vi.fn(/** 204 表示长轮询尚无新结果，下一次请求继续等待。 */ async (): Promise<Response> => {
+    if (sent++ === 0) return sample(1, "[[0.2,0.1,0.4,0.8,17]]");
+    await arrival(sent === 2 ? 200 : 1200);
+    return new Response(null, { status: 204 });
+  }));
+  render(<MonitorPlayer {...props} heat={false} tracking active={false} />);
+  await tick(0);
+  expect(screen.getByText("#017")).toBeVisible();
+  await tick(200);
+  expect(screen.getByText("#017")).toBeVisible();
+  expect(screen.getByRole("status", { name: "低帧率预览" })).toBeVisible();
+  expect(context.clearRect).not.toHaveBeenCalled();
+  expect(fetch).toHaveBeenCalledTimes(3);
+  await tick(801);
+  expect(screen.queryByText("#017")).toBeNull();
+  expect(screen.getByLabelText("入口 实时预览")).not.toBeVisible();
+  expect(screen.queryByText("分析暂不可用")).toBeNull();
+  expect(props.onRefresh).not.toHaveBeenCalled();
+});
+
 it("非焦点抽帧常驻编号框，空场和无分析的普通帧静默清框，故障和撤权独立处理",
   /** 相邻两帧绝不借用上一帧坐标。 */
   async () => {

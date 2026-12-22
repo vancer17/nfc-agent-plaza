@@ -1,5 +1,6 @@
 """本机监控出口离线验收。仅使用临时目录、合成帧及真实 Unix 套接字，绝不访问实际摄像头。"""
 
+import asyncio
 import json
 import math
 import os
@@ -14,7 +15,8 @@ from datetime import UTC, datetime
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
+from unittest.mock import patch
 
 if find_spec("trackers") is None:
     raise unittest.SkipTest("监控出口使用客流 CPU 运行时")
@@ -29,7 +31,9 @@ from camera_edge.decoder import HEIGHT, WIDTH
 from camera_edge.operations import _revision, operate, read_state
 from monitor.bridge import Bridge
 from traffic.aggregate import Meter
+from traffic.analysis import LiveAnalysis, serve_analysis
 from traffic.config import load_plan
+from traffic.frames import subscribed
 from traffic.live import LiveHeat, serve_heat
 from traffic.maintenance import camera_access
 from traffic.store import Store
@@ -293,6 +297,84 @@ class MonitorTest(unittest.TestCase):
         self.sock = self.root / "monitor.sock"
         self.db = self.root / "traffic.sqlite"
         self.frame = dict(_SCOPE, op="frame", channel="a", after="", version=self.plan.channels["a"].version)
+
+    def _analysis_wait(self, *, revoke: bool) -> None:
+        """真实 P0 已到下一帧时，HTTP 请求仍等待 P1 发布；唤醒后再次核验授权。
+
+        :param revoke: 在已建立分析订阅后撤销本次计划。
+        """
+        bridge = Bridge(self.config, self.root, self.db, ["a"])
+        live = LiveAnalysis(self.plan, home=self.root)
+        self.enterContext(serve_analysis(self.root, live, lambda: True))
+        live.read("a", "only", True)
+        self.edge.seq = 10
+        meta, pixels = self.edge.response("a", "")
+        live.publish(subscribed(self.plan.channels["a"], meta, pixels, time.monotonic_ns()), pixels, [])
+        data = dict(self.frame, op="analysis")
+        first = bridge.respond(json.dumps(data).encode())
+        self.assertEqual(first.meta["cursor"], "only.10")
+        data["after"] = "only.10"
+        line = json.dumps(data).encode()
+        self.edge.seq = 11
+        self.assertEqual(bridge.respond(line).meta["reason"], "unchanged")
+        registered = Event()
+        original = live.subscribe
+
+        def subscribe(key: str, epoch: str, image: bool) -> int:
+            """保留真实 Unix 订阅，仅通知用例可以交付延后的分析结果。"""
+            event = original(key, epoch, image)
+            registered.set()
+            return event
+
+        async def scenario() -> None:
+            """先等订阅实际建立，再发布分析；没有推理竞速或反复取源帧。"""
+            async with asyncio.timeout(2):
+                task = asyncio.create_task(bridge.preview(line))
+                try:
+                    self.assertTrue(await asyncio.to_thread(registered.wait, .8))
+                    self.assertFalse(task.done())
+                    if revoke:
+                        self.config.write_bytes(self.config.read_bytes())
+                    meta, pixels = self.edge.response("a", "")
+                    live.publish(subscribed(self.plan.channels["a"], meta, pixels, time.monotonic_ns()), pixels, [])
+                    reply = await task
+                    if revoke:
+                        self.assertEqual(reply.meta, {"ok": False, "reason": "denied"})
+                    else:
+                        self.assertEqual((reply.meta["cursor"], reply.meta["boxes"]), ("only.11", []))
+                        self.assertTrue(reply.jpeg)
+                finally:
+                    if not task.done():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+
+        with (patch.object(live, "subscribe", side_effect=subscribe),
+              patch("monitor.bridge.sample_frames", side_effect=AssertionError("分析须等待 P1 通知"))):
+            asyncio.run(scenario())
+
+    def test_http_analysis_waits_for_inference(self) -> None:
+        """P0 先到而 P1 后完成时，仍交付新分析帧，不能立即返回 unchanged。"""
+        self._analysis_wait(revoke=False)
+
+    def test_http_analysis_wait_rechecks_authorization(self) -> None:
+        """等待期间撤权必须拒绝，不能被正常等待的 204 吞掉。"""
+        self._analysis_wait(revoke=True)
+
+    def test_http_analysis_wait_is_bounded(self) -> None:
+        """分析没有初值或后续发布时只等一次总期限，不忙轮询，也不伪造空场。"""
+        bridge = Bridge(self.config, self.root, self.db, ["a"])
+        live = LiveAnalysis(self.plan, home=self.root)
+        self.enterContext(serve_analysis(self.root, live, lambda: True))
+        self.edge.seq = 10
+        line = json.dumps(dict(self.frame, op="analysis", after="only.10")).encode()
+        started = time.monotonic()
+        with patch("monitor.bridge.sample_frames", side_effect=AssertionError("分析须等待 P1 通知")):
+            reply = asyncio.run(bridge.preview(line))
+        elapsed = time.monotonic() - started
+        self.assertGreaterEqual(elapsed, 1.1)
+        self.assertLess(elapsed, 2)
+        self.assertEqual(reply.meta, {"ok": False, "reason": "unchanged"})
+        self.assertFalse(reply.jpeg)
 
     def _start(self, *options: str) -> None:
         """真实监听端仅准入第一路，刻意隐藏第二路。"""

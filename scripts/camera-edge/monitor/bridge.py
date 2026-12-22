@@ -19,7 +19,7 @@ from camera_edge.client import request
 from camera_edge.config import private_dir
 from camera_edge.decoder import HEIGHT, MAX_AGE_NS, WIDTH
 from camera_edge.operations import public_state, read_state
-from traffic import mask
+from traffic import mask, stream_analysis
 from traffic.analysis import read_analysis
 from traffic.config import Channel, load_plan
 from traffic.frames import Sample, subscribed
@@ -315,7 +315,7 @@ class Bridge:
         return failure("invalid")
 
     async def preview(self, line: bytes) -> Reply:
-        """兼容无媒体连接的 HTTP 客户端，游标未推进时等待一次源帧通知。
+        """兼容无媒体连接的 HTTP 客户端，按画面或分析的实际生产者等待新结果。
 
         :param line: 本机已限长的单次请求。
         :returns: 即时响应、事件唤醒后再次核准的最新帧或有界等待超时。
@@ -330,12 +330,33 @@ class Bridge:
         channel = self.plan.channels[data["channel"]]
         try:
             async with asyncio.timeout(1.2):
+                analyzing = (data["op"] == "analysis" and (self.plan.mode != "continuous"
+                             or read_state(self.config.parent, channel.key).analysis))
+                if analyzing:
+                    epoch = data["after"].partition(".")[0]
+                    try:
+                        async with aclosing(stream_analysis(self.observations, self.plan, channel.key,
+                                                            epoch, image=True)) as updates:
+                            async for _ in updates:
+                                # 订阅初值可能仍是旧帧或等待。每次真实通知后重新核准，
+                                # 不将 P0 到帧误当成 P1 已完成，也不重置整体等待期限。
+                                reply = await asyncio.to_thread(self.respond, line)
+                                if reply.meta.get("reason") != "unchanged":
+                                    return reply
+                    except (FileNotFoundError, ConnectionError, BlockingIOError):
+                        # 分析停用或重启后仍可等待普通遮挡帧；权限失败不得走此降级。
+                        pass
                 async with aclosing(sample_frames(self.runtime, channel.key, channel.source,
                                                   channel.size, data["after"])) as frames:
                     await anext(frames)
                 return await asyncio.to_thread(self.respond, line)
         except TimeoutError:
-            return reply
+            if data["op"] == "analysis":
+                return await asyncio.to_thread(self.respond, line)
+            # 普通源没有新帧仍是等待，浏览器独立执行帧龄截止；超时不能吞掉撤权。
+            return reply if self.authorized() else failure("denied")
+        except PermissionError:
+            return failure("denied")
         except (OSError, StopAsyncIteration):
             return failure("unavailable")
 
