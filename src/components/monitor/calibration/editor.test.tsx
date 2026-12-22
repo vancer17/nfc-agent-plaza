@@ -1,6 +1,6 @@
 /** 工作台编辑交互和前台会话测试。使用合成几何，真实账号、版本事务和边缘校验由独立集成用例覆盖。 */
 import { createRef } from "react";
-import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { CalibrationCommand, CalibrationFrame, CalibrationStatus, Point } from "@/domain/calibration";
 import { CalibrationEditor, type CalibrationHandle } from "./editor";
@@ -48,6 +48,8 @@ beforeEach(/** 提供 JSDOM 不具备的视口尺寸和 SVG 指针捕获能力�
 });
 
 afterEach(/** 清理临时 SVG 和网络能力。 */ (): void => {
+  // 先卸载编辑器及对话框，effect 清理仍需使用这些临时浏览器能力。
+  cleanup();
   Reflect.deleteProperty(SVGElement.prototype, "setPointerCapture");
   Reflect.deleteProperty(HTMLDialogElement.prototype, "showModal");
   Reflect.deleteProperty(HTMLDialogElement.prototype, "close");
