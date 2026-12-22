@@ -3,7 +3,7 @@
  * 仅下发空目录，不访问任何摄像头。服务端凭据使用和撤销由授权集成测试验证。
  */
 import { locks } from "node:worker_threads";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MonitorGate, MonitorSelection } from "./monitor-gate";
 
@@ -59,6 +59,8 @@ beforeEach(
 );
 
 afterEach(/** 清理测试站点的浏览器替身。 */ (): void => {
+  // 卸载时 React 仍可能提交刚配对成功的视频墙订阅，保留断点查询直到清理完成。
+  cleanup();
   if (needsDialog) {
     Reflect.deleteProperty(HTMLDialogElement.prototype, "showModal");
     Reflect.deleteProperty(HTMLDialogElement.prototype, "close");
@@ -345,6 +347,18 @@ it("工作台账号自动确认门店会话，预览中只保留清空画面的�
     expect(screen.queryByLabelText("一次性配对码")).toBeNull();
   });
 
+it("工作台目录提供正式标定入口", /** 进入标定时由独立接口复核当前门店任务。 */ async (): Promise<void> => {
+  const directory = {
+    channels: [{ id: "door", label: "门口", group: "", version: "p1.2.0123456789abcdef", online: false, heatmap: false }],
+    canOverlay: true, canAnalyze: false, canManage: false, expiresAt: Date.now() + 60_000,
+  };
+  fetchMonitor.mockResolvedValueOnce(Response.json(directory)).mockResolvedValueOnce(Response.json({ data: [] }));
+  render(<MonitorGate {...selected} sessionId="terminal-one" />);
+  expect(await screen.findByRole("button", { name: "标线" })).toBeVisible();
+  click("更多操作");
+  expect(fetchMonitor).toHaveBeenLastCalledWith("/api/monitor/calibration", expect.objectContaining({ method: "POST" }));
+});
+
 it("授权不足与终端失效分别处理，切换账号后旧画面和旧请求均不能继续",
   /** 明确拒绝不提示领取配对码，账号失效回到登录入口。 */
   async (): Promise<void> => {
@@ -363,4 +377,93 @@ it("授权不足与终端失效分别处理，切换账号后旧画面和旧请�
       expect(replace).toHaveBeenCalledWith("/login?next=" + encodeURIComponent("/merchant/monitor?shop=s1"));
     });
     expect(screen.queryByLabelText("一次性配对码")).toBeNull();
+  });
+
+it("工作台内嵌标定停掉所有预览，返回先重验目录再恢复焦点、热力、设备树与空窗",
+  /** 只模拟空帧响应，实际工作台、菜单与任务组件共同执行返回和订阅恢复。 */
+  async () => {
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    vi.stubGlobal("ResizeObserver", class {
+      /** 测试无需观测真实屏幕。 */
+      observe(): void {}
+      /** 未注册实际订阅。 */
+      disconnect(): void {}
+    });
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    const version = "p1.1.0123456789abcdef";
+    const channels = ["north", "south"].map(/** 固定两路，便于验证关闭位置和焦点。 */ (id) => ({
+      id, group: "", label: id === "north" ? "北门" : "南门", heatmap: true, online: true, version,
+    }));
+    const directory = { channels, canManage: false, expiresAt: Date.now() + 60000 };
+    const task = { task: "north_task", label: "北门", shopName: "一店", channel: "north",
+      maintenance: false, canEdit: true, canPublish: false, expiresAt: Date.now() + 60000 };
+    let checks = 0;
+    const subscriptions: AbortSignal[] = [];
+    const renew = Promise.withResolvers<Response>();
+    const frames: { channel: string; signal?: AbortSignal | null }[] = [];
+    fetchMonitor.mockImplementation(/** 明确阻塞返回时的目录校验，确认无抢跑的媒体请求。 */ async (input, init) => {
+      const url = new URL(String(input), "https://localhost/");
+      if (url.pathname.endsWith("/channels")) return checks++ ? renew.promise : Response.json(directory);
+      if (url.pathname.endsWith("/frame")) {
+        frames.push({ channel: url.searchParams.get("channel") ?? "", signal: init?.signal });
+        return new Response(null, { status: 204 });
+      }
+      if (url.pathname.endsWith("/calibration")) {
+        const marker = new Headers(init?.headers).get("X-Preview-Session");
+        if (marker !== "user") return new Response(null, { status: 401 });
+        const command = JSON.parse(String(init?.body));
+        if (command.op === "list") return Response.json({ data: [task] });
+        if (command.op === "status") return Response.json({ data: { ...task, draft: null, job: null } });
+        if (command.op === "frame") return Response.json({ data: {
+          base: "base", frameRef: "test", version, revision: 1, width: 848, height: 480,
+          jpeg: "AA==", geometry: { zones: [], exclude: [], heat_exclude: [] }, rollback: null,
+        } });
+        if (command.op === "watch" && command.source.frameRef === "test" && init?.signal) {
+          const signal = init.signal;
+          subscriptions.push(signal);
+          return new Response(new ReadableStream<Uint8Array>({
+            /** 只发送初始有效性，后续保持静默，返回监控时由任务会话注销。 */
+            start(controller): void {
+              controller.enqueue(new TextEncoder().encode(JSON.stringify({ data: { valid: true } }) + "\n"));
+              signal.addEventListener("abort", /** 离开编辑器后释放订阅。 */ (): void => controller.close(), { once: true });
+            },
+          }));
+        }
+        return new Response(null, { status: 400 });
+      }
+      return new Response(null, { status: 404 });
+    });
+    render(<MonitorGate {...selected} sessionId="user" />);
+    await screen.findByRole("region", { name: "视频墙" });
+    click("选择窗口 南门");
+    click("更多操作");
+    click("关闭当前预览（南门）");
+    click("热力图");
+    click("经过");
+    click("收起设备列表");
+    click("放大 北门");
+    click("更多操作");
+    fireEvent.click(await screen.findByRole("button", { name: "打开标定任务" }));
+    expect(await screen.findByRole("heading", { name: "门店监控 / 客流标定" })).toBeVisible();
+    expect(await screen.findByRole("application", { name: "标定画布" })).toBeVisible();
+    expect(screen.queryByRole("region", { name: "视频墙" })).toBeNull();
+    expect(open).not.toHaveBeenCalled();
+    expect(frames.length).toBeGreaterThan(0);
+    expect(frames.every(/** 进入编辑不保留任何播放器订阅。 */ (entry) => entry.signal?.aborted)).toBe(true);
+    expect(subscriptions).toHaveLength(1);
+    expect(subscriptions[0].aborted).toBe(false);
+    const before = frames.length;
+    click("返回监控");
+    expect(await screen.findByText("正在核实监控权限…")).toBeVisible();
+    expect(frames).toHaveLength(before);
+    expect(subscriptions[0].aborted).toBe(true);
+    renew.resolve(Response.json(directory));
+    expect(await screen.findByRole("button", { name: "还原 北门" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "经过" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "展开设备列表" })).toBeVisible();
+    click("还原 北门");
+    expect(screen.getByRole("button", { name: "空窗 2" })).toBeVisible();
+    expect(frames.at(-1)?.channel).toBe("north");
+    expect(frames.length).toBeGreaterThan(before);
+    expect(replace).not.toHaveBeenCalled();
   });

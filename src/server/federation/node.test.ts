@@ -10,6 +10,7 @@ import { POST } from "@/app/api/federation/route";
 import { systemSections, workspaceGroups } from "@/components/merchant-shell/navigation-items";
 import { NOTICE, noticeVersion, observation } from "@/domain/federation";
 import { digest, withAccounts } from "@/server/account/database";
+import { bindMonitor, monitorConfig } from "@/server/monitor/access";
 import { createShop } from "@/server/shops/store";
 import { accountRequest, setupAccount, testPassword } from "@/test/account";
 
@@ -73,10 +74,7 @@ it("演示、未登录、异站及普通成员不能查看本机共享条件或�
     expect((await post(employee, readiness)).status).toBe(403);
     for (const op of ["status", "list", "enable", "summary", "disable"])
       expect((await post(employee, { op })).status).toBe(403);
-    expect(systemSections(account)).toContainEqual(expect.objectContaining({ tab: "services" }));
-    expect(JSON.stringify(workspaceGroups(account))).not.toContain("门店互联");
-    expect(JSON.stringify(workspaceGroups({ ...account, federation: true }))).toContain("门店互联");
-    for (const groups of [workspaceGroups(), workspaceGroups({ ...account, role: "staff", federation: true })])
+    for (const groups of [systemSections(account), workspaceGroups(account), workspaceGroups(), workspaceGroups({ ...account, role: "staff" })])
       expect(JSON.stringify(groups)).not.toMatch(/门店互联|服务管理|federation|tab=services/);
   },
 );
@@ -114,6 +112,15 @@ it("互联启用后管理员才可按门店检查共享条件，节点不得返�
     const unavailable = await post(cookie, check);
     expect(unavailable.status).toBe(200);
     expect((await unavailable.json()).data).toEqual({ available: false });
+    const binding = { shop: shopId, edgeShop: "store", gateway: "demo", socket: join(root, "monitor.sock"),
+      channels: ["camera"], heat: false, manage: true };
+    bindMonitor(monitorConfig()!, binding);
+    expect((await (await post(cookie, check)).json()).data).toEqual({ available: false, monitor: true });
+    const other = createShop("another-owner", { name: "本店", category: "restaurant" }).merchant.id;
+    bindMonitor(monitorConfig()!, { ...binding, shop: other });
+    expect((await (await post(cookie, { op: "readiness", shopId: other })).json()).data).toEqual({ available: false });
+    result = { available: false, monitor: true };
+    expect((await post(cookie, check)).status).toBe(502);
     result = { available: true, sources: ["private-source"] };
     const rejected = await post(cookie, check);
     expect(rejected.status).toBe(502);

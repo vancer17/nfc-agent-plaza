@@ -51,6 +51,11 @@ export function diagnosisWindows(period: B1Period, asOf: Date): { current: B1Win
   };
 }
 
+/** 将两期的精确 UTC 边界组成同一批次标识，供补数、触点和客流对照。 */
+export function comparisonWindow({ previous, current }: Pick<B1Evidence, "previous" | "current">): string {
+  return [previous.start, previous.end, current.start, current.end].join("/");
+}
+
 export const diagnosisTimeFormat = new Intl.DateTimeFormat("zh-CN", {
   timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
   hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",

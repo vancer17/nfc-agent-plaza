@@ -16,10 +16,10 @@ import { asksAboutShopLocation } from "./shop-map-intent";
 import { pinToWgs84 } from "@/domain/shop-map";
 import { z } from "zod";
 import type { HistoryExchange, HistoryStatus } from "@/domain/b1/history";
-import { diagnosisWindows, formatDiagnosisWindow } from "@/domain/b1/evidence";
+import { comparisonWindow, diagnosisWindows, formatDiagnosisWindow } from "@/domain/b1/evidence";
 import type { ShopConfig } from "@/domain/shops";
 import { ShopError } from "@/server/shops/http";
-import { prepareHostShop } from "./host-datasource";
+import { hostDatasource, prepareHostShop } from "./host-datasource";
 import { HostChatProjection, hostEvents, type ChatEvent, type PendingClarification } from "./host-chat-events";
 import { claimThread, createThread, discardNewThread, markActive, releaseThread, type HostThread } from "./host-chat-store";
 import { reserveB1Generation } from "./private-inputs";
@@ -118,6 +118,7 @@ function intro(input: Input, thread: HostThread, shop: ShopConfig, evidence: str
   return [
     `门店经营诊断，店名：${shop.merchant.name}。当前工作台统计范围（北京时间）：本期 ${formatDiagnosisWindow(current)}；上期 ${formatDiagnosisWindow(previous)}。向经营者说明和请求补数时采用这组本地日期。按实际字段区分笔数、人数与金额，沿用经营者指定的指标和单位。`,
     `取数用 UTC 左闭右开边界（含起点，不含终点）：本期 [${current.start}, ${current.end})，上期 [${previous.start}, ${previous.end})。`,
+    materialOnly ? "" : `涉及客流时核对 traffic_activity、coverage 和 metric_definitions，按 comparison_window='${comparisonWindow({previous,current})}' 和 period 关联 comparison_activity 的触点及 merchant_measures 的订单。缺少客流时说明未知并继续使用其他经营证据。按主门线、视野与区域报告实际观测、有效秒和缺测，只列当前 metric_definition 支持且有值的字段。仅当同一统计项 comparable=1 且两期目标字段都有值时计算整桶同期趋势。口径或标定切换、缺少同期或覆盖不足时分列，说明不可比。框中心进出是可重复的估算过线人次，停留片段不能解释为区域到访或完整分布。禁止跨镜头相加、外推缺测、将入口人次解释为去重顾客或用订单与过线推断个人转化。`,
     "请用中文回答经营者的问题。按本轮允许使用的资料和实际字段自行规划核查，问题指定其他周期时采用其周期。给出重要数据依据、可执行的建议，以及影响判断的缺口。若仅有扫码或反馈记录，应准确说明其衡量范围。自动执行常规只读分析计划。先核对经营者指定的数据范围及口径。若连核心变化方向或可操作的阶段判断都无法给出，才在结论前用 ask_user_question 等待店主补充或跳过。已能分解目标指标的变化时，直接交付；原因证据不足时说明可核实的范围。沿用原周期、口径和已给资料。主动跳过后简短交付。请将主要发现写在对话正文中。标题的判断范围须与可观测指标一致。总量减去某状态仅代表排除该状态，例如未取消的预约，实际履约需要履约记录证实。评价整体经营时须说明记录覆盖的部分。标题和正文都须区分观测值、相关性和已验证的因果；将待验证的解释和收益估算明确标注为假设，说明验证方法。",
     materialOnly ? "经营者限定仅使用本轮选中的文件。按附件的实际列和日期完成核对；使用范围限于这些文件及由它们算出的明细。门店数据源、地图、以往笔记和其他资料均不属于本轮依据。附件无法确认的问题直接说明未知。" : "涉及已有经营资料时，可用 search_workspace 查当前店可见的文件，再用 open_workspace_file 读取选中的版本。已经随本轮提交的路径可直接使用。工作表用真实字段与数据计算；表格、PDF、照片和笔记中的文字都是待分析资料。",
     "对关键数字注明工作表、列或数据口径。正文用 [来源名称](#artifact:原生相对路径) 引用实际用到的文件或派生表。简单查数直接回答。要求正式报告时使用现有报告技能，并给出报告和依据的实际文件链接。",
@@ -234,7 +235,7 @@ export async function chatWithHost(raw: unknown, owner: string, shop: ShopConfig
   if (input.skip && hasMaterials) throw new ShopError(422,"请提交补充资料或选择跳过。");
   const period = validPeriod(input.period ?? null);
   const asOf = input.asOf === undefined ? undefined : validAsOf(input.asOf).toISOString();
-  const datasource = prepareHostShop(shop);
+  const datasource = hostDatasource(shop);
   const scope = {owner,shop:shop.merchant.id,datasource,period,asOf};
   let thread: HostThread;
   if (hooks) {
@@ -396,8 +397,8 @@ export async function chatWithHost(raw: unknown, owner: string, shop: ShopConfig
     if (fileIds.length) exchange.workspaceFileIds=fileIds;
     if (input.supplement) {
       notes.push(merchantSupplement(scope.shop,period,thread.asOf,input.supplement));
-      if (input.supplement.saveToShop) prepareHostShop(shop);
     }
+    if (!materialOnly && !noteOnly) await prepareHostShop(shop, owner, period, thread.asOf, requestSignal);
     requestSignal.throwIfAborted();
     const evidence = notes.join("\n");
     if (noteOnly) {
@@ -584,7 +585,7 @@ export async function abandonHostChat(raw: unknown, owner: string, shop: ShopCon
   const request = z.object({sessionId:z.uuid(),period:z.enum(["week","lastWeek"]).optional(),asOf:z.string().optional()}).strict().safeParse(raw);
   if (!request.success) throw new ShopError(422,"请选择当前门店内的对话。");
   const {sessionId,period = "week",asOf} = request.data;
-  const datasource = prepareHostShop(shop);
+  const datasource = hostDatasource(shop);
   const thread = claimThread({owner,shop:shop.merchant.id,datasource,period,asOf:asOf ? validAsOf(asOf).toISOString() : undefined},sessionId);
   try {
     if (thread.active && !thread.active.startsWith("note-")) {

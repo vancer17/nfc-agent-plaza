@@ -12,8 +12,9 @@ vi.mock("./monitor-player",
   /** 记录每个已订阅通道的图层状态，不绘制真实媒体。 */
   () => ({
     /** 利用实际属性契约验证热度请求的范围。 */
-    MonitorPlayer: ({ channel, heat, range, opacity, metric, period, parked, active }: ComponentProps<typeof MonitorPlayer>): JSX.Element =>
-      <span data-testid={channel.id} data-parked={parked} data-active={active}>
+    MonitorPlayer: ({ channel, heat, range, opacity, metric, period, parked, active, lines, tracking }: ComponentProps<typeof MonitorPlayer>): JSX.Element =>
+      <span data-testid={channel.id} data-parked={parked} data-active={active}
+        data-lines={lines} data-tracking={tracking}>
         {heat ? [metric, period, range, opacity].join("/") : "实景"}
       </span>,
   }));
@@ -486,4 +487,60 @@ it("管理员仅提交门店、通道号与手工展示字段，保存成功重�
         Reflect.deleteProperty(prototype, "close");
       }
     }
+  });
+
+it("仅向可见且有分析权限的机位常驻行人框，焦点、热力和标线独立切换",
+  /** 只改变同一视频墙的目录，模拟授权更新、回到分屏和机位分析停用。 */
+  (): void => {
+    const wall = props();
+    const view = render(<MonitorWall {...wall} stream />);
+    const north = screen.getByTestId("camera-0");
+    const south = screen.getByTestId("camera-1");
+    expect(screen.queryByRole("button", { name: "标线" })).toBeNull();
+    expect(north).toHaveAttribute("data-tracking", "false");
+    expect(south).toHaveAttribute("data-tracking", "false");
+    view.rerender(<MonitorWall {...wall} canOverlay canAnalyze stream />);
+    expect(screen.queryByRole("button", { name: /分析预览|实时跟踪|脚点/ })).toBeNull();
+    expect(north).toHaveAttribute("data-lines", "brief");
+    expect(south).toHaveAttribute("data-lines", "brief");
+    expect(north).toHaveAttribute("data-tracking", "true");
+    expect(south).toHaveAttribute("data-tracking", "true");
+    click("热力图");
+    expect(screen.getByRole("button", { name: "实时画面" })).toHaveAttribute("aria-pressed", "false");
+    expect(north).toHaveAttribute("data-tracking", "true");
+    click("实时画面");
+    click("标线");
+    expect(north).not.toHaveAttribute("data-lines");
+    click("选择窗口 测试-1");
+    expect(north).toHaveAttribute("data-tracking", "true");
+    expect(south).toHaveAttribute("data-tracking", "true");
+    click("标线");
+    click("放大 测试-1");
+    expect(south).toHaveAttribute("data-lines", "detail");
+    expect(north).toHaveAttribute("data-parked", "true");
+    expect(north).toHaveAttribute("data-tracking", "false");
+    view.rerender(<MonitorWall {...wall} canOverlay canAnalyze stream channels={[wall.channels[0], {
+      ...wall.channels[1], device: { state: "online", analysis: false, lastSeen: null },
+    }]} />);
+    expect(screen.getByText("分析未启用")).toBeVisible();
+    expect(south).toHaveAttribute("data-tracking", "false");
+    view.rerender(<MonitorWall {...wall} stream />);
+    expect(south).toHaveAttribute("data-tracking", "false");
+    expect(south).not.toHaveAttribute("data-lines");
+    view.rerender(<MonitorWall {...wall} canAnalyze />);
+    expect(screen.getByTestId("camera-1")).toHaveAttribute("data-tracking", "true");
+  });
+
+it("焦点切换时只向新机位订阅正式热度",
+  /** 热层跟随选中的窗口，保留停留与经过指标。 */
+  (): void => {
+    const wall = props();
+    render(<MonitorWall {...wall} />);
+    click("热力图");
+    expect(screen.getByRole("button", { name: "停留" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "经过" })).toBeVisible();
+    expect(screen.getByTestId("camera-0")).toHaveTextContent("dwell/5m/auto/80");
+    click("选择窗口 测试-1");
+    expect(screen.getByTestId("camera-0")).toHaveTextContent("实景");
+    expect(screen.getByTestId("camera-1")).toHaveTextContent("dwell/5m/auto/80");
   });

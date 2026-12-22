@@ -6,6 +6,7 @@ import type { Metadata } from "next";
 import type { JSX } from "react";
 import { MERCHANT_ROUTES } from "@/components/merchant-shell/navigation-items";
 import { StoreDirectory } from "@/components/shops/store-directory";
+import { ServiceProvider } from "@/components/federation/navigation-sync";
 import { can } from "@/domain/account";
 
 export const metadata: Metadata = { title: "门店管理 · AI 超市" };
@@ -21,6 +22,8 @@ export default async function StoreDirectoryPage({
   if (tab === "federation" && Object.keys(query).some(
     /** 只保留目录已有的筛选项。 */ (key): boolean => !["tab", "q", "status"].includes(key),
   )) redirect(FEDERATION_HREF);
-  return <StoreDirectory canCreate={account?.role !== "staff"} canFederate={canFederate}
+  const directory = <StoreDirectory canCreate={account?.role !== "staff"} canFederate={canFederate}
     initialFederation={canFederate && tab === "federation"} />;
+  // 开关只服务本页，切换账号时清空旧会话的状态和邀请。
+  return canFederate ? <ServiceProvider key={account.sessionId}>{directory}</ServiceProvider> : directory;
 }

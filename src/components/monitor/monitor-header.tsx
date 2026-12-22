@@ -1,17 +1,60 @@
 /** 门店监控标题栏。仅显示服务端下发的经营范围，由会话层处理跨店鉴权和注销。 */
 "use client";
 
-import { Check, ChevronDown, Ellipsis, LogOut, MonitorOff, SquareStack, Store } from "lucide-react";
-import { useEffect, useId, useRef, useState, type JSX } from "react";
+import { Check, ChevronDown, Ellipsis, LogOut, MonitorOff, ScanLine, SquareStack, Store } from "lucide-react";
+import type { TaskInfo } from "@/domain/calibration";
+import { useContext, useEffect, useId, useRef, useState, type JSX } from "react";
 import { MerchantPageHeader } from "@/components/merchant-dashboard/page-header";
 import type { MonitorShop } from "./monitor-gate";
+import { PreviewContext } from "./preview-activity";
 import styles from "./monitor-header.module.css";
 
 /** 关闭预览只影响本页。无选中机位时禁用单路操作，空墙时禁用全部关闭。 */
 interface PreviewCommands {
-  current?: { label: string; close: () => void };
+  current?: { label: string; close: () => void; calibration?: TaskEntry };
   clear: () => void;
   canClear: boolean;
+}
+
+/** 进入标定只带任务和机位信息，实际操作范围交由任务端点复核。 */
+export type InlineTask = Pick<TaskInfo, "task" | "channel" | "expiresAt">;
+/** 只有工作台终端能传入页内标定入口。 */
+interface TaskEntry {
+  shop: string;
+  channel: string;
+  open: (task: InlineTask) => void;
+}
+
+/** 仅在打开操作菜单时核对当前机位的工程任务，菜单错误不影响正常观看。 */
+function TaskLinks({ shop, channel, open, done }: TaskEntry & { done: () => void }): JSX.Element {
+  const activity = useContext(PreviewContext);
+  const [tasks, setTasks] = useState<TaskInfo[]>([]);
+  useEffect(/** 只保留本次打开菜单期间的任务。 */ () => {
+    const controller = new AbortController();
+    /** 授权过期或未部署时不显示工程入口。 */
+    async function load(): Promise<void> {
+      try {
+        const reply = await fetch("/api/monitor/calibration", {
+          method: "POST", cache: "no-store", redirect: "error",
+          headers: { "Content-Type": "application/json", ...activity?.headers },
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(4000)]),
+          body: JSON.stringify({ op: "list", shop }),
+        });
+        if (!reply.ok) return;
+        const { data }: { data: TaskInfo[] } = await reply.json();
+        if (!controller.signal.aborted) setTasks(data.filter(
+          /** 待移机复核使用独立任务地址。 */ (item): boolean => item.channel === channel && !item.maintenance,
+        ));
+      } catch { /* 工程功能不可用时保留原有预览操作。 */ }
+    }
+    void load();
+    return /** 离开该机位时丢弃在途任务列表。 */ (): void => controller.abort();
+  }, [shop, channel, activity]);
+  return <>{tasks.map(/** 暂时收起监控墙，在当前工作台展示标定。 */ (item): JSX.Element =>
+    <button key={item.task} type="button" onClick={/** 只打开服务器授予的任务。 */ (): void => {
+      done();
+      open({ task: item.task, channel, expiresAt: item.expiresAt });
+    }}><ScanLine size={16} />{item.canEdit ? "打开标定任务" : "复核标定任务"}{tasks.length > 1 && " · " + item.task.slice(-6)}</button>)}</>;
 }
 
 /** 标题栏仅展示当前授权门店和适用的操作。 */
@@ -23,8 +66,8 @@ interface HeaderProps {
 }
 
 /** 全屏时原生全屏元素之外的控件不可用，预览菜单改在视频墙内展示。 */
-export function MonitorHeader({ preview, ...header }: HeaderProps & { preview?: PreviewCommands }): JSX.Element {
-  return <MerchantPageHeader title="门店监控">
+export function MonitorHeader({ preview, calibrating, ...header }: HeaderProps & { preview?: PreviewCommands; calibrating?: boolean }): JSX.Element {
+  return <MerchantPageHeader title={calibrating ? "门店监控 / 客流标定" : "门店监控"}>
     <MonitorActions header={header} preview={preview} />
   </MerchantPageHeader>;
 }
@@ -120,6 +163,11 @@ export function MonitorActions({
           {panel === "more" && (
             <div id={menuId + "-more"} role="group" aria-label="监控操作" className={styles.menu}>
               {preview && <>
+                {preview.current?.calibration && <TaskLinks key={preview.current.calibration.shop + "/" + preview.current.calibration.channel}
+                  {...preview.current.calibration} done={/** 切回视频墙后保留菜单焦点。 */ (): void => {
+                    setPanel(null);
+                    more.current?.focus();
+                  }} />}
                 <button type="button" disabled={!preview.current}
                   onClick={/** 空窗或撤权后不改动其他机位。 */ (): void => {
                     if (preview.current) choose(preview.current.close);

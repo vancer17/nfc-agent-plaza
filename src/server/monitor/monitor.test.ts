@@ -29,8 +29,17 @@ const origin = "https://monitor.example",
   version = "p1.2.0123456789abcdef";
 const device = { id: "door", label: "门口", version, heatmap: true, online: true };
 const frame = { channel: device.id, version, after: "" };
+const overlay = { channel: device.id, version };
+const tracks = { ...overlay, control: "a".repeat(32), stream: "578001fc-af99-42aa-a9dc-62bd85fc0259" };
 let dir: string, config: MonitorConfig, scope: MonitorGrant, shop: string, server: Server;
 let includeDevice = false;
+let analysisExtra: Record<string, unknown> | null = null;
+
+/** 构造当前机位有效观测的固定协议证据。 */
+function measured(ids: number[]): Record<string, unknown> {
+  return { analysisVersion: 2, tracking: { segment: "test:1", source: { num: "9", den: 5 },
+    observations: ids.map(/** 每个测试编号对应一条强实测。 */ (id): { id: number; evidence: string } => ({ id, evidence: "strong" })) } };
+}
 let cookie = "",
   operations: string[],
   beforeReply: (() => void) | undefined;
@@ -61,7 +70,13 @@ async function startBridge(): Promise<Server> {
             socket.end(JSON.stringify({ ok: true, ticket: "t".repeat(43) }) + "\n");
             return;
           }
-          if (input.op.endsWith("list")) {
+          if (input.op === "overlay") {
+            socket.end(JSON.stringify({ ok: true, overlay: { version, zones: [] } }) + "\n");
+          } else if (input.op === "tracks") {
+            expect(input.proof).toMatch(/^[a-f0-9]{64}$/);
+            socket.end(JSON.stringify({ ok: true, mode: "rtc", stamp: 45, windowMs: 250, ageMs: 29,
+              boxes: [], ...(analysisExtra ?? measured([])) }) + "\n");
+          } else if (input.op.endsWith("list")) {
             socket.end(
               JSON.stringify({
                 ok: true,
@@ -92,7 +107,9 @@ async function startBridge(): Promise<Server> {
             socket.end(JSON.stringify({ ok: false, reason: input.after ? "unchanged" : "changed" }) + "\n");
           } else {
             socket.write(
-              JSON.stringify({ ok: true, cursor: "abc.12", ageMs: 10, width: 1280, height: 720, length: 4 }) +
+              JSON.stringify({ ok: true, cursor: "abc.12", ageMs: 10, width: 1280, height: 720, length: 4,
+                boxes: input.op === "analysis" ? [[.1, .2, .5, .7, 17]] : undefined,
+                ...(input.op === "analysis" ? analysisExtra ?? measured([17]) : {}) }) +
                 "\n",
             );
             socket.end(Buffer.from([255, 216, 255, 217]));
@@ -128,6 +145,7 @@ beforeEach(
     };
     cookie = "";
     includeDevice = false;
+    analysisExtra = null;
     operations = [];
     beforeReply = undefined;
     server = await startBridge();
@@ -150,7 +168,7 @@ async function send(
   source = origin,
   terminal = "",
 ): Promise<Response> {
-  const post = /pair|logout|labels|ticket|device/.test(operation);
+  const post = /pair|logout|labels|ticket|device|tracks/.test(operation);
   const url = new URL("/api/monitor/" + operation, origin);
   const input = { shop, ...fields };
   if (!post) for (const [key, value] of Object.entries(input)) url.searchParams.set(key, String(value));
@@ -190,6 +208,8 @@ it("无配对或伪造同源请求均不能获取画面，授权仅可兑换一�
   expect((await send("heat", { channel: "door", version, metric: "dwell", period: "5m" })).status).toBe(403);
   expect(operations).toEqual([]);
   const data = await (await send("channels")).json();
+  expect((await send("analysis", frame)).status).toBe(403);
+  expect((await send("overlay", overlay)).status).toBe(403);
   expect(data.channels).toEqual([{ ...device, group: "", heatmap: false }]);
   expect(data.canManage).toBe(false);
   expect(revokeGrant(config, id)).toBe(true);
@@ -367,12 +387,34 @@ it("本地账号自动授权并取本机通道交集，配对仅限独立安装�
     expect(gate.headers.has("set-cookie")).toBe(false);
     expect(await gate.json()).toMatchObject({
       channels: [{ ...device, group: "", heatmap: false }], canEdit: false, canManage: false,
+      canOverlay: true, canAnalyze: true,
     });
     expect((await send("frame", frame)).status).toBe(200);
     expect((await send("frame", { ...frame, channel: "other" })).status).toBe(403);
     expect((await send("heat", { channel: "door", version, metric: "dwell", period: "5m" })).status).toBe(403);
     expect((await send("labels", { devices: [] })).status).toBe(403);
+    expect(await (await send("overlay", overlay)).json()).toEqual({ version, zones: [] });
+    expect((await send("overlay", { ...overlay, channel: "other" })).status).toBe(403);
+    expect((await send("analysis", frame)).headers.get("x-analysis-boxes")).toBe("[[0.1,0.2,0.5,0.7,17]]");
+    expect((await send("analysis", { ...frame, after: "abc.12" })).status).toBe(204);
+    expect((await send("analysis", { ...frame, channel: "other" })).status).toBe(403);
+    expect((await send("tracks", tracks)).status).toBe(403);
+    vi.stubEnv("MONITOR_STREAM", "1");
+    expect(await (await send("tracks", tracks)).json()).toEqual({ mode: "rtc", ageMs: 29, windowMs: 250, stamp: 45, boxes: [], ...measured([]) });
+    const evidence = { segment: "run:1", source: { num: "9", den: 5 }, observations: [{ id: 17, evidence: "weak" }] };
+    analysisExtra = { analysisVersion: 2, tracking: evidence, boxes: [[.1, .2, .5, .7, 17]] };
+    expect(await (await send("tracks", tracks)).json()).toMatchObject(analysisExtra);
+    const observed = await send("analysis", frame);
+    expect(observed.headers.get("x-analysis-version")).toBe("2");
+    expect(JSON.parse(observed.headers.get("x-analysis-tracking")!)).toEqual(evidence);
+    expect(observed.headers.get("x-analysis-occupancy")).toBeNull();
+    analysisExtra = { analysisVersion: 2 };
+    expect((await send("tracks", tracks)).status).toBe(503);
+    expect((await send("analysis", frame)).status).toBe(503);
+    analysisExtra = null;
+    expect((await send("tracks", { ...tracks, proof: "override" })).status).toBe(400);
     beforeReply = /** 在返回帧之前撤销当前绑定。 */ (): void => { unbindMonitor(config, shop); };
+    expect((await send("analysis", frame)).status).toBe(403);
     expect((await send("frame", frame)).status).toBe(403);
     expect((await send("channels")).status).toBe(403);
     beforeReply = undefined;
@@ -382,6 +424,8 @@ it("本地账号自动授权并取本机通道交集，配对仅限独立安装�
     await pair({ ...scope, install: true });
     expect((await (await send("install-channels")).json()).installShopName).toBe("单店回归");
     expect((await send("install-frame", frame)).status).toBe(200);
+    expect((await send("install-analysis", frame)).status).toBe(403);
+    expect((await send("install-overlay", overlay)).status).toBe(403);
     expect((await send("frame", frame)).status).toBe(401);
     expect((await send("install-ticket")).status).toBe(403);
   });
@@ -423,9 +467,12 @@ it("多门店独立保存预览范围，店员仅可访问所选通道和明确�
     const data = await result.json();
     expect(data).toMatchObject({
       channels: [{ id: "door", heatmap: false, device: { operate: true, actions: ["analyze", "pause"] } }],
+      canAnalyze: false, canOverlay: true,
       canEdit: false, canManage: true, stream: true,
     });
     expect(JSON.stringify(data)).not.toContain(scope.socket);
+    expect((await send("analysis", frame)).status).toBe(403);
+    expect((await send("tracks", tracks)).status).toBe(403);
     expect((await send("ticket")).status).toBe(200);
     expect((await send("channels", { shop: other })).status).toBe(403);
     expect((await send("frame", { ...frame, channel: "other" })).status).toBe(403);

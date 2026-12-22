@@ -6,13 +6,14 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { prepareInstallation } from "../src/server/account/database";
+import { bindMonitor } from "../src/server/monitor/access";
 import { createShop, withShopDb } from "../src/server/shops/store";
 
-/** 在来源端的隔离工作台库登记完整门店，与 P1 合成绑定使用同一标识；不修改 P1 原始夹具。 */
-function seedSource(dir: string): void {
+/** 将餐饮店与 P1 合成入口固定为同一编号，返回未配置门线的同名酒店编号。 */
+function seedSource(dir: string): string {
   process.env.SHOP_DATA_DIR = join(dir, "shops");
   // 故意同名，只有餐饮店有绑定，不能凭名称将酒店指向餐饮店的入口。
-  createShop("demo-merchant", { name: "示例门店", category: "hotel" });
+  const hotel = createShop("demo-merchant", { name: "示例门店", category: "hotel" });
   const shop = createShop("demo-merchant", { name: "示例门店", category: "restaurant" });
   const before = shop.merchant.id;
   shop.merchant.id = "shop_a";
@@ -28,18 +29,82 @@ function seedSource(dir: string): void {
       throw error;
     }
   });
+  return hotel.merchant.id;
 }
 
-/** 关闭或尚未启用时不展示互联页签，工作台也不能越过授权直接查询。 */
+/** 正式管理员在停用时仍可从共享标签启用服务，但不能进入配对流程或直接查询目录。 */
 async function disabled(page: Page, base: string): Promise<void> {
-  await expect(page.getByRole("tab", { name: "互联门店" })).toHaveCount(0);
-  await expect(page.getByRole("link", { name: "门店互联", exact: true })).toHaveCount(0);
-  await expect(page.getByRole("switch", { name: "启用门店互联" })).toBeEnabled();
+  await expect(page.getByRole("tab", { name: "客流共享", selected: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: /^(门店互联|服务管理)$/ })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "启用本机互联" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: /共享本店客流|接收邀请/ })).toHaveCount(0);
   const blocked = await page.request.post(base + "/api/federation", { headers: { Origin: base }, data: { op: "list" } });
   expect(blocked.status()).toBe(404);
 }
 
-/** 初始化两端管理员。A 从已有门店发起共享，B 从空库连接已有门店。 */
+/** 在含两家同名门店的来源端核对登记、筛选、逐店检查和两种发起路径，最终从餐饮店所在行发出。 */
+async function openSource(page: Page, hotel: string, dir: string): Promise<void> {
+  const local = page.getByRole("tab", { name: "门店清单" });
+  const shared = page.getByRole("tab", { name: "客流共享" });
+  const dialog = page.getByRole("dialog");
+  await page.getByRole("button", { name: "共享本店客流" }).click();
+  await expect(dialog.getByRole("button", { name: "生成邀请" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await local.click();
+  const register = page.getByRole("button", { name: "添加门店", exact: true });
+  await register.click();
+  await expect(page.getByRole("dialog", { name: "注册本地门店", exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(register).toBeFocused();
+  const search = page.getByRole("searchbox", { name: "搜索门店名称" });
+  const status = page.getByRole("combobox", { name: "筛选发布状态" });
+  await search.fill("示例");
+  await status.selectOption("draft");
+  await shared.click();
+  await expect(page.getByRole("button", { name: "共享本店客流" })).toBeVisible();
+  await local.click();
+  await expect(search).toHaveValue("示例");
+  await expect(status).toHaveValue("draft");
+  await search.clear();
+  await status.selectOption("");
+  if (process.env.FEDERATION_SHOTS) {
+    const viewport = page.viewportSize();
+    await page.screenshot({ path: join(process.env.FEDERATION_SHOTS, "stores.png") });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.screenshot({ path: join(process.env.FEDERATION_SHOTS, "stores-mobile.png"), fullPage: true });
+    if (viewport) await page.setViewportSize(viewport);
+  }
+  const shareHotel = page.getByRole("row", { name: /示例门店.*酒店/ }).getByRole("button", { name: /共享客流/ });
+  await shareHotel.click();
+  const blocked = page.getByRole("dialog", { name: "暂无可共享入口" });
+  const monitor = blocked.getByRole("link", { name: "检查监控设备" });
+  await expect(blocked).toBeVisible();
+  await expect(monitor).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(shareHotel).toBeFocused();
+  // 只登记临时本机映射，不启动摄像头。预检须能指向酒店自己的监控，依然不能借用餐饮店的门线。
+  bindMonitor({ origin: new URL(page.url()).origin, database: join(dir, "accounts", "monitor.sqlite"), secure: false }, {
+    shop: hotel, edgeShop: "hotel", gateway: "lab", socket: join(dir, "unused.sock"),
+    channels: ["front"], heat: false, manage: false,
+  });
+  await shareHotel.click();
+  await expect(monitor).toHaveAttribute("href", "/merchant/monitor?shop=" + hotel);
+  if (process.env.FEDERATION_SHOTS)
+    await page.screenshot({ path: join(process.env.FEDERATION_SHOTS, "monitor-link.png") });
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  const shareRestaurant = page.getByRole("row", { name: /示例门店.*餐饮/ }).getByRole("button", { name: /共享客流/ });
+  await shareRestaurant.click();
+  await expect(dialog.getByRole("button", { name: "生成邀请" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await local.click();
+  await expect(shareRestaurant).toBeFocused();
+  await shareRestaurant.click();
+}
+
+/** 初始化两端管理员。A 从已有门店发起共享，B 无本地门店仍可接收。 */
 async function activate(page: Page, base: string, dir: string, node: "A" | "B"): Promise<string> {
   const password = randomBytes(18).toString("hex");
   const path = join(dir, "accounts");
@@ -50,17 +115,18 @@ async function activate(page: Page, base: string, dir: string, node: "A" | "B"):
     headers: { Origin: base }, data: { username: "试点管理员", password, code: prepareInstallation() },
   });
   expect(setup.ok()).toBe(true);
-  if (node === "A") seedSource(dir);
-  // 关闭时独立业务页和设置页都只能看到管理开关。
-  await page.goto(base + (node === "A" ? "/merchant/federation" : "/merchant/system?tab=services&code=discard"));
-  await expect(page).toHaveURL(base + "/merchant/system?tab=services");
-  await expect(page.getByRole("heading", { name: "服务管理", level: 1 })).toBeVisible();
+  const hotel = node === "A" ? seedSource(dir) : undefined;
+  // 旧地址只定位栏目，邀请或跟踪参数都不能透传。
+  await page.goto(base + (node === "A" ? "/merchant/federation?invite=discard" : "/merchant/system?tab=services&code=discard"));
+  await expect(page).toHaveURL(base + "/merchant/stores?tab=federation");
+  await expect(page.getByRole("heading", { name: "门店管理", level: 1 })).toBeVisible();
   await disabled(page, base);
   if (node === "A" && process.env.FEDERATION_SHOTS)
     await page.screenshot({ path: join(process.env.FEDERATION_SHOTS, "disabled.png") });
   const dialog = page.getByRole("dialog");
-  const toggle = page.getByRole("switch", { name: "启用门店互联" });
+  const toggle = page.getByRole("button", { name: "启用本机互联" });
   await toggle.click();
+  await expect(dialog.getByText(/门店管理 → 客流共享 → 本机互联设置/)).toBeVisible();
   await dialog.getByRole("checkbox").check();
   await dialog.getByRole("button", { name: "取消" }).click();
   await expect(dialog).toBeHidden();
@@ -93,21 +159,40 @@ async function activate(page: Page, base: string, dir: string, node: "A" | "B"):
   await dialog.getByRole("checkbox").check();
   await accept.click();
   await expect(dialog).toBeHidden();
-  await expect(page.getByRole("switch", { name: "关闭门店互联" })).toBeChecked();
-  if (node === "A") {
-    await expect(page.getByRole("link", { name: "门店互联", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "本机互联设置", exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: /^(门店互联|服务管理)$/ })).toHaveCount(0);
+  if (hotel) {
+    await expect(page.getByRole("button", { name: "共享本店客流" })).toBeVisible();
     if (process.env.FEDERATION_SHOTS) await page.screenshot({
       animations: "disabled", path: join(process.env.FEDERATION_SHOTS, "settings.png"),
     });
-    await page.getByRole("link", { name: "门店管理", exact: true }).click();
-    await page.getByRole("row", { name: /示例门店.*酒店/ }).getByRole("button", { name: /共享客流/ }).click();
-    await expect(page.getByRole("dialog", { name: "暂无可共享入口" })).toBeVisible();
-    await page.keyboard.press("Escape");
-    await page.getByRole("link", { name: "门店互联", exact: true }).click();
-    await page.getByRole("button", { name: "发出邀请" }).click();
+    await openSource(page, hotel, dir);
   } else {
+    await page.getByRole("button", { name: "打开工作台导航" }).click();
+    const drawer = page.getByRole("dialog", { name: "工作台菜单" });
+    await expect(drawer.getByRole("link", { name: "门店管理" })).toBeVisible();
+    await expect(drawer.getByRole("link", { name: /^(门店互联|服务管理)$/ })).toHaveCount(0);
+    await drawer.getByRole("button", { name: "关闭工作台导航" }).click();
+    // 总部不依赖本地门店清单，读取失败时依然可以收件，重试后正常显示空清单。
+    await page.route("**/api/merchant/shops", /** 只让首次读取失败。 */ (route): Promise<void> =>
+      route.fulfill({ status: 503, json: { error: "门店清单暂不可用" } }), { times: 1 });
     await page.goto(base + "/merchant/federation?invite=discard");
-    await expect(page).toHaveURL(base + "/merchant/federation");
+    await expect(page).toHaveURL(base + "/merchant/stores?tab=federation");
+    await page.getByRole("tab", { name: "门店清单" }).click();
+    await expect(page.getByRole("button", { name: "重新读取" })).toBeVisible();
+    await page.getByRole("tab", { name: "客流共享" }).click();
+    await page.getByRole("button", { name: "接收邀请" }).click();
+    await expect(dialog.getByLabel("邀请链接")).toBeEditable();
+    await page.keyboard.press("Escape");
+    await page.getByRole("tab", { name: "门店清单" }).click();
+    await page.getByRole("button", { name: "重新读取" }).click();
+    await expect(page.getByRole("heading", { name: "尚未登记门店" })).toBeVisible();
+    await page.getByRole("button", { name: "前往客流共享" }).click();
+    await expect(page.getByRole("tab", { name: "客流共享", selected: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "接收邀请", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "共享本店客流" })).toHaveCount(0);
+    if (process.env.FEDERATION_SHOTS)
+      await page.screenshot({ path: join(process.env.FEDERATION_SHOTS, "headquarters.png") });
     await page.getByRole("button", { name: "接收邀请" }).click();
   }
   await expect(dialog.getByRole("button", { name: node === "A" ? "生成邀请" : "提交配对申请" })).toBeVisible();
@@ -183,10 +268,10 @@ async function readWindow(page: Page): Promise<void> {
   if (process.env.FEDERATION_SHOTS) await page.screenshot({ path: join(process.env.FEDERATION_SHOTS, "summary.png") });
   const times: number[] = [];
   for (let i = 0; i < 30; i++) {
-    await page.getByRole("button", { name: "我共享的", exact: true }).click();
+    await page.getByRole("tab", { name: "门店清单" }).click();
     await expect(coverage).toHaveCount(0);
     const before = performance.now();
-    await page.getByRole("button", { name: "我接收的", exact: true }).click();
+    await page.getByRole("tab", { name: "客流共享" }).click();
     await coverage.waitFor({ state: "visible", timeout: 5000 });
     await expect(value).toBeVisible();
     times.push(performance.now() - before);
@@ -274,13 +359,14 @@ test("真实双节点扫码配对、只读摘要、暂停恢复与服务关闭",
       const waiting = receiver.getByText("等待首个完整授权窗口");
       await expect(waiting).toBeVisible({ timeout: 25000 });
       await expect(receiver.getByRole("button", { name: "暂停共享" })).toHaveCount(0);
-      // 只读接收不在本地生成门店、点位或管理入口，切换方向时卸载摘要。
-      await receiver.getByRole("button", { name: "我共享的", exact: true }).click();
+      // 只读接收不在本地生成门店、点位或管理入口，切出共享标签时卸载摘要。
+      await expect(receiver.getByRole("button", { name: "接收邀请" })).toHaveCount(0);
+      await receiver.getByRole("tab", { name: "门店清单" }).click();
       await expect(waiting).toHaveCount(0);
       const local = await receiver.request.get("http://127.0.0.1:3228/api/merchant/shops");
       expect(local.status()).toBe(200);
       expect((await local.json()).shops).toEqual([]);
-      await receiver.getByRole("button", { name: "我接收的", exact: true }).click();
+      await receiver.getByRole("tab", { name: "客流共享" }).click();
       await expect(waiting).toBeVisible();
       if (process.env.FEDERATION_SHOTS) await source.screenshot({ path: join(process.env.FEDERATION_SHOTS, "source.png") });
       if (full) await readWindow(receiver);
@@ -297,19 +383,20 @@ test("真实双节点扫码配对、只读摘要、暂停恢复与服务关闭",
       await expect(waiting).toBeVisible({ timeout: 10000 });
       const settings = await source.context().newPage();
       await settings.goto("http://127.0.0.1:3227/merchant/system?tab=services");
-      await settings.getByRole("switch", { name: "关闭门店互联" }).click();
+      await expect(settings).toHaveURL("http://127.0.0.1:3227/merchant/stores?tab=federation");
+      await settings.getByRole("button", { name: "本机互联设置", exact: true }).click();
+      await settings.getByRole("button", { name: "关闭本机互联", exact: true }).click();
       await settings.getByRole("button", { name: "确认关闭" }).click();
       await expect(waiting).toBeHidden({ timeout: 6500 });
-      await expect(source).toHaveURL("http://127.0.0.1:3227/merchant/system?tab=services");
+      await expect(source).toHaveURL("http://127.0.0.1:3227/merchant/stores?tab=federation");
       await disabled(source, "http://127.0.0.1:3227");
       await settings.close();
-      await source.getByRole("switch", { name: "启用门店互联" }).click();
+      await source.getByRole("button", { name: "启用本机互联" }).click();
       await expect(dialog.getByRole("button", { name: "同意并启用" })).toBeDisabled();
       await expect(dialog.getByRole("checkbox")).not.toBeChecked();
       await dialog.getByRole("checkbox").check();
       await dialog.getByLabel("当前管理员密码").fill(a);
       await dialog.getByRole("button", { name: "同意并启用" }).click();
-      await source.getByRole("link", { name: "前往门店互联" }).click();
       await expect(source.getByRole("button", { name: "恢复共享" })).toBeVisible();
       await expect(source.getByRole("button", { name: "暂停共享" })).toHaveCount(0);
     } finally { await receiver.close(); }

@@ -2,7 +2,8 @@
 import "server-only";
 import { createConnection } from "node:net";
 import { z } from "zod";
-import { heatResponse, monitorChannel, type DeviceAction, type HeatMetric, type HeatPeriod } from "@/domain/monitor";
+import { analysisJpegHeader, jpegHeader as frame, heatResponse, monitorChannel, overlayResponse, trackingResponse,
+  type DeviceAction, type HeatMetric, type HeatPeriod } from "@/domain/monitor";
 import { RequestError } from "@/server/request";
 import type { MonitorSession } from "./access";
 
@@ -11,25 +12,16 @@ type Operation =
   | { op: "list"; proof?: string; store?: string }
   | { op: "ticket"; proof: string; store: string }
   | { op: "device"; proof: string; store: string; channel: string; version: string; revision: string; action: DeviceAction; code?: string }
-  | { op: "frame"; channel: string; version: string; after: string }
+  | { op: "frame" | "analysis"; channel: string; version: string; after: string }
+  | { op: "overlay"; channel: string; version: string }
+  | { op: "tracks"; channel: string; version: string; control: string; stream: string; proof: string }
   | { op: "heat"; channel: string; version: string; metric: HeatMetric; period: HeatPeriod };
 const directory = z
   .object({ ok: z.literal(true), channels: z.array(monitorChannel.omit({ group: true })).max(64) })
   .strict();
 const matrix = z.object({ ok: z.literal(true), heat: heatResponse }).strict();
 const credential = z.object({ ok: z.literal(true), ticket: z.string().regex(/^[A-Za-z0-9_-]{43}$/) }).strict();
-/** 每个游标仅在本次采集代次内有效。 */
-export const frameCursor = z.string().regex(/^[A-Za-z0-9]{1,64}\.[1-9][0-9]{0,18}$/);
-const frame = z
-  .object({
-    ok: z.literal(true),
-    cursor: frameCursor,
-    ageMs: z.number().int().min(0).max(1000),
-    width: z.number().int().positive().max(16384),
-    height: z.number().int().positive().max(16384),
-    length: z.number().int().min(4).max(524288),
-  })
-  .strict();
+export { frameCursor } from "@/domain/monitor";
 const failed = z.object({
   ok: z.literal(false),
   reason: z.enum(["unchanged", "unavailable", "denied", "changed", "invalid", "maintenance"]),
@@ -60,6 +52,9 @@ async function exchange(scope: MonitorSession, operation: Operation, signal: Abo
 /** 仅接收指定操作的白名单结果，协议故障不得误报为空场。 */
 export async function readBridge(scope: MonitorSession, operation: Operation, signal: AbortSignal) {
   if (
+    (operation.op === "overlay" && (scope.install || !scope.account)) ||
+    ((operation.op === "analysis" || operation.op === "tracks") && (scope.install || !scope.account?.analyze)) ||
+    (operation.op === "tracks" && operation.proof !== scope.account?.proof) ||
     (operation.op === "device" && (!scope.operate || scope.install || operation.store !== scope.shop ||
       (scope.account ? !scope.account.actions.includes(operation.action) : !scope.manage))) ||
     (operation.op === "ticket" && (scope.install || operation.store !== scope.shop)) ||
@@ -76,15 +71,15 @@ export async function readBridge(scope: MonitorSession, operation: Operation, si
     const raw: unknown = JSON.parse(wire.toString("utf8", 0, end));
     const error = failed.safeParse(raw);
     if (error.success) {
-      if (error.data.reason === "unchanged" && operation.op === "frame")
+      if (error.data.reason === "unchanged" && ["frame", "analysis", "tracks"].includes(operation.op))
         return { kind: "unchanged" } as const;
       if (error.data.reason === "changed") throw new RequestError(409, "机位版本已更新。");
       if (error.data.reason === "maintenance") throw new RequestError(423, "机位维护中，普通预览暂停。");
       if (error.data.reason === "denied") throw new RequestError(403, "预览授权已变更。");
       throw new RequestError(503, unavailable);
     }
-    if (operation.op === "frame") {
-      const info = frame.parse(raw);
+    if (operation.op === "frame" || operation.op === "analysis") {
+      const info = operation.op === "frame" ? frame.parse(raw) : analysisJpegHeader.parse(raw);
       const image = wire.subarray(end + 1);
       if (
         info.length !== image.length ||
@@ -96,6 +91,16 @@ export async function readBridge(scope: MonitorSession, operation: Operation, si
       return { kind: "frame", info, image } as const;
     }
     if (end + 1 !== wire.length) throw new Error("多余的响应");
+    if (operation.op === "overlay") {
+      const { overlay } = z.strictObject({ ok: z.literal(true), overlay: overlayResponse }).parse(raw);
+      if (overlay.version !== operation.version) throw new RequestError(409, "机位版本已更新。");
+      return { kind: "overlay", overlay } as const;
+    }
+    if (operation.op === "tracks") {
+      const { ok: _ok, ...tracks } = trackingResponse.safeExtend({ ok: z.literal(true) }).parse(raw);
+      void _ok;
+      return { kind: "tracks", tracks } as const;
+    }
     if (operation.op === "device") {
       z.object({ ok: z.literal(true) }).strict().parse(raw);
       return { kind: "device" } as const;

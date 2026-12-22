@@ -5,7 +5,10 @@
 "use client";
 
 import { useContext, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type JSX } from "react";
+import { flushSync } from "react-dom";
 import {
+  analysisPayload,
+  jpegHeader,
   heatResponse,
   type HeatMetric,
   type HeatPeriod,
@@ -14,13 +17,16 @@ import {
   type MonitorChannel,
 } from "@/domain/monitor";
 import { PreviewContext } from "./preview-activity";
-import { LiveContext } from "./live-control";
+import { isAccessError, LiveContext, OVERLOAD_CODE } from "./live-control";
+import { parseJpeg, type JpegPacket } from "./jpeg";
 import { startVideo, type VideoTransport } from "./live-media";
+import { RuleLayer, useRules, type DraftTarget, type Rules } from "./rule-layer";
+import { LiveTracking, TrackingBoxes } from "./tracking";
 import { paintHeat, rollingLimit } from "@/domain/heat-display";
 import styles from "./monitor-player.module.css";
 
 /** 预览当前门店的一个通道，只有选中窗口可打开热度。 */
-type PlayerProps = {
+type PlayerOptions = {
   shopId: string;
   channel: MonitorChannel;
   active: boolean;
@@ -29,6 +35,12 @@ type PlayerProps = {
   period: HeatPeriod;
   range: HeatRange;
   opacity: number;
+  lines?: "brief" | "detail";
+  /** 当前任务保存的标定草稿，仅在来源与版本一致时叠加。 */
+  draft?: DraftTarget;
+  onDismissDraft?: () => void;
+  /** 由当前账号授权、可见性和机位分析状态决定，安装取景永远不订阅。 */
+  tracking?: boolean;
   /** 分屏临时隐藏时只保留已经建立的健康流。 */
   parked?: boolean;
   install?: boolean;
@@ -38,15 +50,19 @@ type PlayerProps = {
   onRefresh: () => void;
 };
 
+/** 每个通道在传输方式切换时复用同一份已核实的标线。 */
+type PlayerProps = PlayerOptions & { rules?: Rules };
+
 /** 生成固定公开通道请求，不在 URL 传递访问凭据或媒体地址。 */
 function endpoint(
   shop: string,
   channel: Pick<MonitorChannel, "id" | "version">,
   args: { after: string } | { metric: HeatMetric; period: HeatPeriod },
   install = false,
+  analysis = false,
 ): string {
   const params = new URLSearchParams({ shop, channel: channel.id, version: channel.version, ...args });
-  return "/api/monitor/" + (install ? "install-frame" : "after" in args ? "frame" : "heat") + "?" + params;
+  return "/api/monitor/" + (install ? "install-frame" : analysis ? "analysis" : "after" in args ? "frame" : "heat") + "?" + params;
 }
 
 /** 常规热层只显示图例；空场、采样与异常才提示状态。 */
@@ -250,7 +266,9 @@ function Busy({ label, retry }: { label: string; retry: () => void }): JSX.Eleme
 }
 
 /** 商家订阅状态与安装专用入口分离，控制会话恢复后重新建立媒体订阅。 */
-export function MonitorPlayer(props: PlayerProps): JSX.Element {
+export function MonitorPlayer(options: PlayerOptions): JSX.Element {
+  const rules = useRules(options);
+  const props = { ...options, rules };
   const control = useContext(LiveContext);
   const [busy, setBusy] = useState(false);
   if (props.install) return <JpegPlayer {...props} />;
@@ -264,7 +282,8 @@ export function MonitorPlayer(props: PlayerProps): JSX.Element {
     return <Busy label={props.channel.label} retry={control.retry} />;
   if (busy)
     return <Busy label={props.channel.label} retry={/** 只恢复当前机位。 */ (): void => setBusy(false)} />;
-  if (!control || control === "fallback") return props.parked ? <></> : <JpegPlayer {...props} />;
+  if (!control || control === "fallback")
+    return props.parked ? <></> : <JpegPlayer key={props.tracking ? "analysis" : "frame"} {...props} />;
   if (typeof control === "string")
     return (
       <div className={styles.screen}>
@@ -326,7 +345,8 @@ function StreamPlayer(props: StreamProps): JSX.Element {
       };
     }, [mode, activity, eligible],
   );
-  if (mode === "jpeg") return props.parked ? <></> : <JpegPlayer {...props} />;
+  if (mode === "jpeg") return props.parked ? <></> :
+    <JpegPlayer key={props.tracking ? "analysis" : "frame"} {...props} />;
   /** 探测期间失败或繁忙均沿用正在播放的兼容连接。 */
   function compatible(): void { setMode("mse"); }
   return <>
@@ -355,7 +375,7 @@ function VideoPlayer(props: StreamProps & {
   const { id, version } = channel;
   const control = useContext(LiveContext);
   const activity = useContext(PreviewContext);
-  const player = useRef<HTMLVideoElement>(null);
+  const [video, setVideo] = useState<HTMLVideoElement | null>(null);
   const subscription = useRef<ReturnType<typeof startVideo> | null>(null);
   const [ratio, setRatio] = useState(0);
   const sync = useRef<(() => void) | null>(null);
@@ -378,7 +398,6 @@ function VideoPlayer(props: StreamProps & {
   useEffect(
     /** 播放器仅依赖授权、版本及传输方式。 */
     () => {
-      const video = player.current;
       if (!video || !activity || !control || typeof control === "string" || !("subscribe" in control)) return;
       let visible = false;
       /** 页面和分屏必须同时可见。已建立媒体复用原连接，隐藏期间不新建。 */
@@ -419,7 +438,7 @@ function VideoPlayer(props: StreamProps & {
         subscription.current = null;
       };
     },
-    [activity, control, id, version, mode],
+    [activity, control, id, version, mode, video],
   );
   useLayoutEffect(
     /** 重新显示前先遮住旧帧，等待媒体时间推进。 */
@@ -441,7 +460,7 @@ function VideoPlayer(props: StreamProps & {
         style={{ aspectRatio: aspect, width: "min(100cqw, " + aspect * 100 + "cqh)", opacity: ratio ? 1 : 0 }}
       >
         <video
-          ref={player}
+          ref={setVideo}
           aria-label={channel.label + " 实时预览"}
           muted
           autoPlay
@@ -450,6 +469,12 @@ function VideoPlayer(props: StreamProps & {
           disableRemotePlayback
         />
         {!!ratio && active && heat && channel.heatmap && <HeatLayer key={metric + period} {...props} />}
+        {!!ratio && !props.probing && props.rules &&
+          <RuleLayer rules={props.rules} aspect={aspect} detail={props.lines === "detail"} />}
+        {!!ratio && video && props.tracking && !props.parked && !props.probing &&
+          control && typeof control !== "string" && "subscribe" in control &&
+          <LiveTracking key={[props.shopId, channel.id, channel.version, control.id].join(":")}
+            video={video} control={control} channel={channel} />}
       </div>
       {ratio ? (
         <PlaybackMode mode={mode} />
@@ -462,7 +487,10 @@ function VideoPlayer(props: StreamProps & {
   );
 }
 
-/** 可见窗口读取最新遮挡帧。焦点决定频率，过期、暂停、断流和撤权均主动清屏。 */
+/** 抽帧结果只属于同一响应的 JPEG。缺失与真实空观测分开处理。 */
+type Analysis = Pick<JpegPacket["info"], "boxes" | "tracking"> | "等待同步" | "分析暂不可用";
+
+/** 可见窗口读取最新遮挡帧。过期、暂停、断流和撤权均主动清屏。 */
 function JpegPlayer({
   shopId,
   channel,
@@ -472,6 +500,9 @@ function JpegPlayer({
   period,
   range,
   opacity,
+  rules,
+  lines,
+  tracking,
   onExpired,
   onRefresh,
   install = false,
@@ -485,14 +516,18 @@ function JpegPlayer({
   const [frameAge, setFrameAge] = useState(0);
   const [stale, setStale] = useState(false);
   const [held, setHeld] = useState(false);
+  const [result, setResult] = useState<Analysis>("等待同步");
+  const analysis = !install && !!tracking;
+  const control = useContext(LiveContext);
+  const live = !install && control && typeof control !== "string" && "media" in control ? control : null;
   const visibleFrame = ratio > 0 && !stale && (!held || frozen);
   const holding = useEffectEvent(
     /** 取景定格时保留当前遮挡帧，继续验权和确认设备在线。 */
     (): boolean => install && frozen,
   );
-  const delay = useEffectEvent(
-    /** 仅焦点与非焦点的轮询间隔不同，不中断游标。 */
-    (): number => (active ? 220 : 550),
+  const focused = useEffectEvent(
+    /** 连接时使用窗口当前焦点。 */
+    (): boolean => active,
   );
   const { id, version } = channel;
   useEffect(
@@ -514,87 +549,166 @@ function JpegPlayer({
         canvas?.getContext("2d")?.clearRect(0, 0, 544, 320);
         setRatio(0);
         setWaiting(false);
+        setResult("等待同步");
       }
-      /** 帧满一秒立刻隐藏。低帧率下等待下一次轮询，短暂空隙不卸载统计层或替换手动定格。 */
+      /** 帧满一秒立刻隐藏。低帧率下等待下一帧，短暂空隙不卸载统计层或替换手动定格。 */
       function hideExpired(): void {
         setStale(true);
+        setResult("等待同步");
         if (!holding()) {
           canvas?.getContext("2d")?.clearRect(0, 0, 544, 320);
           received = Number.NaN;
         }
         purge = window.setTimeout(clear, 650);
       }
-      /** 超时和 204 都不延长最后一帧的寿命。 */
-      async function poll(): Promise<void> {
-        const signal = task.signal;
-        if (signal.aborted || document.hidden) return;
-        const start = performance.now();
-        let interval = delay();
+      let backoff = 500;
+      /** 每次只解码一张图。绘制前再次确认会话、焦点和帧龄。 */
+      async function draw(packet: JpegPacket, start: number, signal: AbortSignal): Promise<void> {
+        const { width, height, ageMs, cursor: current, boxes, tracking } = packet.info;
+        const keep = holding() && !!cursor && Number.isFinite(received);
+        const bitmap = keep ? undefined : await createImageBitmap(packet.image);
         try {
-          const response = await fetch(endpoint(shopId, { id, version }, { after: cursor }, install), {
-            cache: "no-store",
-            headers: activity?.headers,
-            signal: AbortSignal.any([signal, AbortSignal.timeout(1800)]),
-          });
-          if (signal.aborted) return;
-          if (response.status === 401) {
-            clear();
-            onExpired();
-            task.abort();
-            return;
+          if (signal.aborted || document.hidden) return;
+          const remaining = 1000 - ageMs - (performance.now() - start);
+          if (remaining <= 0) return;
+          const ctx = canvas?.getContext("2d");
+          if (!ctx) throw new Error("当前浏览器无法显示预览");
+          const freeze = holding() && !!cursor && Number.isFinite(received);
+          if (bitmap && !freeze) {
+            if (bitmap.width !== 544 || bitmap.height !== 320) throw new Error("画幅不匹配");
+            ctx.drawImage(bitmap, 0, 0, 544, 320);
+            received = start - ageMs;
           }
-          if ([403, 409, 423].includes(response.status)) {
-            clear();
-            onRefresh();
-            interval = 3000;
-            return;
+          if (install) {
+            setHeld(!bitmap || freeze);
+            setFrameAge(Math.round(performance.now() - received));
           }
-          if (response.status === 204) return;
-          if (!response.ok) throw new Error("没有有效画面");
-          const w = Number(response.headers.get("x-source-width")),
-            h = Number(response.headers.get("x-source-height"));
-          const age = Number(response.headers.get("x-frame-age")),
-            current = response.headers.get("x-frame-cursor");
-          if (!(w > 0 && h > 0 && age >= 0 && current)) throw new Error("画幅信息异常");
-          const keep = holding() && !!cursor && Number.isFinite(received);
-          const bitmap = keep ? undefined : await createImageBitmap(await response.blob());
-          if (keep) await response.body?.cancel();
-          try {
-            if (signal.aborted) return;
-            const remaining = 1000 - age - (performance.now() - start);
-            if (remaining <= 0 || document.hidden) {
-              clear();
-              return;
-            }
-            const ctx = canvas?.getContext("2d");
-            if (!ctx) throw new Error("当前浏览器无法显示预览");
-            const freeze = holding() && !!cursor && Number.isFinite(received);
-            if (bitmap && !freeze) {
-              ctx.drawImage(bitmap, 0, 0, 544, 320);
-              received = start - age;
-            }
-            if (install) {
-              setHeld(!bitmap || freeze);
-              setFrameAge(Math.round(performance.now() - received));
-            }
-            cursor = current;
+          cursor = current;
+          /** 画面和当帧观测在同一次浏览器绘制中生效。 */
+          function present(): void {
             setStale(false);
             setWaiting(false);
-            setRatio(w / h);
-            window.clearTimeout(expiry);
-            window.clearTimeout(purge);
-            expiry = window.setTimeout(hideExpired, remaining);
-          } finally {
-            bitmap?.close();
+            setRatio(width / height);
+            if (analysis) setResult(boxes ? { boxes, tracking } : "等待同步");
           }
-        } catch {
-          if (!signal.aborted) {
-            clear();
-            interval = 1800;
-          }
+          if (analysis) flushSync(present);
+          else present();
+          window.clearTimeout(expiry);
+          window.clearTimeout(purge);
+          expiry = window.setTimeout(hideExpired, remaining);
         } finally {
-          if (!signal.aborted && !document.hidden) next = window.setTimeout(poll, interval);
+          bitmap?.close();
         }
+      }
+
+      /** 独占安装取景和控制连接不可用期间，通过服务端等待下一帧事件。 */
+      async function follow(signal: AbortSignal): Promise<void> {
+        while (!signal.aborted && !document.hidden) {
+          try {
+            const response = await fetch(endpoint(shopId, { id, version }, { after: cursor }, install, analysis), {
+              cache: "no-store", headers: activity?.headers, signal: AbortSignal.any([signal, AbortSignal.timeout(2500)]),
+            });
+            if (signal.aborted) return;
+            if ([401, 403, 409, 423].includes(response.status)) {
+              clear();
+              if (response.status === 401) onExpired();
+              else {
+                onRefresh();
+                next = window.setTimeout(startPreview, 3000);
+              }
+              return;
+            }
+            if (!response.ok || response.status === 204) throw new Error("等待新画面");
+            const start = performance.now();
+            const image = await response.blob();
+            const info = jpegHeader.parse({
+              ok: true, width: Number(response.headers.get("x-source-width")),
+              height: Number(response.headers.get("x-source-height")), length: image.size,
+              ageMs: Number(response.headers.get("x-frame-age") ?? -1), cursor: response.headers.get("x-frame-cursor"),
+            });
+            const raw = response.headers.get("x-analysis-boxes");
+            const metadata = response.headers.get("x-analysis-tracking");
+            const analysisVersion = response.headers.get("x-analysis-version");
+            const parsed = analysis ? analysisPayload.safeParse({
+              ...(raw !== null ? { boxes: JSON.parse(raw) } : {}),
+              ...(metadata !== null ? { tracking: JSON.parse(metadata) } : {}),
+              ...(analysisVersion !== null ? { analysisVersion: Number(analysisVersion) } : {}),
+            }) : undefined;
+            await draw({ info: { ...info, ...(parsed?.success ? parsed.data : {}) }, image }, start, signal);
+            if (!signal.aborted && parsed && !parsed.success) setResult("分析暂不可用");
+            backoff = 500;
+          } catch {
+            if (signal.aborted) return;
+            clear();
+            if (analysis) setResult("分析暂不可用");
+            next = window.setTimeout(startPreview, backoff);
+            backoff = Math.min(8000, backoff * 2);
+            return;
+          }
+        }
+      }
+
+      /** 建立一次订阅，合并尚未开始解码的画面，失去授权时立即清除。 */
+      function startPreview(): void {
+        const signal = task.signal;
+        if (signal.aborted || document.hidden) return;
+        if (!live) {
+          void follow(signal);
+          return;
+        }
+        const target = { channel: id, version, id: crypto.randomUUID() };
+        const socket = live.media(target, focused(), analysis);
+        let pending: { packet: JpegPacket; start: number } | undefined;
+        let drawing = false;
+        /** 慢解码器最多持有一张在途画面和一张最新画面。 */
+        async function drain(): Promise<void> {
+          if (drawing) return;
+          drawing = true;
+          try {
+            while (pending && !signal.aborted) {
+              const frame = pending;
+              pending = undefined;
+              await draw(frame.packet, frame.start, signal);
+            }
+          } catch {
+            socket.close(4000);
+          } finally {
+            drawing = false;
+          }
+        }
+        /** 关闭媒体连接和服务器端的窗口任务。 */
+        function release(): void {
+          pending = undefined;
+          socket.close();
+        }
+        signal.addEventListener("abort", release, { once: true });
+        socket.onmessage =
+          /** 处理当前连接的完整媒体消息。 */
+          (event: MessageEvent<unknown>): void => {
+            if (signal.aborted || live.signal.aborted || document.hidden) return;
+            try {
+              pending = { packet: parseJpeg(event.data, analysis), start: event.timeStamp };
+              backoff = 500;
+              void drain();
+            } catch {
+              socket.close(4000);
+            }
+          };
+        socket.onclose =
+          /** 权限和配额交给控制层处理，只有临时断流才退避重连。 */
+          (event): void => {
+            if (signal.aborted) return;
+            task.abort();
+            clear();
+            if (live.signal.aborted) return;
+            if (isAccessError(event.code) || event.code === OVERLOAD_CODE) {
+              live.reject(event.code);
+              return;
+            }
+            task = new AbortController();
+            next = window.setTimeout(startPreview, backoff);
+            backoff = Math.min(8000, backoff * 2);
+          };
       }
       /** 在页面进入后台和浏览器缓存前即清除敏感帧。 */
       function pause(): void {
@@ -607,15 +721,16 @@ function JpegPlayer({
         if (document.hidden) pause();
         else if (task.signal.aborted) {
           task = new AbortController();
-          void poll();
+          startPreview();
         }
       }
+      live?.signal.addEventListener("abort", pause, { once: true });
       const unsubscribe = activity?.subscribe(
-        /** 逐帧请求不需要保活，恢复时也必须等待目录校验完成。 */
+        /** 恢复前先等待目录验证完成。 */
         (phase): void => {
           if (phase !== "visible") pause();
           else if (task.signal.aborted) visible();
-          else void poll();
+          else startPreview();
         },
       );
       if (!activity) {
@@ -623,11 +738,12 @@ function JpegPlayer({
         window.addEventListener("pagehide", pause);
         window.addEventListener("pageshow", visible);
         if (document.hidden) pause();
-        else void poll();
+        else startPreview();
       }
       /** 关闭、换路和卸载时释放订阅与超时守卫。 */
       return () => {
         unsubscribe?.();
+        live?.signal.removeEventListener("abort", pause);
         document.removeEventListener("visibilitychange", visible);
         window.removeEventListener("pagehide", pause);
         window.removeEventListener("pageshow", visible);
@@ -637,7 +753,7 @@ function JpegPlayer({
         window.clearTimeout(purge);
       };
     },
-    [activity, shopId, id, version, onExpired, onRefresh, install],
+    [activity, shopId, id, version, onExpired, onRefresh, install, analysis, live],
   );
   return (
     <div className={styles.screen}>
@@ -659,11 +775,16 @@ function JpegPlayer({
             {...{ shopId, channel, metric, period, range, opacity, onExpired, onRefresh }}
           />
         )}
+        {visibleFrame && rules && <RuleLayer rules={rules} aspect={ratio} detail={lines === "detail"} />}
+        {visibleFrame && analysis && typeof result !== "string" && result.boxes &&
+          <TrackingBoxes boxes={result.boxes} tracking={result.tracking} />}
       </div>
+      {analysis && visibleFrame && result === "分析暂不可用" &&
+        <span className={styles.analysis} role="status">{result}</span>}
       {!install && visibleFrame && <PlaybackMode mode="jpeg" />}
       {!visibleFrame && (
         <span role="status">
-          {waiting
+          {analysis && typeof result === "string" ? result : waiting
             ? install
               ? "正在连接…"
               : "正在连接低帧率预览…"

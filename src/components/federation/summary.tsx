@@ -27,7 +27,7 @@ const captions = {
   unavailable: "暂不可用",
 } as const;
 
-/** 从 B 端本机获取最近窗口。手动刷新和周期刷新共用一条串行在途请求。 */
+/** 从 B 端本机获取最近窗口。手动刷新和显示许可续期共用一条串行在途请求。 */
 export function Summary({ relation }: { relation: Relation }): JSX.Element {
   const [result, setReading] = useState<Observation | null>(null);
   const reading = result?.summary;
@@ -87,13 +87,13 @@ export function Summary({ relation }: { relation: Relation }): JSX.Element {
   }, [id, epoch, until]);
   return <div className={styles.metric}>
     <div className={styles.heading}>
-      <h3>{reading?.state === "partial" ? "已观测进店" : "进店次数"}</h3>
+      <h3>{reading?.state === "partial" ? "已观测进入人次（估算）" : "进入人次（估算）"}</h3>
       <button type="button" disabled={busy} onClick={/** 主动查询本机节点。 */ (): void => trigger.current?.()}>
         <RefreshCw size={14} />刷新
       </button>
     </div>
     {reading ? <>
-      {reading.entries !== null && <div><strong>{reading.entries}</strong> 次</div>}
+      {reading.entries !== null && <div><strong>{reading.entries}</strong> 人次</div>}
       <div className={styles.row}>
         <span className={reading.state === "complete" ? styles.good : styles.warning}>{captions[reading.state]}</span>
         {reading.entries !== null && <span>有效观测 {reading.validMs / 1000} / 300 秒</span>}
@@ -101,6 +101,7 @@ export function Summary({ relation }: { relation: Relation }): JSX.Element {
       {reading.state === "waiting" ? result?.firstWindowEnd &&
         <p>预计 {localTime(result.firstWindowEnd)}（北京时间）后可查看</p>
         : <p>{localTime(reading.start)} 至 {localTime(reading.end)}（北京时间）</p>}
+      {reading.entries !== null && <small>重复通过可能多次计入，无法据此确定实际顾客人数。</small>}
       <small>{localTime(reading.asOf, true)} 更新{reading.entries !== null && " · 修订 " + reading.revision}</small>
     </> : <p>{error || "正在核实授权与观测结果…"}</p>}
   </div>;

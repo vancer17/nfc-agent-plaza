@@ -76,7 +76,7 @@ export function MonitorSelection({ shops, authenticated }: { shops: MonitorShop[
 
 /** 单店授权状态。退出失败与普通离线分开，避免重试注销时重新发起预览。 */
 type GateState =
-  | { kind: "watch"; directory: z.infer<typeof monitorDirectory>; ttl: number; checkedAt: number }
+  | { kind: "watch" | "calibrating"; directory: z.infer<typeof monitorDirectory>; ttl: number; checkedAt: number }
   | { kind: "check" | "locked" | "offline" | "exiting" | "logoutFailed"; message?: string };
 
 /** 门店监控提供选店范围；现场任务没有商家导航和门店列表。 */
@@ -201,6 +201,7 @@ function MonitorSession({
   const base = install ? "/api/monitor/install-" : "/api/monitor/";
   const [state, setState] = useState<GateState>({ kind: enabled ? "check" : "locked" });
   const [hasAccess, setHasAccess] = useState(false);
+  const calibrating = useRef(false);
   const [activity] = useState(/** 每个商家门店单独管理页面可见性。 */ (): PreviewActivity => new PreviewActivity(sessionId));
   const origin = hasAccess ? undefined : previous;
   const current = useRef<AbortController | null>(null);
@@ -221,7 +222,7 @@ function MonitorSession({
   const refresh = useCallback(
     /** 初次确认、定时验证及管理员修改标签后都读取授权过滤后的最新目录。 */
     async (reason?: "authorizationChanged" | "resume" | "renew"): Promise<void> => {
-      if (exiting.current) return;
+      if (exiting.current || calibrating.current) return;
       current.current?.abort();
       const controller = new AbortController();
       current.current = controller;
@@ -386,7 +387,7 @@ function MonitorSession({
     } catch { /* 禁用标签页存储时仍须返回选店。 */ }
     replace(MERCHANT_ROUTES.MONITOR);
   }
-  if (state.kind === "watch") {
+  if ("directory" in state) {
     if (install) return (
       <InstallView
         shopId={shopId}
@@ -406,6 +407,20 @@ function MonitorSession({
         channels={state.directory.channels}
         canManage={state.directory.canManage}
         canEdit={state.directory.canEdit}
+        canOverlay={!!sessionId && state.directory.canOverlay}
+        canAnalyze={!!sessionId && state.directory.canAnalyze}
+        calibration={sessionId ? {
+          sessionId, paused: state.kind === "calibrating",
+          pause: /** 标定期间由任务独立验权，发布切换时目录的临时维护状态不能打断编辑。 */ (): void => {
+            calibrating.current = true;
+            current.current?.abort();
+            setState({ ...state, kind: "calibrating" });
+          },
+          resume: /** 先更新目录和机位版本，完成前不恢复旧播放器。 */ async (): Promise<void> => {
+            calibrating.current = false;
+            await refresh("resume");
+          },
+        } : undefined}
         onExpired={expired}
         onLogout={sessionId ? undefined : logout}
         onRefresh={refresh}

@@ -2,7 +2,7 @@
 import { z } from "zod";
 import { ShopError } from "@/server/shops/http";
 import { withShopDb } from "@/server/shops/store";
-import { diagnosisWindows, type B1Period } from "@/domain/b1/evidence";
+import { comparisonWindow, diagnosisWindows, type B1Period } from "@/domain/b1/evidence";
 
 const metrics = {
   revenue: ["成交额", "元"], orders: ["已支付订单", "单"], visitors: ["实际进店人数", "人"],
@@ -34,7 +34,7 @@ export const supplementSchema = z.object({
 
 export function merchantSupplement(shop: string, period: B1Period, asOf: string, detail: z.infer<typeof supplementSchema>) {
   const windows = diagnosisWindows(period, new Date(asOf));
-  const key = [windows.previous.start, windows.previous.end, windows.current.start, windows.current.end].join("/");
+  const key = comparisonWindow(windows);
   const quality = detail.estimated ? "商家估算" : "按记录填报";
   const entries = detail.metrics.flatMap(row => (["previous","current"] as const).flatMap(side => {
     const amount = row[side];

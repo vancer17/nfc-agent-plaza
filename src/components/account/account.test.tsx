@@ -59,16 +59,25 @@ describe("工作台登录落点和菜单", /** 新登录身份不得复用旧用
   });
 
   it.each([
-    ["/merchant/federation?invite=private", "/merchant/federation"],
-    ["/merchant/system?tab=services&code=private", "/merchant/system?tab=services"],
-    ["/merchant/stores?tab=federation&shop=west&card=private#private", "/merchant/stores?tab=federation"],
+    "/merchant/federation?invite=private",
+    "/merchant/system?tab=services&code=private",
+    "/merchant/stores?tab=federation&shop=west&card=private#private",
   ])("互联书签 %s 只为管理员恢复固定入口",
     /** 店员即便获准编辑门店也没有互联授权。 */
-    (path: string, expected: string): void => {
-      expect(nextPage(admin, path)).toBe(expected);
+    (path: string): void => {
+      expect(nextPage(admin, path)).toBe("/merchant/stores?tab=federation");
       expect(nextPage(staff, path)).toBe("/merchant/monitor");
       expect(nextPage({ ...staff, permissions: ["store.view", "store.manage"] }, path)).toBe("/merchant");
     },
+  );
+
+  it.each([
+    "/merchant/federation?tab=a&tab=b",
+    "/merchant/system?tab=services&tab=profile",
+    "/merchant/stores?tab=federation&tab=federation",
+  ])("登录时不从歧义书签 %s 选择共享标签",
+    /** 同名参数即使取值相同也不代表用户明确选择了某个页面。 */
+    (path: string): void => { expect(nextPage(admin, path)).toBe("/merchant"); },
   );
 });
 

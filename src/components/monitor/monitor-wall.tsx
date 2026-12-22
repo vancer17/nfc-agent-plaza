@@ -6,20 +6,28 @@
 
 import {
   CameraOff, Cctv, ChevronLeft, ChevronRight, Expand, Flame,
-  Maximize, Minimize, PanelLeftClose, PanelLeftOpen, Pin, Play, Plus, RefreshCw,
+  Maximize, Minimize, PanelLeftClose, PanelLeftOpen, PenLine, Pin, Play, Plus, RefreshCw,
   Settings2, Shrink, Video,
 } from "lucide-react";
-import { useEffect, useRef, useState, useSyncExternalStore, type DragEvent, type JSX } from "react";
+import dynamic from "next/dynamic";
+import { useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore, type DragEvent, type JSX } from "react";
 import type { MonitorShop } from "./monitor-gate";
-import { MonitorActions, MonitorHeader } from "./monitor-header";
+import { MonitorActions, MonitorHeader, type InlineTask } from "./monitor-header";
+import type { DraftTarget } from "./rule-layer";
 import { orderedSlots, playingIds, PREVIEW_LIMIT, rememberedLayout, saveLayout, swapSlots, type Layout } from "./monitor-layout";
 import type { HeatMetric, MonitorChannel } from "@/domain/monitor";
 import { DeviceManager } from "./device-manager";
 import { deviceStatus } from "./device-status";
-import { compactQuery } from "./preview-activity";
+import { compactQuery, PreviewContext } from "./preview-activity";
 import { LiveControlProvider } from "./live-control";
 import { MonitorPlayer } from "./monitor-player";
 import styles from "./monitor-wall.module.css";
+
+const InlineCalibration = dynamic(
+  /** 普通监控用户无需加载绘图工具与复核表单。 */
+  async () => (await import("./inline-calibration")).InlineCalibration,
+  { loading: /** 加载期间旧的媒体容器已卸载。 */ () => <p role="status">正在打开客流标定…</p> },
+);
 
 /** 单店会话提供的目录与控制操作，退出和过期均由会话持有者清理授权。 */
 interface WallProps {
@@ -29,6 +37,14 @@ interface WallProps {
   channels: MonitorChannel[];
   canManage: boolean;
   canEdit?: boolean;
+  canOverlay?: boolean;
+  canAnalyze?: boolean;
+  calibration?: {
+    sessionId: string;
+    paused: boolean;
+    pause: () => void;
+    resume: () => Promise<void>;
+  };
   stream: boolean;
   onLogout?: () => void;
   onRefresh: () => void;
@@ -63,8 +79,12 @@ function initialScreen(): boolean {
 }
 
 /** 单个焦点画面控制热度图层，其他格继续播放实景。 */
-export function MonitorWall({ channels: allChannels, shopId, shops, onSwitch, canManage, canEdit, stream, onRefresh, onExpired, onLogout }: WallProps): JSX.Element {
+export function MonitorWall({
+  channels: allChannels, shopId, shops, onSwitch, canManage, canEdit, canOverlay, canAnalyze, calibration,
+  stream, onRefresh, onExpired, onLogout,
+}: WallProps): JSX.Element {
   const mobile = useSyncExternalStore(subscribeWidth, compactScreen, initialScreen);
+  const activity = useContext(PreviewContext);
   const channels = allChannels.filter(
     /** 未绑定通道只在设备管理中出现，不分配窗口。 */
     (channel): boolean => channel.device?.state !== "unbound",
@@ -98,6 +118,10 @@ export function MonitorWall({ channels: allChannels, shopId, shops, onSwitch, ca
   const [group, setGroup] = useState("");
   const [heat, setHeat] = useState(false);
   const [metric, setMetric] = useState<HeatMetric>("dwell");
+  const [task, setTask] = useState<InlineTask>();
+  const [draft, setDraft] = useState<DraftTarget>();
+  const [lines, setLines] = useState(true);
+  const [useDraft, setUseDraft] = useState(false);
   const [pending, setPending] = useState<Pending | null>(null);
   const pageFocus = useRef(new Map<string, string>());
   const [dragging, setDragging] = useState("");
@@ -131,6 +155,23 @@ export function MonitorWall({ channels: allChannels, shopId, shops, onSwitch, ca
   // 只在候选集合缩小时丢弃旧引用，已移除的通道不能因后续目录刷新重新挂载。
   if (parked.length < retained.length) setRetained(parked);
   const showHeat = heat && !!active?.heatmap && playing.includes(active.id);
+  const focused = vacancy === null && active?.online && playing.includes(active.id) ? active : undefined;
+  const analysisPaused = focused?.device?.analysis === false;
+  const paused = !!calibration?.paused;
+  const validDraft = canOverlay && focused && draft?.channel === focused.id && draft.version === focused.version;
+  if (draft && !validDraft) setDraft(undefined);
+  const dismissDraft = useCallback(/** 任务失效不影响正式预览和分屏。 */ (): void => setDraft(undefined), []);
+  useEffect(/** 离开任务限定的工作台和机位，立即丢弃草稿定位信息。 */ () => {
+    if (!draft || paused) return;
+    const expiry = window.setTimeout(dismissDraft, Math.max(0, draft.expiresAt - Date.now()));
+    const unsubscribe = activity?.subscribe(/** 后台页面不自动恢复草稿。 */ (phase): void => {
+      if (phase !== "visible") dismissDraft();
+    });
+    return /** 仅本次预览可以取消自身。 */ (): void => {
+      unsubscribe?.();
+      window.clearTimeout(expiry);
+    };
+  }, [activity, draft, dismissDraft, paused]);
   const editing = canManage && manage && allChannels.length > 0;
   const groups = new Set<string>();
   for (const channel of channels) if (channel.group) groups.add(channel.group);
@@ -147,7 +188,8 @@ export function MonitorWall({ channels: allChannels, shopId, shops, onSwitch, ca
 
   useEffect(
     /** 原生全屏由浏览器负责退出，回退模式与窗口放大依次还原。 */
-    (): (() => void) => {
+    () => {
+      if (paused) return;
       /** 从系统全屏退出时同步恢复工作台控件。 */
       function syncFullscreen(): void {
         setWide(document.fullscreenElement === wall.current);
@@ -168,8 +210,31 @@ export function MonitorWall({ channels: allChannels, shopId, shops, onSwitch, ca
         document.removeEventListener("fullscreenchange", syncFullscreen);
         document.removeEventListener("keydown", escape);
       };
-    }, [editing, pending, wide, zoomed, vacancy],
+    }, [editing, pending, wide, zoomed, vacancy, paused],
   );
+
+  /** 收起监控墙时卸载全部媒体和控制连接，布局、页码、焦点和热度仍由本组件保留。 */
+  function startTask(target: InlineTask): void {
+    if (!calibration || target.channel !== active?.id || vacancy !== null) return;
+    if (document.fullscreenElement && document.fullscreenElement === wall.current)
+      void document.exitFullscreen().catch(/** 容器卸载后浏览器也会自行退出全屏。 */ (): void => {});
+    setWide(false);
+    setRetained([]);
+    setPending(null);
+    setDragging("");
+    setDraft(undefined);
+    setTask(target);
+    calibration.pause();
+  }
+
+  /** 编辑器已处理未保存确认。恢复前重新验证登录、门店、摄像头和媒体版本。 */
+  function returnToWall(preview?: DraftTarget): void {
+    setTask(undefined);
+    setLines(true);
+    setDraft(preview);
+    setUseDraft(!!preview);
+    void calibration?.resume();
+  }
 
   /** 浏览器无全屏支持或拒绝请求时，仍提供隐藏侧栏的纯画面模式。 */
   async function toggleFullscreen(): Promise<void> {
@@ -358,6 +423,9 @@ export function MonitorWall({ channels: allChannels, shopId, shops, onSwitch, ca
       onDrop={/** 将本地拖拽映射到当前设备位置。 */ (event): void => dropOn(event, position)}>
       {live ? <div className={styles.picture}>
         <MonitorPlayer key={camera.version} shopId={shopId} channel={camera} active={chosen} parked={hidden} heat={chosen && showHeat}
+          lines={canOverlay && lines && !hidden ? count === 1 && !showHeat ? "detail" : "brief" : undefined}
+          draft={validDraft && useDraft && camera === focused ? draft : undefined} onDismissDraft={dismissDraft}
+          tracking={!!canAnalyze && !hidden && camera.online && camera.device?.analysis !== false}
           metric={metric} period="5m" range="auto" opacity={80} onExpired={onExpired} onRefresh={onRefresh} />
       </div> : <div className={styles.status}>
         {camera.online ? <><Play size={17} />待播放</> : <><CameraOff size={17} />{deviceStatus(camera)}</>}
@@ -402,10 +470,17 @@ export function MonitorWall({ channels: allChannels, shopId, shops, onSwitch, ca
     </div>;
   }
 
+  if (task && calibration) return <InlineCalibration shopId={shopId} shops={shops} onSwitch={onSwitch}
+    target={task} sessionId={calibration.sessionId} onReturn={returnToWall} />;
+  if (paused) return <div className="b-workspace-page">
+    <MonitorHeader shopId={shopId} shops={shops} onSwitch={onSwitch} />
+    <p role="status">正在核实监控权限…</p>
+  </div>;
   const showList = !wide && (mobile || !collapsed);
   const canClear = channels.some(/** 关闭全部也会关闭其他分页的窗口。 */ (channel): boolean => !closed.has(channel.id));
   const preview = {
-    current: active && vacancy === null ? { label: active.label, close: closeCurrent } : undefined,
+    current: active && vacancy === null ? { label: active.label, close: closeCurrent,
+      calibration: calibration ? { shop: shopId, channel: active.id, open: startTask } : undefined } : undefined,
     canClear, clear: clearWall,
   };
   // 共用同一组稳定的通道键。收起的窗口排在全部可见槽位之后，不参与八格主窗定位。
@@ -439,13 +514,31 @@ export function MonitorWall({ channels: allChannels, shopId, shops, onSwitch, ca
         <section className={styles.monitor} aria-label="视频墙">
           <div className={styles.views}>
             {!wide && !showList && <button type="button" aria-label="展开设备列表" onClick={/** 展开左栏。 */ (): void => collapse(false)}><PanelLeftOpen size={16} /></button>}
-            <button type="button" aria-pressed={!showHeat} onClick={/** 保留预览，移除热层。 */ (): void => setHeat(false)}>
+            <button type="button" aria-pressed={!showHeat}
+              onClick={/** 回到实景，保留已获授权的行人框和标线。 */ (): void => {
+                setHeat(false);
+              }}>
               <Video size={16} />实时画面
             </button>
             {channels.some(/** 关闭所有通道时保留工具栏尺寸。 */ (camera): boolean => camera.heatmap) &&
-              <button type="button" disabled={!active?.heatmap || !active.online} aria-pressed={showHeat} onClick={/** 只为焦点通道请求统计。 */ (): void => setHeat(true)}>
+              <button type="button" disabled={!focused?.heatmap} aria-pressed={showHeat}
+                onClick={/** 叠加或关闭热层均不影响当前跟踪和标线。 */ (): void => setHeat(!showHeat)}>
               <Flame size={16} />热力图
             </button>}
+            {canOverlay && <div className={styles.layers} role="group" aria-label="标线显示">
+              <button type="button" aria-pressed={lines} title="显示或隐藏标定轮廓"
+                onClick={/** 标线开关不影响热力或行人框。 */ (): void => setLines(!lines)}>
+                <PenLine size={16} />标线
+              </button>
+              {validDraft && <select aria-label="标线版本" value={lines ? useDraft ? "draft" : "active" : "off"}
+                onChange={/** 同一机位同一时刻只显示一个版本。 */ (event): void => {
+                  setLines(event.currentTarget.value !== "off");
+                  setUseDraft(event.currentTarget.value === "draft");
+                }}>
+                <option value="active">已生效</option><option value="draft">我的草稿</option><option value="off">关闭</option>
+              </select>}
+            </div>}
+            {canAnalyze && analysisPaused && <span role="status">分析未启用</span>}
             {showHeat && <div role="group" aria-label="热力图指标" className={styles.heatTools}>
               <span className={styles.legend}>低<i aria-hidden="true" />高</span>
               <button type="button" aria-pressed={metric === "dwell"} title="累计停留时间"

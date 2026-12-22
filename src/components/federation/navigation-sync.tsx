@@ -1,11 +1,11 @@
-/** 管理员工作台共用本机服务状态。只有节点回执能改变菜单、设置及门店快捷操作。 */
+/** 门店管理页共用本机服务状态。只有节点回执能改变设置和门店行快捷操作。 */
 "use client";
 
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type JSX, type ReactNode } from "react";
 import { serviceStatus, type ServiceStatus } from "@/domain/federation";
 import { message, send } from "./client";
 
-/** 未能核实时一律隐藏业务入口，已加载的设置页仍能手动重试。 */
+/** 未能核实时停止业务请求，保留互联设置的重试入口。 */
 interface ServiceState {
   status: ServiceStatus | null;
   error: string;
@@ -51,7 +51,7 @@ export function ServiceProvider({ children }: { children: ReactNode }): JSX.Elem
     channel.current?.postMessage("changed");
   }
 
-  useEffect(/** 同一工作台只保留一个本地轮询任务，不访问外部服务。 */ () => {
+  useEffect(/** 门店清单与共享面板共用一份状态，离开门店管理即释放。 */ () => {
     const events = typeof BroadcastChannel === "function" ? new BroadcastChannel("plaza-federation") : null;
     const accounts = typeof BroadcastChannel === "function" ? new BroadcastChannel("plaza-account") : null;
     channel.current = events;

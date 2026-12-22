@@ -1,5 +1,5 @@
 /** 工作台栏目、权限展示与登录后的默认落点。业务权限由服务端独立核对。 */
-import { Cctv, Gauge, Network, Server, ListChecks, MessageSquareText, MonitorSmartphone, Nfc, ShieldCheck, Store, Users, type LucideIcon } from "lucide-react";
+import { Cctv, Gauge, ListChecks, MessageSquareText, MonitorSmartphone, Nfc, ShieldCheck, Store, Users, type LucideIcon } from "lucide-react";
 import { AGENT_CATALOG, AGENT_STATUS } from "@/domain/agent-catalog";
 import { SHOP_APPLICATIONS, type ShopApp } from "@/domain/shops";
 import { workspacePermission } from "@/domain/workspace-access";
@@ -12,8 +12,6 @@ export const MERCHANT_ROUTES = {
   STORES: "/merchant/stores",
   /** 单店监控入口，实况和热度由独立授权控制。 */
   MONITOR: "/merchant/monitor",
-  /** 仅管理员可见的单向协作目录。 */
-  FEDERATION: "/merchant/federation",
   /** 登录用户的个人中心及获准的管理栏目。 */
   SYSTEM: "/merchant/system",
   /** 经营总览。 */
@@ -47,7 +45,7 @@ interface WorkspaceItem {
 }
 
 /** 导航只需显示名、角色与菜单权限，不下发令牌、账号归属及摄像头清单。 */
-export type AccountSummary = Pick<AccountIdentity, "username" | "role" | "permissions" | "sessionId"> & { federation?: boolean };
+export type AccountSummary = Pick<AccountIdentity, "username" | "role" | "permissions" | "sessionId">;
 
 /** 工作台侧栏按业务划分的菜单列表。 */
 interface WorkspaceGroup {
@@ -74,7 +72,6 @@ const WORKSPACE_GROUPS: readonly WorkspaceGroup[] = [
       { label: "经营总览", href: MERCHANT_ROUTES.OVERVIEW, icon: Gauge },
       { label: "门店管理", href: MERCHANT_ROUTES.STORES, icon: Store },
       { label: "门店监控", href: MERCHANT_ROUTES.MONITOR, icon: Cctv },
-      { label: "门店互联", href: MERCHANT_ROUTES.FEDERATION, icon: Network },
       { label: "顾客反馈", href: MERCHANT_ROUTES.REVIEWS, icon: MessageSquareText },
       { label: "数据触点", href: MERCHANT_ROUTES.TOUCHPOINTS, icon: Nfc },
     ],
@@ -82,7 +79,7 @@ const WORKSPACE_GROUPS: readonly WorkspaceGroup[] = [
 ];
 
 /** 个人设置从用户菜单进入，管理栏目由角色和细分权限决定。 */
-export type SystemTab = "profile" | "users" | "roles" | "terminals" | "audit" | "services";
+export type SystemTab = "profile" | "users" | "roles" | "terminals" | "audit";
 
 /** 工作台系统栏目及相应准入要求，页面加载时重复核对所选栏目的可见性。 */
 interface SystemSection extends WorkspaceItem {
@@ -105,7 +102,6 @@ const management = [
   section("users", "用户管理", Users, "system.user.manage"),
   section("roles", "角色权限", ShieldCheck, "system.user.manage"),
   section("terminals", "终端管理", MonitorSmartphone, "system.terminal.manage"),
-  section("services", "服务管理", Server, "system.federation.manage"),
   section("audit", "操作日志", ListChecks, "system.audit.view"),
 ];
 
@@ -125,7 +121,6 @@ export function workspaceGroups(account?: AccountSummary): readonly WorkspaceGro
       const visible = items.filter(
         /** 新增业务路由要先登记所需权限。 */
         ({ href }): boolean => {
-          if (href === MERCHANT_ROUTES.FEDERATION && !account?.federation) return false;
           if (!account) return true;
           const permission = workspacePermission(href);
           return !!permission && can(account, permission);

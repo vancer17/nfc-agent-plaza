@@ -6,7 +6,7 @@
 
 import { createContext, useContext, useEffect, useState, type JSX, type ReactNode } from "react";
 import { z } from "zod";
-import { heatResponse, type HeatMetric, type HeatPeriod } from "@/domain/monitor";
+import { heatResponse, trackingResponse, type HeatMetric, type HeatPeriod } from "@/domain/monitor";
 import { PreviewContext } from "./preview-activity";
 
 const subscriptionId = z.string().regex(/^[a-zA-Z0-9_-]{1,48}$/);
@@ -16,6 +16,7 @@ const eventSchema = z.discriminatedUnion("op", [
   z.object({ op: z.literal("refresh") }),
   z.object({ op: z.literal("answer"), id: subscriptionId, sdp: z.string().min(1).max(65536) }),
   z.object({ op: z.literal("heat"), id: subscriptionId, heat: heatResponse }),
+  z.object({ op: z.literal("tracks"), id: subscriptionId, tracks: trackingResponse.nullable() }),
   z.object({
     op: z.literal("error"),
     id: subscriptionId,
@@ -23,11 +24,12 @@ const eventSchema = z.discriminatedUnion("op", [
   }),
 ]);
 
-/** 摄像头及机位版本由服务端核准，每次媒体和热度订阅分别生成生命周期内唯一标识。 */
+/** 摄像头及机位版本由服务端核准，每次媒体、行人框和热度订阅分别生成生命周期内唯一标识。 */
 export type LiveTarget = { id: string; channel: string; version: string };
-/** 同一控制连接中的热度、信令及浏览器窗口焦点。 */
+/** 同一控制连接中的行人框、热度、信令及浏览器窗口焦点。 */
 type LiveRequest =
   | (LiveTarget & { op: "offer"; sdp: string; active: boolean })
+  | (LiveTarget & { op: "tracks"; stream: string })
   | (LiveTarget & { op: "heat"; metric: HeatMetric; period: HeatPeriod });
 /** 回调只收到仍在订阅的当前编号的结果，过期和维护由父级统一处理。 */
 type Update = Exclude<z.infer<typeof eventSchema>, { op: "ready" | "refresh" }>;
@@ -37,7 +39,7 @@ export interface LiveControl {
   id: string;
   signal: AbortSignal;
   subscribe: (request: LiveRequest, next: (data: Update) => void) => () => void;
-  media: (target: LiveTarget, active: boolean) => WebSocket;
+  media: (target: LiveTarget, active: boolean, jpegAnalysis?: boolean) => WebSocket;
   focus: (id: string, active: boolean) => void;
   reject: (code: number) => void;
 }
@@ -177,7 +179,7 @@ export function LiveControlProvider({ shopId, onExpired, onRefresh, children }: 
             reject(1006);
           }
         }
-        /** 提交热度或信令，React 清理时释放对应的服务端订阅。 */
+        /** 提交行人框、热度或信令，React 清理时释放对应的服务端订阅。 */
         function subscribe(request: LiveRequest, next: (data: Update) => void): () => void {
           listeners.set(request.id, next);
           send(request);
@@ -188,14 +190,17 @@ export function LiveControlProvider({ shopId, onExpired, onRefresh, children }: 
           };
         }
         /** 兼容播放使用专用二进制连接，首条消息绑定已认证的控制会话。 */
-        function media(target: LiveTarget, active: boolean): WebSocket {
+        function media(target: LiveTarget, active: boolean, jpegAnalysis?: boolean): WebSocket {
           const channel = connect("media");
           channel.binaryType = "arraybuffer";
           channel.onopen =
             /** 连接建立之前若已撤权，则不发送任何订阅。 */
             (): void => {
               if (signal.aborted || !visible || document.hidden) channel.close();
-              else channel.send(JSON.stringify({ op: "media", control: session, ...target, active }));
+              else channel.send(JSON.stringify({
+                op: jpegAnalysis === undefined ? "media" : "jpeg",
+                control: session, ...target, active, analysis: jpegAnalysis,
+              }));
             };
           return channel;
         }

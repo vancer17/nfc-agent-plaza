@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { withShopDb } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
 import type { B1Input, B1SavedWindow, B1View } from "@/domain/b1/diagnosis";
-import type { B1Evidence } from "@/domain/b1/evidence";
+import { comparisonWindow, type B1Evidence } from "@/domain/b1/evidence";
 
 function prepare(db: DatabaseSync): void {
   db.exec(`CREATE TABLE IF NOT EXISTS b1_inputs (
@@ -11,16 +11,11 @@ function prepare(db: DatabaseSync): void {
     payload TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(shop,kind,window))`);
 }
 
-/** 位置可跨周沿用，经营记录限定到当次比较的两个时间窗。 */
-function windowKey(evidence: B1Evidence): string {
-  return [evidence.previous.start, evidence.previous.end, evidence.current.start, evidence.current.end].join("/");
-}
-
 export function readB1Inputs(evidence: B1Evidence): B1View["inputs"] {
   return withShopDb(db => {
     prepare(db);
     const rows = db.prepare("SELECT payload FROM b1_inputs WHERE shop=? AND (window=? OR (kind='location' AND window='profile'))")
-      .all(evidence.shopId, windowKey(evidence));
+      .all(evidence.shopId, comparisonWindow(evidence));
     const inputs: B1View["inputs"] = { staffing: null, cash: null, location: null };
     for (const row of rows) {
       const saved = JSON.parse(String(row.payload)) as B1Input | null;
@@ -35,7 +30,7 @@ export function readB1Inputs(evidence: B1Evidence): B1View["inputs"] {
 /** 重试相同提交幂等；另一个窗口已经修改数据则要求刷新，拒绝静默覆盖。 */
 export function saveB1Input(evidence: B1Evidence, input: B1Input): B1Input {
   if (input.kind === "location" && !input.save) return input;
-  const key = input.kind === "location" ? "profile" : windowKey(evidence);
+  const key = input.kind === "location" ? "profile" : comparisonWindow(evidence);
   return withShopDb(db => {
     prepare(db);
     db.exec("BEGIN IMMEDIATE");
@@ -86,7 +81,7 @@ export function rememberB1Question(evidence: B1Evidence, question: PendingB1Ques
       window TEXT NOT NULL, data TEXT NOT NULL, created INTEGER NOT NULL)`);
     db.prepare("DELETE FROM b1_questions WHERE created < ?").run(Date.now() - 7 * 86400_000);
     db.prepare("INSERT INTO b1_questions(id,shop,window,data,created) VALUES(?,?,?,?,?)")
-      .run(question.callId, evidence.shopId, windowKey(evidence), JSON.stringify(question), Date.now());
+      .run(question.callId, evidence.shopId, comparisonWindow(evidence), JSON.stringify(question), Date.now());
   });
 }
 
@@ -94,7 +89,7 @@ export function readB1Question(evidence: B1Evidence, callId: string): PendingB1Q
   return withShopDb(db => {
     const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='b1_questions'").get();
     const row = exists && db.prepare("SELECT data FROM b1_questions WHERE id=? AND shop=? AND window=? AND created>=?")
-      .get(callId, evidence.shopId, windowKey(evidence), Date.now() - 7 * 86400_000);
+      .get(callId, evidence.shopId, comparisonWindow(evidence), Date.now() - 7 * 86400_000);
     if (!row) throw new ShopError(409,"此追问对应的门店或周期已更改，请重新开始诊断。");
     return JSON.parse(String(row.data)) as PendingB1Question;
   });
@@ -124,7 +119,7 @@ export function readChatMeasures(evidence: B1Evidence): NonNullable<B1View["chat
       MAX(CASE WHEN period='previous' THEN amount END) previous,
       MAX(CASE WHEN period='current' THEN amount END) current
       FROM b1_chat_measures WHERE shop=? AND window=? GROUP BY scope,label,unit,quality ORDER BY scope,label,quality`)
-      .all(evidence.shopId, windowKey(evidence));
+      .all(evidence.shopId, comparisonWindow(evidence));
     return rows.map(row => ({scope:String(row.scope),label:String(row.label),unit:String(row.unit),
       estimated:row.quality==="商家估算",previous:row.previous===null?null:Number(row.previous),current:row.current===null?null:Number(row.current)}));
   });

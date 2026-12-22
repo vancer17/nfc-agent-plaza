@@ -40,9 +40,16 @@ export function StoreDirectory({ canCreate = true, canFederate = false, initialF
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const dialog = useRef<HTMLDialogElement>(null);
-  const federation = useStoreLink(canFederate, initialFederation,
-    /** 仅登记本地门店，沿用原草稿和封面重试流程。 */ (): void => dialog.current?.showModal());
+  const federation = useStoreLink(canFederate, initialFederation);
+  const shareOrigin = useRef<string | null>(null);
+  const sharing = federation.active || !!federation.overlay;
   const submitting = useRef(false);
+
+  useEffect(/** 预检关闭或返回清单后，按门店 ID 找回已重新渲染的按钮。 */ (): void => {
+    if (sharing || !shareOrigin.current) return;
+    document.getElementById(shareOrigin.current)?.focus();
+    shareOrigin.current = null;
+  }, [sharing]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -111,6 +118,7 @@ export function StoreDirectory({ canCreate = true, canFederate = false, initialF
   function navigateTabs(event: KeyboardEvent<HTMLDivElement>): void {
     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
+    shareOrigin.current = null;
     const remote = event.key === "End" || (event.key !== "Home" && !federation.active);
     event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')[remote ? 1 : 0]?.focus();
     federation.select(remote);
@@ -119,7 +127,8 @@ export function StoreDirectory({ canCreate = true, canFederate = false, initialF
   const keyword = filters.name.trim().toLocaleLowerCase();
   const matches = (shops ?? []).filter((shop) => (!filters.status || shop.status === filters.status)
     && shop.merchant.name.toLocaleLowerCase().includes(keyword));
-  const registerButton = canCreate && <button className="b-button-primary" type="button" onClick={federation.add}>
+  const registerButton = canCreate && !federation.active && <button className="b-button-primary" type="button"
+    onClick={/** 本地登记始终独立于客流共享。 */ (): void => dialog.current?.showModal()}>
     <Plus aria-hidden="true" size={17} />添加门店
   </button>;
 
@@ -132,22 +141,27 @@ export function StoreDirectory({ canCreate = true, canFederate = false, initialF
         {registerButton}
       </div>
     </header>
-    {federation.enabled && <div className={layout.tabs} role="tablist" aria-label="门店类型" onKeyDown={navigateTabs}>
-      <button type="button" role="tab" tabIndex={federation.active ? -1 : 0} aria-selected={!federation.active}
-        onClick={/** 返回上次筛选的本地门店。 */ (): void => federation.select(false)}>本地门店</button>
-      <button type="button" role="tab" tabIndex={federation.active ? 0 : -1} aria-selected={federation.active}
-        onClick={/** 单独核对协作授权。 */ (): void => federation.select(true)}>互联门店</button>
+    {canFederate && <div className={layout.tabs} role="tablist" aria-label="门店管理" onKeyDown={navigateTabs}>
+      <button type="button" role="tab" id="store-list-tab" aria-controls="store-panel"
+        tabIndex={federation.active ? -1 : 0} aria-selected={!federation.active}
+        onClick={/** 返回上次筛选的本地门店。 */ (): void => federation.select(false)}>门店清单</button>
+      <button type="button" role="tab" id="store-sharing-tab" aria-controls="store-panel"
+        tabIndex={federation.active ? 0 : -1} aria-selected={federation.active}
+        onClick={/** 管理员在未启用时也能查看互联设置。 */ (): void => federation.select(true)}>客流共享</button>
     </div>}
-    {federation.warning}
+    <div id="store-panel" role={canFederate ? "tabpanel" : undefined}
+      aria-labelledby={canFederate ? federation.active ? "store-sharing-tab" : "store-list-tab" : undefined}>
     {federation.panel ?? (loadError ? <div role="alert" className={styles.error}>{loadError} <button className={styles.textAction} onClick={() => setLoadingAttempt((n) => n + 1)}>重新读取</button></div>
       : !shops ? <p role="status">正在读取门店…</p>
       : shops.length === 0 ? <section className={styles.empty}>
         <span className={layout.emptyIcon}><Store aria-hidden="true" size={27} /></span>
         <h2>{canCreate ? "尚未登记门店" : "暂无可管理的门店"}</h2>
-        <p>{federation.enabled ? "点击「添加门店」登记本地门店，或接收其他门店的邀请。" : canCreate ? "注册后，可为门店配置评价对象、照片和顾客入口。" : "请联系管理员分配门店。"}</p>
+        <p>{canFederate ? "可添加本地门店，也可直接在「客流共享」接收邀请，无需先登记门店。" : canCreate ? "注册后，可为门店配置评价对象、照片和顾客入口。" : "请联系管理员分配门店。"}</p>
+        {canFederate && <button type="button" className={styles.textAction}
+          onClick={/** 总部可以没有本地摄像头和门店。 */ (): void => federation.select(true)}>前往客流共享<ChevronRight size={14} /></button>}
       </section>
       : <section className={layout.directory} aria-labelledby="shop-directory-title">
-        <h2 id="shop-directory-title">门店清单 <span>{shops.length}</span></h2>
+        <h2 id="shop-directory-title">{canFederate ? "本地门店" : "门店清单"} <span>{shops.length}</span></h2>
         <div className={layout.filters}>
           <label className={layout.search}><Search size={16} aria-hidden="true" /><input type="search" aria-label="搜索门店名称" placeholder="搜索门店名称"
             maxLength={80} value={filters.name} onChange={(event) => filter({ ...filters, name: event.target.value })} /></label>
@@ -168,14 +182,18 @@ export function StoreDirectory({ canCreate = true, canFederate = false, initialF
             <td data-label="已选应用">{APPLICATIONS.filter((app) => shop.enabledApps.includes(app.id)).map((app) => app.name).join("、") || "未选择"}</td>
             <td data-label="点位数">{shop.cards.length}</td>
             <td><div className={layout.rowActions}>
-              {federation.enabled && <button type="button" className={styles.textAction}
-                onClick={/** 按该行真实门店 ID 核对来源。 */ (): void => federation.share(shop.merchant.id)}>共享客流</button>}
+              {federation.enabled && <button type="button" id={"share-" + shop.merchant.id} className={styles.textAction}
+                onClick={/** 按该行真实门店 ID 核对来源。 */ (event): void => {
+                  shareOrigin.current = event.currentTarget.id;
+                  void federation.share(shop.merchant.id);
+                }}>共享客流</button>}
               <Link className={styles.textAction} aria-label={"管理" + shop.merchant.name}
               href={"/merchant/stores/" + shop.merchant.id + directoryQuery(filters)}>管理<ChevronRight size={14} aria-hidden="true" /></Link></div></td>
           </tr>;
         })}</tbody></table> : <div className={layout.noMatches}><p>没有符合条件的门店</p>
           <button type="button" className={styles.textAction} onClick={() => filter({ name: "", status: "" })}>清除筛选</button></div>}
       </section>)}
+    </div>
     {federation.overlay}
     {canCreate && <dialog ref={dialog} className={layout.registerDialog} aria-labelledby="register-shop-title"
       onClose={event => { if (event.target === event.currentTarget) resetRegistration(); }}

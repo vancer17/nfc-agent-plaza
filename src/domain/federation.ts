@@ -38,6 +38,8 @@ export const command = z.discriminatedUnion("op", [
 
 /** 启用后可核对指定本地门店是否具备共享入口，不返回来源明细。 */
 export const readiness = z.strictObject({ available: z.boolean() });
+/** 只有工作台能在本地核对当前门店能否进入监控，节点无权指定跳转或提供设备信息。 */
+export const shopReadiness = readiness.extend({ monitor: z.literal(true).optional() });
 /** 服务启用状态和管理员已接受的版本。 */
 export const serviceStatus = z.strictObject({
   enabled: z.boolean(), revision, acceptedVersion: z.string().nullable(), acceptedAt: timestamp.nullable(),
@@ -92,6 +94,8 @@ export function isEnabled(status: ServiceStatus | null): boolean {
 export type Directory = z.infer<typeof directory>;
 /** 每项只读授权限定一个来源和代次。 */
 export type Relation = Directory["relations"][number];
+/** 配对与查看摘要共用的单一统计范围。 */
+export const CROSSING_LABEL = "脚点门线 · 五分钟进入人次（估算）";
 /** 只在签发页内存中保存的一次性邀请。 */
 export type Invitation = z.infer<typeof invitation>;
 /** 按来源许可短时显示的统计结果。 */
@@ -99,7 +103,7 @@ export type Observation = z.infer<typeof observation>;
 
 /** 对端错误只能投影为工作台预先定义的描述，不透传任意异常或设备地址。 */
 const feedback = new Map<string, string>([
-  ["disabled", "门店互联已关闭，请在「系统管理 → 服务管理」重新启用。"],
+  ["disabled", "本机互联已关闭，请在「门店管理 → 客流共享」重新启用。"],
   ["unavailable", "互联服务暂不可用，请检查本机服务后重试。"],
   ["unconfigured", "本机尚未配置互联服务，请联系安装人员。"],
   ["forbidden", "当前身份无权执行此操作。"],

@@ -319,6 +319,7 @@ export function startVideo(request: VideoRequest): VideoHandle {
   let sampleStart = started;
   let frames = 0;
   video.dataset.protocol = mode;
+  video.dataset.streamId = target.id;
   delete video.dataset.firstFrameMs;
   delete video.dataset.firstFrameReceivedMs;
   delete video.dataset.fps;

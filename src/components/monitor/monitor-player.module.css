@@ -22,6 +22,8 @@
 .connecting { position: absolute; inset: 0; display: grid; place-items: center; }
 .mode { position: absolute; right: 10px; top: 10px; font-size: .72rem; line-height: 1.35;
   padding: .16rem .42rem; border-radius: .3rem; color: white; background: rgb(9 18 33 / 65%); }
+.analysis { position: absolute; left: .6rem; bottom: 2.5rem; font-size: .75rem; color: white;
+  padding: .15rem .45rem; border-radius: .3rem; background: rgb(9 18 33 / 76%); }
 .badge { display: none; }
 /* 小窗左右分开放置热度状态和播放方式，底部只给视频墙的设备名和操作。 */
 @container (max-width: 260px) or (max-height: 155px) {
@@ -43,3 +45,11 @@
     .busy button[type=button] { padding-inline: .25rem; }
   }
 }
+/* 空心细线和不随画幅拉伸的编号，边缘内收并避让相邻目标。 */
+.tracking, .tracking svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.tracking { overflow: hidden; color: #42f38b; }
+.tracking .weakTrack { color: #b8cfbd; opacity: .8; }
+.tracking svg { filter: drop-shadow(0 0 1px rgb(0 20 9 / 90%)); }
+.trackId { position: absolute; padding-inline: 4px; white-space: nowrap;
+  font: 600 11px/17px ui-monospace, "SFMono-Regular", Consolas, monospace;
+  border-radius: 3px; color: #75ffa9; background: rgb(3 30 17 / 90%); }

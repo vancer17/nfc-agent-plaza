@@ -111,28 +111,32 @@ it("只读员工不可读取管理草稿、诊断和评价任务，撤销后直�
   await expect(requireWorkspacePath("/merchant")).rejects.toMatchObject({ digest: expect.stringContaining("NEXT_REDIRECT") });
 });
 
-it("未开通时正式管理员从互联入口转到服务管理，具备门店编辑权限的员工也不能打开互联",
+it("旧互联和服务管理地址只引导正式管理员到客流共享，门店编辑权限不能取代互联授权",
   /** 校验真实会话经页面守卫后的入口和首屏权限，不依赖节点是否在线或已有门店。 */
   async (): Promise<void> => {
     const legacy = { searchParams: Promise.resolve({ tab: "services", invite: "private" }) };
     const stores = { searchParams: Promise.resolve({ tab: "federation" }) };
-    const redirect = { digest: expect.stringContaining(";/merchant/system?tab=services;") };
     const entry = "/merchant/stores?tab=federation";
+    const redirect = { digest: expect.stringContaining(";" + entry + ";") };
+    const login = { digest: expect.stringContaining("/login?next=" + encodeURIComponent(entry)) };
+    await expect(FederationPage({ searchParams: Promise.resolve({}) })).rejects.toMatchObject(login);
+    await expect(SystemPage(legacy)).rejects.toMatchObject(login);
     incoming.set("x-plaza-return", entry);
-    await expect(StoreDirectoryPage(stores)).rejects.toMatchObject({
-      digest: expect.stringContaining("/login?next=" + encodeURIComponent(entry)),
-    });
+    await expect(StoreDirectoryPage(stores)).rejects.toMatchObject(login);
     incoming = request("/merchant/stores", admin).headers;
     await expect(FederationPage({ searchParams: Promise.resolve({}) })).rejects.toMatchObject(redirect);
     await expect(SystemPage(legacy)).rejects.toMatchObject(redirect);
-    await expect(SystemPage({ searchParams: Promise.resolve({ tab: "services" }) })).resolves.toBeDefined();
+    await expect(SystemPage({ searchParams: Promise.resolve({ tab: "services" }) })).rejects.toMatchObject(redirect);
     await expect(StoreDirectoryPage({ searchParams: Promise.resolve({ tab: "federation", token: "private" }) }))
-      .rejects.toMatchObject({ digest: expect.stringContaining(";" + entry + ";") });
+      .rejects.toMatchObject(redirect);
     expect(await StoreDirectoryPage(stores)).toMatchObject({
-      props: { canCreate: true, canFederate: true, initialFederation: true },
+      props: { children: { props: { canCreate: true, canFederate: true, initialFederation: true } } },
     });
     const repeated = { searchParams: Promise.resolve({ tab: ["federation", "federation"] }) };
-    expect(await StoreDirectoryPage(repeated)).toMatchObject({ props: { initialFederation: false } });
+    await expect(FederationPage(repeated)).rejects.toMatchObject({ digest: expect.stringContaining(";/merchant/stores;") });
+    await expect(SystemPage({ searchParams: Promise.resolve({ tab: ["services", "profile"] }) }))
+      .rejects.toMatchObject({ digest: expect.stringContaining("404") });
+    expect(await StoreDirectoryPage(repeated)).toMatchObject({ props: { children: { props: { initialFederation: false } } } });
     const shop = createShop(owner, { name: "门店一", category: "restaurant" }).merchant.id;
     const cookie = await employee([shop], ["store.view", "store.manage"]);
     incoming = request("/merchant/stores", cookie).headers;

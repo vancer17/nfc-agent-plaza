@@ -1,0 +1,22 @@
+/* 只读投影层不参与事件命中。两个描边像素独立于监控墙布局和浏览器缩放。 */
+.layer, .lines { position: absolute; inset: 0; width: 100%; height: 100%; overflow: hidden; pointer-events: none; }
+.lines, .direction { filter: drop-shadow(0 1px 1.5px rgb(0 0 0 / 85%)); }
+.direction { position: absolute; width: 44px; height: 22px; }
+.label, .draft {
+  position: absolute;
+  padding: .15rem .4rem;
+  font-size: .75rem;
+  line-height: 1.45;
+  color: #fff;
+  border-radius: .3rem;
+  background: rgb(9 18 33 / 76%);
+}
+.label { transform: translate(-50%, -50%); max-width: 24%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.draft { top: 2.35rem; right: .6rem; color: #ffe495; background: rgb(41 29 9 / 90%); }
+@container (max-width: 420px) or (max-height: 210px) {
+  .label, .auxiliary { display: none; }
+  .direction { width: 28px; height: 14px; }
+  .draft { top: 1.85rem; right: .25rem; font-size: 11px; padding: .1rem .2rem; }
+}
+@container (min-width: 280px) and (min-height: 145px) {
+}

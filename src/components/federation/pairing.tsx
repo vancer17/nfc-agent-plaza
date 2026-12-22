@@ -3,8 +3,8 @@
 
 import Image from "next/image";
 import { Copy, Download, Maximize2 } from "lucide-react";
-import { useRef, useState, type JSX } from "react";
-import { acknowledgement, invitation, invitationLink, reason, type Directory, type Invitation } from "@/domain/federation";
+import { useEffect, useRef, useState, type JSX } from "react";
+import { acknowledgement, CROSSING_LABEL, invitation, invitationLink, reason, type Directory, type Invitation } from "@/domain/federation";
 import { localTime, message, send } from "./client";
 import { Dialog } from "./dialog";
 import { Scanner } from "./scanner";
@@ -32,6 +32,14 @@ export function Pair({ intent, sources: all, existing, done, close }: PairProps)
   const selected = sources.find(/** 只提交仍在目录中的门线及其登记门店。 */ (item): boolean => item.id === source);
   const valid = out ? !!selected
     : invitationLink.safeParse(link).success;
+  useEffect(/** 离开页面时清空上次邀请，保留 Android 文件选择器正在使用的输入节点。 */ () => {
+    if (out) return;
+    /** 返回前台后只使用新粘贴或新导入的邀请。 */
+    function clear(): void { if (document.hidden) paste(""); }
+    document.addEventListener("visibilitychange", clear);
+    return (): void => { document.removeEventListener("visibilitychange", clear); };
+  }, [out]);
+
   /** 只有来源端可以发起授权。接收方仍需在下一步单独批准。 */
   async function submit(currentPassword: string, key: string, signal: AbortSignal): Promise<void> {
     // 节点可能先在目录中公开本次申请，再返回二维码或接收回执。等待期间不能被轮询换掉表单。
@@ -52,7 +60,7 @@ export function Pair({ intent, sources: all, existing, done, close }: PairProps)
   }
   if (existing && !sending) {
     const pending = existing === "pending";
-    return <Dialog key="existing" title={pending ? "已有配对申请" : "已有互联门店"} close={close}>
+    return <Dialog key="existing" title={pending ? "已有配对申请" : "已有共享关系"} close={close}>
       <p>试用期间仅支持一条单向配对。{pending ? "请先处理当前申请。" : "可在此查看或恢复原有授权。连接其他门店前需解除原配对。"}</p>
       <button type="button" className={styles.primary} onClick={close}>{pending ? "查看申请" : "查看配对"}</button>
     </Dialog>;
@@ -68,7 +76,8 @@ export function Pair({ intent, sources: all, existing, done, close }: PairProps)
         </select>
       </label>
       {!sources.length && <p role="alert" className={styles.note}>该门店已无可共享入口，请检查门线标定及客流分析开关。</p>}
-      <p>仅共享最近已结束的五分钟进店次数。邀请五分钟有效，双方确认后才开始授权，最长七天。</p>
+      {selected && <p>{CROSSING_LABEL}</p>}
+      <p>仅共享最近已结束的一个完整授权窗口。重复通过可能多次计入。邀请五分钟有效，双方确认后才开始授权，最长七天。</p>
     </> : <>
       <label>邀请链接
         <textarea rows={3} value={link} autoComplete="off" spellCheck={false} maxLength={3000}
@@ -77,7 +86,7 @@ export function Pair({ intent, sources: all, existing, done, close }: PairProps)
       </label>
       {link && !valid && <p role="alert" className={styles.error}>邀请格式不正确，请检查是否完整。</p>}
       <Scanner onRead={paste} />
-      <p>只接收同一经营主体的可信邀请。扫码和图片识别都在本机完成。</p>
+      <p>只接收同一经营主体的可信邀请。请核对门线口径，进入人次估算可能包含重复通过。扫码和图片识别都在本机完成。</p>
     </>}
   </Dialog>;
 }
@@ -103,7 +112,7 @@ function Code({ value }: { value: Invitation }): JSX.Element {
       {image}<button type="button" onClick={/** 返回核对卡片。 */ (): void => full.current?.close()}>收起</button>
     </dialog>
     <div>
-      <h3>请对方在「门店互联」中选择「接收邀请」扫码</h3>
+      <h3>请对方在「门店管理 → 客流共享」中选择「接收邀请」扫码</h3>
       <p>本页只显示一次。请勿公开转发，交接后及时清理剪贴板或下载文件。</p>
       <div className={styles.row}>
         <button type="button" onClick={copy}><Copy size={16} />复制邀请</button>
@@ -141,7 +150,8 @@ export function Pending({ data, value, now, done }: {
   }
   const scope = <>
     <p>{out ? "本机共享给 " + (data.peer ?? "待配对节点") : "接收自 " + (data.peer ?? "待配对节点")}
-     　·　{data.label}　·　五分钟进店次数</p>
+     　·　{data.label}</p>
+    {(out || data.until !== null) && <p>{CROSSING_LABEL}，仅限最近已结束的一窗。</p>}
     {data.until && <p>授权至 {localTime(data.until, true)}（北京时间）</p>}
   </>;
   return <section className={styles.panel}>

@@ -86,17 +86,10 @@ jobs:
       - name: 只在准备阶段获取锁定的分析运行时和模型
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends python3-venv python3-tk ffmpeg libgl1 iproute2 xvfb xauth
+          sudo apt-get install -y --no-install-recommends python3-venv python3-tk ffmpeg libgl1 iproute2 xvfb xauth \
+            libgirepository-1.0-1 gir1.2-glib-2.0 libcairo-gobject2 libva-drm2 ocl-icd-libopencl1
           for script in traffic-*.sh; do bash -n "$script"; done
-          /usr/bin/python3 -m venv "$RUNNER_TEMP/traffic"
-          "$RUNNER_TEMP/traffic/bin/pip" install --require-hashes --only-binary=:all: -r monitor-requirements.txt
-          for model in person-detection-retail-0013 person-reidentification-retail-0288; do
-            for ext in xml bin; do
-              curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 --retry 2 \
-                "https://storage.openvinotoolkit.org/repositories/open_model_zoo/2023.0/models_bin/1/$model/FP32/$model.$ext" \
-                -o "$RUNNER_TEMP/$model.$ext"
-            done
-          done
+          PATH="/usr/bin:$PATH" bash traffic-models.sh "$RUNNER_TEMP/assets" --test
       - name: 隔离回放、跨镜、补传和标定窗口验收
         run: |
           sudo unshare --net -- bash -ec '
@@ -104,13 +97,16 @@ jobs:
             exec setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
               bash -e -s -- "$3"
           ' _ "$(id -u)" "$(id -g)" "$RUNNER_TEMP" <<'TESTS'
-          export HOME="$1" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MPLBACKEND=Agg
-          export TRAFFIC_TEST_MODELS="$1"
-          py="$1/traffic/bin/python"
-          "$py" -B -m unittest discover -s tests -p 'test_traffic_*.py'
-          "$py" -B -m unittest tests.test_native tests.test_operations
-          xvfb-run -a "$py" -B -m unittest tests.calibration_xvfb
-          "$py" -B traffic_smoke.py "$1/person-detection-retail-0013.xml"
+          export HOME="$1" LC_ALL=C.UTF-8 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MPLBACKEND=Agg
+          PATH="/usr/bin:$PATH" bash traffic-runtime.sh "$1/traffic" "$1/assets" --appearance
+          host="$1/traffic/venv/bin/python"
+          "$host" -B -m unittest discover -s tests -p 'test_traffic_*.py'
+          "$host" -B -m unittest tests.test_native tests.test_operations
+          xvfb-run -a "$host" -B -m unittest tests.calibration_xvfb
+          py="$1/traffic/traffic-python.sh"
+          export TRAFFIC_TEST_MODELS="$1/assets"
+          "$py" -B -m unittest tests.test_traffic_cli tests.test_traffic_detector tests.test_traffic_pipeline
+          "$py" -B traffic_smoke.py "$1/traffic/models/yolox_s.xml"
           TESTS
 
   browser:

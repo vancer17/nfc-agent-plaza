@@ -1,0 +1,57 @@
+/* 单镜几何编辑。图形尺寸只跟随原始画面，手柄和错误提示保持 CSS 像素大小。 */
+svg.board[data-draw=true][data-slide=true] { cursor: move; }
+.board .point[data-selected=true] { stroke: white; stroke-width: 3; filter: drop-shadow(0 1px 3px #131929b3); }
+.board .point[data-invalid=true] { fill: #ec3345; stroke: white; stroke-width: 2; }
+.board .point[data-invalid=true][data-selected=true] { r: 8px; stroke-width: 3; }
+.invalid { stroke: #F93245; stroke-width: 4px; stroke-linecap: round; filter: drop-shadow(0 1px 2px #4e091eac); }
+.add { cursor: copy; color: #172232; }
+.add rect { fill: var(--tone); stroke: #172232; stroke-width: 1.4; }
+.add:is(:focus-visible, [data-hover=true]) rect { fill: white; stroke: var(--tone); stroke-width: 3; }
+.add:focus-visible { outline: 2px solid white; outline-offset: 4px; }
+.controls { flex: none; container-type: inline-size; }
+.controls .remove { color: #ffb9b7; gap: .25rem; }
+.controls .remove span { white-space: nowrap; }
+@container (max-width: 455px) {
+  .controls .tools { padding-inline: .35rem; gap: 2px; }
+  .controls .tools button { padding-inline: .27rem; min-width: 1.9rem; }
+}
+@container (max-width: 380px) {
+  .controls .tools .percent, .controls .tools .remove svg { display: none; }
+  .controls .tools button { padding-inline: .15rem; min-width: 1.82rem; }
+}
+@container (max-width: 285px) {
+  .controls .tools .remove svg { display: inline; }
+  .controls .tools .remove span { display: none; }
+}
+.blocked {
+  position: absolute;
+  bottom: .5rem;
+  left: 50%;
+  transform: translateX(-50%);
+  background: #0f192ceb;
+  border-radius: .5rem;
+  color: #fff;
+  width: max-content;
+  max-width: 90%;
+  padding: .48rem .72rem;
+  pointer-events: none;
+  font-size: .8rem;
+}
+.narrow { color: #e8edf7; background: #1b263a; text-align: center; font-size: .78rem; padding-top: .2rem; }
+.shapes { display: flex; align-items: center; gap: .18rem; border-right: 1px solid #44526a; padding-right: .4rem; }
+.tools .shapes button { gap: .3rem; }
+.tools .shapes button span { min-width: auto; white-space: nowrap; }
+@container (max-width: 810px) {
+  .controls .tools .shapes span, .controls .tools .remove span { display: none; }
+}
+@container (max-width: 545px) {
+  .controls .tools { flex-wrap: wrap; gap: 2px; padding: .22rem .35rem; }
+  .controls .tools .shapes { width: 100%; justify-content: space-around; border: 0; padding: 0; }
+  .controls .tools .shapes span { display: inline; }
+  .controls .tools button { min-width: 1.85rem; padding-inline: .2rem; }
+  .controls .tools .remove svg { display: block; }
+}
+@container (max-width: 310px) {
+  .controls .tools .shapes span { display: none; }
+  .controls .tools button { min-width: 1.72rem; }
+}

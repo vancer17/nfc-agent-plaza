@@ -1,4 +1,4 @@
-/* 互联服务与只读目录。沿用工作台色板和侧栏，窄屏操作按可用宽度折行。 */
+/* 门店管理的本机互联设置、只读目录和配对弹窗。窄屏按可用宽度折行。 */
 .page {
   display: grid;
   min-width: 0;
@@ -44,8 +44,8 @@
 .row, .bottom { color: #586982; font-size: .835rem; }
 .row { gap: .65rem; justify-content: flex-start; }
 .row b { font-weight: 600; color: var(--ink); }
-.row h2 { color: var(--ink); }
-.panel, .empty {
+.row h2 { display: inline-flex; align-items: center; gap: .45rem; color: var(--ink); }
+.panel {
   display: grid;
   min-width: 0;
   gap: .95rem;
@@ -55,19 +55,8 @@
   background: white;
 }
 .bottom { border-top: 1px solid var(--line); padding-top: .95rem; }
-.empty { justify-items: center; text-align: center; padding-block: clamp(3rem, 10vh, 6.25rem); gap: .6rem; }
-.icon {
-  display: grid;
-  place-items: center;
-  width: 2.6rem;
-  height: 2.6rem;
-  border-radius: .75rem;
-  color: var(--accent);
-  background: #eff4ff;
-}
-.empty .icon { width: 3.4rem; height: 3.4rem; margin-bottom: .6rem; border-radius: 1rem; }
+.settings:not([hidden]) { display: grid; gap: .7rem; }
 .until { margin-left: .6rem; }
-.subtle { color: var(--muted); }
 .tag, .good, .warning {
   font-size: .78rem;
   padding: .2rem .55rem;
@@ -79,31 +68,6 @@
 .tag { color: var(--accent-deep); background: #eef3ff; }
 .page .error, .note { padding: .75rem .95rem; border-radius: .55rem; }
 .page .error { color: #a5251c; background: #fff2f2; }
-.page .toggle {
-  position: relative;
-  border-radius: 1rem;
-  min-height: 1.62rem;
-  width: 2.9rem;
-  border: none;
-  background: #9faabf;
-}
-.page .toggle:hover:not(:disabled) { background: #8693aa; }
-.page .toggle[aria-checked=true], .page .toggle[aria-checked=true]:hover:not(:disabled) { background: var(--accent); }
-.toggle::before {
-  position: absolute;
-  content: "";
-  width: 1.25rem;
-  height: 1.25rem;
-  border-radius: 100%;
-  background: white;
-  left: .19rem;
-  transition: transform .16s;
-}
-.toggle[aria-checked=true]::before { transform: translateX(1.27rem); }
-.tabs { display: inline-flex; padding: .23rem; border-radius: .7rem; background: #e9eef7; }
-.page .tabs button { background: transparent; border: none; }
-.page .tabs button[aria-pressed=true] { color: var(--accent-deep); background: white; box-shadow: 0 1px 4px #34476318; }
-.tabs span { color: #9e5119; font-size: .75rem; }
 .dialog, .large {
   position: fixed;
   inset: 0;
@@ -169,16 +133,3 @@
   .dialog footer { padding-bottom: max(1rem, env(safe-area-inset-bottom)); }
 }
 .page.overlay { display: contents; }
-.page button.choice {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  text-align: left;
-  gap: clamp(.5rem, 2vw, 1rem);
-  padding: clamp(.78rem, 2.1vw, 1.05rem);
-  border-radius: .8rem;
-  line-height: 1.5;
-}
-.page .choice:hover, .page .choice:focus-visible { color: var(--accent); border-color: #9bb2fc; }
-.choice strong { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; color: var(--ink); font-size: 1rem; }
-.choice small { display: block; margin-top: .25rem; color: var(--muted); font-size: .825rem; font-weight: 400; }
-.choice > svg { color: var(--muted); }

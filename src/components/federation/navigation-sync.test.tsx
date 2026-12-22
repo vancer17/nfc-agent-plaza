@@ -1,17 +1,9 @@
-/** 门店互联的工作台状态同步。模拟本机 HTTP 回执，核对管理员导航与设置卡片的实际入口。 */
+/** 门店互联的工作台状态同步。模拟本机 HTTP 回执，核对门店管理页内的设置与状态。 */
 import { act, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { WorkspaceNavigation } from "@/components/merchant-shell/workspace-navigation";
 import { noticeVersion, type ServiceStatus } from "@/domain/federation";
 import { ServiceProvider, useLocalService } from "./navigation-sync";
 import { ServiceManagement } from "./service-management";
-
-vi.mock("next/navigation", /** 将导航定位在服务管理页。 */ (): object => ({
-  /** 工作台当前路径。 */
-  usePathname: (): string => "/merchant/system",
-  /** 系统管理当前栏目。 */
-  useSearchParams: (): URLSearchParams => new URLSearchParams("tab=services"),
-}));
 
 /** 构造本机已确认的启停结果，版本过期时保留原确认记录。 */
 function status(enabled: boolean, revision: number, version = noticeVersion): ServiceStatus {
@@ -26,12 +18,9 @@ function reply(data: ServiceStatus): Response {
   return Response.json({ data, serverTime: 100, expiresAt: 900000 });
 }
 
-/** 让导航菜单和服务管理共用一个管理员工作台。 */
+/** 只挂载共享标签内的设置区，不触发业务目录请求。 */
 function openSettings(): void {
-  render(<ServiceProvider>
-    <WorkspaceNavigation account={{ role: "admin", username: "店长", permissions: [], sessionId: "test" }} />
-    <ServiceManagement />
-  </ServiceProvider>);
+  render(<ServiceProvider><ServiceManagement /></ServiceProvider>);
 }
 
 /** 推进轮询时钟，等待 HTTP 回执和 React 渲染完成。 */
@@ -52,7 +41,7 @@ afterEach(/** 恢复浏览器能力和真实时钟。 */ (): void => {
 });
 
 it("无广播时每 30 秒同步其他终端的启停，后台暂停，回到前台立即复核",
-  /** 双入口共享一次读取，且启停无须重新挂载工作台。 */
+  /** 页内复用一份状态，启停无须重新挂载门店管理。 */
   async (): Promise<void> => {
     const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
     const request = vi.fn<typeof fetch>().mockResolvedValueOnce(reply(status(true, 1)))
@@ -61,12 +50,11 @@ it("无广播时每 30 秒同步其他终端的启停，后台暂停，回到前
     openSettings();
     await step(29999);
     expect(request).toHaveBeenCalledOnce();
-    expect(screen.getByRole("link", { name: "门店互联" })).toBeVisible();
-    expect(screen.getByRole("link", { name: "前往门店互联" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "本机互联设置" })).toBeVisible();
     await step(1);
     expect(request).toHaveBeenCalledTimes(2);
-    expect(screen.getByRole("switch")).not.toBeChecked();
-    expect(screen.queryAllByRole("link", { name: /门店互联/ })).toHaveLength(0);
+    expect(screen.getByRole("button", { name: "启用本机互联" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "本机互联设置" })).toBeNull();
 
     hidden.mockReturnValue(true);
     fireEvent(document, new Event("visibilitychange"));
@@ -76,8 +64,8 @@ it("无广播时每 30 秒同步其他终端的启停，后台暂停，回到前
     fireEvent(document, new Event("visibilitychange"));
     await step();
     expect(request).toHaveBeenCalledTimes(3);
-    expect(screen.getByRole("switch")).toBeChecked();
-    expect(screen.getAllByRole("link", { name: /门店互联/ })).toHaveLength(2);
+    expect(screen.getByText("已启用")).toBeVisible();
+    expect(screen.getByRole("button", { name: "本机互联设置" })).toBeEnabled();
     for (const [url, options] of request.mock.calls) {
       expect(url).toBe("/api/federation");
       expect(options?.body).toBe(JSON.stringify({ op: "status" }));
@@ -103,14 +91,15 @@ it.each([true, false])("启停回执为 %s 时，迟到的旧状态无法覆盖�
 );
 
 it("旧版风险告知不显示互联入口，仍可关闭服务",
-  /** 即使已有启用记录，菜单和服务管理页也都要核对当前版本。 */
+  /** 即使已有启用记录，本机设置也要核对当前版本。 */
   async (): Promise<void> => {
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(reply(status(true, 4, "1"))));
     openSettings();
     await step();
     expect(screen.getByText(/旧版确认已失效/)).toBeVisible();
-    expect(screen.getByRole("switch", { name: "关闭门店互联" })).toBeEnabled();
-    expect(screen.queryAllByRole("link", { name: /门店互联/ })).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "本机互联设置" }));
+    expect(screen.getByRole("button", { name: "关闭本机互联" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "启用本机互联" })).toBeNull();
   },
 );
 
@@ -122,14 +111,14 @@ it("轮询失败时同时撤下入口和禁用开关，手动复核成功后恢�
     vi.stubGlobal("fetch", request);
     openSettings();
     await step();
-    expect(screen.getByRole("switch")).toBeChecked();
+    expect(screen.getByText("已启用")).toBeVisible();
     await step(30000);
     expect(screen.getByText("无法核实")).toBeVisible();
-    expect(screen.getByRole("switch")).toBeDisabled();
-    expect(screen.queryAllByRole("link", { name: /门店互联/ })).toHaveLength(0);
+    expect(screen.queryByRole("button", { name: "本机互联设置" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "启用本机互联" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "刷新" }));
     await step();
     expect(screen.queryByRole("alert")).toBeNull();
-    expect(screen.getAllByRole("link", { name: /门店互联/ })).toHaveLength(2);
+    expect(screen.getByRole("button", { name: "本机互联设置" })).toBeEnabled();
   },
 );

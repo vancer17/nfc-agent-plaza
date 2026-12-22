@@ -6,8 +6,8 @@ import { describe, expect, it, vi } from "vitest";
 import { heatIntensity, paintHeat, rollingLimit } from "./heat-display";
 import { heatMetric, heatPeriod, heatResponse, monitorVersion, type HeatResponse } from "./monitor";
 
-const width = heatResponse.shape.width.value;
-const height = heatResponse.shape.height.value;
+const width = 34;
+const height = 20;
 
 /** 将合成场景的列、行换算为边缘网格的行优先下标。 */
 function cell(x: number, y: number): number {
@@ -176,4 +176,9 @@ describe("监控热度输入", /** 校验浏览器与监控桥共享的指标、
       expect(heatResponse.safeParse({ ...data, ...invalid }).success, Object.keys(invalid).join(", ")).toBe(false);
     }
   });
+});
+
+it("拒绝已退出主线的采样热度口径", /** 单位与网格不符时不能展示成正式热度。 */ (): void => {
+  expect(heatMetric.safeParse("samples").success).toBe(false);
+  expect(heatResponse.safeParse({ ...grid(), width: 48, height: 27, frames: 1300, ttlMs: 5800 }).success).toBe(false);
 });

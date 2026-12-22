@@ -7,6 +7,7 @@ export const permissionLabels = {
   "content.manage": "管理内容与创作",
   "monitor.view": "查看实时监控",
   "monitor.heatmap": "查看热力图",
+  "monitor.analysis.view": "查看行人跟踪框",
   "monitor.device.edit": "修改设备名称和分组",
   "monitor.device.operate": "接入、启停与重连设备",
   "monitor.device.remove": "移除设备",

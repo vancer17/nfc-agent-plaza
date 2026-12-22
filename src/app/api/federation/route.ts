@@ -1,11 +1,13 @@
 /** 互联工作台同源入口。会话与主体仅从真实本地账号读取，轮询和摘要查询不延长登录。 */
 import { NextResponse } from "next/server";
 import { can, type AccountIdentity } from "@/domain/account";
-import { command, isEnabled, reason } from "@/domain/federation";
+import { command, isEnabled, readiness, reason } from "@/domain/federation";
 import { confirmPassword } from "@/server/account/credentials";
 import { localAccounts, withAccounts } from "@/server/account/database";
 import { identityFor, readToken, recordAction } from "@/server/account/session";
 import { callNode, nodeStatus } from "@/server/federation/node";
+import { hasMonitorChannels } from "@/server/monitor/authorized-channels";
+import { listOwnedShops } from "@/server/shops/store";
 import { boundedBody, RequestError } from "@/server/request";
 
 export const runtime = "nodejs";
@@ -35,7 +37,13 @@ async function handle(request: Request): Promise<Response> {
   if ("currentPassword" in action) await confirmPassword(token, action.currentPassword, true);
   const actor = administrator(token);
   const data = await callNode(actor, action, request.signal);
-  const { expiresAt } = administrator(token);
+  const current = administrator(token);
+  const { expiresAt } = current;
+  if (action.op === "readiness" && !readiness.parse(data).available &&
+      listOwnedShops(current.owner, [action.shopId]).length && hasMonitorChannels(current, action.shopId)) {
+    // 监控路径由前端以原门店 ID 生成，不透传设备、来源或节点提供的链接。
+    return NextResponse.json({ data: { available: false, monitor: true }, serverTime: Date.now(), expiresAt });
+  }
   if (action.op === "enable" || action.op === "disable")
     recordAction(actor, action.op === "enable" ? "启用门店互联" : "关闭门店互联", "本机服务");
   return NextResponse.json({ data, serverTime: Date.now(), expiresAt });

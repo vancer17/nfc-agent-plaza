@@ -30,6 +30,7 @@ export interface AccountPolicy {
   sessionId: string;
   userId: string;
   channels: string[] | null;
+  analyze?: boolean;
   heat: boolean;
   manage: boolean;
   actions: DeviceAction[];
@@ -38,7 +39,7 @@ export interface AccountPolicy {
 /** 单店可见范围与有效期。账户预览还将登录与本机绑定版本固定到本次请求。 */
 export type MonitorSession = z.infer<typeof binding> & {
   expiresAt: number;
-  account?: { sessionId: string; bindingId: string; proof: string; actions: DeviceAction[] };
+  account?: { sessionId: string; bindingId: string; proof: string; actions: DeviceAction[]; analyze?: boolean };
 };
 /** 单个受信站点的私有存储位置，只有本机回环调试允许明文。 */
 export type MonitorConfig = { origin: string; database: string; secure: boolean };
@@ -149,7 +150,7 @@ export function accountPreview(config: MonitorConfig, shop: string, policy: Acco
     if (!channels.length) return null;
     const actions = scope.operate ? policy.actions : [];
     const preview = {
-      ...scope, channels, actions, heat: scope.heat && policy.heat,
+      ...scope, channels, actions, heat: scope.heat && policy.heat, analyze: policy.analyze === true,
       manage: scope.manage && policy.manage, operate: actions.length > 0,
     };
     const projected = JSON.stringify(preview);
@@ -170,7 +171,7 @@ export function accountPreview(config: MonitorConfig, shop: string, policy: Acco
       if (!result.changes) return null;
     }
     return { ...preview, expiresAt: row.expires, account: {
-      sessionId: policy.sessionId, bindingId: source.id, proof: row.token, actions,
+      sessionId: policy.sessionId, bindingId: source.id, proof: row.token, actions, analyze: policy.analyze,
     } };
   });
 }

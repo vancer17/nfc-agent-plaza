@@ -410,7 +410,7 @@ async (): Promise<void> => {
   expect(requests).toEqual(["/api/monitor/ticket", "/api/monitor/ticket"]);
 });
 
-it("兼容能力不足才降级到低帧率预览，控制仍持有订阅授权", /** 兼容预览继续使用同源受控接口。服务端撤权立即停止轮询。 */
+it("兼容能力不足才降级到低帧率预览，控制仍持有订阅授权", /** 兼容预览继续使用同源媒体连接。服务端撤权立即停止订阅。 */
 async (): Promise<void> => {
   const input = props();
   vi.stubGlobal("MediaSource", undefined);
@@ -422,9 +422,15 @@ async (): Promise<void> => {
   );
   await tick();
   expect(screen.getByText("正在连接低帧率预览…")).toBeVisible();
-  expect(requests[1]).toMatch(/^\/api\/monitor\/frame\?shop=one&channel=a&/);
+  const jpeg = sockets[1];
+  act(/** 连接后只发一次窗口登记。 */ (): void => jpeg.open());
+  expect(jpeg.sent).toEqual([expect.objectContaining({
+    op: "jpeg", channel: "a", control: controlId, active: true, analysis: false,
+  })]);
+  expect(requests).toHaveLength(1);
   denyTicket();
   act(/** 低帧率预览也受控制会话约束。 */ (): void => control.close(4401));
+  expect(jpeg.readyState).toBe(3);
   await tick();
   const end = requests.length;
   await tick(4000);
@@ -571,3 +577,69 @@ async (): Promise<void> => {
   expect(input.onRefresh).toHaveBeenCalledOnce();
   expect(screen.queryByText(/无活动记录/)).toBeNull();
 });
+
+/** 主播放器以首帧事件就绪，行人层随后从同一视频元素读取精确的 RTP 时钟。 */
+function enableTracking(label: string, rtpTimestamp: number): void {
+  const video = screen.getByLabelText(label + " 实时预览");
+  let draw: VideoFrameRequestCallback | undefined;
+  Object.defineProperties(video, {
+    paused: { value: false },
+    readyState: { value: 4 },
+    videoWidth: { value: 848 },
+    videoHeight: { value: 480 },
+    requestVideoFrameCallback: {
+      value: /** 保存单路跟踪呈现回调。 */ (next: VideoFrameRequestCallback): number => {
+        draw = next;
+        return 1;
+      },
+    },
+    cancelVideoFrameCallback: { value: vi.fn() },
+  });
+  fireEvent.timeUpdate(video);
+  act(/** 提交该路视频的首个可对时位置。 */ (): void => draw?.(performance.now(), {
+    mediaTime: 1, rtpTimestamp, presentedFrames: 1, presentationTime: 0, expectedDisplayTime: 0, width: 848, height: 480,
+  }));
+}
+
+it("同一票据在两个独立媒体时钟上常驻跟踪，切焦点不重订，单路失权后丢弃迟到结果",
+  /** 覆盖控制通道分发、数据契约和行人层生命周期。 */
+  async (): Promise<void> => {
+    const input = { ...props(), heat: false, tracking: true };
+    const view = render(wall(input, true));
+    const control = await ready();
+    enableTracking("门口", 2000);
+    enableTracking("室内", 10000);
+    const [a, b] = control.sent.slice(3);
+    expect(a).toMatchObject({ op: "tracks", stream: control.sent[1].id, channel: "a" });
+    expect(b).toMatchObject({ op: "tracks", stream: control.sent[2].id, channel: "b" });
+    expect(a.id).not.toBe(b.id);
+    /** 观察不同机位之间编号不被串用。 */
+    function push(id: string, stamp: number, number: number): void {
+      control.emit({ op: "tracks", id, tracks: {
+        mode: "rtc", stamp, ageMs: 40, windowMs: 250, boxes: [[.1, .1, .7, .8, number]],
+        analysisVersion: 2, tracking: { segment: id + ":1", source: { num: String(stamp), den: 90000 },
+          observations: [{ id: number, evidence: "strong" }] },
+      } });
+    }
+    act(/** 两路可以同时显示各自的编号。 */ (): void => {
+      push(a.id, 2000, 12);
+      push(b.id, 10000, 31);
+    });
+    expect(screen.getByText("#012")).toBeVisible();
+    expect(screen.getByText("#031")).toBeVisible();
+    view.rerender(wall({ ...input, active: false }, true));
+    expect(control.sent.filter(/** 焦点调整不重复注册。 */ (packet): boolean => packet.op === "tracks")).toHaveLength(2);
+    act(/** 单路失步只清理对应的结果，另一窗口持续播放。 */ (): void => {
+      control.emit({ op: "tracks", id: a.id, tracks: null });
+    });
+    expect(screen.queryByText("#012")).toBeNull();
+    expect(screen.getByText("#031")).toBeVisible();
+    view.rerender(wall({ ...input, tracking: false }, true));
+    expect(control.sent).toContainEqual({ op: "close", id: a.id });
+    expect(control.sent).toContainEqual({ op: "close", id: b.id });
+    act(/** 分析权限撤销后相同控制连接的迟到推送被丢弃。 */ (): void => push(b.id, 10000, 31));
+    expect(screen.queryByText("#031")).toBeNull();
+    expect(screen.getByLabelText("室内 实时预览")).toBeVisible();
+    expect(sockets).toHaveLength(1);
+    expect(requests).toEqual(["/api/monitor/ticket"]);
+  });

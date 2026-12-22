@@ -95,8 +95,8 @@ test("从监控深链初始化，分店授权与终端撤销不影响顾客或�
       // 能管理已分配门店的店员即使指定互联页签，也只能访问本地清单。
       await staff.goto("/merchant/stores?tab=federation");
       await expect(staff.getByRole("rowheader", { name: /第一家门店/ })).toBeVisible();
-      await expect(staff.getByRole("button", { name: /添加门店|共享客流|关闭互联/ })).toHaveCount(0);
-      await expect(staff.getByRole("tab", { name: "互联门店" })).toHaveCount(0);
+      await expect(staff.getByRole("button", { name: /添加门店|共享客流|本机互联|接收邀请/ })).toHaveCount(0);
+      await expect(staff.getByRole("tab", { name: /门店清单|客流共享/ })).toHaveCount(0);
       await expect(staff.getByRole("link", { name: /门店互联|服务管理/ })).toHaveCount(0);
       expect(federationRequests).toBe(0);
       const access = await staff.request.post("/api/federation", { headers, data: { op: "status" } });

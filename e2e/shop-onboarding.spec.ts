@@ -237,8 +237,8 @@ test("手机共享门店清单正确显示筛选无结果，返回后保留门�
   await page.goto("/merchant/stores");
   const register = page.getByRole("button", { name: "添加门店", exact: true });
   await expect(register).toHaveCount(1);
-  await expect(page.getByRole("tab", { name: "互联门店" })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "共享客流" })).toHaveCount(0);
+  await expect(page.getByRole("tab", { name: /门店清单|客流共享/ })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /共享客流|本机互联|接收邀请/ })).toHaveCount(0);
   await register.click();
   await expect(page.getByRole("dialog", { name: "注册本地门店", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: /连接已有门店/ })).toHaveCount(0);

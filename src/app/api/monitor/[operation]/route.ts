@@ -28,6 +28,7 @@ export const dynamic = "force-dynamic";
 const store = z.object({ shop: z.string().regex(/^[A-Za-z0-9_-]{1,90}$/) }).strict();
 const channel = store.extend({ channel: channelId, version: monitorVersion });
 const preview = channel.extend({ after: frameCursor.or(z.literal("")) });
+const tracking = channel.extend({ control: z.string().regex(/^[A-Za-z0-9_-]{32}$/), stream: z.string().uuid() });
 const heat = channel.extend({ metric: heatMetric, period: heatPeriod });
 const pairing = store.extend({ code: z.string().trim().min(1).max(64) });
 const operationInput = channel.extend({
@@ -117,6 +118,7 @@ function accountScope(
     sessionId: account.sessionId,
     channels: cameraAccess(account, shop),
     heat: can(account, "monitor.heatmap", shop),
+    analyze: can(account, "monitor.analysis.view", shop),
     manage: can(account, "monitor.device.edit", shop),
     actions: deviceAction.options.filter(/** 确保移除、启停和客流分析彼此独立。 */ (action): boolean => {
       if (action === "remove") return can(account, "monitor.device.remove", shop);
@@ -211,6 +213,15 @@ async function handle(request: NextRequest, operation: string): Promise<Response
   };
   const stream = !install && process.env.MONITOR_STREAM === "1";
   const proof = stream ? scope.account?.proof ?? createHash("sha256").update(token).digest("hex") : undefined;
+  if (operation === "tracks" && request.method === "POST") {
+    if (!proof || !scope.account?.analyze) throw new RequestError(403, "无权查看跟踪框。");
+    const { channel, version, control, stream } = tracking.parse(input);
+    const result = await readBridge(scope, { op: "tracks", proof, channel, version, control, stream }, request.signal);
+    confirm();
+    if (result.kind === "unchanged") return new Response(null, { status: 204 });
+    if (result.kind === "tracks") return Response.json(result.tracks);
+    throw new RequestError(503, "跟踪结果暂不可用。");
+  }
   if (operation === "ticket" && request.method === "POST" && proof) {
     store.parse(input);
     const data = await readBridge(scope, { op: "ticket", proof, store: shop }, request.signal);
@@ -252,13 +263,21 @@ async function handle(request: NextRequest, operation: string): Promise<Response
     confirm();
     return Response.json({
       channels, canManage: scope.manage || !!(scope.account && scope.operate && stream),
+      canOverlay: account ? true : undefined, canAnalyze: scope.account?.analyze,
       canEdit: account ? scope.manage : undefined, expiresAt: scope.expiresAt, stream,
       installShopName: install ? legacyShop?.merchant.name : undefined,
     });
   }
-  if (operation === "frame") {
+  if (operation === "overlay") {
+    const { channel: key, version } = channel.parse(input);
+    const result = await readBridge(scope, { op: "overlay", channel: key, version }, request.signal);
+    confirm();
+    if (result.kind === "overlay") return Response.json(result.overlay);
+    throw new RequestError(503, "标线暂不可用。");
+  }
+  if (operation === "frame" || operation === "analysis") {
     const { channel, version, after } = preview.parse(input);
-    const result = await readBridge(scope, { op: "frame", channel, version, after }, request.signal);
+    const result = await readBridge(scope, { op: operation, channel, version, after }, request.signal);
     confirm();
     if (result.kind === "unchanged") return new Response(null, { status: 204 });
     if (result.kind !== "frame") throw new RequestError(503, "画面暂不可用。");
@@ -266,6 +285,9 @@ async function handle(request: NextRequest, operation: string): Promise<Response
     return new Response(new Uint8Array(result.image), {
       headers: {
         "Content-Type": "image/jpeg",
+        ...("boxes" in result.info && result.info.boxes ? { "X-Analysis-Boxes": JSON.stringify(result.info.boxes) } : {}),
+        ...("analysisVersion" in result.info && result.info.analysisVersion === 2 && "tracking" in result.info
+          ? { "X-Analysis-Version": "2", "X-Analysis-Tracking": JSON.stringify(result.info.tracking) } : {}),
         "X-Frame-Cursor": cursor,
         "X-Frame-Age": String(ageMs),
         "X-Source-Width": String(width),

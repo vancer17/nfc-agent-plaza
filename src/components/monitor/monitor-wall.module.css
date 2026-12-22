@@ -76,8 +76,11 @@
 
 /* 实时与热力共用等高操作栏，只在热度开启时平铺两个实时指标。 */
 .views, .controls { height: var(--bar-size); gap: .25rem; }
-.views { border-bottom: 1px solid var(--divider); }
+.views { border-bottom: 1px solid var(--divider); flex-wrap: wrap; height: auto; min-height: var(--bar-size); padding-block: .35rem; }
 .views button { padding-inline: .75rem; }
+.layers { display: flex; align-items: center; gap: .18rem; border-left: 1px solid var(--divider); padding-left: .25rem; }
+.views > span[role=status] { color: #f1cc7e; font-size: .75rem; }
+.layers select { background: var(--active); color: white; border-radius: .35rem; padding: .35rem; }
 .views button:is([aria-pressed=true], :hover:not(:disabled)),
 .controls button:is([aria-pressed=true], :hover:not(:disabled)) { background: var(--active); color: white; }
 .views button[aria-pressed=true], .controls button[aria-pressed=true] { box-shadow: inset 0 -2px var(--selection); font-weight: 600; }
@@ -220,8 +223,15 @@
   .caption { padding: .5rem .3rem .2rem .6rem; }
   .label { font-size: .77rem; }
 }
-@container video (max-width: 610px) {
+@container video (max-width: 940px) {
+  .views button { padding-inline: .5rem; }
+  .layers button svg { display: none; }
+}
+@container video (max-width: 760px) {
   .heatTools > .legend { display: none; }
+  .layers { flex-wrap: wrap; border-left: none; padding-left: 0; }
+}
+@container video (max-width: 610px) {
   .views, .controls { padding-inline: .4rem; gap: .15rem; }
   .views > button { padding-inline: .5rem; }
   .pager, .layouts { gap: .15rem; }

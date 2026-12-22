@@ -1,5 +1,4 @@
 /** Agent 演示与经营管理共享的工作台布局，顾客碰卡路由独立渲染。 */
-import { ServiceProvider } from "@/components/federation/navigation-sync";
 import { requireWorkspacePage } from "@/server/workspace-page";
 import type { ReactNode } from "react";
 import { TopNavigation } from "@/components/merchant-shell/top-navigation";
@@ -12,8 +11,8 @@ export default async function WorkspaceLayout({ children }: { children: ReactNod
   const navigation = account && {
     username: account.username, role: account.role, permissions: account.permissions, sessionId: account.sessionId,
   };
-  const content = (
-    <div className="b-site">
+  return (
+    <div className="b-site" key={account?.sessionId}>
       <TopNavigation workspace account={navigation} />
       <div className="b-workspace-frame">
         <aside className="b-workspace-rail"><WorkspaceNavigation account={navigation} /></aside>
@@ -21,5 +20,4 @@ export default async function WorkspaceLayout({ children }: { children: ReactNod
       </div>
     </div>
   );
-  return account?.role === "admin" ? <ServiceProvider key={account.sessionId}>{content}</ServiceProvider> : content;
 }
