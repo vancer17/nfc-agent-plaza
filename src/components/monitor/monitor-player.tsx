@@ -618,8 +618,11 @@ function JpegPlayer({
               }
               return;
             }
-            // 有界长轮询没有新帧仍属正常等待，既不清掉尚新鲜的画面，也不延长其一秒期限。
-            if (response.status === 204) continue;
+            // 无新帧仍属正常等待，不清画面或续期；即使服务端立即返回也不得忙循环。
+            if (response.status === 204) {
+              next = window.setTimeout(startPreview, 200);
+              return;
+            }
             if (!response.ok) throw new Error("等待新画面");
             const start = performance.now();
             const image = await response.blob();

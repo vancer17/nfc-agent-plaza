@@ -210,8 +210,30 @@ it("HTTP等待响应不清新帧或续期，原帧满一秒仍清除并保持下
   expect(screen.getByText("#017")).toBeVisible();
   expect(screen.getByRole("status", { name: "低帧率预览" })).toBeVisible();
   expect(context.clearRect).not.toHaveBeenCalled();
+  expect(fetch).toHaveBeenCalledTimes(2);
+  await tick(200);
   expect(fetch).toHaveBeenCalledTimes(3);
-  await tick(801);
+  await tick(601);
+  expect(screen.queryByText("#017")).toBeNull();
+  expect(screen.getByLabelText("入口 实时预览")).not.toBeVisible();
+  expect(screen.queryByText("分析暂不可用")).toBeNull();
+  expect(props.onRefresh).not.toHaveBeenCalled();
+});
+
+it("连续立即返回204时限制重试频率，旧帧仍在一秒后过期", async () => {
+  const props = setup();
+  let sent = 0;
+  vi.stubGlobal("fetch", vi.fn(/** 不模拟服务端等待，覆盖快速空响应不会造成微任务忙循环。 */ async (): Promise<Response> =>
+    sent++ === 0 ? sample(1, "[[0.2,0.1,0.4,0.8,17]]") : new Response(null, { status: 204 })));
+  render(<MonitorPlayer {...props} heat={false} tracking active={false} />);
+  await tick(0);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(screen.getByText("#017")).toBeVisible();
+  await tick(999);
+  expect(fetch).toHaveBeenCalledTimes(6);
+  expect(screen.getByText("#017")).toBeVisible();
+  await tick(2);
+  expect(fetch).toHaveBeenCalledTimes(7);
   expect(screen.queryByText("#017")).toBeNull();
   expect(screen.getByLabelText("入口 实时预览")).not.toBeVisible();
   expect(screen.queryByText("分析暂不可用")).toBeNull();
