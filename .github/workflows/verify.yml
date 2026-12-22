@@ -87,7 +87,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends python3-venv python3-tk ffmpeg libgl1 iproute2 xvfb xauth \
-            libgirepository-1.0-1 gir1.2-glib-2.0 libcairo-gobject2 libva-drm2 ocl-icd-libopencl1
+            libgirepository-1.0-1 gir1.2-glib-2.0 libcairo-gobject2 libdrm2 ocl-icd-libopencl1
           for script in traffic-*.sh; do bash -n "$script"; done
           PATH="/usr/bin:$PATH" bash traffic-models.sh "$RUNNER_TEMP/assets" --test
       - name: 隔离回放、跨镜、补传和标定窗口验收

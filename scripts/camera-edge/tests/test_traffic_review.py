@@ -5,9 +5,13 @@ import json
 import unittest
 from dataclasses import replace
 from hashlib import sha256
+from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
+
+if find_spec("trackers") is None:
+    raise unittest.SkipTest("高清核查由独立客流运行时执行，采集环境不安装推理依赖")
 
 import cv2
 import numpy as np

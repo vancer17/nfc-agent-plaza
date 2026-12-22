@@ -13,7 +13,7 @@ mkdir -- "$app"
 trap 'rm -rf -- "$app"' EXIT
 # 先验证私有副本再解包，制品目录后续变化不得影响已核验的软件。
 install -m600 "$offline/traffic-cpu.tar" "$app/runtime.tar"
-printf '%s  %s\n' fc55c2ac8afcdee836a27ebb8ff386d7e3d6e720d3c1a0aea3d27377b358ead4 \
+printf '%s  %s\n' c5bde4835c20f2efc3b884d3bb80a5707683c3c3ed428447d0e1ac74c6c68b07 \
   "$app/runtime.tar" | sha256sum -c -
 tar -C "$app" --no-same-owner -xf "$app/runtime.tar"
 rm -- "$app/runtime.tar"

@@ -29,12 +29,15 @@ cp -L "$d"/lib/libgstvideoanalytics.so "$s"/lib/gstreamer-1.0/libgst{app,coreele
 cp -L "$d"/lib/libdlstreamer_gst_meta.so "$d"/opencv/lib/libopencv_{imgproc,geometry,core,imgcodecs,flann}.so.501 cpu/lib
 cp -L "$s"/lib/lib{gstreamer,gstva,gstapp,gstcodecparsers,gstaudio,gstanalytics,gstallocators,gstvideo,gstbase,gsttag}-1.0.so.0 cpu/lib
 cp -L "$o"/libopenvino{,_genai,_gguf_frontend,_ir_frontend}.so.2650 "$o"/libopenvino_intel_cpu_plugin.so cpu/lib
-cp -L /usr/lib/x86_64-linux-gnu/libtbb.so.12 cpu/lib
+# gstva 即使只执行CPU检测也会链接VA；与插件捆绑同镜像ABI，不能借用宿主机旧libva。
+cp -L /usr/lib/x86_64-linux-gnu/lib{tbb.so.12,va.so.2,va-drm.so.2,drm.so.2} cpu/lib
 cp -L "$d"/lib/girepository-1.0/DLStreamerMeta-1.0.typelib "$s"/lib/girepository-1.0/{Gst,GstAnalytics,GstApp,GstAudio,GstVideo,GstBase}-1.0.typelib cpu/typelib
 cp -r "$d"/python/gstgva /usr/local/lib/python3.12/dist-packages/gi cpu/python
 cp -r "$s"/lib/python3/dist-packages/gi/overrides/. cpu/python/gi/overrides/
 cp -r /opt/intel/openvino_genai/docs/licensing cpu/
 cp /usr/share/doc/libtbb12/copyright cpu/licensing/tbb
+cp /usr/share/doc/libva2/copyright cpu/licensing/va
+cp /usr/share/doc/libdrm2/copyright cpu/licensing/drm
 cp /usr/share/doc/python3.12/copyright cpu/licensing/python
 cp /usr/bin/python3.12 cpu/bin/
 cp -r /usr/lib/python3.12 cpu/lib/

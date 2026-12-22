@@ -6,7 +6,7 @@
 
 ## 在不接摄像头的环境复跑
 
-准备机和运行机均使用 Linux x86_64，主机 Python 3.12 或 3.13，支持 venv。系统需提供 GLib、GObject Introspection、Cairo、libGL、libva-drm、OpenCL 加载库等共享库。Ubuntu 24.04 的软件包见 [CI 客流任务](../../.github/workflows/verify.yml)。视频回放测试还需 FFmpeg 和 iproute2。桌面标定使用主机的 python3-tk、本机 X11 和中文字体，自动化窗口测试需 xvfb 和 xauth。
+准备机和运行机均使用 Linux x86_64，主机 Python 3.12 或 3.13，支持 venv。系统需提供 GLib、GObject Introspection、Cairo、libGL、OpenCL 加载库等共享库。固定运行时随插件携带匹配的 libva、libva-drm 和 libdrm，避免宿主机旧版本导致 CPU 插件加载失败。Ubuntu 24.04 的软件包见 [CI 客流任务](../../.github/workflows/verify.yml)。视频回放测试还需 FFmpeg 和 iproute2。桌面标定使用主机的 python3-tk、本机 X11 和中文字体，自动化窗口测试需 xvfb 和 xauth。
 
 仅准备机需要网络、curl 和使用 Docker 的权限。在 `scripts/camera-edge` 执行以下命令。准备脚本锁定 [Intel DL Streamer 镜像](traffic-models.sh)摘要，从只读、断网的容器提取 GStreamer、插件、Python 绑定、CPython 3.12 和 OpenVINO CPU 库，按[依赖锁](monitor-requirements.txt)下载 wheel。在临时目录用真实安装流程检查运行包、模型和 CPU 推理，全部成功后发布到新目录。
 
