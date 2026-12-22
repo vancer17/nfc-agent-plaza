@@ -11,12 +11,17 @@ function jpeg(width: number, height: number): string {
 const image = jpeg(544, 320);
 afterEach(() => vi.useRealTimers());
 
+/** 每个核查候选、轨迹和支持帧使用同一来源，测试不把合成图当现场真值。 */
 function fixture() {
   return {
-    schema: "tracking-review-v2", revision: "a".repeat(64), mode: "frozen", inputDigest: "",
+    schema: "tracking-review-v3", revision: "a".repeat(64), mode: "frozen", inputDigest: "",
+    manifestDigest: "",
+    window: { start: 10, reviewStart: 10, end: 20, timingDigest: "" },
     channels: { a: { label: "测试机位", ruleVersion: "p1.test", positionVerified: false, sourceSize: [1920, 1080] } },
-    frames: [{ channel: "a", seq: 1, at: 10, pts: { num: "0", den: 1 }, status: "observed",
+    frames: [{ channel: "a", epoch: "source", seq: 1, at: 10, deliveryMonoNs: null, pts: { num: "0", den: 1 }, status: "observed",
       image, imageSize: [544, 320], boxes: [[.1, .1, .5, .9, 1]], analysisVersion: 2,
+      trace: { businessAt: 10, segment: "source:run:1", candidates: [[.1, .1, .5, .9, .3]],
+        tracks: [{ id: 1, candidate: 0, score: .3, positionValid: false, evidence: "weak" }] },
       tracking: { segment: "source:run:1", source: { num: "0", den: 1 }, observations: [{ id: 1, evidence: "weak" }] } }],
     events: [], summary: [],
   };
@@ -47,11 +52,12 @@ describe("隔离候选核查包", () => {
   });
   it("缺测保留原图但没有分析证据，不能冒充有效空场", () => {
     const data = fixture();
-    const { tracking, analysisVersion, ...imageOnly } = data.frames[0];
+    const { tracking, analysisVersion, trace, ...imageOnly } = data.frames[0];
     const unavailable = { ...imageOnly, status: "unavailable", boxes: [] };
     expect(trackingReviewSchema.safeParse({ ...data, frames: [unavailable] }).success).toBe(true);
     expect(trackingReviewSchema.safeParse({ ...data, frames: [{ ...unavailable, status: "observed" }] }).success).toBe(false);
     expect(trackingReviewSchema.safeParse({ ...data, frames: [{ ...unavailable, tracking, analysisVersion }] }).success).toBe(false);
+    expect(trackingReviewSchema.safeParse({ ...data, frames: [{ ...unavailable, trace }] }).success).toBe(false);
   });
   it("拒绝截断JPEG与任意画幅，不把坏图解读为同源证据", () => {
     for (const bad of ["data:image/jpeg;base64,/9j/", "data:image/jpeg;base64,=", image.slice(0, -4),
@@ -64,8 +70,10 @@ describe("隔离候选核查包", () => {
     vi.useFakeTimers();
     const data = fixture();
     const next = { ...data.frames[0], seq: 2, at: 10.2, pts: { num: "1", den: 5 },
+      trace: { ...data.frames[0].trace, businessAt: 10.2 },
       tracking: { ...data.frames[0].tracking, source: { num: "1", den: 5 } } };
-    const missing = { channel: "a", seq: 3, at: 10.4, pts: { num: "2", den: 5 }, status: "unavailable",
+    const missing = { channel: "a", epoch: "source", seq: 3, at: 10.4, deliveryMonoNs: null,
+      pts: { num: "2", den: 5 }, status: "unavailable",
       image, imageSize: [544, 320], boxes: [] };
     render(<TrackingReview initialData={{ ...data, frames: [data.frames[0], next, missing] }} />);
     expect(screen.queryByTestId("tracking-boxes")).toBeNull();
@@ -115,5 +123,29 @@ describe("隔离候选核查包", () => {
     await act(async () => finish(JSON.stringify(fixture())));
     expect(screen.getByText(/后选的机位/)).toBeVisible();
     expect(screen.queryByText(/测试机位/)).toBeNull();
+  });
+  it("拒绝伪造候选对应和事件支持帧，允许记录交付墙钟抖动", () => {
+    const data = fixture();
+    const event = { channel: "a", key: "view-a", kind: "visible", at: 10, seconds: 0,
+      evidence: { trackId: 1, observedAt: 10, triggeredAt: 10.2, reason: "missing", frame: 0 } };
+    expect(trackingReviewSchema.safeParse({ ...data, events: [event] }).success).toBe(true);
+    expect(trackingReviewSchema.safeParse({ ...data, events: [{ ...event, evidence: { ...event.evidence, frame: 2 } }] }).success).toBe(false);
+    data.frames[0].trace.tracks[0].candidate = 1;
+    expect(trackingReviewSchema.safeParse(data).success).toBe(false);
+    data.frames[0].trace.tracks[0].candidate = 0;
+    const later = { ...data.frames[0], seq: 2, at: 9.9 };
+    expect(trackingReviewSchema.safeParse({ ...data, frames: [data.frames[0], later] }).success).toBe(true);
+  });
+  it("展示候选分数、预热范围和片段口径，事件可跳转支持帧", () => {
+    const data = fixture();
+    data.window.reviewStart = 10.5;
+    const event = { channel: "a", key: "view-a", kind: "visible", at: 10, seconds: 0,
+      evidence: { trackId: 1, observedAt: 10, triggeredAt: 10.2, reason: "missing", frame: 0 } };
+    render(<TrackingReview initialData={{ ...data, events: [event] }} />);
+    expect(screen.getByText("0.300")).toBeVisible();
+    expect(screen.getByText("固定预热帧 · 不纳入事件计分")).toBeVisible();
+    expect(screen.getByText(/visible_count 表示连续可见片段数/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "visible · #1 · 查看支持帧 1" }));
+    expect(screen.getByAltText("核查源帧 1")).toBeInTheDocument();
   });
 });

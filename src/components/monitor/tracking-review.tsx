@@ -31,40 +31,74 @@ function reviewImage(value: string, size: [number, number]): boolean {
 const imageSize = z.tuple([z.int().min(2).max(4096), z.int().min(2).max(4096)])
   .refine(([width, height]) => width % 2 === 0 && height % 2 === 0 && width * height <= 4096 * 2160);
 
+/** 检测后的完整候选与原生关联索引，仅在本地核查包中使用。 */
+const traceSchema = z.strictObject({
+  businessAt: z.number().finite(), segment: trackingMetadata.shape.segment,
+  candidates: z.tuple([z.number().min(0).max(1), z.number().min(0).max(1),
+    z.number().min(0).max(1), z.number().min(0).max(1), z.number().min(0).max(1)])
+    .refine(([x, y, r, b]) => x < r && y < b).array().max(200),
+  tracks: z.strictObject({
+    id: z.int().positive(), candidate: z.int().nonnegative().max(199),
+    score: z.number().min(0).max(1), positionValid: z.boolean(), evidence: z.enum(["strong", "weak"]),
+  }).array().max(200),
+}).refine((trace) => new Set(trace.tracks.map((track) => track.id)).size === trace.tracks.length &&
+  new Set(trace.tracks.map((track) => track.candidate)).size === trace.tracks.length &&
+  trace.tracks.every((track) => !!trace.candidates[track.candidate] &&
+    Math.abs(trace.candidates[track.candidate][4] - track.score) < 1e-6));
+
 const frameSchema = z.strictObject({
   ...analysisFields, boxes: analysisBoxes,
-  channel: channelId, seq: z.int().positive(), at: z.number().finite(),
+  channel: channelId, epoch: z.string().min(1).max(64), seq: z.int().positive(), at: z.number().finite(),
+  deliveryMonoNs: z.string().regex(/^[0-9]{1,20}$/).nullable(), trace: traceSchema.optional(),
   pts: trackingMetadata.shape.source,
   status: z.enum(["observed", "unavailable"]),
   image: z.string().max(16 * 1024 * 1024), imageSize,
 }).refine((frame) => reviewImage(frame.image, frame.imageSize))
   .refine((frame) => frame.status === "observed"
-  ? validAnalysis(frame) && frame.analysisVersion === 2 && !!frame.tracking && frame.tracking.source.num === frame.pts.num &&
-    frame.tracking.source.den === frame.pts.den
-  : frame.boxes.length === 0 && frame.tracking === undefined && frame.analysisVersion === undefined);
+  ? validAnalysis(frame) && frame.analysisVersion === 2 && !!frame.tracking && !!frame.trace &&
+    frame.tracking.source.num === frame.pts.num && frame.tracking.source.den === frame.pts.den &&
+    frame.tracking.segment === frame.trace.segment && frame.boxes.every((box) => {
+      const track = frame.trace?.tracks.find((item) => item.id === box[4]);
+      const candidate = track && frame.trace?.candidates[track.candidate];
+      return !!track && !!candidate && box.slice(0, 4).every((value, axis) => Math.abs(value - candidate[axis]) < 1e-6) &&
+        frame.tracking?.observations.find((item) => item.id === track.id)?.evidence === track.evidence;
+    })
+  : frame.boxes.length === 0 && frame.tracking === undefined && frame.analysisVersion === undefined && frame.trace === undefined);
 
 /** 核查包只包含用户主动选择的本地文件，图像不能引用外部网络。 */
 export const trackingReviewSchema = z.strictObject({
-  schema: z.literal("tracking-review-v2"), revision: z.string().regex(/^[a-f0-9]{64}$/),
+  schema: z.literal("tracking-review-v3"), revision: z.string().regex(/^[a-f0-9]{64}$/),
   mode: z.enum(["frozen", "inference"]), inputDigest: z.string().max(64),
+  manifestDigest: z.string().regex(/^(?:[a-f0-9]{64})?$/),
+  window: z.strictObject({ start: z.number().finite(), reviewStart: z.number().finite(), end: z.number().finite(),
+    timingDigest: z.string().regex(/^(?:[a-f0-9]{64})?$/) })
+    .refine((window) => window.start <= window.reviewStart && window.reviewStart < window.end),
   channels: z.record(channelId, z.strictObject({
     label: z.string().max(40), ruleVersion: z.string().max(128), positionVerified: z.boolean(), sourceSize: imageSize,
   })).refine((channels) => Object.keys(channels).length > 0 && Object.keys(channels).length <= 64),
   frames: frameSchema.array().min(1).max(9000),
-  events: z.strictObject({ key: z.string().max(128), kind: z.string().max(64), at: z.number().finite(),
-    seconds: z.number().finite().nonnegative() }).array().max(50000),
+  events: z.strictObject({ channel: channelId, key: z.string().max(128), kind: z.string().max(64), at: z.number().finite(),
+    seconds: z.number().finite().nonnegative(), evidence: z.strictObject({
+      trackId: z.int().positive(), observedAt: z.number().finite(), triggeredAt: z.number().finite(),
+      reason: z.enum(["observed", "missing", "expired", "reset", "position_unverified"]),
+      frame: z.int().nonnegative().max(8999),
+    }) }).array().max(50000),
   summary: z.record(z.string(), z.unknown()).array().max(10000),
 }).refine((data) => {
   const previous = new Map<string, number>();
   for (const frame of data.frames) {
     if (!Object.prototype.hasOwnProperty.call(data.channels, frame.channel) ||
-      frame.at < (previous.get(frame.channel) ?? -Infinity)) return false;
+      frame.seq <= (previous.get(frame.channel + "/" + frame.epoch) ?? 0)) return false;
     const [width, height] = data.channels[frame.channel].sourceSize;
     if (!(frame.imageSize[0] === width && frame.imageSize[1] === height) &&
       !(frame.imageSize[0] === 544 && frame.imageSize[1] === 320)) return false;
-    previous.set(frame.channel, frame.at);
+    previous.set(frame.channel + "/" + frame.epoch, frame.seq);
   }
-  return true;
+  return data.events.every((event) => {
+    const frame = data.frames[event.evidence.frame];
+    return frame?.channel === event.channel && frame.trace?.businessAt === event.evidence.observedAt &&
+      frame.trace?.tracks.some((track) => track.id === event.evidence.trackId);
+  });
 });
 
 /** 换帧先隐藏旧图和框，等本张JPEG加载完成后才一起显示，防止快速拖动时错帧。 */
@@ -139,6 +173,8 @@ export function TrackingReview({ initialData }: { initialData?: unknown } = {}):
         <span>代码版本 {data.revision.slice(0, 12)}</span>
         <span>{data.channels[current.channel].label} · 源帧序号 {current.seq}</span>
         <span>{data.channels[current.channel].positionVerified ? "已配置位置核准区" : "位置未核准 · 空间计量不作有效零值"}</span>
+        <span>{(current.trace?.businessAt ?? current.at) < data.window.reviewStart ? "固定预热帧 · 不纳入事件计分" : "核查窗口"}</span>
+        <span>{data.window.timingDigest ? "原交付时序回放" : "源 PTS 回放 · 未复现现场交付抖动"}</span>
       </section>
       <div className={styles.detail}>
         <span>源画幅 {data.channels[current.channel].sourceSize.join(" × ")} · 核查图 {current.imageSize.join(" × ")}
@@ -168,11 +204,33 @@ export function TrackingReview({ initialData }: { initialData?: unknown } = {}):
         <span>实线为强实测，虚线为弱实测；无实测不补框。</span>
       </section>
       <details><summary>跟踪段与本帧证据</summary><pre>{JSON.stringify(current.tracking ?? { status: current.status }, null, 2)}</pre></details>
+      {current.trace && <section className={styles.evidence} aria-label="候选与关联证据">
+        <h2>候选与原生关联</h2>
+        <p>候选 {current.trace.candidates.length} 个 · 确认轨迹 {current.trace.tracks.length} 条。未关联候选不等于漏计的人。</p>
+        <table><thead><tr><th>候选</th><th>检测分数</th><th>临时轨迹</th><th>位置依据</th></tr></thead>
+          <tbody>{current.trace.candidates.map((candidate, candidateIndex) => {
+            const track = current.trace?.tracks.find((item) => item.candidate === candidateIndex);
+            return <tr key={candidateIndex}><td>{candidateIndex + 1}</td><td>{candidate[4].toFixed(3)}</td>
+              <td>{track ? `#${track.id} · ${track.evidence === "strong" ? "强" : "弱"}观测` : "未确认关联"}</td>
+              <td>{track ? track.positionValid ? "位于位置核准区" : "位置未核准" : "—"}</td></tr>;
+          })}</tbody></table>
+        <details><summary>原始候选坐标与交付时钟</summary><pre>{JSON.stringify({ epoch: current.epoch,
+          deliveredAt: current.at, deliveryMonoNs: current.deliveryMonoNs, ...current.trace }, null, 2)}</pre></details>
+      </section>}
       <section><h2>业务事件（当前时点附近）</h2>
-        <p>事件来自同一次候选引擎回放的独立账本。框数量和换号次数不代表客流。</p>
-        <pre>{JSON.stringify(data.events.filter((event) => Math.abs(event.at - current.at) <= 1), null, 2)}</pre>
+        <p>visible_count 表示连续可见片段数，不是独立人数。框数量和换号次数不代表进店人次。</p>
+        {data.events.filter((event) => event.channel === current.channel &&
+          Math.abs(event.at - (current.trace?.businessAt ?? current.at)) <= 1).map((event, eventIndex) =>
+          <article key={eventIndex}>
+            <button className={styles.eventButton} onClick={() => { setPlaying(false); setIndex(event.evidence.frame); }}>
+              {event.kind} · #{event.evidence.trackId} · 查看支持帧 {event.evidence.frame + 1}
+            </button>
+            {event.at < data.window.reviewStart && <span> 预热事件，不纳入计分</span>}
+            <pre>{JSON.stringify(event, null, 2)}</pre>
+          </article>)}
       </section>
-      <details><summary>完整业务汇总与缺测口径</summary><pre>{JSON.stringify(data.summary, null, 2)}</pre></details>
+      <details><summary>完整业务汇总与缺测口径</summary><p>以下账本覆盖整个计划，包含预热时段；核查事件计分从 {data.window.reviewStart} 开始。</p>
+        <pre>{JSON.stringify(data.summary, null, 2)}</pre></details>
     </>}
   </main>;
 }

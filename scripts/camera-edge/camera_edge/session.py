@@ -301,6 +301,7 @@ class Session:
         self.error = ""
         self.transition("online")
         meta.pop("event")
+        # 这是 P0 完成收帧的交付 UTC，不代表摄像头曝光 UTC，也不用于判定源 PTS 连续性。
         meta.update(ok=True, channel_id=self.channel.id, source_id=self.channel.source_id,
                     epoch=self.epoch, seq=self.seq, cursor=f"{self.epoch}.{self.seq}",
                     pixel_format="bgr24", configured_fps=self.channel.fps, length=FRAME_BYTES,

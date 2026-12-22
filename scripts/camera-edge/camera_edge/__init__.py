@@ -4,7 +4,7 @@ from .changes import watch_directory
 from .client import native_frames, native_length, sample_frames, status_updates
 from .client import request as request_sample
 from .config import MAX_CONFIG, private_dir, read_private, slug
-from .decoder import DETAIL_SIZE, HEIGHT, MAX_AGE_NS, WIDTH
+from .decoder import DETAIL_SIZE, HEIGHT, MAX_AGE_NS, MAX_GAP_SECONDS, WIDTH
 from .ipc import bind_local
 from .operations import _revision as operation_revision
 from .operations import active_inputs, preview_inputs, read_state
@@ -15,6 +15,7 @@ __all__ = [
            "HEIGHT",
            "MAX_AGE_NS",
            "MAX_CONFIG",
+           "MAX_GAP_SECONDS",
            "WIDTH",
            "Budget",
            "active_inputs",

@@ -50,6 +50,7 @@ class _Slot:
         self.revision: str | None = None
         self.generation = 0
         self.since = 0.
+        self.delivery_cursor: int | None = None  # 即使待处理帧已取走，也不能让旧交付切回旧采集代次。
 
     def set_analysis(self, enabled: bool, now: float, revision: str | None = None) -> bool:
         """切换时清掉在途样本。暂停只影响本机位，不改变 P0 采集和其他订阅者。"""
@@ -77,7 +78,8 @@ class _Slot:
                 epoch, _, seq = self.cursor.partition(".")
                 if (item.channel != self.channel.key or item.utc < self.since
                         or (item.epoch == epoch and item.seq <= int(seq))
-                        or (self.pending is not None and item.utc <= self.pending.utc)):
+                        or (item.delivery_mono_ns is not None and self.delivery_cursor is not None
+                            and item.delivery_mono_ns <= self.delivery_cursor)):
                     return False
             notify = self.pending is None and self.failure is None
             self.overwritten += int(self.pending is not None)
@@ -85,6 +87,8 @@ class _Slot:
                 self.failure, self.pending = item, None
             else:
                 self.cursor, self.pending = item.cursor, item
+                if item.delivery_mono_ns is not None:
+                    self.delivery_cursor = item.delivery_mono_ns
             return notify
 
     def current(self, generation: int, epoch: str) -> bool:
@@ -357,8 +361,12 @@ def _session(inputs: _Subscriptions, store: Store, detector: Detector, shutdown_
                     stream.missing(min(item.utc, now) if item else now, failure)
                 if item is None or item.utc < plan.start:
                     continue
-                if not plan.active(item.utc) or abs(now - item.utc) > 1.1:
+                if not plan.active(item.utc):
                     stream.missing(now, "clock")
+                    continue
+                if abs(now - item.utc) > 1.1:
+                    # 交付陈旧只撤销本次观测。真正的墙钟跳变由 PlanGuard 停稳整轮资源。
+                    stream.missing(now, "late")
                     continue
 
                 def authorized(current_slot: _Slot = slot, generation: int = slot.generation,

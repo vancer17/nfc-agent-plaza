@@ -13,7 +13,9 @@ from tempfile import TemporaryDirectory
 from tests.test_traffic_pipeline import _GATE, _camera, _frame, _plan
 from traffic import Box, ByteTracker
 from traffic.engine import Engine
+from traffic.rules import Rules
 from traffic.store import Store
+from traffic.validation import Row, score
 
 _BODY: Box = (180., 50., 250., 260., .9)
 
@@ -72,17 +74,49 @@ class TrackingScenarios(unittest.TestCase):
     def test_crossing_people_remain_two_tracks(self) -> None:
         """两个交错实测保持独立轨迹，输入框顺序变化不合并目标。"""
         tracker = ByteTracker(_plan(_camera("a")).channels["a"])
-        identities: set[int] = set()
+        identities: dict[int, int] = {}
         for tick in range(30):
             offset = (tick - 15) * -8
             boxes: list[Box] = [(220. + offset, 60., 285. + offset, 260., .87),
                                (220. - offset, 74., 285. - offset, 254., .84)]
-            tracks = tracker.update(tick / 5, boxes if offset < 0 else boxes[::-1])
+            order = [0, 1] if offset < 0 else [1, 0]
+            tracks = tracker.update(tick / 5, [boxes[person] for person in order])
             self.assertEqual(len(tracks), 0 if tick == 0 else 2)
+            for track in tracks:
+                self.assertIsNotNone(track.candidate_index)
+                assert track.candidate_index is not None
+                person = order[track.candidate_index]
+                if tick == 1:
+                    identities[person] = track.local_id
+                else:
+                    self.assertEqual(track.local_id, identities[person], f"第 {tick} 帧人物 {person} 被换号")
+
+    def test_nested_candidates_and_two_people_require_independent_truth(self) -> None:
+        """同样重叠候选可对应一人误检或两人，计分揭示多计，不能靠几何强行合并。"""
+        channel = _plan(_camera("a", door=_GATE)).channels["a"]
+        tracker = ByteTracker(channel)
+        rules = Rules(channel.view, channel.door, ())
+        observed: list[Row] = []
+        identities: dict[int, int] = {}
+        for tick in range(31):
+            x = (.3 + .4 * tick / 30) * 544
+            tracks = tracker.update(tick / 5, [(x - 30, 40., x + 30, 260., .95),
+                                              (x - 25, 40., x + 25, 135., .9)])
             if tick == 1:
-                identities = {track.local_id for track in tracks}
-            elif tick > 1:
-                self.assertEqual({track.local_id for track in tracks}, identities)
+                identities = {t.candidate_index: t.local_id for t in tracks if t.candidate_index is not None}
+            if tick > 1:
+                self.assertEqual({t.candidate_index: t.local_id for t in tracks}, identities)
+            _, events = rules.update(tick / 5, tracks)
+            observed.extend({"key": e.key, "kind": e.kind, "at": e.at, "seconds": e.seconds} for e in events)
+        samples: list[Row] = [{"key": "main", "kind": "sample", "at": at, "valid": 1} for at in range(7)]
+        observed = samples + [e for e in observed if e["key"] == "main"]
+        for people, extras in ((1, 1), (2, 0)):
+            with self.subTest(manually_distinguished_people=people):
+                truth: list[Row] = samples + [{"key": "main", "kind": "in", "at": 3., "seconds": 0.}] * people
+                report, = score([{"key": "main", "kind": "door", "start": 0, "end": 7}], truth, observed)
+                metric = report["in"]
+                assert isinstance(metric, dict)
+                self.assertEqual((metric["observed"], metric["extra"], metric["missed"]), (2, extras, 0))
 
     def test_rejected_source_time_does_not_advance_tracker(self) -> None:
         """重复、倒退和非有限源时间不能污染下一次有效观测。"""

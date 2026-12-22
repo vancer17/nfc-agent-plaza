@@ -8,7 +8,7 @@ from typing import TextIO
 from .config import Channel
 from .heat import HeatGrid
 from .live import LiveHeat
-from .rules import Rules
+from .rules import EventEvidence, Rules
 from .store import Store
 from .types import Event, Track
 
@@ -26,7 +26,8 @@ class Meter:
         self.label = channel.label or default
         self.heat = HeatGrid(channel.heat_masks) if channel.heatmap else None
         self.rules = Rules(channel.view, channel.door, channel.zones,
-                           grace=channel.visit_memory_seconds, heat=self.heat)
+                           grace=channel.visit_memory_seconds, heat=self.heat,
+                           audit=self._record_evidence if audit is not None else None)
         # 长期计划初次接入从实际启用时刻计起，避免为尚未安装的时段回填多年缺口。
         # 已有断点则从上次提交后的首秒补缺，不把停机当作有效空场。
         first = max(start, live.start) if end is None and live is not None else start
@@ -52,6 +53,15 @@ class Meter:
         self.seconds = 0.
         self.valid_by_key = dict.fromkeys(self.channel.kinds, 0.)
         self.heat_seconds = 0.
+        self._event_evidence: dict[int, EventEvidence] = {}
+
+    def _record_evidence(self, event: Event, evidence: EventEvidence) -> None:
+        """仅为显式离线审计保留当前提交秒的事件侧带，不进入 Store.write。
+
+        :param event: 即将累计的同一匿名事件对象。
+        :param evidence: 临时轨迹与支持帧的关联。
+        """
+        self._event_evidence[id(event)] = evidence
 
     def cut(self) -> None:
         """在无法保证连续时截断片段，不补算进出或空窗中的停留。"""
@@ -193,8 +203,11 @@ class Meter:
                 row["count"] = self.people.get(key, 0.) / item_valid
             print(json.dumps(row), file=self.audit)
         for event in events:
-            print(json.dumps({"key": event.key, "kind": event.kind, "at": event.at, "seconds": event.seconds}),
-                  file=self.audit)
+            row = {"key": event.key, "kind": event.kind, "at": event.at, "seconds": event.seconds}
+            evidence = self._event_evidence.get(id(event))
+            if evidence is not None:
+                row["evidence"] = dict(evidence)
+            print(json.dumps(row), file=self.audit)
 
     def advance(self, at: float, *, contiguous: bool = False) -> bool:
         """推进到本次观测所在秒。无观测也能结算缺口，严禁外推最后人数。"""

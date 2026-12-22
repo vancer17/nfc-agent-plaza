@@ -45,6 +45,7 @@ class Track:
     score: float
     position_valid: bool = False
     observed_at: float | None = None
+    candidate_index: int | None = field(default=None, compare=False, repr=False)  # 仅内存核查关联，不进入经营库。
 
     @property
     def evidence(self) -> Literal["strong", "weak", "unobserved"]:

@@ -49,21 +49,30 @@ class ByteTracker:
         """
         if not isfinite(elapsed) or elapsed < 0 or self._last is not None and elapsed <= self._last:
             raise ValueError("跟踪源时间须严格递增")
-        keep = [box for box in boxes if box[4] >= LOW_CONFIDENCE
+        keep = [index for index, box in enumerate(boxes) if box[4] >= LOW_CONFIDENCE
                 and not any(contains(polygon, foot(box[:4])) for polygon in self._exclude)]
-        data = np.asarray(keep, dtype=np.float32).reshape(-1, 5)
+        data = np.asarray([boxes[index] for index in keep], dtype=np.float32).reshape(-1, 5)
         detections = Detections(xyxy=data[:, :4], confidence=data[:, 4],
-                                class_id=np.ones(len(data), dtype=np.int32))
+                                class_id=np.ones(len(data), dtype=np.int32),
+                                data={"candidate_index": np.asarray(keep, dtype=np.int32)})
         result = self._tracker.update(detections, timestamp=elapsed)
         self._last = elapsed
         if not len(result):
             return []
         if result.tracker_id is None or result.confidence is None:
             raise ValueError("未取得跟踪结果")
+        indices = result.data.get("candidate_index")
+        # 核查侧带不能决定正式人数资格；若库未保留索引，仅独立核查拒绝缺证输出。
+        candidate_indices: list[int | None] = [None] * len(result)
+        if (isinstance(indices, np.ndarray) and indices.shape == (len(result),)
+                and np.issubdtype(indices.dtype, np.integer) and np.all((indices >= 0) & (indices < len(boxes)))):
+            candidate_indices = [int(index) for index in indices]
         tracks = [Track(int(key), (float(a), float(b), float(c), float(d)), float(score),
                         position_valid=any(contains(region, foot((float(a), float(b), float(c), float(d))))
-                                           for region in self._position_regions), observed_at=elapsed)
-                  for key, (a, b, c, d), score in zip(result.tracker_id, result.xyxy, result.confidence, strict=True)
+                                           for region in self._position_regions), observed_at=elapsed,
+                        candidate_index=index)
+                  for key, (a, b, c, d), score, index in zip(
+                      result.tracker_id, result.xyxy, result.confidence, candidate_indices, strict=True)
                   if key >= 0]
         if len({track.local_id for track in tracks}) != len(tracks):
             raise ValueError("同帧重复轨迹")

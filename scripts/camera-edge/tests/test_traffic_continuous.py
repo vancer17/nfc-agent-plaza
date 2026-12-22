@@ -205,8 +205,7 @@ class ContinuousTest(unittest.TestCase):
         self.assertEqual(slot.take(), (first, 0, None))
         later = replace(first, seq=4, pts=Fraction(3, 5), utc=self.plan.start + .6)
         self.assertTrue(slot.offer(0, later))
-        for bad in (first, later, replace(later, channel="b", seq=5, utc=later.utc + .2),
-                    replace(first, epoch="expired")):
+        for bad in (first, later, replace(later, channel="b", seq=5, utc=later.utc + .2)):
             self.assertFalse(slot.offer(0, bad))
         self.assertTrue(slot.current(0, first.epoch))
         self.assertEqual(slot.take(), (later, 0, None))
@@ -217,6 +216,31 @@ class ContinuousTest(unittest.TestCase):
         self.assertEqual(slot.take(), (recovered, 0, "unavailable"))
         self.assertFalse(slot.current(0, later.epoch))
         self.assertTrue(slot.current(0, recovered.epoch))
+
+    def test_pending_uses_source_sequence_instead_of_delivery_utc(self) -> None:
+        """同源较新序号可覆盖待处理帧，即使其交付 UTC 早于先前值。"""
+        slot = _Slot(self.plan.channels["a"], "epoch.1")
+        first = Sample("a", "epoch", 2, Fraction(1, 5), self.plan.start + 1.2,
+                       delivery_mono_ns=1000)
+        later = replace(first, seq=3, pts=Fraction(2, 5), utc=self.plan.start + .4, delivery_mono_ns=1100)
+        self.assertTrue(slot.offer(0, first))
+        self.assertFalse(slot.offer(0, later))
+        self.assertFalse(slot.offer(0, first))
+        self.assertEqual(slot.take(), (later, 1, None))
+        slot.set_analysis(False, self.plan.start + 2)
+        self.assertFalse(slot.offer(0, replace(later, seq=4, pts=Fraction(3, 5))))
+
+    def test_old_epoch_delivery_does_not_replace_current_source(self) -> None:
+        """取走新段的帧后仍保留交付游标，迟到旧代不能令正在推理的新段失效。"""
+        slot = _Slot(self.plan.channels["a"], "")
+        first = Sample("a", "old", 1, Fraction(0), self.plan.start + 1., delivery_mono_ns=1000)
+        current = replace(first, epoch="new", utc=self.plan.start + .9, delivery_mono_ns=1100)
+        self.assertTrue(slot.offer(0, first))
+        self.assertFalse(slot.offer(0, current))
+        self.assertEqual(slot.take(), (current, 1, None))
+        self.assertFalse(slot.offer(0, replace(first, seq=20)))
+        self.assertTrue(slot.current(0, "new"))
+        self.assertEqual(slot.take(), (None, 0, None))
 
     def test_guard_never_revives_revoked_plan(self) -> None:
         """即使配置内容相同，恢复时也要拒绝已更换身份的文件。"""

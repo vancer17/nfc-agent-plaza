@@ -8,38 +8,53 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import replace
 from fractions import Fraction
-from typing import TextIO
+from typing import Literal, TextIO
 from uuid import uuid4
 
 import cv2
 
-from camera_edge import MAX_AGE_NS
+from camera_edge import MAX_AGE_NS, MAX_GAP_SECONDS
 
 from .aggregate import Meter
 from .analysis import LiveAnalysis
 from .association import Association
 from .config import Plan
 from .frames import Sample
-from .inference import Detector, mask, standard_image
+from .inference import Box, Detector, mask, standard_image
 from .live import LiveHeat
 from .store import Store
 from .tracking import ByteTracker
-from .types import HIGH_CONFIDENCE
+from .types import HIGH_CONFIDENCE, Track
 
 _LOG = logging.getLogger(__name__)
+
+# 身份边界只来自真实来源、时钟失信、授权及不可回滚的跟踪失败。
+type ResetReason = Literal[
+    "source_epoch",  # 采集来源进入新代次。
+    "source_pts",  # 同代次的源时间停滞、倒退或超前于独立交付时钟。
+    "clock_mapping",  # 源时间持续落后交付时钟，原业务映射失信，不推断具体设备原因。
+    "clock",  # 系统校时保护或新锚点无法进入尚未结算的时间。
+    "authorization",  # 授权、操作策略或计划明确改变。
+    "invalid",  # 输入协议失效，不能证明来源连续。
+    "tracker_failed",  # 原生跟踪器更新失败，状态不可继续信任。
+    "tracker_late",  # 更新后才超龄，已发生的原生更新不能回滚。
+]
+# 仅显式本地核查消费成功样本，不改变正式存储或另跑一次推理。
+type Evidence = Callable[[Sample, float, str, list[Box], list[Track]], None]
 
 
 class _Stream:
     """不持有历史视频，只保留同路的时钟锚点、跟踪器和至多一秒的累计量。"""
 
     def __init__(self, meter: Meter, association: Association | None, analysis: LiveAnalysis | None,
-                 run_id: str) -> None:
+                 run_id: str, evidence: Evidence | None = None) -> None:
         """重启后保留持久游标，所有运动状态从空开始。
 
         :param meter: 单机位的正式计量与持久化边界。
         :param association: 可选的跨机位交接。
         :param analysis: 仅在订阅时发布同帧观测。
         :param run_id: 进程启动命名空间，避免同采集代次内重启后复用显示身份。
+        :param evidence: 显式核查时取得这次成功观测的候选、关联与业务时间。
         """
         self.meter = meter
         self.channel = meter.channel
@@ -48,10 +63,13 @@ class _Stream:
         self.tracker: ByteTracker | None = None
         self.origin = Fraction(0)
         self.anchor = 0.
+        self.delivery_origin: int | None = None
+        self.delivery_cursor: int | None = None  # 已处理交付顺序不随源切段回退，阻止旧代迟到撤销新段。
         self.pts: Fraction | None = None
         self.ready = 0.
         self.epoch = ""
         self.run_id = run_id
+        self.evidence = evidence
         self.last_at: float | None = None
         self.contiguous = False
         self.max_gap = max(.5, 3 / self.channel.fps)
@@ -63,8 +81,17 @@ class _Stream:
             "soft_gaps", "segment_resets",
         ), 0)
 
-    def cut(self) -> None:
-        """清理旧代次和在途候选。互不相关的机位故障不影响正在交接的两路。"""
+    def cut(self, reason: ResetReason | None = None) -> None:
+        """清理旧代次；同一段只在首次真实截断时记录一次原因。
+
+        :param reason: 明确硬边界；正常结束不计为重置。
+        """
+        if self.epoch and reason is not None:
+            self.metrics["segment_resets"] += 1
+            name = "reset_" + reason
+            self.metrics[name] = self.metrics.get(name, 0) + 1
+            _LOG.info("跟踪段结束 channel=%s generation=%d reason=%s cursor=%s pts=%s",
+                      self.channel.key, self.generation, reason, self.meter.cursor, self.pts)
         self.meter.cut()
         if self.analysis:
             self.analysis.cut(self.channel.key)
@@ -73,6 +100,7 @@ class _Stream:
         self.tracker = None
         self.pts = None
         self.epoch = ""
+        self.delivery_origin = None
         self.contiguous = False
 
     def gap(self, at: float) -> None:
@@ -89,8 +117,7 @@ class _Stream:
         """显式缺测不提交空目标；时钟失信才撤销原生跟踪段。"""
         hard = reason in ("clock", "reset", "invalid")
         if hard:
-            self.cut()
-            self.metrics["segment_resets"] += 1
+            self.cut("authorization" if reason == "reset" else "clock" if reason == "clock" else "invalid")
         if self.last_at is not None and at < self.last_at:
             # 授权撤销必须立即生效，即使墙钟暂时落后于已经接受的源时间映射；
             # 仅停止推进统计时间，不能因此忽略身份边界。
@@ -104,17 +131,35 @@ class _Stream:
             self.meter.quality[reason] += 1
 
     def time_of(self, sample: Sample) -> tuple[float, bool]:
-        """同代可信源时间保持锚点；正向缺口交给原生 MOT 的秒预算。"""
+        """源 PTS 决定身份连续性；交付 UTC 只在新段建立业务锚点。
+
+        :param sample: 同一路已通过来源与授权校验的观测。
+        :returns: 映射的业务时间及是否出现来源或时钟映射硬边界。
+        """
         at = self.anchor + float(sample.pts - self.origin)
+        # 同段源时间与独立单调时钟只允许有界偏差。超前会推进未来账本，持续
+        # 落后会把陈旧源秒当当前经营秒；两者均失信，但不据此断言摄像头故障。
+        # 交付 UTC 抖动不参与判断，源缺帧和单调时钟一起前进也不触发。
+        difference = (sample.pts - self.origin
+                      - Fraction(sample.delivery_mono_ns - self.delivery_origin, 10**9)
+                      if self.delivery_origin is not None and sample.delivery_mono_ns is not None else Fraction(0))
+        ahead, behind = difference > MAX_GAP_SECONDS, difference < -MAX_GAP_SECONDS
         broken = self.pts is not None and (
-            sample.epoch != self.epoch or sample.pts <= self.pts
-            or sample.utc <= self.ready
-            or abs(sample.utc - at) > self.max_gap)
-        if broken:
-            self.cut()
-            self.metrics["segment_resets"] += 1
+            sample.epoch != self.epoch or sample.pts <= self.pts or ahead or behind)
+        if broken and self.pts is not None:
+            reason: ResetReason = ("source_epoch" if sample.epoch != self.epoch else
+                                   "clock_mapping" if behind and sample.pts > self.pts else "source_pts")
+            if reason == "clock_mapping":
+                # 在重锚触发结算之前标记仍缓冲的源秒失信，不能补成有效经营秒。
+                self.meter.quality["clock"] += 1
+            self.cut(reason)
         if self.pts is None:
-            self.anchor, self.origin, at = sample.utc, sample.pts, sample.utc
+            at = sample.utc
+            if self.last_at is not None and at <= self.last_at:
+                # 尚未接受新段，不能为这次拒绝先创建再截断一个虚假代次。
+                return at, broken
+            self.anchor, self.origin = sample.utc, sample.pts
+            self.delivery_origin = sample.delivery_mono_ns
             self.epoch = sample.epoch
             self.generation += 1
         return at, broken
@@ -134,9 +179,10 @@ class _Stream:
         m = self.meter
         epoch, _, seq = m.cursor.partition(".")
         current = epoch == sample.epoch
-        if (current and (sample.seq <= int(seq) or sample.pts == self.pts)) or (m.cursor and sample.utc <= self.ready):
+        if current and sample.seq <= int(seq):
             return
-        if sample.utc < m.second - self.max_gap or (m.end is not None and sample.utc >= m.end):
+        if (sample.delivery_mono_ns is not None and self.delivery_cursor is not None
+                and sample.delivery_mono_ns <= self.delivery_cursor):
             return
 
         def authorize() -> None:
@@ -145,7 +191,7 @@ class _Stream:
             :raises PermissionError: 采集代次、计划或机位授权变更。
             """
             if allowed and not allowed():
-                self.cut()
+                self.cut("authorization")
                 raise PermissionError("分析授权或采集代次已变更")
 
         def fresh() -> bool:
@@ -156,22 +202,21 @@ class _Stream:
             return not sample.received or 0 <= time.monotonic_ns() - sample.received <= MAX_AGE_NS
 
         authorize()
-        previous_pts, previous_ready = self.pts, self.ready
+        if sample.delivery_mono_ns is not None:
+            self.delivery_cursor = sample.delivery_mono_ns
+        previous_pts = self.pts
         at, broken = self.time_of(sample)
         if self.last_at is not None and at <= self.last_at:
             # 重新锚定的 UTC 可能早于先前映射值。拒绝这一观测，不能把倒退时间
             # 送进 Rules，也不能用 max() 伪造一个稍后的观测时刻。
-            self.cut()
-            self.metrics["segment_resets"] += 1
+            self.cut("clock")
             m.gap(self.last_at)
             m.quality["clock"] += 1
             m.cursor, self.ready = sample.cursor, sample.utc
             return
         if not m.accepts(at):
             return
-        source_gap = not broken and previous_pts is not None and (
-            sample.pts - previous_pts > self.max_gap + 1e-6
-            or sample.utc - previous_ready > self.max_gap + 1e-6)
+        source_gap = not broken and previous_pts is not None and sample.pts - previous_pts > self.max_gap + 1e-6
         if source_gap:
             self.gap(at)
 
@@ -182,8 +227,7 @@ class _Stream:
             """
             if reason:
                 if reset_tracker:
-                    self.cut()
-                    self.metrics["segment_resets"] += 1
+                    self.cut("tracker_failed" if reason == "failed" else "tracker_late")
                 else:
                     self.gap(at)
             complete = m.advance(at, contiguous=self.contiguous)
@@ -271,12 +315,14 @@ class _Stream:
             self.metrics["confirmed"] += len(tracks)
             self.metrics["visible"] += visible
         m.observe(at, tracks)
+        segment = f"{sample.epoch}:{self.run_id}:{self.generation}"
+        if self.evidence is not None:
+            self.evidence(sample, at, segment, boxes, tracks)
         if self.analysis:
             if image is None or m.quality["invalid"]:
                 self.analysis.cut(self.channel.key)
             else:
-                self.analysis.publish(sample, image, tracks,
-                                      segment=f"{sample.epoch}:{self.run_id}:{self.generation}")
+                self.analysis.publish(sample, image, tracks, segment=segment)
         if sample.received:
             self.latency.append((time.monotonic_ns() - sample.received) / 1e6)
         if self.association:
@@ -294,7 +340,7 @@ class Engine:
 
     def __init__(self, plan: Plan, store: Store, detector: Detector | None = None,
                  audit: TextIO | None = None, *, live: LiveHeat | None = None,
-                 analysis: LiveAnalysis | None = None) -> None:
+                 analysis: LiveAnalysis | None = None, evidence: Evidence | None = None) -> None:
         """绑定脚点规则的正式计划，可选跨镜模型不可用时保留单镜。
 
         :param plan: 已校验的门店计量计划。
@@ -303,6 +349,7 @@ class Engine:
         :param audit: 离线对账记录。
         :param live: 已提交热度的发布端。
         :param analysis: 实测预览的发布端。
+        :param evidence: 仅核查任务启用的成功样本记录，不进入正式账本。
         """
         self.plan, self.store, self.detector = plan, store, detector
         self.analysis = analysis
@@ -342,7 +389,7 @@ class Engine:
         run_id = uuid4().hex
         self.streams = {
             key: _Stream(Meter(c, store, plan.start, plan.end, audit, live=live), self.association,
-                         analysis, run_id)
+                         analysis, run_id, evidence)
             for key, c in plan.channels.items()
         }
 

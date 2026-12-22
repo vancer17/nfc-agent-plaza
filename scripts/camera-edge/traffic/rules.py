@@ -1,7 +1,9 @@
 """单镜客流事件。仅处理成功分析的连续观测，调用方在流或规则切换时显式截断。"""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from math import isfinite
+from typing import Literal, TypedDict
 
 from .geometry import (
     contains,
@@ -16,6 +18,17 @@ from .types import Door, Event, Point, Track, Zone
 
 _TIME_EPS = 1e-6  # UTC 浮点秒在百毫秒防抖边界的舍入容差。
 _MARGIN = 0.005  # 区域边缘缓冲带，约为当前画幅的 2 个像素。
+
+type EvidenceReason = Literal["observed", "missing", "expired", "reset", "position_unverified"]
+
+
+class EventEvidence(TypedDict):
+    """独立核查的临时关联侧带，不参与事件判断，也不交给经营仓储。"""
+
+    trackId: int  # 与核查预览一致的段内编号。
+    observedAt: float  # 支持该事件的最后一帧业务 UTC。
+    triggeredAt: float  # 确认、缺测或截断触发时刻。
+    reason: EvidenceReason  # 区分实测确认与片段结算原因。
 
 
 @dataclass(slots=True)
@@ -167,7 +180,8 @@ class Rules:
     """单通道、单采集代次的门线、默认视野和标定区规则，共用一次跟踪输出。"""
 
     def __init__(self, view: str, door: Door | None, zones: tuple[Zone, ...], *,
-                 confirm: float = 0.1, grace: float = 1.0, heat: HeatGrid | None = None) -> None:
+                 confirm: float = 0.1, grace: float = 1.0, heat: HeatGrid | None = None,
+                 audit: Callable[[Event, EventEvidence], None] | None = None) -> None:
         """核验几何和独立的统计键。确认时间和遮挡窗口均以秒计。"""
         keys = [view, *(zone.key for zone in zones)]
         if door is not None:
@@ -182,9 +196,27 @@ class Rules:
         self.view, self.door, self.zones = view, door, zones
         self.confirm, self.grace = confirm, grace
         self.heat = heat
+        self._audit = audit
         self._people: dict[int, _Person] = {}
         self._last: float | None = None
         self.spatial_complete = False
+
+    def _record(self, events: list[Event], identity: int, observed: float, triggered: float,
+                reason: EvidenceReason) -> list[Event]:
+        """向显式离线核查旁路交付关联，原事件列表不增删、不改写。
+
+        :param events: 本次规则已经确定的匿名事件。
+        :param identity: 产生事件的临时轨迹编号。
+        :param observed: 支持此片段的实测帧业务时刻。
+        :param triggered: 本次确认或截断的触发时刻。
+        :param reason: 本次状态变化的原因。
+        :returns: 原样交给正式聚合的匿名事件。
+        """
+        if self._audit is not None:
+            for event in events:
+                self._audit(event, {"trackId": identity + 1, "observedAt": observed,
+                                    "triggeredAt": triggered, "reason": reason})
+        return events
 
     def gap(self, at: float) -> list[Event]:
         """暂停事实计量，保留有界待恢复会话；缺测不是成功的零人观测。"""
@@ -192,10 +224,11 @@ class Rules:
             return []
         events: list[Event] = []
         for key, person in list(self._people.items()):
-            events.extend(person.disappear(self.view, self.door, cut=False))
-            events.extend(person.lose_position(self.door))
+            events.extend(self._record(person.disappear(self.view, self.door, cut=False),
+                                       key, person.last, at, "missing"))
+            events.extend(self._record(person.lose_position(self.door), key, person.last, at, "missing"))
             if at - person.last > self.grace + _TIME_EPS:
-                events.extend(person.truncate())
+                events.extend(self._record(person.truncate(), key, person.last, at, "expired"))
                 del self._people[key]
         self.spatial_complete = False
         if self.heat is not None:
@@ -217,9 +250,10 @@ class Rules:
 
         for key, person in list(self._people.items()):
             if key not in seen:
-                events.extend(person.disappear(self.view, self.door, cut=False))
+                events.extend(self._record(person.disappear(self.view, self.door, cut=False),
+                                           key, person.last, at, "missing"))
             if person.visible_since is None and at - person.last > self.grace + _TIME_EPS:
-                events.extend(person.truncate())
+                events.extend(self._record(person.truncate(), key, person.last, at, "expired"))
                 del self._people[key]
 
         incomplete = (any(t.previewable and not t.countable for t in tracks)
@@ -240,10 +274,11 @@ class Rules:
             if person.visible_since is None:
                 person.visible_since = at
             if not track.spatial_valid:
-                events.extend(person.lose_position(self.door))
+                events.extend(self._record(person.lose_position(self.door), track.local_id, at, at,
+                                           "position_unverified"))
                 if (person.position_last is not None
                         and at - person.position_last > self.grace + _TIME_EPS):
-                    events.extend(person.truncate())
+                    events.extend(self._record(person.truncate(), track.local_id, person.last, at, "expired"))
                     person.visits.clear()
                     person.position_last = None
                 person.last = at
@@ -251,18 +286,20 @@ class Rules:
             resumed = person.position_last is not None and not person.position_active
             last = person.position_last if person.position_last is not None else at
             if resumed and at - last > self.grace + _TIME_EPS:
-                events.extend(person.truncate())
+                events.extend(self._record(person.truncate(), track.local_id, person.last, at, "expired"))
                 person.visits.clear()
                 resumed = False
             p = track.foot
             if self.door:
-                events.extend(person.gate.observe(self.door, p, last, at, self.confirm))
+                events.extend(self._record(person.gate.observe(self.door, p, last, at, self.confirm),
+                                           track.local_id, at, at, "observed"))
             for zone in self.zones:
                 if zone.key not in person.visits:
                     person.visits[zone.key] = _Visit()
                 visit = person.visits[zone.key]
                 here = position(zone.polygon, p, _MARGIN)
-                events.extend(visit.observe(zone.key, here, last, at, self.confirm, resumed))
+                events.extend(self._record(visit.observe(zone.key, here, last, at, self.confirm, resumed),
+                                           track.local_id, at, at, "observed"))
                 # 实时人数基于本帧可靠足点，边缘缓冲带沿用已确认侧别。
                 if zone.key in counts:
                     counts[zone.key] += int((here or visit.stable.current) == 1)
@@ -283,11 +320,13 @@ class Rules:
     def reset(self) -> list[Event]:
         """断流、代次变更或重启前截断所有片段，新的第一帧只重新建立状态。"""
         events: list[Event] = []
-        for person in self._people.values():
+        for key, person in self._people.items():
+            added: list[Event] = []
             if person.visible_since is None:
-                events.append(Event(self.view, "right", person.last))
-            events.extend(person.disappear(self.view, self.door, cut=True))
-            events.extend(person.truncate())
+                added.append(Event(self.view, "right", person.last))
+            added.extend(person.disappear(self.view, self.door, cut=True))
+            added.extend(person.truncate())
+            events.extend(self._record(added, key, person.last, person.last, "reset"))
         self._people.clear()
         self._last = None
         self.spatial_complete = False

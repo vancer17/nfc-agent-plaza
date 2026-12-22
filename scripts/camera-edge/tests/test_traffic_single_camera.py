@@ -99,30 +99,44 @@ class SingleCameraTest(unittest.TestCase):
                           stats["visible_frames"]), (0, 1, 1, 2))
 
     def test_source_clock_and_reordered_frames(self) -> None:
-        """重复、退序与旧代迟到不推进；可靠正向缺口按原生秒预算决定续轨。"""
+        """旧交付不推进；新序号源停滞切段，旧代迟到不得撤销已接纳的新段。"""
         root = Path(self.enterContext(TemporaryDirectory()))
         store = self.enterContext(Store(root / "clock.db", self.plan.shop, self.plan.gateway))
         detector = Mock(spec=Detector)
         detector.detect.return_value = [(140., 20., 230., 250., .9)]
         engine = Engine(self.plan, store, detector)
         stream = engine.streams["a"]
-        first = replace(_frame(0), native=True, pixels=_PIXELS, boxes=None, pts=Fraction(90001, 90000))
-        second = replace(first, seq=2, utc=first.utc + .2, pts=first.pts + Fraction(1, 5))
+        first = replace(_frame(0), native=True, pixels=_PIXELS, boxes=None, pts=Fraction(90001, 90000),
+                        delivery_mono_ns=10**9)
+        second = replace(first, seq=2, utc=first.utc + .2, pts=first.pts + Fraction(1, 5),
+                         delivery_mono_ns=1_200_000_000)
         engine.push(first)
         engine.push(second)
         engine.push(first)
-        engine.push(replace(second, seq=3, utc=first.utc + .4))
+        engine.push(second)
         self.assertEqual(detector.detect.call_count, 2)
         self.assertEqual(stream.meter.cursor, "first.2")
         self.assertIs(type(stream.tracker), ByteTracker)
-        engine.push(replace(first, seq=5, utc=first.utc + .8, pts=first.pts + Fraction(4, 5)))
+        # 较新的交付与序号却携带相同 PTS，属于源停滞，不能作为旧帧重传忽略。
+        engine.push(replace(second, seq=3, utc=first.utc + .4, delivery_mono_ns=1_400_000_000))
+        self.assertEqual(detector.detect.call_count, 3)
+        self.assertEqual(stream.metrics["reset_source_pts"], 1)
+        self.assertEqual(stream.meter.observations[-1][1], [])
+        engine.push(replace(first, seq=5, utc=first.utc + .8, pts=first.pts + Fraction(4, 5),
+                            delivery_mono_ns=1_800_000_000))
         self.assertEqual(len(stream.meter.observations[-1][1]), 1)
-        engine.push(replace(first, seq=9, utc=first.utc + 1.6, pts=first.pts + Fraction(8, 5)))
+        engine.push(replace(first, seq=9, utc=first.utc + 1.6, pts=first.pts + Fraction(8, 5),
+                            delivery_mono_ns=2_600_000_000))
         self.assertEqual(len(stream.meter.observations[-1][1]), 1)
-        engine.push(replace(first, epoch="next", utc=first.utc + 1.8))
+        engine.push(replace(first, epoch="next", utc=first.utc + 2., delivery_mono_ns=3_000_000_000))
+        new_tracker = stream.tracker
         engine.push(replace(second, seq=20))
         self.assertEqual(stream.meter.cursor, "next.1")
-        self.assertEqual(detector.detect.call_count, 5)
+        self.assertIs(stream.tracker, new_tracker)
+        self.assertEqual((detector.detect.call_count, stream.metrics["segment_resets"]), (6, 2))
+        engine.push(replace(second, epoch="next", utc=first.utc + 2.2, delivery_mono_ns=3_200_000_000))
+        self.assertEqual(len(stream.meter.observations[-1][1]), 1)
+        self.assertEqual(stream.metrics["segment_resets"], 2)
 
     def test_inflight_epoch_change(self) -> None:
         """送检时的采集代次已失效，旧回调不占用新机位的游标或空场时长。"""

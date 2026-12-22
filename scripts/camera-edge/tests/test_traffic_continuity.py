@@ -11,10 +11,12 @@ from unittest.mock import Mock, patch
 if find_spec("trackers") is None:
     raise unittest.SkipTest("需要客流分析运行时")
 
-from camera_edge import MAX_AGE_NS
+from camera_edge import MAX_AGE_NS, MAX_GAP_SECONDS
 from tests.test_traffic_pipeline import _camera, _frame, _plan
 from traffic import ByteTracker, Detector
 from traffic.engine import Engine
+from traffic.frames import Sample
+from traffic.inference import Box
 from traffic.store import Store
 from traffic.types import Track
 
@@ -124,6 +126,151 @@ class ContinuityTests(unittest.TestCase):
         self.assertEqual(stream.generation, generation)
         self.assertEqual(stream.metrics["soft_gaps"], 2)
 
+    def test_delivery_jitter_does_not_change_source_identity(self) -> None:
+        """固定源帧带正负交付偏差，身份、业务源时间和候选证据仍逐帧一致。"""
+        observed: list[tuple[Sample, float, str, list[Box], list[Track]]] = []
+
+        def collect(sample: Sample, at: float, segment: str, boxes: list[Box], tracks: list[Track]) -> None:
+            """只记录真实引擎交付的同一次候选与轨迹，不额外推理。"""
+            observed.append((sample, at, segment, boxes, tracks))
+
+        engine = Engine(self.plan, self.store, evidence=collect)
+        offsets = (0., 0., .9, .7, .3, .8, .2, -.1, .6, .1)
+        for tick, offset in enumerate(offsets):
+            frame = _frame(tick, 300)
+            engine.push(replace(frame, utc=frame.utc + offset, delivery_mono_ns=10_000 + tick))
+        stream = engine.streams["a"]
+        self.assertEqual(len(observed), len(offsets))
+        self.assertEqual(len({row[2] for row in observed}), 1)
+        self.assertEqual(len({track.local_id for row in observed for track in row[4]}), 1)
+        self.assertEqual((stream.generation, stream.metrics["segment_resets"], stream.metrics["soft_gaps"]), (1, 0, 0))
+        self.assertEqual([row[1] for row in observed], [self.plan.start + tick / 5 for tick in range(len(offsets))])
+        self.assertEqual([row[0].delivery_mono_ns for row in observed], list(range(10_000, 10_000 + len(offsets))))
+        self.assertTrue(all(row[3] == list(_frame(0, 300).boxes or ()) for row in observed))
+
+    def test_new_sequence_with_repeated_pts_cuts_once(self) -> None:
+        """重复交付的旧序号忽略；新序号却停住源时间时必须切段，不与交付抖动混同。"""
+        engine = Engine(self.plan, self.store)
+        stream = engine.streams["a"]
+        engine.push(_frame(0, 300))
+        engine.push(_frame(1, 300))
+        tracker = stream.tracker
+        engine.push(_frame(1, 300))
+        self.assertIs(stream.tracker, tracker)
+        self.assertEqual(stream.metrics["segment_resets"], 0)
+        with self.assertLogs("traffic.engine", level="INFO") as logged:
+            engine.push(replace(_frame(2, 300), pts=Fraction(1, 5)))
+        self.assertEqual(stream.metrics["segment_resets"], 1)
+        self.assertEqual(stream.metrics["reset_source_pts"], 1)
+        self.assertEqual(len(logged.records), 1)
+        self.assertNotEqual(stream.generation, 1)
+        self.assertEqual(stream.meter.observations[-1][1], [])
+
+    def test_forward_source_jump_cannot_advance_continuous_ledger(self) -> None:
+        """无截止计划也不能因源 PTS 前跳而结算未来，当前交付只进入重锚后的新段。"""
+        engine = Engine(replace(self.plan, end=None), self.store)
+        stream = engine.streams["a"]
+        for tick in range(10):
+            engine.push(replace(_frame(tick, 300), delivery_mono_ns=10**9 + tick * 200_000_000))
+        generation = stream.generation
+        future = replace(_frame(10, 300), pts=Fraction(3600), delivery_mono_ns=3 * 10**9)
+        with self.assertLogs("traffic.engine", level="INFO") as logged:
+            engine.push(future)
+        self.assertEqual(len(logged.records), 1)
+        self.assertEqual(stream.metrics["reset_source_pts"], 1)
+        self.assertEqual(stream.generation, generation + 1)
+        self.assertEqual(stream.last_at, future.utc)
+        self.assertEqual(stream.meter.second, self.plan.start + 2)
+        self.assertEqual(stream.meter.observations[-1][1], [])
+        progress = self.store.resume("a")
+        assert progress is not None
+        self.assertEqual(progress[0], self.plan.start + 1)
+        engine.push(replace(_frame(11, 300), pts=Fraction(18_001, 5), delivery_mono_ns=3_200_000_000))
+        self.assertEqual(stream.metrics["segment_resets"], 1)
+        self.assertEqual(stream.last_at, self.plan.start + 2.2)
+
+    def test_cumulative_acceleration_is_bounded_without_utc_ordering(self) -> None:
+        """小步累计加速也受独立交付时钟约束，不能用每帧小于三秒绕过边界。"""
+        engine = Engine(replace(self.plan, end=None), self.store)
+        stream = engine.streams["a"]
+        engine.push(replace(_frame(0, 300), delivery_mono_ns=10**9))
+        # 所有单步均小于 P0 容限；第二步累计领先才越过同一权威边界。
+        step = Fraction(MAX_GAP_SECONDS * 2, 3)
+        engine.push(replace(_frame(1, 300), pts=step, delivery_mono_ns=1_200_000_000))
+        self.assertEqual(stream.metrics["segment_resets"], 0)
+        with self.assertLogs("traffic.engine", level="INFO"):
+            engine.push(replace(_frame(2, 300), pts=step * 2, delivery_mono_ns=1_400_000_000))
+        self.assertIsNone(stream.tracker)
+        self.assertEqual(stream.metrics["reset_source_pts"], 1)
+        self.assertEqual(stream.meter.second, self.plan.start + int(step))
+
+    def test_bounded_delivery_jitter_and_source_gaps_keep_the_segment(self) -> None:
+        """源缺口与单调时钟一起推进或偏差仍在三秒内时保段，UTC 回落不参与判断。"""
+        engine = Engine(self.plan, self.store)
+        stream = engine.streams["a"]
+        for tick, utc, mono in ((0, 4., 1.), (1, 4.2, 1.2), (20, .4, 5.), (21, .6, 8.2)):
+            engine.push(replace(_frame(tick, 300), utc=self.plan.start + utc,
+                                delivery_mono_ns=int(mono * 10**9)))
+        self.assertEqual(stream.metrics["segment_resets"], 0)
+        self.assertEqual(stream.generation, 1)
+        self.assertEqual(stream.last_at, self.plan.start + 8.2)
+        self.assertEqual(stream.metrics["soft_gaps"], 1)
+
+    def test_unbounded_delivery_lag_invalidates_the_business_mapping(self) -> None:
+        """超容限的落后只证明映射失信，切段补缺后用当前交付重新锚定。"""
+        engine = Engine(self.plan, self.store)
+        stream = engine.streams["a"]
+        for tick in (0, 1):
+            engine.push(replace(_frame(tick, 300), delivery_mono_ns=10**9 + tick * 200_000_000))
+        with self.assertLogs("traffic.engine", level="INFO") as logged:
+            engine.push(replace(_frame(20, 300), utc=self.plan.start + 8., delivery_mono_ns=9 * 10**9))
+        self.assertEqual(stream.metrics["reset_clock_mapping"], 1)
+        self.assertEqual((len(logged.records), stream.generation, stream.meter.second), (1, 2, self.plan.start + 8))
+        self.assertEqual(stream.last_at, self.plan.start + 8)
+        rows = self.store.rows(self.plan.start, self.plan.start + 9)
+        self.assertTrue(rows)
+        self.assertTrue(all(row["status"] == "missing" and row["average"] is None for row in rows))
+
+    def test_sustained_source_lag_does_not_freeze_or_zero_fill_the_ledger(self) -> None:
+        """每秒交付但 PTS 仅前进 0.2 秒的百帧复现，账本补缺且每段只登记一次失信。"""
+        engine = Engine(replace(self.plan, end=None), self.store)
+        stream = engine.streams["a"]
+        with self.assertLogs("traffic.engine", level="INFO") as logged:
+            for tick in range(100):
+                utc = self.plan.start + tick
+                engine.push(replace(_frame(tick, 300), utc=utc, delivery_mono_ns=(tick + 1) * 10**9))
+                engine.expire(utc)
+        progress = self.store.resume("a")
+        assert progress is not None
+        self.assertLessEqual(self.plan.start + 99 - progress[0], MAX_GAP_SECONDS + 1)
+        self.assertEqual(stream.metrics["reset_clock_mapping"], 24)
+        self.assertEqual(stream.metrics["segment_resets"], stream.generation - 1)
+        self.assertEqual(len(logged.records), stream.metrics["segment_resets"])
+        self.assertTrue(all("reason=clock_mapping" in row.getMessage() for row in logged.records))
+        engine.finish(self.plan.start + 100)
+        rows = self.store.rows(self.plan.start, self.plan.start + 100)
+        self.assertEqual(sum(int(str(row["planned_seconds"])) for row in rows), 100)
+        self.assertEqual(sum(float(str(row["valid_seconds"])) for row in rows), 0)
+        self.assertTrue(all(row["status"] == "missing" and row["average"] is None
+                            and row["person_seconds"] is None for row in rows))
+        quality = [value for row in rows if isinstance(value := row["quality"], dict)]
+        self.assertTrue(any(value.get("clock", 0) for value in quality))
+
+    def test_repeated_hard_failure_counts_one_existing_segment(self) -> None:
+        """一个活跃段被撤权后，后续失败通知不重复登记同一个切段。"""
+        engine = Engine(self.plan, self.store)
+        stream = engine.streams["a"]
+        engine.push(_frame(0, 300))
+        engine.push(_frame(1, 300))
+        with self.assertLogs("traffic.engine", level="INFO") as logged:
+            stream.missing(self.plan.start + .3, "reset")
+            stream.missing(self.plan.start + .4, "invalid")
+            stream.missing(self.plan.start + .5, "clock")
+        self.assertIsNone(stream.tracker)
+        self.assertEqual(stream.metrics["segment_resets"], 1)
+        self.assertEqual(stream.metrics["reset_authorization"], 1)
+        self.assertEqual(len(logged.records), 1)
+
     def test_reanchor_never_sends_backwards_business_time(self) -> None:
         """源时钟回退重建锚点时，早于已接受映射时间的观测必须拒绝。"""
         engine = Engine(self.plan, self.store)
@@ -131,10 +278,14 @@ class ContinuityTests(unittest.TestCase):
         engine.push(_frame(0, 300))
         engine.push(replace(_frame(1, 300), pts=Fraction(7, 10)))
         previous = stream.last_at
-        engine.push(replace(_frame(2, 300), pts=Fraction(1, 10)))
+        with self.assertLogs("traffic.engine", level="INFO") as logged:
+            engine.push(replace(_frame(2, 300), pts=Fraction(1, 10)))
         self.assertEqual(stream.last_at, previous)
         self.assertIsNone(stream.tracker)
         self.assertEqual(stream.meter.quality["clock"], 1)
+        self.assertEqual(stream.metrics["segment_resets"], 1)
+        self.assertEqual(stream.metrics["reset_source_pts"], 1)
+        self.assertEqual(len(logged.records), 1)
         engine.push(replace(_frame(4, 300), pts=Fraction(1, 2)))
         at = [value for value, _ in stream.meter.observations]
         self.assertEqual(at, sorted(set(at)))
@@ -170,6 +321,7 @@ class ContinuityTests(unittest.TestCase):
         self.assertIsNone(stream.tracker)
         self.assertEqual(stream.meter.quality["late"], 1)
         self.assertEqual(len(stream.meter.observations), 2)
+        self.assertEqual(stream.metrics["reset_tracker_late"], 1)
 
     def test_hard_reset_is_not_ignored_when_wall_time_lags_source_mapping(self) -> None:
         """授权边界即使早于最后映射时间仍立即清除状态，统计时间不得倒退。"""
