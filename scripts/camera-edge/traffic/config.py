@@ -30,6 +30,9 @@ class Channel:
     door: Door | None
     heatmap: bool = False  # 需单独许可才在边缘保留空间分布汇总。
     heat_exclude: tuple[Polygon, ...] = ()
+    position_regions: tuple[Polygon, ...] = ()  # 经核准可使用框底定位的区域；缺省不声明脚点可靠。
+    track_memory_seconds: float = 1.0
+    visit_memory_seconds: float = 1.0
 
     @property
     def heat_masks(self) -> tuple[Polygon, ...]:
@@ -107,11 +110,28 @@ def _polygon(points: object) -> Polygon:
     return polygon
 
 
+def _memory(value: object) -> float:
+    """短时记忆显式使用秒，拒绝布尔、非有限数值和无界身份保留。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not .2 <= value <= 10:
+        raise ValueError("短时记忆需为 0.2 至 10 秒")
+    return float(value)
+
+
+def fingerprint(raw: dict[str, object]) -> str:
+    """对已校验通道计算统一标定指纹，旧规则保留原始数字表示和摘要算法。
+
+    :param raw: 含修订与本版指标定义的完整机位行。
+    :returns: 不受展示名称影响的 SHA-256。
+    """
+    return sha256(json.dumps({k: v for k, v in raw.items() if k != "label"},
+                             sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
 def _channel(raw: object) -> Channel:
     """严格校验授权、画幅和可选空间规则，只有显示名变化时保持统计版本。"""
     if not isinstance(raw, dict) or raw.keys() - {
         "id", "source_id", "fps", "size", "label", "revision", "exclude", "zones", "door", "authorized",
-        "heatmap", "heat_exclude",
+        "heatmap", "heat_exclude", "position_regions", "track_memory_seconds", "visit_memory_seconds",
     } or raw.get("authorized") is not True:
         raise ValueError("仅能分析已授权的通道，禁止未知配置字段")
     size, label = raw.get("size"), raw.get("label", "")
@@ -124,7 +144,8 @@ def _channel(raw: object) -> Channel:
         raise ValueError("热力统计开关必须为布尔值")
     excluded, areas = raw.get("exclude", []), raw.get("zones", [])
     heat_excluded = raw.get("heat_exclude", [])
-    if not all(isinstance(v, list) and len(v) <= 16 for v in (excluded, areas, heat_excluded)):
+    position_regions = raw.get("position_regions", [])
+    if not all(isinstance(v, list) and len(v) <= 16 for v in (excluded, areas, heat_excluded, position_regions)):
         raise ValueError("分区或遮蔽配置无效")
     zones = []
     for zone in areas:
@@ -142,13 +163,27 @@ def _channel(raw: object) -> Channel:
         door = Door(slug(rule["key"]), (_point(line[0]), _point(line[1])),
                     _polygon(rule["outside"]), _polygon(rule["inside"]))
         validate_door(door)
-    fingerprint = sha256(json.dumps({k: v for k, v in raw.items() if k != "label"},
-                                    sort_keys=True, allow_nan=False).encode()).hexdigest()
     return Channel(slug(raw.get("id")), slug(raw.get("source_id")), integer(raw.get("fps", 5), 1, 10),
                    (integer(size[0], 1, 16384), integer(size[1], 1, 16384)), label.strip(),
-                   integer(raw.get("revision"), 1, 2**31-1), fingerprint,
+                   integer(raw.get("revision"), 1, 2**31-1), fingerprint(raw),
                    tuple(_polygon(p) for p in excluded), tuple(zones), door, heatmap,
-                   tuple(_polygon(p) for p in heat_excluded))
+                   tuple(_polygon(p) for p in heat_excluded),
+                   position_regions=tuple(_polygon(p) for p in position_regions),
+                   track_memory_seconds=_memory(raw.get("track_memory_seconds", 1.0)),
+                   visit_memory_seconds=_memory(raw.get("visit_memory_seconds", 1.0)))
+
+
+def check_keys(channel: Channel, keys: set[str]) -> None:
+    """按全店范围登记不重复的统计项，防止同一入口有多个主机位。
+
+    :param channel: 已验证的几何与统计定义。
+    :param keys: 此计划此前已登记的视野、分区与入口标识。
+    :raises ValueError: 统计项冲突。
+    """
+    kinds = channel.kinds
+    if keys.intersection(kinds) or len(kinds) != 1 + len(channel.zones) + int(channel.door is not None):
+        raise ValueError("主机位、通道或统计项重复")
+    keys.update(kinds)
 
 
 def parse_plan(raw: dict[str, object]) -> Plan:
@@ -175,10 +210,9 @@ def parse_plan(raw: dict[str, object]) -> Plan:
     sources: set[str] = set()
     for row in rows:
         c = _channel(row)
-        if (c.source in sources or c.key in channels or keys.intersection(c.kinds)
-                or len(c.kinds) != 1 + len(c.zones) + int(c.door is not None)):
+        if c.source in sources or c.key in channels:
             raise ValueError("主机位、通道或统计项重复")
-        keys.update(c.kinds)
+        check_keys(c, keys)
         channels[c.key] = c
         sources.add(c.source)
     return Plan(slug(raw.get("shop")), slug(raw.get("gateway")), start, end, channels,

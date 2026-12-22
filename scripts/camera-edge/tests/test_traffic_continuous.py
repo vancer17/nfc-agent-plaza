@@ -3,18 +3,18 @@
 import asyncio
 import time
 import unittest
+from dataclasses import replace
 from fractions import Fraction
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
 from unittest.mock import patch
 
 if find_spec("trackers") is None:
     raise unittest.SkipTest("长期模式使用独立客流 CPU 运行时")
 
+from camera_edge import bind_local as _bind
 from camera_edge.config import _publish
-from monitor.__main__ import _bind
 from monitor.__main__ import serve as monitor_serve
 from monitor.bridge import Bridge
 from traffic.config import load_plan, parse_plan
@@ -120,11 +120,13 @@ class ContinuousTest(unittest.TestCase):
         self.assertTrue(a.enabled)
         live.commit(a.channel, "epoch", start + 61, 1., HeatDelta({10: 1.}))
         self.assertEqual(live.read("a", "epoch", "dwell", "5m", start + 65)["status"], "missing")
-        self.assertEqual(store.resume("a")[0], start + 64)
+        progress = store.resume("a")
+        assert progress is not None
+        self.assertEqual(progress[0], start + 64)
         self.assertEqual(b.generation, 0)
 
     def test_fast_pause_and_resume(self) -> None:
-        """两次轮询间暂停后立即恢复，旧热度立即不可读，复核后不沿用原跟踪状态。"""
+        """策略复核前暂停后立即恢复，旧热度立即不可读，复核后不沿用原跟踪状态。"""
         start = int(time.time()) // 5 * 5 - 60
         live = LiveHeat(self.plan, start, home=self.root)
         store = self.enterContext(Store(self.db, self.plan.shop, self.plan.gateway))
@@ -133,6 +135,13 @@ class ContinuousTest(unittest.TestCase):
         _sync_analysis(self.root, [slot], engine, live, start)
         for second in range(start, start + 60):
             live.commit(slot.channel, "epoch", second, 1., HeatDelta({10: 1.}))
+        for key in ("a", "b"):
+            for seq in (1, 2):
+                engine.push(Sample(key, "epoch", seq, Fraction(seq - 1, 5),
+                                   start + 59.4 + seq / 5, boxes=((200., 50., 280., 250., .9),)))
+        previous_generation = engine.streams["a"].generation
+        unaffected = engine.streams["b"].tracker
+        self.assertIsNotNone(engine.streams["a"].tracker)
         self.assertEqual(live.read("a", "epoch", "dwell", "5m", start + 60)["status"], "ok")
         for enabled in (False, True):
             _publish(self.root / "a.operation.json", {"enabled": True, "analyze": enabled, "restart": ""}, True)
@@ -141,7 +150,14 @@ class ContinuousTest(unittest.TestCase):
         _sync_analysis(self.root, [slot], engine, live, start + 60)
         self.assertTrue(slot.enabled)
         self.assertEqual(slot.generation, 1)
+        self.assertIsNone(engine.streams["a"].tracker)
+        self.assertIs(engine.streams["b"].tracker, unaffected)
+        self.assertEqual(engine.streams["a"].meter.quality["reset"], 1)
         self.assertEqual(live.read("a", "epoch", "dwell", "5m", start + 60)["status"], "missing")
+        engine.push(Sample("a", "epoch", 3, Fraction(2, 5), start + 60.2,
+                           boxes=((200., 50., 280., 250., .9),)))
+        self.assertGreater(engine.streams["a"].generation, previous_generation)
+        self.assertEqual(engine.streams["a"].meter.observations[-1][1], [])
 
     def test_maintenance_during_active_or_recovery(self) -> None:
         """运行中或校时期间新增维护记录都永久中断旧授权，移除记录也不重新启动。"""
@@ -158,21 +174,49 @@ class ContinuousTest(unittest.TestCase):
         self.assertFalse(running.active())
         self.assertFalse(waiting.resume())
 
-    def test_inflight_pause(self) -> None:
-        """即使同一次轮询内快速暂停再恢复，旧代次迟到的帧或错误也不进入待处理队列。"""
+    def test_latest_only(self) -> None:
+        """推理较慢时每路只通知一次，积压只保留最新样本，覆盖数单独计入。
+
+        :returns: 无。
+        """
         slot = _Slot(self.plan.channels["a"], "")
-        stop = Event()
+        for seq in range(1, 51):
+            sample = Sample("a", "epoch", seq, Fraction(seq, 5), self.plan.start + seq / 5, boxes=())
+            self.assertEqual(slot.offer(slot.generation, sample), seq == 1)
+        item, skipped, failure = slot.take()
+        self.assertEqual((item, skipped, failure), (sample, 49, None))
+        self.assertTrue(slot.offer(slot.generation, "unavailable"))
+        self.assertEqual(slot.take(), (None, 0, "unavailable"))
 
-        def request(*_args: object) -> tuple[dict[str, object], bytes]:
-            """模拟等待采集服务时收到暂停和恢复操作。"""
-            slot.set_analysis(False, time.time())
-            slot.set_analysis(True, time.time())
-            stop.set()
-            return {"ok": False}, b""
-
-        with patch("traffic.service.request", request):
-            slot.poll(self.root, stop, lambda: not stop.is_set())
+    def test_inflight_pause(self) -> None:
+        """即使同一次推理内快速暂停再恢复，旧代次迟到的帧或错误也不进入待处理队列。"""
+        slot = _Slot(self.plan.channels["a"], "")
+        generation = slot.generation
+        slot.set_analysis(False, time.time())
+        slot.set_analysis(True, time.time())
+        self.assertFalse(slot.offer(generation, "unavailable"))
         self.assertEqual(slot.take(), (None, 0, None))
+
+    def test_pending_order_and_connection_boundary(self) -> None:
+        """同代后续帧等待在途帧。退序、错路不能顶掉有效样本，断流立即撤销在途资格。"""
+        slot = _Slot(self.plan.channels["a"], "epoch.1")
+        first = Sample("a", "epoch", 2, Fraction(1, 5), self.plan.start + .2, native=True)
+        self.assertTrue(slot.offer(0, first))
+        self.assertEqual(slot.take(), (first, 0, None))
+        later = replace(first, seq=4, pts=Fraction(3, 5), utc=self.plan.start + .6)
+        self.assertTrue(slot.offer(0, later))
+        for bad in (first, later, replace(later, channel="b", seq=5, utc=later.utc + .2),
+                    replace(first, epoch="expired")):
+            self.assertFalse(slot.offer(0, bad))
+        self.assertTrue(slot.current(0, first.epoch))
+        self.assertEqual(slot.take(), (later, 0, None))
+        self.assertTrue(slot.offer(0, "unavailable"))
+        self.assertFalse(slot.current(0, later.epoch))
+        recovered = replace(first, seq=1, epoch="next", utc=self.plan.start + 1)
+        self.assertFalse(slot.offer(0, recovered))
+        self.assertEqual(slot.take(), (recovered, 0, "unavailable"))
+        self.assertFalse(slot.current(0, later.epoch))
+        self.assertTrue(slot.current(0, recovered.epoch))
 
     def test_guard_never_revives_revoked_plan(self) -> None:
         """即使配置内容相同，恢复时也要拒绝已更换身份的文件。"""

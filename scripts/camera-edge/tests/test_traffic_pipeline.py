@@ -17,9 +17,9 @@ from traffic.store import Store
 if find_spec("trackers") is None:
     raise unittest.SkipTest("单独安装客流 CPU 运行时后执行跟踪与视频回放验收")
 
+from traffic import ByteTracker, mask
 from traffic.engine import Engine
 from traffic.frames import Sample, replay, synthetic
-from traffic.inference import Tracker, mask
 from traffic.validation import score
 
 _START = 1799999997  # 第一个桶只剩三秒，专测延迟确认归属。
@@ -31,9 +31,10 @@ _ROUTE = {"from": "a", "to": "b", "verified": True, "exit": [.8, 0, 1, 1], "entr
 
 
 def _camera(key: str, **extra: object) -> dict[str, object]:
-    """构造只授权默认视野的独立设备配置。"""
+    """合成完整行人场景显式核准全画幅脚点；未知位置用例须覆盖为空。"""
     return {"id": key, "source_id": "cam-" + key, "size": [1280, 720],
-            "authorized": True, "revision": 1, **extra}
+            "authorized": True, "revision": 1,
+            "position_regions": [[[0, 0], [1, 0], [1, 1], [0, 1]]], **extra}
 
 
 def _plan(*channels: dict[str, object], duration: int = 12, **extra: object) -> Plan:
@@ -66,8 +67,8 @@ class PipelineTest(unittest.TestCase):
         engine = Engine(plan, self.store, audit=log)
         for tick in range(60):
             engine.push(_frame(tick, 135 + min(tick, 30, 59 - tick) * 10))
-        engine.finish(plan.end)
-        first, seat, view, last, completed, tail = self.store.rows(plan.start, plan.end)
+        engine.finish(plan.scheduled_end())
+        first, seat, view, last, completed, tail = self.store.rows(plan.start, plan.scheduled_end())
         self.assertEqual((first["in"], first["out"], last["in"], last["out"]), (1, 0, 0, 1))
         self.assertEqual((seat["enter"], completed["enter"], completed["dwell_count"]), (1, 0, 1))
         self.assertAlmostEqual(float(str(completed["dwell_seconds"])), 6.4, places=5)
@@ -75,7 +76,7 @@ class PipelineTest(unittest.TestCase):
         self.assertTrue(view["in"] is None and view["dwell_count"] is None)
         self.assertNotIn("tracker", log.getvalue())
         rows = [json.loads(line) for line in log.getvalue().splitlines()]
-        windows = [{"key": key, "kind": kind, "start": plan.start, "end": plan.end}
+        windows: list[dict[str, object]] = [{"key": key, "kind": kind, "start": plan.start, "end": plan.scheduled_end()}
                    for key, kind in plan.channels["a"].kinds.items()]
         self.assertTrue(score(windows, rows, rows))
 
@@ -87,8 +88,8 @@ class PipelineTest(unittest.TestCase):
             engine.push(_frame(tick, 200))
         with self.assertLogs("traffic.engine", level="ERROR"):
             engine.push(Sample("a", "first", 6, Fraction(1), _START + 1))
-        engine.finish(plan.end)
-        row, = self.store.rows(plan.start, plan.end)
+        engine.finish(plan.scheduled_end())
+        row, = self.store.rows(plan.start, plan.scheduled_end())
         self.assertAlmostEqual(float(str(row["valid_seconds"])), .8, places=5)
         self.assertAlmostEqual(float(str(row["person_seconds"])), .6, places=5)
         self.assertEqual(row["right"], 1)
@@ -99,8 +100,8 @@ class PipelineTest(unittest.TestCase):
         engine = Engine(plan, self.store)
         for tick in range(6):
             engine.push(_frame(tick, 200))
-        engine.finish(plan.end)
-        row, = self.store.rows(plan.start, plan.end)
+        engine.finish(plan.scheduled_end())
+        row, = self.store.rows(plan.start, plan.scheduled_end())
         self.assertAlmostEqual(float(str(row["visible_seconds"])), .6, places=5)
         self.assertEqual(row["visible_count"], 1)
 
@@ -116,12 +117,12 @@ class PipelineTest(unittest.TestCase):
             resumed.push(_frame(tick, 100))
         for tick in range(3015, 3025):
             resumed.push(_frame(tick, 100, epoch="second"))
-        resumed.finish(plan.end)
-        rows = self.store.rows(plan.start, plan.end)
+        resumed.finish(plan.scheduled_end())
+        rows = self.store.rows(plan.start, plan.scheduled_end())
         self.assertEqual(sum(row["planned_seconds"] for row in rows), 605)
         self.assertEqual([row["average"] for row in rows[1:3]], [None, None])
         self.assertEqual(sum(row["visible_count"] or 0 for row in rows), 2)
-        self.assertEqual(self.store.resume("a"), (plan.end - 1, "second.3025"))
+        self.assertEqual(self.store.resume("a"), (plan.scheduled_end() - 1, "second.3025"))
 
     def test_heat_tracks_accepted_seconds_across_restart(self) -> None:
         """真实 ByteTrack 的人秒与热度同步。重放和跨代换位不能补计位置或虚构经过。"""
@@ -136,8 +137,8 @@ class PipelineTest(unittest.TestCase):
             resumed.push(_frame(tick, 100))
         for tick in range(20, 40):
             resumed.push(_frame(tick, 400, epoch="second"))
-        resumed.finish(plan.end)
-        expected = sum(float(str(r["person_seconds"])) for r in self.store.rows(plan.start, plan.end))
+        resumed.finish(plan.scheduled_end())
+        expected = sum((float(str(r["person_seconds"])) for r in self.store.rows(plan.start, plan.scheduled_end())), 0.)
         windows = [(_START, _START + 303)]
         path = self.root / "test.sqlite"
         _, dwell = Store.heat_windows(path, plan.shop, plan.gateway, c.key, c.revision,
@@ -158,14 +159,14 @@ class PipelineTest(unittest.TestCase):
         engine = Engine(plan, self.store)
         for tick in range(15):
             engine.push(_frame(tick, 100 + 8 * tick))
-        engine.finish(plan.end)
-        left, view = self.store.rows(plan.start, plan.end)
-        self.assertGreater(left["person_seconds"], 2)
+        engine.finish(plan.scheduled_end())
+        left, view = self.store.rows(plan.start, plan.scheduled_end())
+        self.assertGreater(float(str(left["person_seconds"])), 2)
         self.assertEqual(left["person_seconds"], view["person_seconds"])
         for passages in (False, True):
             valid, cells = Store.heat_windows(self.root / "test.sqlite", plan.shop, plan.gateway,
                                               c.key, c.revision, c.fingerprint,
-                                              [(_START, plan.end)], passages=passages)[0]
+                                              [(_START, plan.scheduled_end())], passages=passages)[0]
             self.assertGreater(valid, 2)
             self.assertEqual(cells, {})
 
@@ -175,8 +176,8 @@ class PipelineTest(unittest.TestCase):
         engine = Engine(plan, self.store)
         for tick in range(5):
             engine.push(_frame(tick), overloaded=True)
-        engine.finish(plan.end)
-        row, = self.store.rows(plan.start, plan.end)
+        engine.finish(plan.scheduled_end())
+        row, = self.store.rows(plan.start, plan.scheduled_end())
         self.assertEqual((row["supplied_seconds"], row["valid_seconds"], row["average"]), (1, 0, None))
 
     def test_low_confidence_and_mask(self) -> None:
@@ -184,7 +185,7 @@ class PipelineTest(unittest.TestCase):
         c = _plan(_camera("a", exclude=[_LEFT])).channels["a"]
         image = mask(c, bytes([125]) * (544 * 320 * 3))
         self.assertEqual((image[120], image[-1]), (0, 125))
-        tracker = Tracker(c)
+        tracker = ByteTracker(c)
         found = []
         for tick, conf in enumerate([.2, .3, .9, .95, .23]):
             tracks = tracker.update(tick / 5, [(50., 0., 100., 100., .97), (310., 0., 370., 200., conf)])
@@ -204,7 +205,7 @@ class PipelineTest(unittest.TestCase):
                 for t in range(60):
                     engine.push(_frame(t, 375 + t * 12 if t < 10 else None))
                     engine.push(_frame(t, 50 + (t-14) * 12 if 14 <= t < 27 else None, "b"))
-                engine.finish(plan.end)
+                engine.finish(plan.scheduled_end())
                 stats = engine.status()
                 if enabled:
                     link = stats["association"]
@@ -215,10 +216,10 @@ class PipelineTest(unittest.TestCase):
                     matches = [event for event in events if event["kind"] == "link"]
                     self.assertEqual(matches, [{"kind": "link", "at": _START + 1.8, "key": "link.a.b",
                                                  "case": "from-1800-1", "match": "to-3000-1"}])
-                    self.assertEqual(store.rows(plan.start, plan.end), baseline)
+                    self.assertEqual(store.rows(plan.start, plan.scheduled_end()), baseline)
                 else:
                     self.assertIsNone(stats["association"])
-                    baseline = store.rows(plan.start, plan.end)
+                    baseline = store.rows(plan.start, plan.scheduled_end())
 
     def test_version_names_and_invalid_input(self) -> None:
         """展示改名和通道重排保持 ID，无法核实的来源和重复统计项拒绝。"""
@@ -242,7 +243,7 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(self.store.pending(), 0)
 
     def test_offline_inputs(self) -> None:
-        """原始 20 fps MKV 和逐行检测回放都落在统一画幅、采样和时钟契约上。"""
+        """原始 20 fps MKV 保留源画幅和采样 PTS，逐行检测回放提供标准坐标。"""
         plan = _plan(_camera("a"), duration=2)
         path = self.root / "boxes.jsonl"
         path.write_text(json.dumps({"channel": "a", "ms": 0, "epoch": "sim", "seq": 1, "boxes": []}))
@@ -258,7 +259,8 @@ class PipelineTest(unittest.TestCase):
         manifest.chmod(0o600)
         frames = list(replay(plan, manifest))
         self.assertEqual(len(frames), 10)
-        self.assertEqual(len(frames[0].pixels), 544 * 320 * 3)
+        self.assertTrue(all(f.native and not f.detail and len(f.pixels) == 1280 * 720 * 3 for f in frames))
+        self.assertEqual([(f.seq, f.pts) for f in frames], [(i + 1, Fraction(i, 5)) for i in range(10)])
         self.assertAlmostEqual(frames[-1].utc, _START + 1.8)
         clip.write_bytes(b"modified")
         with self.assertRaises(ValueError):
@@ -286,7 +288,7 @@ class PipelineTest(unittest.TestCase):
                             pixels[50:250, left:left+72] = crop
                         engine.push(Sample(sample.channel, sample.epoch, sample.seq, sample.pts, sample.utc,
                                            pixels=pixels.tobytes(), boxes=sample.boxes))
-                engine.finish(plan.end)
+                engine.finish(plan.scheduled_end())
                 if not engine.association:
                     self.fail("未成功装载外观模型")
                 stats = engine.association.report()

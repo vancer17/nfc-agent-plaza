@@ -7,13 +7,15 @@ import os
 import signal
 import socket
 import struct
+import time
 from contextlib import AsyncExitStack
 from pathlib import Path
 
 import cv2
 
 from camera_edge import bind_local as _bind
-from traffic.config import load_plan
+from camera_edge import watch_directory
+from traffic import load_plan
 from traffic.maintenance import camera_access
 
 from .access import Access
@@ -28,9 +30,19 @@ async def serve(bridge: Bridge, listener: socket.socket, uid: int, stream: socke
                 access: Access | None = None) -> bool:
     """为本轮计划接收短请求，定时释放过期缓存，授权变化即结束服务。"""
     stopped = asyncio.Event()
+    changed = asyncio.Event()
+
+    def shutdown() -> None:
+        """停机时唤醒阻塞中的授权和过期检查。
+
+        :returns: 无。
+        """
+        stopped.set()
+        changed.set()
+
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, stopped.set)
+        loop.add_signal_handler(sig, shutdown)
     active = 0
     closing = False
 
@@ -48,7 +60,7 @@ async def serve(bridge: Bridge, listener: socket.socket, uid: int, stream: socke
                 return
             line, reply = await access.dispatch(line) if access else (line, None)
             if reply is None:
-                reply = await asyncio.to_thread(bridge.respond, line)
+                reply = await bridge.preview(line)
             if closing or stopped.is_set() or not bridge.authorized():
                 reply = failure("denied")
             writer.write(reply.wire())
@@ -74,18 +86,31 @@ async def serve(bridge: Bridge, listener: socket.socket, uid: int, stream: socke
                 server_header=None,
             ))
             stack.push_async_callback(gateway.close)
+            await stack.enter_async_context(gateway.watch_access())
+            if grant_file := os.environ.get("MONITOR_LAN_RTSP_GRANT"):
+                from .lan_rtsp import forward
+
+                await stack.enter_async_context(forward(gateway, Path(grant_file)))
         await stack.enter_async_context(await asyncio.start_unix_server(handle, sock=listener, limit=2048,
                                                                        backlog=_LIMIT))
         if bridge.install is None:
             _LOG.info("本机监控就绪，准入通道数 %d", len(bridge.views))
         else:
             _LOG.info("单路维护取景就绪，结束后须提升机位修订并在本机复核")
+        stack.enter_context(watch_directory(bridge.config.parent, changed.set))
         while not stopped.is_set() and bridge.authorized():
+            changed.clear()
             for view in bridge.views.values():
                 view.expire()
             if gateway:
                 await gateway.poll()
-            await asyncio.sleep(.25)
+            # 无外部变更时只按帧龄上限回收内存、检查租约和墙钟跳变。
+            end = bridge.plan.end
+            timeout = 1. if end is None else max(0., min(1., end - time.time()))
+            try:
+                await asyncio.wait_for(changed.wait(), timeout)
+            except TimeoutError:
+                pass
         closing = True
     if not stopped.is_set() and bridge.recovering():
         _LOG.warning("检测到校时，已断开预览，等待时间稳定后复核长期计划")
@@ -141,7 +166,7 @@ def main() -> None:
         cv2.setNumThreads(1)
         bridge = Bridge(args.config, args.runtime, args.db, args.allow_channel, install=args.install)
         bridge.offline_heat = args.offline_heat
-        with camera_access(bridge.runtime, bridge.config, bridge.plan, task=bridge.install):
+        with camera_access(bridge.runtime, bridge.config, bridge.guard.plan, task=bridge.install):
             while bridge.authorized():
                 # 整个恢复期保留机位互斥锁，每轮重新创建套接字、配对读取器和受限媒体事件循环。
                 with _bind(args.socket, args.web_uid) as listener:

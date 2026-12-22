@@ -17,6 +17,7 @@ from camera_edge.decoder import MAX_AGE_NS
 from traffic.config import Channel
 
 from .bridge import Bridge
+from .timing import Playback
 
 _LOG = logging.getLogger(__name__)
 CLOCK = Fraction(1, 90000)  # RTP 与 fMP4 共同使用的时间基。
@@ -49,6 +50,7 @@ class Chunk:
     key: bool
     pts: int
     received: int
+    source: Fraction | None = None
 
     def fresh(self) -> bool:
         """即使客户端背压也不能交付陈旧预览。"""
@@ -59,7 +61,10 @@ class Encoder:
     """每个采集代次独占时间原点、遮挡掩码和编码器，禁止跨代次续接。"""
 
     def __init__(self, channel: Channel) -> None:
-        """按原画幅预制隐私遮挡，色度面按 2×2 区块取并集。"""
+        """按原画幅预制隐私遮挡，色度面按 2×2 区块取并集。
+
+        :param channel: 已授权视频源及正式遮挡范围。
+        """
         width, height = channel.size
         self.mask = None
         if channel.exclude:
@@ -91,7 +96,11 @@ class Encoder:
         self.last_key = -90000
 
     def image(self, source: NativeFrame) -> av.VideoFrame:
-        """仅在需遮挡时复制原始像素。亮度、两块色度和所有重叠多边形一起处理。"""
+        """仅在送入编码器前遮挡原画幅，丢弃的帧不再转换。
+
+        :param source: 当前采集端交付的原始 I420 帧。
+        :returns: 遮挡后的 I420 媒体帧。
+        """
         width, height = source.width, source.height
         data = np.frombuffer(source.pixels, np.uint8).reshape(height * 3 // 2, width)
         if self.mask is not None:
@@ -113,7 +122,7 @@ class Encoder:
         if image.pts - self.last_key >= 90000:
             image.pict_type = av.video.frame.PictureType.I
         packet, = self.stream.encode(image)
-        current = Chunk(bytes(packet), packet.is_keyframe, image.pts, source.received_ns)
+        current = Chunk(bytes(packet), packet.is_keyframe, image.pts, source.received_ns, stamp)
         if current.key:
             self.last_key = current.pts
         self.container.mux(packet)
@@ -122,7 +131,7 @@ class Encoder:
         if prior:
             if not segment or b"moof" not in segment[:16]:
                 raise ValueError("视频片段不完整")
-            return current, Chunk(segment, prior.key, prior.pts, prior.received)
+            return current, Chunk(segment, prior.key, prior.pts, prior.received, prior.source)
         return current, None
 
     def close(self) -> None:
@@ -136,6 +145,7 @@ class Viewer:
     def __init__(self, media: bool, focused: Callable[[], bool]) -> None:
         """根据订阅选择 fMP4 或 Annex B，首帧必须可独立解码。"""
         self.media = media
+        self.clock = Playback(media)
         self.focused = focused
         self.wait_key = True
         self.queue: asyncio.Queue[Chunk | None] = asyncio.Queue(5)
@@ -214,6 +224,7 @@ class Hub:
                     if not packet.fresh() or not self.bridge.authorized():
                         break
                     for viewer in group:
+                        viewer.clock.epoch = frame.epoch
                         part = fragment if viewer.media else packet
                         if part is not None:
                             if viewer.media:

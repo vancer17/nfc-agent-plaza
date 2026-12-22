@@ -1,0 +1,33 @@
+# 独立标定控制器。部署时指向与工作台同版的 scripts/camera-edge，使用现有 CPU 环境。
+[Unit]
+Description=NFC camera calibration controller
+ConditionPathExists=%h/.config/nfc-camera-edge/traffic.json
+
+[Service]
+Slice=nfccamera.slice
+WorkingDirectory=%h/.local/share/nfc-camera-traffic
+EnvironmentFile=%h/.config/nfc-camera-calibration.env
+Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONNOUSERSITE=1
+RuntimeDirectory=nfc-camera-calibration
+RuntimeDirectoryMode=0700
+ExecStart=%h/.local/share/nfc-camera-traffic/venv/bin/python -B -m traffic.calibration_server \
+  --config %h/.config/nfc-camera-edge/traffic.json --runtime %t/nfc-camera-edge \
+  --db %h/.local/state/nfc-camera-traffic/traffic.sqlite --state %h/.local/state/nfc-camera-calibration \
+  --accounts ${MONITOR_ACCOUNTS} --shops ${SHOP_DATABASE} --origin ${MERCHANT_ORIGIN} \
+  --bridge %t/nfc-camera-monitor/monitor.sock --socket %t/nfc-camera-calibration/control.sock
+UMask=0077
+NoNewPrivileges=true
+LimitCORE=0
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=5
+Nice=5
+CPUAccounting=true
+CPUWeight=10
+MemoryAccounting=true
+TasksMax=64
+LogRateLimitIntervalSec=60
+LogRateLimitBurst=60
+
+[Install]
+WantedBy=default.target

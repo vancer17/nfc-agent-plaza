@@ -10,7 +10,7 @@ Slice=nfccamera.slice
 WorkingDirectory=%h/.local/share/nfc-camera-traffic
 # 校验实际控制组与内核配额，避免 P0 仍在旧组或用户层无权限流时单独开启分析。
 ExecStartPre=%h/.local/share/nfc-camera-traffic/traffic-budget.sh
-ExecStart=%h/.local/share/nfc-camera-traffic/venv/bin/python -B -m traffic serve
+ExecStart=%h/.local/share/nfc-camera-traffic/traffic-python.sh -EB -m traffic serve
 Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 Environment=PYTHONNOUSERSITE=1
 UMask=0077

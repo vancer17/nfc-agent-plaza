@@ -14,6 +14,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, aclosing
 from pathlib import Path
 
+from camera_edge import DETAIL_SIZE, sample_frames
 from camera_edge.client import native_frames, request
 from camera_edge.config import Settings, bind, binding, check_gateway, load_settings
 from camera_edge.observe import observe
@@ -85,19 +86,51 @@ async def verify_native(runtime: Path, config: Settings) -> None:
         async with aclosing(native_frames(runtime, key, channel.source_id, (640, 360))) as frames:
             first = await anext(frames)
             before, _ = await asyncio.to_thread(request, runtime, key)
+            detail_seen = False
             for _ in range(14):
                 frame = await anext(frames)
                 offset = frame.width * frame.height
                 hue = frame.pixels[offset * 5 // 4] - frame.pixels[offset]
                 ensure(hue > 80 if key == "door" else hue < -80, "原画幅通道标记不符")
+                meta, image = await asyncio.to_thread(request, runtime, key, detail=True)
+                if meta.get("ok"):
+                    ensure((meta["width"], meta["height"]) == DETAIL_SIZE and meta["epoch"] == first.epoch,
+                           "细节快照画幅或代次失效")
+                    ensure(len(image) == DETAIL_SIZE[0] * DETAIL_SIZE[1] * 3, "细节快照长度不符")
+                    delta = image[2] - image[0]
+                    ensure(delta > 100 if key == "door" else delta < -100, "细节快照通道串流")
+                    detail_seen = True
+            ensure(detail_seen, "并发原画幅期间没有得到细节快照")
             after, _ = await asyncio.to_thread(request, runtime, key)
             elapsed = float((frame.pts - first.pts) * frame.time_base)
             delta = int(str(after["seq"])) - int(str(before["seq"]))
             ensure(first.epoch == before["epoch"] == after["epoch"], "原画幅与分析代次不一致")
             ensure(1.25 < elapsed < 1.9 and abs(delta - elapsed * channel.fps) <= 2, "原画幅或分析频率异常")
 
+    async def analysis(key: str) -> None:
+        """在原画幅媒体并行工作时检验源尺寸与常规抽样，拒绝混路和跨代。
+
+        :param key: 本次验证的机位。
+        :returns: 无。
+        """
+        channel = config.channels[key]
+        scope = (runtime, key, channel.source_id, (640, 360))
+        async with (aclosing(sample_frames(*scope, native=True)) as original,
+                    aclosing(sample_frames(*scope)) as normal):
+            # 原尺寸订阅按需启动，首个样本允许落后常规订阅。
+            (first, _), (low, _) = await asyncio.gather(anext(original), anext(normal))
+            for _index in range(5):
+                high, pixels = await anext(original)
+                while int(str(low["seq"])) < int(str(high["seq"])):
+                    low, _ = await anext(normal)
+                ensure(all(low[k] == high[k] for k in ("epoch", "cursor", "pts", "time_base", "recv_mono_ns")),
+                       "两种订阅未共享同一时间轴")
+                ensure(high["epoch"] == first["epoch"] and len(pixels) == 640 * 360 * 3, "源尺寸订阅无效")
+                delta = pixels[2] - pixels[0]
+                ensure(delta > 100 if key == "door" else delta < -100, "源尺寸订阅串流")
+
     async with asyncio.timeout(8):
-        await asyncio.gather(*(sample(key) for key in config.channels))
+        await asyncio.gather(*(job(key) for key in config.channels for job in (sample, analysis)))
 
 
 def smoke(binary: Path, root: Path, stack: ExitStack, seconds: int, dual_hevc: bool) -> None:

@@ -152,7 +152,7 @@ def _project(data: str, key: tuple[str, str, str, int], revision: int, first: in
     output["revision"] = revision
     if valid == 0:
         output["state"] = "missing"
-    elif type(count) is int:
+    elif type(count) is int and 0 <= count < 2**53:
         output["state"] = "complete" if valid == WINDOW else "partial"
         # 先判断完整性，再投影成整数。微小的正观测保留至少一毫秒。
         output["validMs"] = max(1, min(math.floor(valid * 1000), WINDOW_MS if valid == WINDOW else WINDOW_MS - 1))
@@ -173,6 +173,7 @@ def _read(db: sqlite3.Connection, plan: Plan, selected: _Source, since: int, now
     start = end - WINDOW
     output = Summary(state="unavailable", start=start * 1000, end=end * 1000, asOf=now, revision=0,
                      plannedMs=0, validMs=0, entries=None)
+    channel = selected.channel
     if since > output["start"]:
         output["state"] = "waiting"
         return output
@@ -181,7 +182,6 @@ def _read(db: sqlite3.Connection, plan: Plan, selected: _Source, since: int, now
     if until <= first:
         output["state"] = "unplanned"
         return output
-    channel = selected.channel
     if channel.door is None or selected.effective > first:
         return output
     output["plannedMs"] = (until - first) * 1000
@@ -252,15 +252,16 @@ class SharingStore:
         return result
 
     @contextmanager
-    def _snapshot(self, owner: str) -> Iterator[tuple[sqlite3.Connection | None, Plan, dict[str, _Source]]]:
+    def _snapshot(self, owner: str, *, doors_only: bool = True) -> Iterator[tuple[sqlite3.Connection | None, Plan, dict[str, _Source]]]:
         """读取来源和标定快照，配置改名不会改变授权标识，来源更换必须重新核对。
 
         :param owner: 当前本地组织。
-        :yields: 客流事务、计划和已核验的入口。没有门线时不打开任何数据库。
+        :param doors_only: 互联只读门线，经营诊断也可读取已授权视野和区域。
+        :yields: 客流事务、计划和已核验的机位。
         """
         private_dir(self.config.parent)
         plan = load_plan(self.config)
-        if not any(channel.door is not None for channel in plan.channels.values()):
+        if doors_only and not any(channel.door for channel in plan.channels.values()):
             yield None, plan, {}
             return
         review(self.config, plan)
@@ -268,25 +269,48 @@ class SharingStore:
         devices = active_inputs(self.config.parent)
         sources: dict[str, _Source] = {}
         with _snapshot(self.traffic) as db:
-            if db.execute("SELECT shop,gateway FROM device WHERE slot=1").fetchone() != (plan.shop, plan.gateway):
+            if (db.execute("PRAGMA application_id").fetchone() != (0,)
+                    or db.execute("SELECT shop,gateway FROM device WHERE slot=1").fetchone() != (plan.shop, plan.gateway)):
                 raise SourceInvalid
             for index, channel in enumerate(plan.channels.values(), 1):
                 key = channel.key
-                if (key not in bindings or key not in devices or channel.door is None
+                entrance = channel.door
+                if (key not in bindings or key not in devices or (doors_only and entrance is None)
                         or devices[key][0] != channel.source):
                     continue
+                shop, token, name = bindings[key]
+                scope = [self.origin, owner, shop, token, plan.shop, plan.gateway, key, devices[key],
+                         entrance.key if entrance else None, channel.revision, channel.fingerprint]
                 current = db.execute("SELECT revision,fingerprint,effective FROM bindings WHERE channel=?",
                                      (key,)).fetchone()
                 if (not current or current[:2] != (channel.revision, channel.fingerprint)
                         or type(current[2]) is not int or current[2] < 0):
                     continue
-                shop, token, name = bindings[key]
-                scope = [self.origin, owner, shop, token, plan.shop, plan.gateway, key, devices[key],
-                         channel.door.key, channel.revision, channel.fingerprint]
+                effective = current[2]
                 identity = sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()
-                entrance = channel.label or f"入口 {index}"
-                sources[identity] = _Source(shop, f"{name[:48]} · {entrance}", channel, current[2])
+                label = channel.label or f"入口 {index}"
+                sources[identity] = _Source(shop, f"{name[:48]} · {label}", channel, effective)
             yield db, plan, sources
+
+    @contextmanager
+    def observations(self, owner: str, shop: str) -> Iterator[
+        tuple[sqlite3.Connection, Plan, list[tuple[Channel, int]]]
+    ]:
+        """仅在两次授权快照一致时交付本店的历史汇总。
+
+        :param owner: 本机诊断服务鉴权后的组织。
+        :param shop: 该组织已开通诊断的经营门店。
+        :yields: 一个只读事务、计划和该店获准的通道与生效秒。
+        """
+        with self._snapshot(owner, doors_only=False) as (db, plan, sources):
+            selected = {key: source for key, source in sources.items() if source.shop_id == shop}
+            if db is None or not selected:
+                raise SourceInvalid
+            yield db, plan, [(source.channel, source.effective) for source in selected.values()]
+        with self._snapshot(owner, doors_only=False) as (_, current, eligible):
+            if ((current.start, current.end) != (plan.start, plan.end)
+                    or selected != {key: source for key, source in eligible.items() if source.shop_id == shop}):
+                raise SourceInvalid
 
     def sources(self, owner: str) -> list[LocalSource]:
         """列出已标定且可授权的入口，隐藏内部通道、凭据和路径。

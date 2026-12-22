@@ -13,6 +13,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Self, TextIO
 
+from .calibration_receipt import CommitSignal
 from .types import HEAT_HEIGHT, HEAT_WIDTH, Event, HeatDelta, rule_version
 
 WINDOW = 300  # UTC 左闭右开的固定桶长，单位为秒。
@@ -168,6 +169,7 @@ class Store:
         if not identifier(shop) or not identifier(gateway):
             raise ValueError("门店或网关标识无效")
         self.shop, self.gateway = shop, gateway
+        self._signal = CommitSignal(path)
         self._db = sqlite3.connect(path, timeout=2)
         try:
             self._db.execute("PRAGMA journal_mode=WAL")
@@ -321,16 +323,22 @@ class Store:
               person_seconds: dict[str, float] | None = None, peak: dict[str, int] | None = None,
               events: Sequence[Event] = (), opened: dict[str, int] | None = None,
               heat: HeatDelta | None = None,
+              valid_by_key: dict[str, float] | None = None, heat_valid: float | None = None,
               quality: dict[str, int] | None = None, _gap: int = 0) -> bool:
-        """一次提交同通道所有统计项，重复秒不重记。批量补缺只覆盖同一桶内的连续秒。"""
+        """原子提交同通道各项；空间缺证可用独立有效秒，缺省保持旧调用口径。"""
         quality = quality or {}
+        valid_by_key = valid_by_key or {}
+        heat_valid = valid if heat_valid is None else heat_valid
         opened = {key: count for key, count in (opened or {}).items() if count}
         if (not identifier(channel) or not identifier(version) or not kinds or not 0 <= valid <= 1
                 or type(second) is not int or second < 0 or not 0 <= _gap <= WINDOW
                 or any(not identifier(key) or kind not in EVENTS for key, kind in kinds.items())
                 or any(name not in QUALITY or type(n) is not int or n < 0 for name, n in quality.items())
                 or any(kinds.get(k) not in ("view", "zone") or type(n) is not int or n < 0
-                       for k, n in opened.items())):
+                       for k, n in opened.items())
+                or any(key not in kinds or type(value) not in (int, float) or not 0 <= value <= valid
+                       for key, value in valid_by_key.items())
+                or type(heat_valid) not in (int, float) or not 0 <= heat_valid <= valid):
             raise ValueError("本地计量参数无效")
         start = second // WINDOW * WINDOW
         until = second + (_gap or 1)
@@ -359,10 +367,11 @@ class Store:
                 bucket.until = until
                 bucket.planned_seconds += until - second
                 bucket.supplied_seconds += int(supplied)
-                bucket.valid_seconds += valid
+                item_valid = valid_by_key.get(key, valid)
+                bucket.valid_seconds += item_valid
                 for reason, count in quality.items():
                     bucket.quality[reason] = bucket.quality.get(reason, 0) + count
-                if kind != "door" and valid:
+                if kind != "door" and item_valid:
                     value = (person_seconds or {}).get(key, 0.0)
                     high = (peak or {}).get(key, 0)
                     if not 0 <= value < math.inf or type(high) is not int or high < 0:
@@ -381,10 +390,12 @@ class Store:
                 touched[identity] = prior
             for bucket in touched.values():
                 self._save(bucket)
-            if heat is not None and valid:
-                self._save_heat(channel, version, start, second, valid, heat)
+            if heat is not None and heat_valid:
+                self._save_heat(channel, version, start, second, heat_valid, heat)
             self._db.execute("INSERT OR REPLACE INTO progress VALUES(?,?,?,?,?)",
                              (channel, version, until - 1, cursor, json.dumps(opened)))
+        if rule and valid > 0:
+            self._signal.notify(channel, version)
         return True
 
     def gap(self, channel: str, version: str, start: int, end: int, cursor: str, kinds: dict[str, str]) -> None:

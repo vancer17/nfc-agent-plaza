@@ -63,6 +63,8 @@ class HeatGrid:
         steps: dict[int, _Step] = {}
         self._cells.clear()
         for track in visible:
+            if not track.spatial_valid:
+                continue
             foot = track.foot
             if (not all(0 <= v <= 1 for v in foot)
                     or any(contains(poly, foot) for poly in self._exclude)):

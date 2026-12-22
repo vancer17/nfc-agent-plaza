@@ -1,0 +1,13 @@
+# 工作台与客流服务使用同一非特权用户。仅在收到查询时激活只读进程。
+[Unit]
+Description=NFC camera diagnosis socket
+
+[Socket]
+ListenStream=%t/nfc-camera-diagnosis/history.sock
+Accept=no
+SocketMode=0600
+DirectoryMode=0700
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

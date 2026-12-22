@@ -12,7 +12,7 @@ from threading import Event
 from traffic.aggregate import Meter
 from traffic.config import Plan, parse_plan
 from traffic.heat import read_heat
-from traffic.live import LiveHeat, read_live_heat, serve_heat
+from traffic.live import LiveHeat, Metric, read_live_heat, serve_heat
 from traffic.store import Store
 from traffic.types import HeatDelta, Track
 
@@ -23,7 +23,9 @@ def _plan(start: int = _START, **extra: object) -> Plan:
     """配对两个有独立来源的机位和一个未启用热度的机位。"""
     return parse_plan({"shop": "trial", "gateway": "local", "start": start, "end": start + 2 * 86400,
                        "channels": [{"id": key, "source_id": "cam-" + key, "revision": 1, "authorized": True,
-                                     "size": [1280, 720], "heatmap": key != "c", **extra} for key in "abc"]})
+                                     "size": [1280, 720], "heatmap": key != "c",
+                                     "position_regions": [[[0, 0], [1, 0], [1, 1], [0, 1]]],
+                                     **extra} for key in "abc"]})
 
 
 def _fill(live: LiveHeat, start: int, stop: int, epoch: str = "first", *, key: str = "a", value: int = 1) -> None:
@@ -42,7 +44,7 @@ def _observe(meter: Meter, duration: int, epoch: str = "first") -> None:
         meter.cursor = f"{epoch}.{tick + 1}"
         meter.quality["supplied_frames"] += 1
         x = 88 + 16 * (tick // 5 % 2)
-        meter.observe(at, [Track(1, (x - 5., 60., x + 5., 104.), .95)])
+        meter.observe(at, [Track(1, (x - 5., 60., x + 5., 104.), .95, position_valid=True)])
     meter.advance(start + duration, contiguous=True)
 
 
@@ -60,8 +62,7 @@ class LiveWindowTests(unittest.TestCase):
         _fill(live, end - 300, end, key="b", value=5)
         self.assertEqual(len(live._rings["a"].ring), 720)
         for period in ("15m", "1h", "today"):
-            with self.assertRaises(ValueError):
-                live.read("a", "first", "dwell", period, end + 4)
+            self.assertRaises(ValueError, live.read, "a", "first", "dwell", period, end + 4)
         for metric in ("dwell", "passages"):
             report = live.read("a", "first", metric, "5m", end + 4)
             self.assertEqual((report["start"], report["end"], report["coverage"]), (end - 300, end, 1.))
@@ -112,12 +113,13 @@ class LiveWindowTests(unittest.TestCase):
         self.assertEqual(live.read("a", "first", "dwell", "5m", _START + 60)["status"], "empty")
         for i in range(60, 65):
             live.commit(channel, "first", _START + i, 1., HeatDelta({15: 1.}, {15: 1}))
-        first = [live.read("a", "first", metric, "5m", _START + 65) for metric in ("dwell", "passages")]
+        metrics: tuple[Metric, ...] = ("dwell", "passages")
+        first = [live.read("a", "first", metric, "5m", _START + 65) for metric in metrics]
         live.commit(channel, "first", _START + 65, 1., HeatDelta({14: .25}, {14: 1}))
         live.commit(channel, "first", _START + 66, 0., HeatDelta({15: 50.}, {15: 10}))
         for i in range(67, 70):
             live.commit(channel, "first", _START + i, 1., HeatDelta({1: 5., 33: 5.}, {1: 1, 33: 1}))
-        for old, metric in zip(first, ("dwell", "passages"), strict=True):
+        for old, metric in zip(first, metrics, strict=True):
             report = live.read("a", "first", metric, "5m", _START + 70)
             self.assertEqual(report["values"], old["values"])
             self.assertEqual(sum(report["values"]), 5)

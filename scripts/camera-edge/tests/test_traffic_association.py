@@ -21,17 +21,17 @@ def _route(**patch: object) -> Route:
     return route
 
 
-def _track(key: int, x: float) -> Track:
+def _track(key: int, x: float, position: bool = True) -> Track:
     """生成足点落在给定横坐标的确认轨迹，左右交接区在相反端。"""
-    return Track(key, (544 * x - 20, 50, 544 * x + 20, 200), .94)
+    return Track(key, (544 * x - 20, 50, 544 * x + 20, 200), .94, position_valid=position)
 
 
 def _run(engine: Association, *, stop: int = 35, out_count: int = 1, in_count: int = 1,
-         entry_tick: int = 8, change: int = -1, degraded: int = -1) -> dict[str, int]:
+         entry_tick: int = 8, change: int = -1, degraded: int = -1, position: bool = True) -> dict[str, int]:
     """以两路交错的 5 FPS 推进，可选多人、切代、降级或不同步的抵达时刻。"""
     for tick in range(stop):
-        exits = [_track(k, .5 if tick == 1 else .9) for k in range(out_count)] if 1 <= tick <= 3 else []
-        arrivals = ([_track(k, .1 if tick == entry_tick else .6) for k in range(in_count)]
+        exits = [_track(k, .5 if tick == 1 else .9, position) for k in range(out_count)] if 1 <= tick <= 3 else []
+        arrivals = ([_track(k, .1 if tick == entry_tick else .6, position) for k in range(in_count)]
                     if entry_tick <= tick <= entry_tick + 2 else [])
         engine.update("A", "a1" if change <= tick and change >= 0 else "a0", tick / 5., exits,
                       degraded=tick == degraded)
@@ -59,6 +59,12 @@ class RouteTest(TestCase):
 @skipUnless(find_spec("scipy"), "需安装门店分析环境")
 class AssociationTest(TestCase):
     """验证窗闭合、双向歧义、时间校正、编号复用、模型和容量降级。"""
+
+    def test_position_evidence_required(self) -> None:
+        """强人体框但未核准定位区域，不能产生足点交接端点。"""
+        report = _run(Association(_route()), position=False)
+        self.assertEqual((report["accepted"], report["pending"], report["unknown"], report["arrivals_only"]),
+                         (0, 0, 0, 0))
 
     def test_mutual_preference(self) -> None:
         """空位保住高分配对，首选与次选近似时不按列表顺序选择。"""

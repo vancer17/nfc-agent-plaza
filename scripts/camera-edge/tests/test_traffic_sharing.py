@@ -275,6 +275,18 @@ class SummaryTests(unittest.TestCase):
         seconds(self.root, _START, _START)
         self.assertEqual(self.store.sources(_OWNER), [])
 
+    def test_foreign_database_is_rejected(self) -> None:
+        """即使保留了同名表，也拒绝其他统计生产者的仓储身份。"""
+        self.prepare()
+        seconds(self.root, _START, _END)
+        self.assertEqual(self.read()["state"], "complete")
+        with closing(sqlite3.connect(self.store.traffic)) as db, db:
+            db.execute("PRAGMA application_id=12345")
+        with self.assertRaises(SourceInvalid):
+            self.store.sources(_OWNER)
+        with self.assertRaises(SourceInvalid):
+            self.read()
+
     def test_ambiguous_segments_and_body(self) -> None:
         """禁止拼接同版不连续片段，正文主键或统计修订与索引不符时同样拒绝。"""
         self.prepare()

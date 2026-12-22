@@ -7,7 +7,11 @@ import re
 import secrets
 import sqlite3
 import time
+from collections import Counter, defaultdict
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -20,12 +24,16 @@ from aiortc.exceptions import (
 from websockets.asyncio.server import ServerConnection
 from websockets.exceptions import ConnectionClosed
 
-from camera_edge.operations import read_state
+from camera_edge import read_state, sample_frames, status_updates, watch_directory
+from camera_edge.decoder import MAX_AGE_NS
+from traffic import AnalysisFrame, subscribed
 from traffic.config import Channel
 
 from .access import Access, Grant
-from .bridge import Reply, _unique
+from .bridge import Reply, _encode, _unique
+from .observations import Observations
 from .rtc import publish
+from .timing import presentation_window
 from .video import Hub
 
 _LOG = logging.getLogger(__name__)
@@ -58,6 +66,7 @@ class Session:
     key: str = field(default_factory=lambda: secrets.token_urlsafe(24))
     jobs: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     focus: dict[str, bool] = field(default_factory=dict)
+    tracking: dict[str, str] = field(default_factory=dict)  # 单个视频窗口只允许一份编号订阅。
     closed: bool = False
 
     async def stop(self, code: int) -> None:
@@ -81,37 +90,96 @@ class Gateway:
         self.sessions: dict[str, Session] = {}
         self.cache: dict[tuple[str, str, str, str], asyncio.Task[Reply]] = {}
         self.bucket = -1
-        self.state: dict[str, bool] | None = None
-        self.next_status = 0.
+        self.state: dict[str, tuple[object, ...]] | None = None
         self.status: asyncio.Task[None] | None = None
+        self.observations = Observations(self.bridge.observations, self.bridge.plan)
+        self._delivery: defaultdict[str, Counter[str]] = defaultdict(Counter)
+        self._next_metrics = time.monotonic() + 60
 
     def _allowed(self, session: Session) -> bool:
         """帧级检查不打开文件或数据库，后台统一撤销失效计划。"""
         return not session.closed and self.access.valid(session.grant)
 
-    async def poll(self) -> None:
-        """配对库外部提交触发关联撤权。P0 在线状态变化时只通知相关客户端刷新目录。"""
+    async def revoke(self) -> None:
+        """配对库外部变更后一次复核所有活动授权，同时取消对应控制、媒体和分析任务。"""
         denied = self.access.revoked({s.grant for s in self.sessions.values()})
         if denied:
             await asyncio.gather(*(s.stop(4401) for s in self.sessions.values() if s.grant in denied))
-        if (self.sessions and time.monotonic() >= self.next_status
-                and (self.status is None or self.status.done())):
-            self.next_status = time.monotonic() + 2
-            self.status = asyncio.create_task(self._refresh())
+
+    @asynccontextmanager
+    async def watch_access(self) -> AsyncIterator[None]:
+        """与网关同生命周期监听 SQLite 主文件和事务文件，合并同批写入通知。
+
+        :yields: 可接受新会话的监听作用域。
+        """
+        database = self.access.database
+        files = tuple(database.name + suffix for suffix in ("", "-wal", "-journal"))
+        changed = asyncio.Event()
+
+        async def check() -> None:
+            """事务写入与日志清理可能分批到达。进行中的复核结束后继续处理新增通知。"""
+            while True:
+                await changed.wait()
+                changed.clear()
+                await self.revoke()
+
+        with watch_directory(database.parent, changed.set, suffixes=files):
+            async with asyncio.TaskGroup() as tasks:
+                worker = tasks.create_task(check())
+                try:
+                    yield
+                finally:
+                    worker.cancel()
+
+    async def poll(self) -> None:
+        """回收过期内存租约及指标。此处不读授权库或分析结果。"""
+        if time.monotonic() >= self._next_metrics:
+            # 投递按各观看窗口累计，不保存播放时戳或目标信息。
+            if self._delivery:
+                _LOG.info("预览对时分钟汇总 %s", json.dumps(self._delivery, ensure_ascii=False))
+                self._delivery.clear()
+            self._next_metrics = time.monotonic() + 60
+        self.access.expire()
+        expired = [s for s in self.sessions.values() if not s.closed and not self._allowed(s)]
+        if expired:
+            await asyncio.gather(*(s.stop(4401) for s in expired))
         if self.bucket != int((time.time() - 1.2) // 5):
             self.cache.clear()
 
-    async def _refresh(self) -> None:
-        """状态检查和慢连接不延误授权轮询。"""
-        listing = await asyncio.to_thread(self.bridge._list)
+    async def _watch_status(self) -> None:
+        """首个窗口登录时订阅 P0。仅遇到断连才重试，采集进程失联时主动标记离线。"""
+        delay = .1
+        while self.sessions:
+            try:
+                async with aclosing(status_updates(self.bridge.runtime)) as source:
+                    async for rows in source:
+                        delay = .1
+                        await self._refresh(rows)
+            except OSError:
+                await self._refresh({})
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 5.)
+
+    async def _refresh(self, status: dict[str, object]) -> None:
+        """按机位权限通知受影响的浏览器，忽略计数和最后接收时间的变化。
+
+        :param status: 当前 P0 快照或断开时的空目录。
+        """
+        listing = await asyncio.to_thread(self.bridge.directory, status)
         rows = listing.meta["channels"]
         if not isinstance(rows, list):
             return
-        state = {item["id"]: item["online"] for item in rows}
+        state: dict[str, tuple[object, ...]] = {}
+        for item in rows:
+            device = item.get("device", {})
+            key = item["id"]
+            raw = status.get(key)
+            epoch = raw.get("epoch") if isinstance(raw, dict) else None
+            state[key] = item["online"], device.get("state"), device.get("revision"), epoch
         if self.state is not None and self.state != state:
             changed = {key for key in state if self.state.get(key) != state[key]}
             await asyncio.gather(*(_send(s.ws, op="refresh") for s in self.sessions.values()
-                                   if s.grant.channels & changed), return_exceptions=True)
+                                   if not s.closed and s.grant.channels & changed), return_exceptions=True)
         self.state = state
 
     async def close(self) -> None:
@@ -120,7 +188,84 @@ class Gateway:
             self.status.cancel()
             await asyncio.gather(self.status, return_exceptions=True)
         await asyncio.gather(*(s.stop(4409) for s in self.sessions.values()))
+        await self.observations.close()
         self.access.close()
+
+    def _measured(self, item: AnalysisFrame) -> dict[str, object]:
+        """通过分析权限和对时核验后，交付同帧实测框与观测证据。
+
+        :param item: 本次即将发送的有效分析观测。
+        :returns: WebRTC、MSE 与同帧 JPEG 共用的扩展字段。
+        """
+        data: dict[str, object] = {"boxes": [[round(v, 5) for v in box] for box in item.boxes]}
+        if item.tracking is not None:
+            data.update(analysisVersion=2, tracking=item.tracking)
+        return data
+
+    async def _tracks(self, session: Session, data: Message, channel: Channel) -> None:
+        """等待分析或媒体发送事件，只有两个时钟确实匹配时才交付。
+
+        :param session: 包含单独分析权限的本次控制连接。
+        :param data: 绑定当前播放窗口的订阅。
+        :param channel: 版本和查看范围已核验的机位。
+        """
+        key, name = data["id"], channel.key
+        target = session.key, data["stream"], session.grant.proof, name
+        timelines = self.bridge.timelines
+        with timelines.watch(target) as changed:
+            # 允许网页先订阅标框，随后才完成视频协商。无对应窗口时一次性超时退出。
+            async with asyncio.timeout(8):
+                while not (clock := timelines.get(target)) or not clock.epoch:
+                    await changed.wait()
+                    changed.clear()
+            while self._allowed(session) and timelines.get(target) is clock:
+                epoch = clock.epoch
+                last: Fraction | None = None
+                item: AnalysisFrame | None = None
+                async with self.observations.watch(name, epoch, changed=changed) as queue:
+                    while self._allowed(session):
+                        await changed.wait()
+                        changed.clear()
+                        if not self._allowed(session) or timelines.get(target) is not clock or clock.epoch != epoch:
+                            break
+                        if not queue.empty():
+                            if item is not None:
+                                self._delivery[name]["unmapped"] += 1
+                            item = queue.get_nowait()
+                        elif item is None:
+                            # 原画幅快于分析时，单独到达的媒体事件不产生新的观测。
+                            continue
+                        if item is not None:
+                            frame = item.frame
+                            if last is not None and frame.pts <= last:
+                                item = None
+                                continue
+                            stamp = clock.find(epoch, frame.pts)
+                            age = time.monotonic_ns() - frame.received
+                            fresh = 0 <= age <= MAX_AGE_NS
+                            if fresh and stamp is not None:
+                                if (not self.bridge.authorized() or self.bridge.plan.mode == "continuous"
+                                        and not read_state(self.bridge.config.parent, name).analysis):
+                                    break
+                                await _send(session.ws, op="tracks", id=key, tracks={
+                                    "mode": clock.mode, "stamp": stamp, "windowMs": presentation_window(channel.fps),
+                                    "ageMs": age // 1_000_000,
+                                    **self._measured(item),
+                                })
+                                self._delivery[name]["measured"] += 1
+                                last, item = frame.pts, None
+                                continue
+                            if fresh and not clock.passed(epoch, frame.pts):
+                                continue  # 实测先到，等待本窗口发出相同源时间的媒体帧。
+                            self._delivery[name]["unmapped"] += 1
+                            item = None
+                        if last is not None:
+                            # 上游失效或媒体已跳过实测帧。通知清框，不能伪造有效空场。
+                            await _send(session.ws, op="tracks", id=key, tracks=None)
+                            self._delivery[name]["unavailable"] += 1
+                            last = None
+                if last is not None and self._allowed(session):
+                    await _send(session.ws, op="tracks", id=key, tracks=None)
 
     async def _heat(self, session: Session, data: Message) -> None:
         """新订阅先发一份完整数据，之后对齐 P1 已提交的片段并跳过过期任务。"""
@@ -172,30 +317,86 @@ class Gateway:
             await _send(session.ws, op="answer", id=key, sdp=sdp)
 
         async with self.hub.watch(channel, media is not None, focused) as viewer:
-            if media is None:
-                await publish(viewer, data["sdp"], urlsplit(self.access.origin).hostname or "", allowed, answer)
-                raise OSError("媒体连接结束")
-            first = True
-            while allowed():
-                part = await viewer.next()
-                if not allowed():
-                    break
-                async with asyncio.timeout(.5):
-                    if first:
-                        if viewer.init is None:
-                            raise OSError("视频初始化段缺失")
-                        mime, header = viewer.init
-                        await _send(media, op="init", mime=mime)
-                        await media.send(header)
-                        first = False
-                    await media.send(part.data)
+            target = session.key, key, session.grant.proof, channel.key
+            with self.bridge.timelines.bind(target, viewer.clock):
+                if media is None:
+                    await publish(viewer, data["sdp"], urlsplit(self.access.origin).hostname or "", allowed, answer)
+                    raise OSError("媒体连接结束")
+                first = True
+                while allowed():
+                    part = await viewer.next()
+                    if not allowed():
+                        break
+                    async with asyncio.timeout(.5):
+                        if first:
+                            if viewer.init is None:
+                                raise OSError("视频初始化段缺失")
+                            mime, header = viewer.init
+                            await _send(media, op="init", mime=mime)
+                            await media.send(header)
+                            first = False
+                        await media.send(part.data)
+                        viewer.clock.sent(part.source, part.pts, part.received)
+
+    async def _jpeg(self, session: Session, data: Message, channel: Channel, media: ServerConnection) -> None:
+        """JPEG 复用已认证媒体连接，每条消息只包含同帧遮挡图像和对应观测。
+
+        :param session: 仍在授权期内的控制连接。
+        :param data: 已核准的机位、分析权限及订阅号。
+        :param channel: 本轮固定的来源与标定。
+        :param media: 独立二进制连接，发送阻塞只终止本窗口。
+        :returns: 无。
+        """
+        key = channel.key
+        frames = sample_frames(self.bridge.runtime, key, channel.source, channel.size)
+        last = 0
+        async with AsyncExitStack() as stack:
+            await stack.enter_async_context(aclosing(frames))
+            queue = None
+            async for meta, pixels in frames:
+                if not self._allowed(session) or data["id"] not in session.jobs:
+                    raise PermissionError
+                frame = subscribed(channel, meta, pixels, time.monotonic_ns())
+                result = None
+                if data["analysis"]:
+                    if queue is None:
+                        queue = await stack.enter_async_context(self.observations.watch(key, frame.epoch, image=True))
+                    try:
+                        # 只等待本次画面对应的观测。超时或分析暂停仍可交付无框预览。
+                        async with asyncio.timeout(min(.3, .9 / channel.fps)):
+                            result = await queue.get()
+                            while result and result.frame.seq <= last:
+                                result = await queue.get()
+                    except TimeoutError:
+                        result = None
+                if result:
+                    if result.frame.epoch != frame.epoch or result.frame.channel != key:
+                        raise PermissionError
+                    frame = result.frame
+                if frame.seq <= last or not self.bridge.plan.active(frame.utc) or abs(time.time() - frame.utc) > 1.1:
+                    continue
+                image = await asyncio.to_thread(_encode, channel, frame)
+                if not self._allowed(session) or not self.bridge.authorized():
+                    raise PermissionError
+                if result:
+                    if self.bridge.plan.mode == "continuous" and not read_state(self.bridge.config.parent, key).analysis:
+                        continue
+                    image = Reply(dict(image.meta, **self._measured(result)), image.jpeg, image.received_ns)
+                if 0 <= time.monotonic_ns() - frame.received <= MAX_AGE_NS:
+                    await asyncio.wait_for(media.send(image.wire()), .5)
+                    last = frame.seq
+        raise OSError("抽样连接结束")
 
     async def _run(self, session: Session, data: Message, channel: Channel, media: ServerConnection | None) -> None:
         """单个协商失败只回退相应窗口，日志不打印提议、地址、凭据或帧数据。"""
         reason = "unavailable"
         try:
-            if data["op"] == "heat":
+            if data["op"] == "jpeg" and media is not None:
+                await self._jpeg(session, data, channel, media)
+            elif data["op"] == "heat":
                 await self._heat(session, data)
+            elif data["op"] == "tracks":
+                await self._tracks(session, data, channel)
             else:
                 await self._video(session, data, channel, media)
             return
@@ -224,6 +425,7 @@ class Gateway:
         if media is None and op == "close" and data.keys() == {"op", "id"}:
             if key in session.jobs:
                 session.jobs[key].cancel()
+                session.tracking.pop(key, None)
             return
         if media is None and op == "focus" and data.keys() == {"op", "id", "active"}:
             if key in session.focus and isinstance(data["active"], bool):
@@ -231,10 +433,19 @@ class Gateway:
             return
         target = {"op", "id", "channel", "version"}
         if media is not None:
-            if op != "media" or data.keys() - {"active"} != target | {"control"}:
+            if op == "jpeg":
+                if (data.keys() != target | {"control", "active", "analysis"}
+                        or type(data["analysis"]) is not bool or data["analysis"] and not session.grant.analyze):
+                    raise PermissionError
+            elif op != "media" or data.keys() - {"active"} != target | {"control"}:
                 raise PermissionError
         elif op == "offer":
             if data.keys() - {"active"} != target | {"sdp"} or not isinstance(data["sdp"], str):
+                raise PermissionError
+        elif op == "tracks":
+            if (data.keys() != target | {"stream"} or not session.grant.analyze
+                    or not isinstance(data["stream"], str) or not _ID.fullmatch(data["stream"])
+                    or data["stream"] == key):
                 raise PermissionError
         elif op == "heat":
             if (data.keys() != target | {"metric", "period"} or not session.grant.heat
@@ -259,13 +470,19 @@ class Gateway:
             # 已加载旧页面的用户可能切换旧时段，此时只拒绝该热层。
             await _send(session.ws, op="error", id=key, reason="unavailable")
             return
-        if len(session.jobs) >= 6:
+        full = len(session.jobs) - len(session.tracking) >= 6
+        if op == "tracks":
+            full = len(session.tracking) >= 4 or data["stream"] in session.tracking.values()
+        if full:
             if media is not None:
                 await media.close(_OVERLOAD)
             else:
                 await _send(session.ws, op="error", id=key, reason="overload")
             return
-        session.focus[key] = data.get("active", False)
+        if op == "tracks":
+            session.tracking[key] = data["stream"]
+        else:
+            session.focus[key] = data.get("active", False)
         job = asyncio.create_task(self._run(session, data, channel, media))
         session.jobs[key] = job
 
@@ -273,6 +490,7 @@ class Gateway:
             """在任务首次调度前即取消也要释放并发名额。"""
             session.jobs.pop(key, None)
             session.focus.pop(key, None)
+            session.tracking.pop(key, None)
 
         job.add_done_callback(release)
         if media is not None:
@@ -303,6 +521,8 @@ class Gateway:
                 return
             session = Session(ws, self.access.redeem(proof, first["ticket"]))
             self.sessions[session.key] = session
+            if self.status is None:
+                self.status = asyncio.create_task(self._watch_status())
             try:
                 await _send(ws, op="ready", id=session.key)
                 start, count = time.monotonic(), 0
@@ -317,6 +537,11 @@ class Gateway:
                 await session.stop(4403)
             finally:
                 self.sessions.pop(session.key, None)
+                if not self.sessions and self.status:
+                    status, self.status = self.status, None
+                    self.state = None
+                    status.cancel()
+                    await asyncio.gather(status, return_exceptions=True)
                 await session.stop(1000)
         except (ValueError, TypeError, PermissionError, RecursionError):
             await ws.close(4403)

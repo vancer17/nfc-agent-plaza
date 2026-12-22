@@ -17,7 +17,7 @@ from aiortc.mediastreams import MediaStreamError
 from aiortc.sdp import SessionDescription
 
 from .rtc_udp import MediaLoop
-from .video import CLOCK, Viewer
+from .video import CLOCK, Chunk, Viewer
 
 _LOG = logging.getLogger(__name__)
 
@@ -67,19 +67,51 @@ class _Packets(MediaStreamTrack):
         """同一控制授权同时限制协商和后续媒体发送。"""
         super().__init__()
         self.viewer, self.allowed, self.done = viewer, allowed, done
+        self.sender: RTCRtpSender | None = None
+        self.previous: Chunk | None = None
+        self.sent = 0
 
     async def recv(self) -> "av.Packet[av.stream.Stream]":
         """只读本次订阅的短队列，失联和过期使整个对端连接结束。"""
         try:
+            # 锁定版 aiortc 在上一包发送完毕后才请求下一帧。没有实际发送时钟就禁用映射。
+            stamp = getattr(self.sender, "_RTCRtpSender__rtp_timestamp", None)
+            sent = getattr(self.sender, "_RTCRtpSender__frames_sent", None)
+            if type(sent) is int:
+                if self.previous is not None and type(stamp) is int and sent == self.sent + 1:
+                    self.viewer.clock.sent(self.previous.source, stamp, self.previous.received)
+                self.sent = sent
             part = await self.viewer.next()
             if not self.allowed():
                 raise PermissionError
             packet = av.Packet(part.data)
             packet.time_base, packet.pts, packet.dts = CLOCK, part.pts, part.pts
+            self.previous = part
             return packet
         except OSError:
             self.done.set()
             raise MediaStreamError from None
+
+
+async def _close_peer(peer: RTCPeerConnection) -> None:
+    """等到 DTLS 和媒体套接字释放后再向上传播窗口关闭或关机取消。
+
+    :param peer: 可能已由 aiortc 在 DTLS 断开时启动关闭的同一连接。
+    :raises asyncio.CancelledError: 清理期间外层任务收到取消。
+    """
+    # aiortc 的并发 close 共享同一个 Future。取消任一直接等待者会使首次关闭无法写回完成状态。
+    # 必须在首次让出事件循环前标记关闭，避免无可用候选时排队的 ICE 连接抢先进入握手。
+    closing = asyncio.Task(peer.close(), loop=asyncio.get_running_loop(), eager_start=True)
+    cancelled: asyncio.CancelledError | None = None
+    while not closing.done():
+        try:
+            await asyncio.shield(closing)
+        except asyncio.CancelledError as exc:
+            # 关窗、撤权和服务停止可以先后取消同一任务。每次等待都要保护底层清理。
+            cancelled = exc
+    closing.result()
+    if cancelled is not None:
+        raise cancelled
 
 
 async def publish(viewer: Viewer, sdp: str, hostname: str, allowed: Callable[[], bool],
@@ -110,7 +142,9 @@ async def publish(viewer: Viewer, sdp: str, hostname: str, allowed: Callable[[],
     port = 0
     try:
         async with asyncio.timeout(5):
-            transceiver = peer.addTransceiver(_Packets(viewer, allowed, done), direction="sendonly")
+            packets = _Packets(viewer, allowed, done)
+            transceiver = peer.addTransceiver(packets, direction="sendonly")
+            packets.sender = transceiver.sender
             codecs = [codec for codec in RTCRtpSender.getCapabilities("video").codecs
                       if codec.mimeType.lower() == "video/h264" and codec.parameters.get("packetization-mode") == "1"]
             transceiver.setCodecPreferences(codecs)
@@ -134,4 +168,4 @@ async def publish(viewer: Viewer, sdp: str, hostname: str, allowed: Callable[[],
         if stage != "media" or peer.connectionState == "failed":
             _LOG.warning("WebRTC 协商结束 stage=%s port=%d ice=%s state=%s elapsed_ms=%d",
                          stage, port, peer.iceConnectionState, peer.connectionState, (loop.time() - started) * 1000)
-        await peer.close()
+        await _close_peer(peer)

@@ -257,7 +257,7 @@ class Association:
                 del active[key]
         x1, y1, x2, y2 = self.route.gates[side]
         for item in tracks:
-            if item.local_id < 0 or item.score < .5:
+            if not item.spatial_valid:
                 continue
             x, y = item.foot
             inside = x1 <= x <= x2 and y1 <= y <= y2

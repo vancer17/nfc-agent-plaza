@@ -1,10 +1,10 @@
-"""P1 离线双路黑盒验收。临时 Unix 套接字模拟 P0 的最新帧协议，服务实际加载 CPU 检测器。"""
+"""P1 离线双路黑盒验收。临时 Unix 套接字模拟 P0 的长订阅协议，服务实际加载 CPU 检测器。"""
 
 import argparse
+import asyncio
 import json
 import os
 import socket
-import subprocess
 import sys
 import tempfile
 import time
@@ -12,16 +12,16 @@ from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
-from camera_edge.decoder import HEIGHT, WIDTH
-from traffic.store import Store
+from traffic import Store
 
+_SIZE = (1280, 720)  # P0 授权原画幅，与订阅响应一致。
 _SECONDS = 16  # 完整计划秒，预留两秒供子进程加载模型。
 _FPS = 5  # 每路目标帧率。
 _STEP = 1_000_000_000 // _FPS  # 两个合成样本之间的纳秒数。
 _OFF, _BACK = 7, 10  # 故障路暂停和切代恢复的相对计划秒。
 _COLORS = {
-    "steady": bytes((140, 140, 140)) * (WIDTH * HEIGHT),  # 不受影响的灰色对照路。
-    "interrupted": bytes((255, 0, 0)) * (WIDTH * HEIGHT),  # 中途断流的蓝色通道。
+    "steady": bytes((140, 140, 140)),  # 不受影响的灰色对照路。
+    "interrupted": bytes((255, 0, 0)),  # 中途断流的蓝色通道。
 }
 
 
@@ -32,7 +32,13 @@ def _require(ok: bool, message: str) -> None:
 
 
 def _frame(key: str, after: str, start: int) -> tuple[dict[str, object], bytes]:
-    """构造新鲜可核对的 UTC、PTS 和单调时钟，断流时不提供上一帧或空图像。"""
+    """构造新鲜可核对的 UTC、PTS 和单调时钟，断流时不提供上一帧或空图像。
+
+    :param key: 正常或故障通道。
+    :param after: 已消费游标。
+    :param start: 计划开始的 UTC 秒。
+    :returns: 订阅响应元数据和原画幅 BGR24 数据。
+    """
     elapsed = time.time_ns() - start * 1_000_000_000
     index, age = divmod(elapsed, _STEP)
     if key == "interrupted" and _OFF * _FPS <= index < _BACK * _FPS:
@@ -44,10 +50,11 @@ def _frame(key: str, after: str, start: int) -> tuple[dict[str, object], bytes]:
     if cursor == after:
         return {"ok": False, "reason": "unchanged"}, b""
     ready = time.monotonic_ns() - age
-    image = _COLORS[key]
+    width, height = _SIZE
+    image = _COLORS[key] * (width * height)
     return {
         "ok": True, "channel_id": key, "source_id": f"source-{key}",
-        "width": WIDTH, "height": HEIGHT, "source_width": 1280, "source_height": 720,
+        "width": width, "height": height, "source_width": width, "source_height": height,
         "pixel_format": "bgr24", "cursor": cursor, "seq": seq, "epoch": epoch,
         "pts": (seq - 1) * (90_000 // _FPS), "time_base": [1, 90_000],
         "observed_utc": datetime.fromtimestamp(start + index / _FPS, UTC).isoformat(),
@@ -56,53 +63,68 @@ def _frame(key: str, after: str, start: int) -> tuple[dict[str, object], bytes]:
     }, image
 
 
-def _run(root: Path, model: Path, start: int) -> None:
-    """在唯一私有运行目录服务公开订阅请求，要求子进程在计划结束后自行释放资源。"""
+async def _run(root: Path, model: Path, start: int) -> None:
+    """在唯一私有运行目录服务公开订阅请求，要求子进程在计划结束后自行释放资源。
+
+    :param root: 当前验收的私有临时目录。
+    :param model: 经锁定的本机检测模型 XML 路径。
+    :param start: 计划开始的 UTC 秒。
+    """
     config = root / "plan.json"
     config.write_text(json.dumps({
         "shop": "sample", "gateway": "local", "start": start, "end": start + _SECONDS,
         "channels": [{"id": key, "source_id": f"source-{key}", "fps": _FPS,
-                      "size": [1280, 720], "revision": 1, "authorized": True} for key in _COLORS],
+                      "size": _SIZE, "revision": 1, "authorized": True} for key in _COLORS],
     }))
     runtime = root / "run"
     runtime.mkdir(mode=0o700)
     command = [sys.executable, "-B", "-m", "traffic", "--config", str(config), "--db", str(root / "data.db"),
                "--model", str(model), "serve", "--runtime", str(runtime)]
     observed: set[tuple[str, str]] = set()
-    with socket.socket(socket.AF_UNIX) as listener:
-        path = runtime / "edge.sock"
-        listener.bind(str(path))
+    subscriptions: Counter[str] = Counter()
+
+    async def stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """对每次握手连续发送新帧，故障时关闭该代连接。
+
+        :param reader: 仅消费一次请求。
+        :param writer: 按输入时钟发送。
+        :returns: 到期或断开时结束。
+        """
+        try:
+            request = json.loads(await reader.readline())
+            key, after = request["channel_id"], request["after"]
+            _require(key in _COLORS and request["op"] == "subscribe", "订阅参数异常")
+            _require(request.get("format") == "native", "正式分析必须订阅原画幅")
+            subscriptions[key] += 1
+            while time.time() < start + _SECONDS:
+                meta, pixels = _frame(key, after, start)
+                if meta.get("reason") == "unavailable":
+                    break
+                if pixels:
+                    writer.write(json.dumps(meta).encode() + b"\n" + pixels)
+                    await writer.drain()
+                    after = meta["cursor"]
+                    observed.add((key, str(meta["epoch"])))
+                await asyncio.sleep((_STEP - (time.time_ns() - start * 10**9) % _STEP) / 1e9)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            writer.close()
+
+    path = runtime / "edge.sock"
+    async with await asyncio.start_unix_server(stream, path=path):
         path.chmod(0o600)
-        listener.listen(8)
-        listener.settimeout(0.2)
-        deadline = time.monotonic() + _SECONDS + 10
-        with subprocess.Popen(command, stdin=subprocess.DEVNULL, env={
+        process = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.DEVNULL, env={
             **os.environ, "HOME": str(root), "MPLBACKEND": "Agg", "OPENBLAS_NUM_THREADS": "1",
             "OMP_NUM_THREADS": "1", "XDG_CACHE_HOME": str(root / "cache"),
-        }) as process:
-            try:
-                while process.poll() is None:
-                    _require(time.monotonic() < deadline, "计划到期后服务未退出")
-                    try:
-                        client, _ = listener.accept()
-                    except TimeoutError:
-                        continue
-                    with client, client.makefile("rb") as reader:
-                        client.settimeout(1)
-                        request = json.loads(reader.readline(1024))
-                        key, after = request["channel"], request["after"]
-                        _require(key in _COLORS and isinstance(after, str), "订阅参数异常")
-                        if after:
-                            observed.add((key, after.partition(".")[0]))
-                        meta, pixels = _frame(key, after, start)
-                        try:
-                            client.sendall(json.dumps(meta).encode() + b"\n" + pixels)
-                        except (BrokenPipeError, ConnectionResetError):
-                            _require(time.time() >= start + _SECONDS, "服务提前停止消费")
-                _require(process.returncode == 0, "实时客流服务退出失败")
-            finally:
-                if process.poll() is None:
-                    process.kill()
+        })
+        try:
+            _require(await asyncio.wait_for(process.wait(), _SECONDS + 10) == 0, "实时客流服务退出失败")
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+    _require(subscriptions["steady"] == 1, "正常通道应只握手一次")
     _require(observed == {("steady", "first"), ("interrupted", "first"), ("interrupted", "second")},
              "缺少故障前、恢复后或对照通道的消费游标")
 
@@ -148,7 +170,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="traffic-") as directory:
         root = Path(directory)
         start = int(time.time()) + 2
-        _run(root, args.model.absolute(), start)
+        asyncio.run(_run(root, args.model.absolute(), start))
         _verify(root / "data.db", start)
 
 

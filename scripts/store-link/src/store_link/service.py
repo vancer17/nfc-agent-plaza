@@ -206,15 +206,22 @@ class Service:
         """同名店按独立资源区分，目录请求从不拉取摘要或开启视频。"""
         revision = self.ledger.status().revision
         sources = {}
-        if self.cfg.traffic:
+        rows = self.ledger.rows()
+        # 存在申请或配对时不能再发邀请。工作台目录刷新不应为此逐次查询客流和账号库。
+        if (
+            self.cfg.traffic
+            and not self.exchange
+            and not rows
+            and not self.ledger.rows("preparing")
+        ):
             try:
                 sources = await self.traffic.sources()
             except Refused:
                 pass
+            rows = self.ledger.rows()
         trust = self._current()
         if revision != self.ledger.status().revision:
             raise Refused("stale")
-        rows = self.ledger.rows()
         blocked = bool(rows and self._verified(trust, rows[0]) is None)
         channel = None if blocked else self.channel
         pending = self.exchange.view() if self.exchange else None

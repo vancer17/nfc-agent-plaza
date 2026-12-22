@@ -1,0 +1,21 @@
+# 由同名套接字激活，仅向本机 B1 提供已授权汇总。
+[Unit]
+Description=NFC camera local diagnosis reader
+Requires=nfc-camera-diagnosis.socket
+After=nfc-camera-diagnosis.socket
+ConditionPathExists=%h/.config/nfc-camera-edge/traffic.json
+
+[Service]
+WorkingDirectory=%h/.local/share/nfc-camera-traffic
+EnvironmentFile=%h/.config/nfc-camera-diagnosis.env
+Environment=PYTHONNOUSERSITE=1
+ExecStart=%h/.local/share/nfc-camera-traffic/venv/bin/python -B -m traffic.diagnosis \
+  --config %h/.config/nfc-camera-edge/traffic.json \
+  --db %h/.local/state/nfc-camera-traffic/traffic.sqlite \
+  --access-db ${MONITOR_ACCOUNTS} --shops-db ${SHOP_DATABASE} --origin ${MERCHANT_ORIGIN} \
+  --client-uid %U --socket %t/nfc-camera-diagnosis/history.sock
+UMask=0077
+NoNewPrivileges=true
+LimitCORE=0
+RestrictAddressFamilies=AF_UNIX
+TimeoutStopSec=10

@@ -168,7 +168,7 @@ def main() -> int:
     select.add_argument("--region", choices=REGIONS, required=True)
     select.add_argument("--name", required=True, help="米家显示名，必须唯一")
     select.add_argument("--owner-confirmed", action="store_true", required=True, help="确认该账号为目标设备所有者")
-    select.add_argument("--quality", choices=QUALITIES, default="sd")
+    select.add_argument("--quality", choices=QUALITIES, default="hd", help="请求画质，默认高清主码流（%(default)s）")
     select.add_argument("--channel", type=int, choices=(1, 2), default=1)
     select.add_argument("--previous", type=Path, help="换地址或改名时提供原绑定文件")
     select.add_argument("--output", type=Path, required=True, help="尚不存在的私有候选文件")

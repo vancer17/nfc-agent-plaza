@@ -81,6 +81,24 @@ def review(config: Path, plan: Plan, task: str | None = None) -> tuple[dict[str,
     return records, pending
 
 
+def approve_locked(config: Path, plan: Plan, task: str, approval: int) -> None:
+    """核准持有独占运行目录和当前计划锁的机位，保留其他通道的复核记录。
+
+    :param config: 切换后的实际计划路径。
+    :param plan: 当前重新读回并校验过的完整计划。
+    :param task: 现场独占取景所标记的通道。
+    :param approval: 管理员确认的新修订。
+    :raises PermissionError: 计划、维护目标或待批准修订有变化。
+    """
+    records, pending = review(config, plan, task)
+    channel = plan.channels.get(task)
+    if (channel is None or pending != task or approval != channel.revision
+            or approval <= records[task].revision or load_plan(config) != plan):
+        raise PermissionError("须明确核准待复核通道的新修订")
+    records[task] = _Revision(approval, channel.fingerprint)
+    _save(config.parent / f".maintenance.{plan.shop}.{plan.gateway}.json", records)
+
+
 @contextmanager
 def camera_access(runtime: Path, config: Path, plan: Plan, *, task: str | None = None,
                   approval: int | None = None) -> Iterator[None]:
@@ -97,20 +115,18 @@ def camera_access(runtime: Path, config: Path, plan: Plan, *, task: str | None =
         if load_plan(config) != plan or not os.path.samestat(os.fstat(plan_fd), config.lstat()):
             raise PermissionError("授权计划已更新")
         path = config.parent / f".maintenance.{plan.shop}.{plan.gateway}.json"
-        records, pending = review(config, plan, task)
+        records, _ = review(config, plan, task)
         if task is not None:
             if task not in plan.channels:
                 raise PermissionError("维护通道未获授权")
             channel = plan.channels[task]
             if approval is not None:
-                if pending != task or approval != channel.revision or approval <= records[task].revision:
-                    raise PermissionError("须明确核准待复核通道的新修订")
-                records[task] = _Revision(approval, channel.fingerprint)
+                approve_locked(config, plan, task, approval)
             else:
                 if channel.revision == 2**31 - 1:
                     raise ValueError("机位修订已达上限，无法预留复核修订")
                 records[task] = _Revision(channel.revision, None)
-            _save(path, records)
+                _save(path, records)
         yield
     finally:
         if plan_fd is not None:

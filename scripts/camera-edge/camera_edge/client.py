@@ -1,4 +1,4 @@
-"""P0 同账号订阅。分析端按游标拉取最新快照，独立的本机媒体进程按需接收原画幅视频。"""
+"""P0 同账号订阅。分析端按游标订阅抽样，独立的本机媒体进程按需接收原画幅视频。"""
 
 import asyncio
 import json
@@ -14,15 +14,26 @@ from fractions import Fraction
 from pathlib import Path
 
 from .config import private_dir, slug
-from .decoder import MAX_AGE_NS
+from .decoder import DETAIL_SIZE, HEIGHT, MAX_AGE_NS, WIDTH
 
 
-def request(runtime: Path, channel: str = "", after: str = "") -> tuple[dict[str, object], bytes]:
-    """读取脱敏健康快照或指定通道的最新 BGR24 帧，服务离线或协议损坏时抛出 OSError。"""
+def request(runtime: Path, channel: str = "", after: str = "", detail: bool = False) -> tuple[dict[str, object], bytes]:
+    """读取健康快照或指定通道的最新 BGR24 帧。
+
+    :param runtime: 采集端的私有运行目录。
+    :param channel: 已授权通道，空串只查询状态。
+    :param after: 最新消费游标。
+    :param detail: 是否需要直接从源帧取得细节尺寸。
+    :returns: 响应头及可选的紧凑图像。
+    :raises OSError: 服务离线或帧传输不完整。
+    """
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(0.5)
         client.connect(str(runtime / "edge.sock"))
-        client.sendall(json.dumps({"channel": channel, "after": after}).encode() + b"\n")
+        query: dict[str, object] = {"channel": channel, "after": after}
+        if detail:
+            query["detail"] = True
+        client.sendall(json.dumps(query).encode() + b"\n")
         with client.makefile("rb") as reader:
             try:
                 doc = json.loads(reader.readline(131072))
@@ -122,6 +133,99 @@ async def native_frames(runtime: Path, channel: str, source: str, size: tuple[in
             del pixels
     except (OSError, ValueError, TypeError, KeyError, EOFError, RecursionError):
         raise OSError("本机原画幅订阅不可用") from None
+    finally:
+        if writer is not None:
+            writer.close()
+
+
+async def status_updates(runtime: Path) -> AsyncGenerator[dict[str, object]]:
+    """本地监控桥只需订阅一次目录。长时间无事件代表状态不变，EOF 表示采集进程退出。
+
+    :param runtime: 与 P0 共享的同账号私有目录。
+    :yields: 首次连接或机位变化后的最新健康状态。
+    :raises OSError: 连接结束、对端身份错误或响应格式异常。
+    """
+    private_dir(runtime)
+    async with asyncio.timeout(1):
+        reader, writer = await asyncio.open_unix_connection(runtime / "edge.sock", limit=131072)
+    try:
+        peer = writer.get_extra_info("socket")
+        if struct.unpack("iII", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1] != os.getuid():
+            raise PermissionError("采集端账号不匹配")
+        async with asyncio.timeout(1):
+            writer.write(b'{"op":"status"}\n')
+            await writer.drain()
+            line = await reader.readline()
+        while line:
+            header = json.loads(line)
+            if not isinstance(header, dict) or header.keys() != {"channels"} or not isinstance(header["channels"], dict):
+                raise OSError("采集端状态响应无效")
+            yield header["channels"]
+            line = await reader.readline()
+        raise ConnectionError("采集端状态订阅已断开")
+    except (ValueError, RecursionError) as exc:
+        raise OSError("采集端状态响应无效") from exc
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+async def sample_frames(runtime: Path, channel: str, source: str, size: tuple[int, int], after: str = "",
+                        *, detail: bool = False, native: bool = False) -> AsyncGenerator[tuple[dict[str, object], bytes]]:
+    """一次订阅当前代次，按源帧事件交付紧凑 BGR24，退出作用域即退订。
+
+    :param runtime: 同账户私有运行目录。
+    :param channel: 计划中的机位。
+    :param source: 绑定来源标识。
+    :param size: 已标定源尺寸。
+    :param after: 上次成功消费的游标。
+    :param detail: 使用固定细节档。
+    :param native: 使用源尺寸抽样。
+    :yields: 已核对身份、尺寸、时效和顺序的帧。
+    :raises OSError: 撤权、断流、换代或响应无效。
+    """
+    writer = None
+    try:
+        private_dir(runtime)
+        path = runtime / "edge.sock"
+        info = path.lstat()
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or detail and native:
+            raise OSError
+        if native:
+            native_length(*size)
+        width, height = size if native else DETAIL_SIZE if detail else (WIDTH, HEIGHT)
+        length = width * height * 3
+        scope = {"channel_id": slug(channel), "source_id": slug(source),
+                 "source_width": size[0], "source_height": size[1]}
+        query = dict(scope, op="subscribe", after=after, format="native" if native else "detail" if detail else "standard")
+        async with asyncio.timeout(1.5):
+            reader, writer = await asyncio.open_unix_connection(path, limit=4096)
+            peer = writer.get_extra_info("socket")
+            if struct.unpack("iII", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1] != os.getuid():
+                raise OSError
+            writer.write(json.dumps(query).encode() + b"\n")
+            await writer.drain()
+        epoch, seq = "", 0
+        while True:
+            async with asyncio.timeout(3):
+                meta = json.loads(await reader.readline())
+                if (not isinstance(meta, dict) or meta.get("ok") is not True or meta.get("pixel_format") != "bgr24"
+                        or any(meta.get(k) != v for k, v in scope.items())
+                        or (meta.get("width"), meta.get("height"), meta.get("length")) != (width, height, length)
+                        or not isinstance(meta["epoch"], str) or not re.fullmatch("[A-Za-z0-9]{1,64}", meta["epoch"])
+                        or epoch and meta["epoch"] != epoch or type(meta["seq"]) is not int or meta["seq"] <= seq
+                        or type(meta["recv_mono_ns"]) is not int):
+                    raise OSError
+                epoch, seq = meta["epoch"], meta["seq"]
+                if meta.get("cursor") != f"{epoch}.{seq}" or meta["cursor"] == after:
+                    raise OSError
+                pixels = await reader.readexactly(length)
+                if not 0 <= time.monotonic_ns() - meta["recv_mono_ns"] <= MAX_AGE_NS:
+                    raise OSError
+            yield meta, pixels
+            del pixels
+    except (OSError, ValueError, TypeError, KeyError, EOFError, RecursionError):
+        raise OSError("抽样订阅已失效") from None
     finally:
         if writer is not None:
             writer.close()

@@ -1,4 +1,5 @@
-# Linux x86_64、CPython 3.12/3.13，独立于 P0 的离线分析环境。
+# Linux x86_64。原画幅分析的 CPython 3.12、PyGObject 与 DL Streamer 由 traffic-models.sh 锁定。
+# 非推理工具沿用主机 CPython 3.12/3.13，Python OpenVINO 仅供获准的 0288 外观关联。
 -r requirements.txt
 certifi==2026.2.25 --hash=sha256:027692e4402ad994f1c42e52a4997a9763c646b73e4096e4d5d6db8af1d6f0fa
 charset-normalizer==3.4.4 --hash=sha256:11d694519d7f29d6cd09f6ac70028dba10f92f6cdd059096db198c283794ac86 --hash=sha256:a8a8b89589086a25749f471e6a900d3f662d1d3b6e2e59dcecf787b1cc3a1894 --hash=sha256:7a32c560861a02ff789ad905a2fe94e3f840803362c84fecf1851cb4cf3dc37f

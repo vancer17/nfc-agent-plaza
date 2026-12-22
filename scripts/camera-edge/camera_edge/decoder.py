@@ -10,6 +10,9 @@ from av.container import InputContainer
 from av.video.reformatter import VideoReformatter
 
 WIDTH, HEIGHT = 544, 320  # 订阅端接收的紧凑 BGR24 尺寸。
+DETAIL_SIZE = (864, 480)  # 细节订阅从同一次源帧直接缩放，常规订阅保持原尺寸。
+DETAIL_FLAG = 0x80  # 订阅固定细节尺寸。
+SOURCE_FLAG = 0x40  # 订阅与输入同尺寸的 BGR 抽样，低六位为帧率。
 MAX_AGE_NS = 1_000_000_000  # 解复用后已超过一秒的帧不再交付。
 MAX_GAP_SECONDS = 3  # 呈现时间异常跨越三秒时重建会话。
 type NativeOutput = Callable[[av.VideoFrame, int, Fraction], None]  # 已校验时钟的源帧，独立于分析抽样。
@@ -32,6 +35,8 @@ class Frame:
     input_fps: float | None
     video_bps: int | None
     gop_seconds: float | None
+    detail: bytes = field(default=b"", repr=False)  # 仅本机有细节订阅时生成。
+    source_pixels: bytes = field(default=b"", repr=False)
 
 
 @dataclass(slots=True)
@@ -127,21 +132,29 @@ class _Timeline:
         return pts, base
 
 
-def _pixels(scaler: VideoReformatter, frame: av.VideoFrame) -> bytes:
-    """仅缩放入选视频帧，移除 libav 行对齐字节，向本地消费端交付紧凑副本。"""
-    image = scaler.reformat(frame, width=WIDTH, height=HEIGHT, format="bgr24",
+def _pixels(scaler: VideoReformatter, frame: av.VideoFrame, size: tuple[int, int]) -> bytes:
+    """对入选的解码帧直接缩放并移除 libav 行填充。
+
+    :param scaler: 当前分辨率独占的变换缓存。
+    :param frame: 尚未缩小的源帧。
+    :param size: 预定义的订阅宽高。
+    :returns: 紧凑的 BGR24 副本。
+    """
+    width, height = size
+    image = scaler.reformat(frame, width=width, height=height, format="bgr24",
                             interpolation="BILINEAR", threads=1)
     plane = image.planes[0]
     stride = plane.line_size
-    row = WIDTH * 3
+    row = width * 3
     data = memoryview(plane)
     if stride == row:
-        return bytes(data[:row * HEIGHT])
-    return b"".join(data[i * stride:i * stride + row] for i in range(HEIGHT))
+        return bytes(data[:row * height])
+    return b"".join(data[i * stride:i * stride + row] for i in range(height))
 
 
 def _read(source: InputContainer, fps: Callable[[], int], emit: Callable[[Frame], None],
-          heartbeat: Callable[[str], None], native: NativeOutput | None = None) -> None:
+          heartbeat: Callable[[str], None], native: NativeOutput | None = None,
+          detail: Callable[[], bool] | None = None, source_pixels: Callable[[], bool] | None = None) -> None:
     """解码唯一的视频通道，用源包附带的接收时间追踪 B 帧重排，分别报告预热和主动抽帧。"""
     streams = source.streams.video
     if len(streams) != 1:
@@ -155,6 +168,8 @@ def _read(source: InputContainer, fps: Callable[[], int], emit: Callable[[Frame]
     codec.copy_opaque = True
     clock = _Timeline()
     scaler = VideoReformatter()
+    detail_scaler = VideoReformatter()
+    original = VideoReformatter()
     heartbeat("warmup")
     for packet in source.demux(video):
         if packet.is_corrupt:
@@ -183,7 +198,11 @@ def _read(source: InputContainer, fps: Callable[[], int], emit: Callable[[Frame]
             if monotonic_ns() - recv > MAX_AGE_NS:
                 heartbeat("stale")
                 continue
-            pixels = _pixels(scaler, frame)
+            pixels = _pixels(scaler, frame, (WIDTH, HEIGHT))
+            extra = _pixels(detail_scaler, frame, DETAIL_SIZE) if detail and detail() else b""
+            raw = b""
+            if source_pixels and source_pixels() and frame.width * frame.height <= 4096 * 2160:
+                raw = _pixels(original, frame, (frame.width, frame.height))
             ready = monotonic_ns()
             if ready - recv > MAX_AGE_NS:
                 heartbeat("stale")
@@ -191,11 +210,12 @@ def _read(source: InputContainer, fps: Callable[[], int], emit: Callable[[Frame]
             pts, base = selected
             emit(Frame(pts, base, recv, ready, WIDTH, HEIGHT, pixels,
                        frame.width, frame.height, codec.name,
-                       clock.media.fps, clock.media.bps, clock.media.gop))
+                       clock.media.fps, clock.media.bps, clock.media.gop, extra, raw))
 
 
 def decode(url: str, fps: Callable[[], int], emit: Callable[[Frame], None],
-           heartbeat: Callable[[str], None], native: NativeOutput | None = None) -> None:
+           heartbeat: Callable[[str], None], native: NativeOutput | None = None,
+           detail: Callable[[], bool] | None = None, source_pixels: Callable[[], bool] | None = None) -> None:
     """在独立解码进程打开网关 RTSP 流，按当前档位送帧，错误对外仅返回安全原因。"""
     # FFmpeg 错误可能包含授权链接。只在专属工作进程内关闭其原生日志。
     av.logging.set_level(None)
@@ -205,7 +225,7 @@ def decode(url: str, fps: Callable[[], int], emit: Callable[[Frame], None],
             "rtsp_transport": "tcp", "allowed_media_types": "video",
             "analyzeduration": "500000", "probesize": "262144",
         }) as source:
-            _read(source, fps, emit, heartbeat, native)
+            _read(source, fps, emit, heartbeat, native, detail, source_pixels)
     except (av.error.HTTPUnauthorizedError, av.error.HTTPForbiddenError, av.error.PermissionError):
         raise PermissionError("视频源拒绝授权") from None
     except av.error.FFmpegError:

@@ -11,9 +11,11 @@ from base64 import b64encode
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from socketserver import UnixStreamServer
+from urllib.parse import parse_qs, urlsplit
 
 from camera_edge.config import read_private
 from camera_edge.owner import _create, _load, _template
+from camera_edge.sources import parse_source
 
 
 class OwnerTests(unittest.TestCase):
@@ -90,6 +92,17 @@ class OwnerTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
                 self.assertEqual(read_private(output)["token"], "V1:private")
                 self.assertNotIn("222", output.read_text())
+                # 默认请求高清，显式改用标清时仍应绑定同一镜头。
+                hd = parse_source(read_private(output))
+                self.assertEqual(parse_qs(urlsplit(hd.url).query)["subtype"], ["hd"])
+                alternate = self.owner / "sd.json"
+                subprocess.run(
+                    cmd + ["--quality", "sd", "--previous", str(output), "--output", str(alternate)],
+                    timeout=10, capture_output=True, check=True,
+                )
+                sd = parse_source(read_private(alternate))
+                self.assertEqual(parse_qs(urlsplit(sd.url).query)["subtype"], ["sd"])
+                self.assertEqual(sd.identity, hd.identity)
                 items[0]["url"] = base + "333"
                 for args in (
                     ["--output", str(output)],

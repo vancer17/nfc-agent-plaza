@@ -10,11 +10,12 @@ from heapq import merge
 from math import isfinite
 from pathlib import Path
 
-from camera_edge.config import read_private, slug
-from camera_edge.decoder import HEIGHT, WIDTH
+from camera_edge import HEIGHT, WIDTH, native_length, read_private, slug
 
 from .config import Channel, Plan, integer
-from .inference import Box
+from .inference import Box, sample_size
+
+__all__ = ["HEIGHT", "WIDTH", "Sample", "replay", "subscribed", "synthetic"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +31,8 @@ class Sample:
     degraded: bool = False
     pixels: bytes = field(default=b"", repr=False)
     boxes: tuple[Box, ...] | None = field(default=None, repr=False)
+    detail: bool = False  # 兼容已部署核查订阅的细节画幅，正式分析固定请求原画幅。
+    native: bool = False  # 源画幅 BGR24，由模型按原片比例预处理。
 
     @property
     def cursor(self) -> str:
@@ -37,16 +40,27 @@ class Sample:
         return f"{self.epoch}.{self.seq}"
 
 
-def subscribed(c: Channel, meta: dict[str, object], pixels: bytes, now_ns: int) -> Sample:
-    """校验最新帧来源、标定画幅、序号、实际采样率、时间基和紧凑 BGR 布局。"""
+def subscribed(c: Channel, meta: dict[str, object], pixels: bytes, now_ns: int, *,
+               detail: bool = False, native: bool = False) -> Sample:
+    """校验来源、标定、时钟及请求画幅，禁止用上一规格的低清快照充当细节帧。
+
+    :param c: 计划中的机位。
+    :param meta: P0 的抽帧元数据。
+    :param pixels: 本次紧凑 BGR24 帧。
+    :param now_ns: 当前单调时间。
+    :param detail: 已有旁路是否请求细节采样。
+    :param native: 是否请求原画幅分析采样。
+    :returns: 源时钟有效的单帧样本。
+    """
+    width, height = sample_size(c, detail=detail, native=native)
     epoch, base, wall = meta.get("epoch"), meta.get("time_base"), meta.get("observed_utc")
     seq = integer(meta.get("seq"), 1, 2**63 - 1)
     if (meta.get("ok") is not True or meta.get("source_id") != c.source or meta.get("channel_id") != c.key
             or not isinstance(epoch, str) or not epoch.isalnum() or len(epoch) > 64
             or meta.get("cursor") != f"{epoch}.{seq}" or not isinstance(base, list) or len(base) != 2
             or not isinstance(wall, str) or (meta.get("source_width"), meta.get("source_height")) != c.size
-            or (meta.get("width"), meta.get("height"), meta.get("pixel_format")) != (WIDTH, HEIGHT, "bgr24")
-            or meta.get("length") != len(pixels) or len(pixels) != WIDTH * HEIGHT * 3):
+            or (meta.get("width"), meta.get("height"), meta.get("pixel_format")) != (width, height, "bgr24")
+            or meta.get("length") != len(pixels) or len(pixels) != width * height * 3):
         raise ValueError("订阅身份或画幅不匹配")
     integer(meta.get("configured_fps"), c.fps, c.fps)
     received = integer(meta.get("recv_mono_ns"), 1, now_ns)
@@ -57,7 +71,7 @@ def subscribed(c: Channel, meta: dict[str, object], pixels: bytes, now_ns: int) 
     at = datetime.fromisoformat(wall)
     if at.tzinfo is None:
         raise ValueError("帧交付时间缺失时区")
-    return Sample(c.key, epoch, seq, pts * scale, at.timestamp(), received, rate < c.fps, pixels)
+    return Sample(c.key, epoch, seq, pts * scale, at.timestamp(), received, rate < c.fps, pixels, detail=detail, native=native)
 
 
 def _box(value: object) -> Box:
@@ -93,9 +107,17 @@ def synthetic(plan: Plan, path: Path) -> Iterator[Sample]:
 
 
 def _movie(channel: Channel, root: Path, clip: dict[str, object]) -> Iterator[Sample]:
-    """仅从清单同目录读取校验过的本地单视频。按源 PTS 抽帧，独立锚定首帧。"""
+    """复用实时原画幅规格，按源 PTS 抽帧，不对缺帧补图。
+
+    :param channel: 清单中已授权的机位。
+    :param root: 本次只读回放清单所在目录。
+    :param clip: 绑定来源、文件摘要与首帧 UTC 的视频描述。
+    :yields: 按登记帧率选出的原尺寸 BGR24 样本。
+    :raises ValueError: 录像、采集身份或时钟校验失败。
+    """
     import av
 
+    native_length(*channel.size)
     name, anchor = clip.get("file"), clip.get("first_utc")
     if (clip.keys() != {"channel", "source_id", "file", "epoch", "sha256", "first_utc"}
             or clip["source_id"] != channel.source or not isinstance(name, str)
@@ -131,14 +153,19 @@ def _movie(channel: Channel, root: Path, clip: dict[str, object]) -> Iterator[Sa
                     continue
                 step = Fraction(1, channel.fps)
                 due += (1 + (pts - due) // step) * step
-                image = frame.reformat(width=WIDTH, height=HEIGHT, format="bgr24", interpolation="BILINEAR", threads=1)
+                image = frame.reformat(format="bgr24", interpolation="BILINEAR", threads=1)
                 seq += 1
                 yield Sample(channel.key, epoch, seq, pts, anchor + float(pts - origin),
-                             pixels=image.to_ndarray().tobytes())
+                             pixels=image.to_ndarray().tobytes(), native=True)
 
 
 def replay(plan: Plan, manifest: Path) -> Iterator[Sample]:
-    """各路按独立校时后首帧时间归并，每次每路至多一个文件，分段需单独回放。"""
+    """各路按校时后的首帧时间归并，保留与实时分析相同的原画幅。
+
+    :param plan: 当前离线计划。
+    :param manifest: 视频与 UTC 锚点清单。
+    :yields: 顺序合并后的样本。
+    """
     plan.scheduled_end()
     doc = read_private(manifest)
     clips = doc.get("clips")

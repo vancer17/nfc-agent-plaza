@@ -10,32 +10,39 @@ import sys
 import time
 from contextlib import ExitStack
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from camera_edge.client import request
-from camera_edge.config import private_dir, read_private
-from camera_edge.decoder import MAX_AGE_NS
+from camera_edge import (
+    MAX_AGE_NS,
+    native_length,
+    private_dir,
+    read_private,
+    request_sample,
+)
 
 from .config import Plan, load_plan
 from .delivery import receiver, send
-from .engine import Engine
-from .frames import replay, subscribed, synthetic
-from .inference import Detector
 from .maintenance import camera_access
-from .service import serve
 from .store import Store
+
+if TYPE_CHECKING:
+    from .inference import Detector
 
 
 def arguments() -> argparse.Namespace:
-    """所有资源路径只在入口解析。脱离实时服务的回放必须另选数据库。"""
+    """所有资源路径只在入口解析。脱离实时服务的回放必须另选数据库。
+
+    :returns: 已解析的本机命令和参数。
+    """
     home = Path.home()
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "nfc-camera-edge"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=home / ".config/nfc-camera-edge/traffic.json")
     parser.add_argument("--model", type=Path,
-                        default=home / ".local/share/nfc-camera-traffic/models/person-detection-retail-0013.xml")
+                        default=home / ".local/share/nfc-camera-traffic/models/yolox_s.xml")
     parser.add_argument("--db", type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("check", help="检查配置、加载 CPU 检测器并验证固定模型")
+    commands.add_parser("check", help="检查配置、加载检测器并验证固定模型")
     for name in ("serve", "preview"):
         sub = commands.add_parser(name)
         sub.add_argument("--runtime", type=Path, default=runtime)
@@ -86,14 +93,19 @@ def _delivery(args: argparse.Namespace, plan: Plan, db: Path) -> None:
 
 
 def _preview(args: argparse.Namespace, plan: Plan) -> None:
-    """预览只取所选通道的单帧，并在交付给本机窗口前再次核验授权。"""
+    """预览只取所选通道的单帧，并在交付给本机窗口前再次核验授权。
+
+    :param args: 运行目录、配置和预览通道。
+    :param plan: 已通过校验的授权计划。
+    """
     from .calibration import preview
+    from .frames import subscribed
 
     private_dir(args.runtime)
     if args.channel not in plan.channels or not plan.active(time.time()):
         raise PermissionError("通道或时段未授权")
     channel = plan.channels[args.channel]
-    meta, pixels = request(args.runtime, channel.key)
+    meta, pixels = request_sample(args.runtime, channel.key)
     now = time.monotonic_ns()
     frame = subscribed(channel, meta, pixels, now)
     if (now - frame.received > MAX_AGE_NS or not plan.active(frame.utc)
@@ -107,21 +119,51 @@ def _preview(args: argparse.Namespace, plan: Plan) -> None:
     preview(channel, pixels, expires_at=plan.end, allowed=allowed)
 
 
+def _detector(model: Path, plan: Plan) -> "Detector":
+    """只在分析入口为核准画幅预建原图管线。
+
+    :param model: 固定工件的 XML 路径。
+    :param plan: 提供各机位核准的源尺寸。
+    :returns: 由调用者在退出时关闭的共享检测器。
+    :raises ValueError: 任一机位的原画幅超出 P0 订阅范围。
+    """
+    from .inference import Detector
+
+    sizes = {channel.size for channel in plan.channels.values()}
+    for size in sizes:
+        native_length(*size)
+    return Detector(model, sizes=sizes)
+
+
 def run(args: argparse.Namespace) -> None:
-    """在独占分析写锁下消费计划。查询与补传可与分析并行，离线验收库必须为空。"""
+    """在独占分析写锁下消费计划。查询与补传可与分析并行，离线验收库必须为空。
+
+    :param args: 已解析的命令行参数。
+    :raises ValueError: 尝试复用正式库回放或使用不匹配的授权计划。
+    """
     plan = load_plan(args.config)
     if args.command == "preview":
         return _preview(args, plan)
     if args.command == "check":
         from .association import Association
-        Detector(args.model)
-        if plan.route:
-            Association(plan.route)
-        print(json.dumps({"mode": plan.mode, "channels": {k: v.kinds for k, v in plan.channels.items()},
-                          "association": bool(plan.route)}))
+        from .tracking import ByteTracker
+
+        with _detector(args.model, plan) as detector:
+            for channel in plan.channels.values():
+                ByteTracker(channel)
+            if plan.route:
+                Association(plan.route)
+            print(json.dumps({"mode": plan.mode, "detector": detector.name,
+                              "channels": {k: v.kinds for k, v in plan.channels.items()},
+                              "association": bool(plan.route)}))
         return
     default = Path.home() / ".local/state/nfc-camera-traffic/traffic.sqlite"
     db = args.db or default
+    offline = args.command in ("replay", "synthetic")
+    if offline:
+        plan.scheduled_end()
+        if db.resolve() == default.resolve() or db.exists():
+            raise ValueError("回放需指定全新的独立 --db")
     private_dir(db.parent, create=True)
     if db.is_symlink():
         raise ValueError("数据库不能为符号链接")
@@ -131,14 +173,15 @@ def run(args: argparse.Namespace) -> None:
         raise ValueError("验收接收端必须使用独立数据库")
     if args.command in ("send", "receive"):
         return _delivery(args, plan, db)
-    offline = args.command in ("replay", "synthetic")
-    if offline:
-        plan.scheduled_end()
-    if offline and (db.resolve() == default.resolve() or db.exists()):
-        raise ValueError("离线验收需指定全新的独立 --db")
     with ExitStack() as stack:
         if args.command == "serve":
+            from .service import serve
+
             stack.enter_context(camera_access(args.runtime, args.config, plan))
+        model = (stack.enter_context(_detector(args.model, plan))
+                 if args.command in ("serve", "replay") else None)
+        if offline:
+            os.close(os.open(db, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
         if args.command not in ("query", "export"):
             lock = stack.enter_context(db.with_name(db.name + ".lock").open("ab"))
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -154,12 +197,16 @@ def run(args: argparse.Namespace) -> None:
                 store.export(start, end, sys.stdout)
             return
         if args.command == "serve":
-            result = serve(plan, store, Detector(args.model), args.config, args.runtime)
+            assert model is not None
+            result = serve(plan, store, model, args.config, args.runtime)
         else:
+            from .engine import Engine
+            from .frames import replay, synthetic
+
             audit = stack.enter_context(args.audit.open("x", encoding="utf-8")) if args.audit else None
-            boxes = args.command == "synthetic"
-            engine = Engine(plan, store, None if boxes else Detector(args.model), audit)
-            for sample in (synthetic if boxes else replay)(plan, args.input):
+            engine = Engine(plan, store, model, audit)
+            frames = synthetic(plan, args.input) if model is None else replay(plan, args.input)
+            for sample in frames:
                 engine.push(sample)
             engine.finish(plan.scheduled_end())
             result = engine.status()

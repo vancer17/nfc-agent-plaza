@@ -1,0 +1,25 @@
+# 可选的局域网分发，与正式监控桥共用已遮挡的 H.264，不另行连接摄像头。
+[Unit]
+Description=AI Plaza authenticated LAN RTSP relay
+After=network.target nfc-camera-monitor.service
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=%h/.local/share/nfc-lan-rtsp
+ExecStart=%h/.local/share/nfc-lan-rtsp/mediamtx %h/.config/nfc-lan-rtsp/mediamtx.yml
+RuntimeDirectory=nfc-lan-rtsp
+RuntimeDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+LimitCORE=0
+MemoryMax=384M
+TasksMax=96
+Restart=always
+RestartSec=5s
+TimeoutStopSec=8s
+LogRateLimitIntervalSec=1min
+LogRateLimitBurst=50
+
+[Install]
+WantedBy=default.target

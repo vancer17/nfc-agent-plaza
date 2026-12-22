@@ -13,7 +13,7 @@ from contextlib import closing, contextmanager
 from types import FrameType
 
 from .archive import parse_archive, record
-from .decoder import Frame, decode
+from .decoder import DETAIL_FLAG, SOURCE_FLAG, Frame, decode
 from .native import NativeTap
 from .sources import Source, parse_source, resolve, xiaomi_accounts
 
@@ -99,18 +99,34 @@ def gateway(binary: str, source: Source) -> Iterator[str]:
 def _decode(data: dict[str, object]) -> None:
     """处理帧率调节，向监督进程交付像素和同一次解码的时间戳。"""
     fps = int(str(data["fps"]))
+    options = 0
 
     def control() -> None:
-        """每个字节代表新采样频率，父进程退出时关闭本会话。"""
-        nonlocal fps
+        """每个字节代表目标帧率与细节订阅状态，父进程退出时关闭本会话。"""
+        nonlocal fps, options
         while command := sys.stdin.buffer.read(1):
-            if 1 <= command[0] <= 10:
-                fps = command[0]
+            target = command[0] & ~(DETAIL_FLAG | SOURCE_FLAG)
+            if 1 <= target <= 10:
+                fps, options = target, command[0]
         os.killpg(os.getpgrp(), signal.SIGTERM)
 
     def rate() -> int:
         """返回当前生效的采样档位。"""
         return fps
+
+    def wants_detail() -> bool:
+        """在抽帧后读取当前订阅状态，避免未订阅时额外缩放。
+
+        :returns: 本机是否需要高分辨率采样。
+        """
+        return bool(options & DETAIL_FLAG)
+
+    def wants_source() -> bool:
+        """检查独立的原尺寸分析订阅。
+
+        :returns: 当前抽样是否额外交付原尺寸像素。
+        """
+        return bool(options & SOURCE_FLAG)
 
     def emit(frame: Frame) -> None:
         """按帧传输元数据和只读像素，保留接收及预处理时间。"""
@@ -118,8 +134,13 @@ def _decode(data: dict[str, object]) -> None:
              width=frame.width, height=frame.height, codec=frame.codec, fps=fps,
              source_width=frame.source_width, source_height=frame.source_height,
              input_fps=frame.input_fps, video_bps=frame.video_bps, gop_seconds=frame.gop_seconds,
-             recv_mono_ns=frame.recv_mono_ns, ready_mono_ns=frame.ready_mono_ns)
+             recv_mono_ns=frame.recv_mono_ns, ready_mono_ns=frame.ready_mono_ns, detail=bool(frame.detail),
+             source_pixels=bool(frame.source_pixels))
         sys.stdout.buffer.write(frame.pixels)
+        if frame.detail:
+            sys.stdout.buffer.write(frame.detail)
+        if frame.source_pixels:
+            sys.stdout.buffer.write(frame.source_pixels)
         sys.stdout.buffer.flush()
 
     source = data["source"]
@@ -130,7 +151,7 @@ def _decode(data: dict[str, object]) -> None:
                     str(data["source_id"]), str(data["epoch"]))
     with closing(tap), gateway(str(data["binary"]), parse_source(source)) as url:
         send("connected", url=url)
-        decode(url, rate, emit, send, tap.offer)
+        decode(url, rate, emit, send, tap.offer, wants_detail, wants_source)
 
 
 def _archive(data: dict[str, object]) -> None:

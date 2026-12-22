@@ -5,6 +5,8 @@
 可选的[门店客流分析服务](traffic.md)通过上述本机接口消费画面。它独立安装、独立授权，采集环境无需安装推理依赖。
 工作台的[门店监控与现场取景](monitor.md)支持按需原帧率预览。P0 只向同账号的受控监控桥提供独立原画幅分支，浏览器只能接收按授权遮挡后的画面。查看权限、热度权限和安装任务需要单独签发。
 
+[追踪回放核查](tracking-review.md)复用正式分析引擎，使用独立数据库检查同帧观测与业务事件。摄像头默认请求高清主码流，实际画幅以采集状态为准；配置与标定须对应同一来源和画幅。
+
 ## 安装与运行
 
 使用独立的门店服务账号，准备 systemd 用户会话、cgroup v2、Python 3.12 或 3.13、venv、curl。用与业务软件相同的主机测试时，先记录营业高峰的 CPU 基线。脚本从 [go2rtc v1.10.0](https://github.com/AlexxIT/go2rtc/releases/tag/v1.10.0) 和 Python 包索引下载固定的 Linux x86_64 文件，核对 SHA-256 后使用。离线安装可将对应架构的两个 wheel 与名为 `go2rtc` 的发行程序置于同一独立目录，传给 `bash install.sh /绝对路径`。
@@ -33,22 +35,33 @@ python -m camera_edge status
 
 每个通道由一个子进程监督本路网关、执行软件解码。同一条分析流共享给多个消费者。网关关闭 Web 管理面，按照[上游回环认证行为](https://github.com/AlexxIT/go2rtc/blob/v1.10.0/internal/rtsp/README.md)使用随机端口和每代随机流名，授权信息通过匿名管道和内存文件传递。公开订阅点为 `$XDG_RUNTIME_DIR/nfc-camera-edge/edge.sock`，仅接受同一 Linux UID。该账号下的其他进程属于同一信任范围。应独立部署并限制可访问的网络和系统目录。
 
-```python
-import os
-from pathlib import Path
-from camera_edge.client import request
+实时消费者使用 `sample_frames` 长连接。下例中的机位、来源和画幅须与本地授权计划一致。断开或切代将结束本次迭代，重连前重新核实计划。
 
-runtime = Path(os.environ["XDG_RUNTIME_DIR"]) / "nfc-camera-edge"
-cursor = ""
-meta, pixels = request(runtime, "door", cursor)
-if meta["ok"]:
-    cursor = meta["cursor"]
-    print(meta["epoch"], meta["seq"], meta["pts"], meta["time_base"], len(pixels))
+```python
+import asyncio
+import os
+from contextlib import aclosing
+from pathlib import Path
+
+from camera_edge import sample_frames
+
+
+async def preview(runtime: Path) -> None:
+    """按新帧事件检查授权输入的时序。
+
+    :param runtime: P0 的私有运行目录。
+    """
+    async with aclosing(sample_frames(runtime, "door", "camera-a", (1280, 720))) as source:
+        async for meta, pixels in source:
+            print(meta["epoch"], meta["seq"], meta["pts"], meta["time_base"], len(pixels))
+
+
+asyncio.run(preview(Path(os.environ["XDG_RUNTIME_DIR"]) / "nfc-camera-edge"))
 ```
 
-后续调用带上各自的上次游标，按需轮询。每路只保留一张完整帧，慢读者用同一代内的序号差统计未消费帧。无更新、未知通道、未连接、帧龄超一秒时 `ok=false` 且返回空字节，服务离线抛出 `OSError`。请勿把缺帧时段当作无人到店。调用 `request(runtime)` 只返回状态，不读图。
-
-- 像素为逐行紧凑的 544×320 BGR24，不含音频。元数据中的 `source_id, channel_id, epoch, seq` 组合标识单帧。视频时间取 `pts × time_base[0] / time_base[1]` 秒，`observed_utc` 为边缘机观测时刻。用 `recv_mono_ns` 到消费完成的差值衡量本机延迟，起点为本机解复用读到视频包的时刻，`ready_mono_ns` 为解码及预处理完成时间。
+- 每路保留最新采样，慢读者可用同一代内的序号差统计未消费帧。缺帧时段不能计作无人到店。默认输出逐行紧凑的 544×320 BGR24，不含音频。`detail=True` 订阅 864×480 同帧图，`native=True` 获取源画幅 BGR24。三者使用同一解码、代次与采样游标，独立于原帧率预览。
+- 只关心机位状态时用 `camera_edge.status_updates(runtime)`。首次立即返回当前状态，后续只在上下线、来源代次、画幅、画面过期或配置变化时通知。单次诊断可用 `camera_edge.request_sample(runtime)` 读取健康快照，传入机位和上次游标可取一帧。无更新、通道错误、未连接或过期时单次帧请求返回 `ok=false` 和空字节。
+- 元数据中的 `source_id, channel_id, epoch, seq` 组合标识单帧。视频时间取 `pts × time_base[0] / time_base[1]` 秒，`observed_utc` 为边缘机观测时刻。用 `recv_mono_ns` 到消费完成的差值衡量本机延迟，起点为本机解复用读到视频包的时刻，`ready_mono_ns` 为解码及预处理完成时间。
 - `status` 的 `media` 给出实际编码、源宽高、按源 PTS 统计的 `input_fps`、视频负载比特率 `video_bps` 和最近关键帧间隔 `gop_seconds`。至少完成两秒统计窗口或两个有效关键帧后才有对应值。码率不含协议开销。主动降采样、预热拒收、过龄、切代、重启及快照次数单独计数。快照次数不等于订阅者已处理数。
 - `unbound` 为未绑定，`invalid`、`duplicate` 需修正私有来源。连接后等待可解码关键帧和连续呈现时间，再从 `warmup` 进入 `online`。首次取帧超时、格式变化、时间跳变、损坏、网关或工作进程退出触发本路重连。超过 3 秒无有效帧标记停滞，恢复时切代，持续 10 秒无帧则重启。重试有随机退避，最长 30 秒。订阅者必须在 `epoch` 改变时清理旧轨迹。
 - `auth_required` 表示明确的授权拒绝，需重新授权和替换来源。`upstream_udp_timeout` 表示上游 UDP 等待超时，先核实相机 IP、局域网路由、设备隔离与网络出口。其他上游媒体错误可能只报告 `media_error`。服务保留健康连接，单路错误不重启其他通道。调试使用 `journalctl --user -u nfc-camera-edge.service`，不启用上游原始日志。

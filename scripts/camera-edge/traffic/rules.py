@@ -87,6 +87,7 @@ class _Visit:
 
     stable: _Stable = field(default_factory=_Stable)
     entered: float | None = None
+    missing_seconds: float = 0.0
 
     def cut(self, key: str, last: float) -> list[Event]:
         """截断未闭合的区内片段，两个端点都缺失时只计一次。"""
@@ -101,23 +102,27 @@ class _Visit:
         if resumed:
             self.stable.pending = 0
             if here == self.stable.current == 1:
-                events.append(Event(key, "estimated", at, at - last))
+                # 只保留会话对应关系；未观测区间不计入完成停留时长。
+                self.missing_seconds += at - last
             elif not here or here != self.stable.current:
                 # 遮挡跨越边界时无法得知进出时刻，禁止补出一次完整的停留。
                 events.extend(self.cut(key, last))
-                self.stable, self.entered = _Stable(), None
+                self.stable, self.entered, self.missing_seconds = _Stable(), None, 0.
 
         before = self.stable.current
         if self.stable.change(here, at, confirm) and before:
             event_at = self.stable.since
             if here == 1:
                 self.entered = event_at
+                self.missing_seconds = 0.
                 events.append(Event(key, "enter", event_at))
             elif self.entered is None:
                 events.append(Event(key, "left", event_at))
             else:
-                events.append(Event(key, "dwell", event_at, event_at - self.entered))
+                events.append(Event(key, "dwell", event_at,
+                                    max(0., event_at - self.entered - self.missing_seconds)))
                 self.entered = None
+                self.missing_seconds = 0.
         return events
 
 
@@ -129,6 +134,17 @@ class _Person:
     visible_since: float | None
     gate: _Passage = field(default_factory=_Passage)
     visits: dict[str, _Visit] = field(default_factory=dict)
+    position_last: float | None = None
+    position_active: bool = False
+
+    def lose_position(self, door: Door | None) -> list[Event]:
+        """停止空间连续性，短期保留停留会话，不跨未知位置补穿线。"""
+        events = []
+        if door and self.gate.crossed is not None:
+            events.append(Event(door.key, "uncertain", self.gate.crossed))
+        self.gate = _Passage()
+        self.position_active = False
+        return events
 
     def disappear(self, view: str, door: Door | None, *, cut: bool) -> list[Event]:
         """首次消失即结算可见秒数，禁止跨过漏检或断流推断过门。"""
@@ -137,22 +153,21 @@ class _Person:
         events = [Event(view, "visible", self.last, self.last - self.visible_since)]
         if cut:
             events.append(Event(view, "right", self.last))
-        if door and self.gate.crossed is not None:
-            events.append(Event(door.key, "uncertain", self.gate.crossed))
-        self.gate = _Passage()
+        events.extend(self.lose_position(door))
         self.visible_since = None
         return events
 
     def truncate(self) -> list[Event]:
         """在离开容忍窗口或全路重置时结算未完成的区域停留。"""
-        return [event for key, visit in self.visits.items() for event in visit.cut(key, self.last)]
+        last = self.position_last if self.position_last is not None else self.last
+        return [event for key, visit in self.visits.items() for event in visit.cut(key, last)]
 
 
 class Rules:
     """单通道、单采集代次的门线、默认视野和标定区规则，共用一次跟踪输出。"""
 
     def __init__(self, view: str, door: Door | None, zones: tuple[Zone, ...], *,
-                 confirm: float = 0.1, grace: float = 0.4, heat: HeatGrid | None = None) -> None:
+                 confirm: float = 0.1, grace: float = 1.0, heat: HeatGrid | None = None) -> None:
         """核验几何和独立的统计键。确认时间和遮挡窗口均以秒计。"""
         keys = [view, *(zone.key for zone in zones)]
         if door is not None:
@@ -169,17 +184,32 @@ class Rules:
         self.heat = heat
         self._people: dict[int, _Person] = {}
         self._last: float | None = None
+        self.spatial_complete = False
+
+    def gap(self, at: float) -> list[Event]:
+        """暂停事实计量，保留有界待恢复会话；缺测不是成功的零人观测。"""
+        if not isfinite(at) or self._last is not None and at < self._last:
+            return []
+        events: list[Event] = []
+        for key, person in list(self._people.items()):
+            events.extend(person.disappear(self.view, self.door, cut=False))
+            events.extend(person.lose_position(self.door))
+            if at - person.last > self.grace + _TIME_EPS:
+                events.extend(person.truncate())
+                del self._people[key]
+        self.spatial_complete = False
+        if self.heat is not None:
+            self.heat.observe(at, [])
+        return events
 
     def update(self, at: float, tracks: list[Track]) -> tuple[dict[str, int], list[Event]]:
         """成功分析一帧，返回当前可信在场人数和已确认的匿名事件。低分框仅在跟踪器参与关联。"""
         if not isfinite(at) or self._last is not None and at <= self._last:
-            raise ValueError("观测时间必须单调递增")
-        visible = [t for t in tracks if t.local_id >= 0 and t.score >= 0.5]
+            return {}, []
+        visible = [t for t in tracks if t.countable]
         seen = {t.local_id for t in visible}
         if len(visible) != len(seen):
             raise ValueError("同帧重复轨迹")
-        if self.heat is not None:
-            self.heat.observe(at, visible)
         self._last = at
         counts = {zone.key: 0 for zone in self.zones}
         counts[self.view] = len(visible)
@@ -192,25 +222,52 @@ class Rules:
                 events.extend(person.truncate())
                 del self._people[key]
 
+        incomplete = (any(t.previewable and not t.countable for t in tracks)
+                      or any(p.visible_since is None and key not in seen for key, p in self._people.items()))
+        self.spatial_complete = not incomplete and all(t.spatial_valid for t in visible)
+        if incomplete:
+            counts.pop(self.view)
+        if not self.spatial_complete:
+            for zone in self.zones:
+                counts.pop(zone.key)
+        if self.heat is not None:
+            self.heat.observe(at, visible if self.spatial_complete else [])
+
         for track in visible:
             if track.local_id not in self._people:
                 self._people[track.local_id] = _Person(at, at)
             person = self._people[track.local_id]
-            resumed = person.visible_since is None
-            if resumed:
+            if person.visible_since is None:
                 person.visible_since = at
+            if not track.spatial_valid:
+                events.extend(person.lose_position(self.door))
+                if (person.position_last is not None
+                        and at - person.position_last > self.grace + _TIME_EPS):
+                    events.extend(person.truncate())
+                    person.visits.clear()
+                    person.position_last = None
+                person.last = at
+                continue
+            resumed = person.position_last is not None and not person.position_active
+            last = person.position_last if person.position_last is not None else at
+            if resumed and at - last > self.grace + _TIME_EPS:
+                events.extend(person.truncate())
+                person.visits.clear()
+                resumed = False
             p = track.foot
             if self.door:
-                events.extend(person.gate.observe(self.door, p, person.last, at, self.confirm))
+                events.extend(person.gate.observe(self.door, p, last, at, self.confirm))
             for zone in self.zones:
                 if zone.key not in person.visits:
                     person.visits[zone.key] = _Visit()
                 visit = person.visits[zone.key]
                 here = position(zone.polygon, p, _MARGIN)
-                events.extend(visit.observe(zone.key, here, person.last, at, self.confirm, resumed))
+                events.extend(visit.observe(zone.key, here, last, at, self.confirm, resumed))
                 # 实时人数基于本帧可靠足点，边缘缓冲带沿用已确认侧别。
-                counts[zone.key] += int((here or visit.stable.current) == 1)
+                if zone.key in counts:
+                    counts[zone.key] += int((here or visit.stable.current) == 1)
             person.last = at
+            person.position_last, person.position_active = at, True
         return counts, events
 
     def open_counts(self) -> dict[str, int]:
@@ -227,8 +284,11 @@ class Rules:
         """断流、代次变更或重启前截断所有片段，新的第一帧只重新建立状态。"""
         events: list[Event] = []
         for person in self._people.values():
+            if person.visible_since is None:
+                events.append(Event(self.view, "right", person.last))
             events.extend(person.disappear(self.view, self.door, cut=True))
             events.extend(person.truncate())
         self._people.clear()
         self._last = None
+        self.spatial_complete = False
         return events

@@ -20,7 +20,7 @@ _ZONE = Zone("shelf", _box(0.5, 1))
 
 def _track(x: float, y: float = 0.5, identity: int = 1, score: float = 0.9) -> Track:
     """从归一化足点生成实际画幅的人体框，中心点与足点分处不同行。"""
-    return Track(identity, (x * 544 - 8, y * 320 - 60, x * 544 + 8, y * 320), score)
+    return Track(identity, (x * 544 - 8, y * 320 - 60, x * 544 + 8, y * 320), score, position_valid=True)
 
 
 def _walk(rules: Rules, xs: list[float], y: float = 0.5, start: float = 0.) -> list[Event]:
@@ -151,21 +151,20 @@ class PresenceTests(unittest.TestCase):
         self.assertEqual(counts, {"v": 2, "shelf": 2, "desk": 1})
 
     def test_short_occlusion(self) -> None:
-        """短遮挡期间人数为零，视野时长断开，区内估计时间独立记录。"""
+        """短遮挡期间人数未知，保留会话但完成停留不包含缺测时间。"""
         rules = Rules("v", None, (_ZONE,))
         _walk(rules, [0.3, 0.4, 0.6, 0.7])
         counts, events = rules.update(0.8, [])
-        self.assertEqual(counts, {"v": 0, "shelf": 0})
+        self.assertEqual(counts, {})
         self.assertEqual(events, [Event("v", "visible", 0.6, 0.6)])
         result = _walk(rules, [0.8, 0.4, 0.3], start=1)
-        self.assertEqual([e.kind for e in result], ["estimated", "dwell"])
+        self.assertEqual([e.kind for e in result], ["dwell"])
         self.assertAlmostEqual(result[0].seconds, 0.4)
-        self.assertAlmostEqual(result[1].seconds, 0.8)
 
     def test_occlusion_across_boundary_or_timeout(self) -> None:
         """缺席期间越界或超过容忍窗后恢复均需截断，禁止补算完整停留。"""
         for at, x in ((1.0, 0.3), (1.2, 0.6)):
-            rules = Rules("v", None, (_ZONE,))
+            rules = Rules("v", None, (_ZONE,), grace=.4)
             _walk(rules, [0.3, 0.4, 0.6, 0.7])
             rules.update(0.8, [])
             result = _walk(rules, [x, x, 0.3, 0.3], start=at)
@@ -176,9 +175,8 @@ class PresenceTests(unittest.TestCase):
         """跟踪器未确认编号与低分检测不创建人数，重复样本拒绝且不污染后续观测。"""
         rules = Rules("v", None, ())
         counts, _ = rules.update(10., [_track(0.6, identity=-1), _track(0.4, score=0.2)])
-        self.assertEqual(counts, {"v": 0})
-        with self.assertRaises(ValueError):
-            rules.update(10., [])
+        self.assertEqual(counts, {})
+        self.assertEqual(rules.update(10., []), ({}, []))
         with self.assertRaises(ValueError):
             rules.update(10.1, [_track(0.4), _track(0.6)])
         self.assertEqual(rules.update(10.1, [_track(0.5)])[0], {"v": 1})

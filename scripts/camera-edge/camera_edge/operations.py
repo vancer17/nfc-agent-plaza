@@ -146,10 +146,27 @@ def active_inputs(home: Path) -> dict[str, tuple[str, str]]:
     :param home: 登记机位、来源绑定和独立分析开关所在的私有目录。
     :returns: 有权限、无冲突且采集与分析均开启的机位，不含连接地址和凭据。
     """
+    return _inputs(home, analysis=True)
+
+
+def preview_inputs(home: Path) -> dict[str, tuple[str, str]]:
+    """用于标定的已绑定机位。分析开关关闭时仍允许核准取景，不影响互联准入。
+
+    :param home: P0 私有配置目录。
+    :returns: 已启用机位的来源及绑定摘要。
+    """
+    return _inputs(home, analysis=False)
+
+
+def _inputs(home: Path, *, analysis: bool) -> dict[str, tuple[str, str]]:
+    """分析和取景都核验实际设备绑定，分析另须启用分析开关。"""
     settings = load_settings(home)
     result: dict[str, tuple[str, str]] = {}
     for key, access in inspect_bindings(settings).items():
-        if access.state != "bound" or not read_state(home, key).analysis:
+        if access.state != "bound":
+            continue
+        state = read_state(home, key)
+        if not state.enabled or (analysis and not state.analysis):
             continue
         source = parse_source(access.data)
         if source.kind == "xiaomi":

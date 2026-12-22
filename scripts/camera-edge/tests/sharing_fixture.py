@@ -36,7 +36,7 @@ def seconds(root: Path, first: int, until: int, *, valid: float = 1., entries: i
 
 
 def seed(root: Path, start: int, *, end: int | None = None, owner: str = "demo-merchant",
-         origin: str = "https://a.test", shop: str = "shop_a") -> None:
+         origin: str = "https://a.test", shop: str = "shop_a", queue: bool = False) -> None:
     """新建 A2 组织、监控绑定、门店和一条门线，不覆盖已有文件。
 
     :param root: 调用者提供的空私有目录。
@@ -45,6 +45,7 @@ def seed(root: Path, start: int, *, end: int | None = None, owner: str = "demo-m
     :param owner: 测试组织标识。
     :param origin: 仅用于匹配主体及绑定的本机站点。
     :param shop: 经营库门店编号。
+    :param queue: 同一测试门线是否附带一个非共享的分析区域。
     """
     if not root.is_absolute() or root.is_symlink() or root.stat().st_uid != os.getuid() or (
             root.stat().st_mode & 0o077 or any(root.iterdir())):
@@ -53,9 +54,10 @@ def seed(root: Path, start: int, *, end: int | None = None, owner: str = "demo-m
             "outside": [[0, 0], [0, 1], [.42, 1], [.42, 0]],
             "inside": [[.58, 0], [.58, 1], [1, 1], [1, 0]]}
     front = {"id": "front", "source_id": "camera-a"}
+    zones = [{"key": "queue", "polygon": door["inside"]}] if queue else []
     plan = {"shop": "sample", "gateway": "local", "start": start,
             **({"mode": "continuous"} if end is None else {"end": end}),
-            "channels": [dict(front, authorized=True, label="正门", size=[1280, 720], revision=1, door=door)]}
+            "channels": [dict(front, authorized=True, label="正门", size=[1280, 720], revision=1, door=door, zones=zones)]}
     for filename, data in (("traffic.json", plan), ("edge.json", {"channels": [front]}),
                            ("front.source.json", {"kind": "rtsp", "url": "rtsp://127.0.0.1:8554/test"})):
         path = root / filename

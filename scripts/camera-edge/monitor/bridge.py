@@ -1,9 +1,11 @@
-"""门店监控的数据边界。仅允许查询批准列表、遮挡预览和聚合热度，不管理设备或启停采集。"""
+"""门店监控的只读边界，交付批准列表、遮挡预览、静态标线、匿名同帧结果与聚合热度。"""
 
+import asyncio
 import json
 import re
 import sqlite3
 import time
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
@@ -12,16 +14,20 @@ from typing import Literal
 import cv2
 import numpy as np
 
+from camera_edge import sample_frames
 from camera_edge.client import request
 from camera_edge.config import private_dir
 from camera_edge.decoder import HEIGHT, MAX_AGE_NS, WIDTH
 from camera_edge.operations import public_state, read_state
+from traffic import mask
+from traffic.analysis import read_analysis
 from traffic.config import Channel, load_plan
 from traffic.frames import Sample, subscribed
 from traffic.guard import PlanGuard
 from traffic.heat import read_heat
-from traffic.inference import mask
 from traffic.live import read_live_heat
+
+from .timing import Timelines, presentation_window
 
 # 仅允许已验证门店和网关的普通列表请求获知整店维护状态。
 type Failure = Literal["unchanged", "unavailable", "denied", "changed", "invalid", "maintenance"]
@@ -95,15 +101,18 @@ class Bridge:
         """只在有效期内启动，通道必须在命令行和私有计划中同时明确授权。"""
         private_dir(config.parent)
         private_dir(runtime)
+        self.observations = runtime
         self.config, self.runtime, self.db = config, runtime, db
-        self.plan = load_plan(config)
-        self.guard = PlanGuard(config, runtime, self.plan, install=install)
+        base = load_plan(config)
+        self.guard = PlanGuard(config, runtime, base, install=install)
+        self.plan = base
         if (not self.authorized() or not channels or len(set(channels)) != len(channels)
                 or (install and len(channels) != 1)
                 or not set(channels).issubset(self.plan.channels)):
             raise PermissionError("监控通道未获准或计划不在有效期")
         self.install = channels[0] if install else None
         self.offline_heat = False
+        self.timelines = Timelines()
         self.views = {key: _Preview() for key in channels}
 
     def authorized(self) -> bool:
@@ -128,10 +137,18 @@ class Bridge:
             rows = header.get("channels") if header.get("ok") is True else None
         except OSError:
             rows = None
+        return self.directory(rows if isinstance(rows, dict) else {})
+
+    def directory(self, rows: dict[str, object]) -> Reply:
+        """短请求与状态推送共用同一套投影，禁止向浏览器暴露未授权机位。
+
+        :param rows: P0 最新机位快照，断开时为空。
+        :returns: 通过来源、画幅、时效与操作策略核验的目录。
+        """
         public = []
         for index, key in enumerate(self.views, 1):
             channel = self.plan.channels[key]
-            row = rows.get(key) if isinstance(rows, dict) else None
+            row = rows.get(key)
             media = row.get("media") if isinstance(row, dict) else None
             age = row.get("last_frame_ms") if isinstance(row, dict) else None
             online = (isinstance(row, dict) and row.get("state") == "online"
@@ -180,6 +197,56 @@ class Bridge:
             view.cached = result
             return failure("unchanged") if after == result.meta["cursor"] else result
 
+    def _analysis(self, channel: Channel, data: dict[str, str]) -> Reply:
+        """复用单次分析结果，原画幅仅交付已发送的样本时间。
+
+        :param channel: 已核对预览范围及规则版本的单路机位。
+        :param data: 工作台传入的增量游标或当前媒体订阅指向。
+        :returns: 同帧遮挡 JPEG 或对应播放时钟的匿名框，无结果时返回等待状态。
+        """
+        key = channel.key
+        native = data["op"] == "tracks"
+        target = (data.get("control", ""), data.get("stream", ""), data.get("proof", ""), key)
+        clock = self.timelines.get(target) if native else None
+        if native and not clock:
+            return failure("unchanged")
+        if self.plan.mode == "continuous" and not read_state(self.config.parent, key).analysis:
+            return failure("unavailable") if native else self._frame(channel, data["after"])
+        latest = self._latest(channel)
+        if latest is None:
+            return failure("unavailable")
+        try:
+            result = read_analysis(self.observations, self.plan, key, latest.epoch, image=not native)
+        except (FileNotFoundError, ConnectionError, TimeoutError, BlockingIOError):
+            # 分析服务重启不影响已获授权的普通遮挡画面。
+            result = None
+        if result is None:
+            # 首次订阅或重建代次时仍显示当前遮挡画面。没有框字段表示等待，绝不伪造空场。
+            if not native and latest.cursor != data["after"]:
+                return _encode(channel, latest)
+            return failure("unchanged")
+        frame = result.frame
+        if (frame.channel != key or frame.epoch != latest.epoch or not self.plan.active(frame.utc)
+                or abs(time.time() - frame.utc) > 1.1 or len(result.boxes) > 200):
+            return failure("unavailable")
+        if self.plan.mode == "continuous" and not read_state(self.config.parent, key).analysis:
+            return failure("unavailable")
+        boxes = [[round(value, 4) for value in box] for box in result.boxes]
+        fields: dict[str, object] = {"boxes": boxes}
+        if result.tracking is not None:
+            fields.update(analysisVersion=2, tracking=result.tracking)
+        if clock is not None:
+            stamp = clock.find(frame.epoch, frame.pts)
+            if stamp is None or self.timelines.get(target) is not clock:
+                return failure("unchanged")
+            return Reply({"ok": True, "mode": clock.mode, "stamp": stamp,
+                          "windowMs": presentation_window(channel.fps), **fields}, b"", frame.received)
+        epoch, _, seq = data["after"].partition(".")
+        if frame.epoch == epoch and frame.seq <= int(seq):
+            return failure("unchanged")
+        image = _encode(channel, frame)
+        return Reply(dict(image.meta, **fields), image.jpeg, frame.received)
+
     def _query(self, data: object) -> Reply:
         """按操作严格限制请求字段，不解释来自 Web 侧的路径、地址或额外命令。"""
         if not isinstance(data, dict):
@@ -205,13 +272,23 @@ class Bridge:
         channel = self.plan.channels[key]
         if data.get("version") != channel.version:
             return failure("changed")
-        if op == "frame" and data.keys() == keys | {"after"}:
+        if op == "overlay" and data.keys() == keys:
+            shape: dict[str, object] = {"version": channel.version,
+                                        "zones": [{"key": z.key, "polygon": z.polygon} for z in channel.zones]}
+            if door := channel.door:
+                shape["door"] = {"line": door.line, "inside": door.inside, "outside": door.outside}
+            return Reply({"ok": True, "overlay": shape})
+        if op == "tracks" and data.keys() == keys | {"control", "stream", "proof"}:
+            if not all(isinstance(value, str) and 0 < len(value) <= 128 for value in data.values()):
+                return failure("invalid")
+            return self._analysis(channel, data)
+        if op in ("frame", "analysis") and data.keys() == keys | {"after"}:
             after = data["after"]
             if not isinstance(after, str) or (after and not _CURSOR.fullmatch(after)):
                 return failure("invalid")
             if self.plan.mode == "continuous" and not read_state(self.config.parent, key).enabled:
                 return failure("unavailable")
-            return self._frame(channel, after)
+            return self._analysis(channel, data) if op == "analysis" else self._frame(channel, after)
         if op == "heat" and data.keys() == keys | {"metric", "period"}:
             metric, period = data["metric"], data["period"]
             if metric not in ("dwell", "passages") or period not in ("5m", "15m", "1h", "today"):
@@ -236,6 +313,31 @@ class Bridge:
             heat = read_heat(self.db, self.plan, key, metric, period, int(time.time()))
             return Reply({"ok": True, "heat": dict(heat, exclude=channel.exclude)})
         return failure("invalid")
+
+    async def preview(self, line: bytes) -> Reply:
+        """兼容无媒体连接的 HTTP 客户端，游标未推进时等待一次源帧通知。
+
+        :param line: 本机已限长的单次请求。
+        :returns: 即时响应、事件唤醒后再次核准的最新帧或有界等待超时。
+        """
+        reply = await asyncio.to_thread(self.respond, line)
+        if reply.meta.get("reason") != "unchanged":
+            return reply
+        # 只有已通过 respond 全部范围和字段校验的画面请求能进入等待分支。
+        data = json.loads(line, object_pairs_hook=_unique)
+        if data["op"] not in ("frame", "analysis", "install-frame"):
+            return reply
+        channel = self.plan.channels[data["channel"]]
+        try:
+            async with asyncio.timeout(1.2):
+                async with aclosing(sample_frames(self.runtime, channel.key, channel.source,
+                                                  channel.size, data["after"])) as frames:
+                    await anext(frames)
+                return await asyncio.to_thread(self.respond, line)
+        except TimeoutError:
+            return reply
+        except (OSError, StopAsyncIteration):
+            return failure("unavailable")
 
     def respond(self, line: bytes) -> Reply:
         """每请求仅执行一个受限操作，边缘故障不透传异常细节。"""

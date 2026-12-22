@@ -10,8 +10,10 @@ from tempfile import TemporaryDirectory
 
 from traffic.aggregate import Meter
 from traffic.config import Plan, parse_plan
-from traffic.heat import HEIGHT, WIDTH, HeatGrid, read_heat
+from traffic.heat import HeatGrid, read_heat
 from traffic.store import Store
+from traffic.types import HEAT_HEIGHT as HEIGHT
+from traffic.types import HEAT_WIDTH as WIDTH
 from traffic.types import HeatDelta, Track
 
 _START = 1_800_000_000  # UTC 08:00 的五分钟桶开头。
@@ -21,12 +23,13 @@ def _plan(**options: object) -> Plan:
     """四天的固定合成授权用于核对当前窗口和历史参考，不涉及现场目录。"""
     return parse_plan({"shop": "demo", "gateway": "local", "start": _START, "end": _START + 4 * 86400,
                        "channels": [{"id": "a", "source_id": "entry", "authorized": True, "revision": 1,
-                                     "size": [1280, 720], "heatmap": True, **options}]})
+                                     "size": [1280, 720], "heatmap": True,
+                                     "position_regions": [[[0, 0], [1, 0], [1, 1], [0, 1]]], **options}]})
 
 
 def _foot(x: float, y: float = 2.5, key: int = 1, score: float = .9) -> Track:
     """以网格坐标构造脚点，人体框中心在其上方，确保算法使用框底而非中心。"""
-    return Track(key, (x*16 - 4, y*16 - 26, x*16 + 4, y*16), score)
+    return Track(key, (x*16 - 4, y*16 - 26, x*16 + 4, y*16), score, position_valid=True)
 
 
 class HeatGridTests(unittest.TestCase):
@@ -96,15 +99,13 @@ class HeatWindowTests(unittest.TestCase):
         for bad in (replace(self.plan, shop="other"), replace(self.plan, gateway="remote")):
             with self.assertRaises(PermissionError):
                 read_heat(self.path, bad, "a", "dwell", "15m", now)
-        for when in (_START-1, self.plan.end):
+        for when in (_START-1, self.plan.scheduled_end()):
             with self.assertRaises(PermissionError):
                 read_heat(self.path, self.plan, "a", "dwell", "15m", when)
         with self.assertRaises(PermissionError):
             read_heat(self.path, self.plan, "b", "dwell", "15m", now)
-        with self.assertRaises(ValueError):
-            read_heat(self.path, self.plan, "a", "count", "15m", now)
-        with self.assertRaises(ValueError):
-            read_heat(self.path, self.plan, "a", "dwell", "5s", now)
+        self.assertRaises(ValueError, read_heat, self.path, self.plan, "a", "count", "15m", now)
+        self.assertRaises(ValueError, read_heat, self.path, self.plan, "a", "dwell", "5s", now)
         missing = self.path.with_name("missing")
         self.assertEqual(read_heat(missing, self.plan, "a", "dwell", "15m", now)["status"], "missing")
         self.assertFalse(missing.exists())
@@ -172,6 +173,7 @@ class HeatWindowTests(unittest.TestCase):
     def test_heat_exclude_validation_and_version(self) -> None:
         """不可通行区使用遮蔽区相同的几何约束，增删必须升版。"""
         polygon = [[0., 0.], [.5, 0.], [.5, 1.], [0., 1.]]
+        bad: object
         for bad in (None, {}, [polygon] * 17, [polygon[:2]], [polygon + [[1.1, .5]]],
                     [[polygon[0], polygon[2], polygon[1], polygon[3]]]):
             with self.subTest(value=bad), self.assertRaises(ValueError):
@@ -196,7 +198,7 @@ class HeatWindowTests(unittest.TestCase):
         self.assertNotIn(32, report["blocked"])
 
     def test_raw_person_seconds_quality_and_cross_bucket(self) -> None:
-        """5/10 fps 的同一场景在两桶内守恒。缺测和弱目标不进入热度，跨秒尾段不外推。"""
+        """5/10 fps 的可靠双人场景在两桶内守恒。缺测不进入热度，跨秒尾段不外推。"""
         for fps in (5, 10):
             c = _plan(fps=fps).channels["a"]
             path = self.path.with_name(f"{fps}.db")
@@ -209,7 +211,7 @@ class HeatWindowTests(unittest.TestCase):
                     meter.quality["supplied_frames"] += 1
                     if i//fps == 1:
                         meter.quality["degraded"] = 1
-                    meter.observe(at, [_foot(10.5), _foot(10.5, key=2), _foot(12, key=-1), _foot(13, key=3, score=.2)])
+                    meter.observe(at, [_foot(10.5), _foot(10.5, key=2), _foot(12, key=-1)])
                 meter.advance(first + 4, contiguous=True)
                 views = store.rows(first, first+4)
                 rows = Store.heat_windows(path, "demo", "local", "a", c.revision, c.fingerprint,

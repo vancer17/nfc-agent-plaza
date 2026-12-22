@@ -25,7 +25,8 @@ class Meter:
         default = store.label(channel.key)
         self.label = channel.label or default
         self.heat = HeatGrid(channel.heat_masks) if channel.heatmap else None
-        self.rules = Rules(channel.view, channel.door, channel.zones, heat=self.heat)
+        self.rules = Rules(channel.view, channel.door, channel.zones,
+                           grace=channel.visit_memory_seconds, heat=self.heat)
         # 长期计划初次接入从实际启用时刻计起，避免为尚未安装的时段回填多年缺口。
         # 已有断点则从上次提交后的首秒补缺，不把停机当作有效空场。
         first = max(start, live.start) if end is None and live is not None else start
@@ -33,6 +34,11 @@ class Meter:
         self.second = max(start, last + 1)
         self.previous: float | None = None
         self.counts: dict[str, int] = {}
+        self.known_keys: set[str] = set()
+        self.spatial_ready = False
+        self._gaps: list[float] = []
+        self._accepted_at: float | None = None
+        self._confirmed_ids: set[int] = set()
         self._clear()
 
     def _clear(self) -> None:
@@ -40,19 +46,64 @@ class Meter:
         self.quality: Counter[str] = Counter()
         self.observations: list[tuple[float, list[Track]]] = []
         self.closed = False
+        self._hard_cuts: set[int] = set()
         self.people: dict[str, float] = {}
         self.peak: dict[str, int] = {}
         self.seconds = 0.
+        self.valid_by_key = dict.fromkeys(self.channel.kinds, 0.)
+        self.heat_seconds = 0.
 
     def cut(self) -> None:
         """在无法保证连续时截断片段，不补算进出或空窗中的停留。"""
         self.closed = True
+        self._hard_cuts.add(len(self.observations))
+
+    def _reset(self) -> list[Event]:
+        """在缓冲序列的硬边界清除人物、空间及积分锚点，不丢失本秒已累计量。"""
+        events = self.rules.reset()
+        self.previous = None
+        self.counts.clear()
+        self.known_keys.clear()
+        self.spatial_ready = False
+        self._confirmed_ids.clear()
+        if self.heat is not None:
+            self.heat.observe(0., [])
+        return events
+
+    def gap(self, at: float) -> None:
+        """记录短时缺测边界，按源顺序结算已有观测后暂停，不直接清掉会话。"""
+        if not math.isfinite(at):
+            self.quality["clock"] += 1
+            return
+        if at < self.second or self._accepted_at is not None and at < self._accepted_at:
+            return
+        if not self._gaps or at != self._gaps[-1]:
+            self._gaps.append(at)
+            if len(self._gaps) > self.channel.fps * 2:
+                self.quality["invalid"] += 1
+                self._gaps = [self._gaps[0], self._gaps[-1]]
+
+    def _suspend(self, at: float) -> list[Event]:
+        """缺测不延长最后人数、脚点或门线，保留期限由业务记忆单独控制。"""
+        events = self.rules.gap(at)
+        self.previous = None
+        self.counts.clear()
+        self.known_keys.clear()
+        self.spatial_ready = False
+        self._confirmed_ids.clear()
+        return events
+
+    def _take_gaps(self, until: float) -> list[Event]:
+        """在缓冲观测之前消费对应缺测边界，防止跨缺口积分。"""
+        ready = [at for at in self._gaps if at <= until]
+        self._gaps = [at for at in self._gaps if at > until]
+        return [event for at in ready for event in self._suspend(at)]
 
     def accepts(self, at: float) -> bool:
         """允许未结算秒和之后的观测，限时计划不能越过截止点。"""
         return math.isfinite(at) and self.second <= at and (self.end is None or at < self.end)
 
-    def _integrate(self, until: float) -> None:
+    def _integrate(self, until: float, *, countable: bool = True, spatial: bool = True) -> None:
         """按左端人数积分，最晚算到本秒结束，跨秒余量由下一秒接收。"""
         if self.previous is None:
             return
@@ -60,9 +111,17 @@ class Meter:
         if elapsed <= 0:
             return
         self.seconds += elapsed
-        if self.heat is not None:
+        known = self.known_keys if countable else set()
+        if not spatial:
+            known = known.intersection({self.channel.view})
+        for key in known:
+            self.valid_by_key[key] += elapsed
+        if self.heat is not None and self.spatial_ready and countable and spatial:
             self.heat.integrate(elapsed)
+            self.heat_seconds += elapsed
         for key, count in self.counts.items():
+            if key not in known:
+                continue
             self.people[key] = self.people.get(key, 0.) + count * elapsed
             self.peak[key] = max(count, self.peak.get(key, 0))
 
@@ -76,28 +135,48 @@ class Meter:
         # 否则截断在上一秒的真实末点，避免无效秒吞掉上一段可见时长。
         events: list[Event] = []
         if valid:
-            for at, tracks in self.observations:
-                self._integrate(at)
+            for index, (at, tracks) in enumerate(self.observations):
+                if index in self._hard_cuts:
+                    events.extend(self._reset())
+                events.extend(self._take_gaps(at))
+                current_ids = {track.local_id for track in tracks if track.countable}
+                countable = (self._confirmed_ids <= current_ids
+                             and not any(t.previewable and not t.countable for t in tracks))
+                spatial = all(track.spatial_valid for track in tracks if track.countable)
+                self._integrate(at, countable=countable, spatial=spatial)
                 self.counts, confirmed = self.rules.update(at, tracks)
                 events.extend(confirmed)
+                self.spatial_ready = bool(self.channel.position_regions) and self.rules.spatial_complete
+                if not self.spatial_ready:
+                    self.counts = {key: count for key, count in self.counts.items() if key == self.channel.view}
+                self.known_keys = set(self.counts)
+                if self.spatial_ready and self.channel.door:
+                    self.known_keys.add(self.channel.door.key)
                 for key, count in self.counts.items():
                     self.peak[key] = max(count, self.peak.get(key, 0))
                 self.previous = at
+                self._confirmed_ids = current_ids
+            events.extend(self._take_gaps(until))
             if not self.closed:
                 self._integrate(min(until, self.second + 1))
-        if self.closed or not valid:
-            events.extend(self.rules.reset())
-            self.previous = None
-            self.counts.clear()
+        elif not self.closed:
+            events.extend(self._suspend(until))
+            self._gaps = [at for at in self._gaps if at > until]
+        if self.closed or not valid and self._hard_cuts:
+            events.extend(self._reset())
+            self._gaps.clear()
         seconds = min(1., self.seconds) if valid else 0.
         heat = self.heat.finish_second(reset=self.closed or not valid) if self.heat is not None else None
         # 离线对账仍可写入独立的五分钟热度表，实时路径只在客流事务成功后更新内存。
         committed = self.store.write(
             self.channel.key, self.channel.version, self.second, self.cursor, self.channel.kinds,
             valid=seconds, supplied=supplied, person_seconds=self.people, peak=self.peak,
-            quality=dict(q), events=events, opened=self.rules.open_counts(), heat=None if self.live else heat)
+            quality=dict(q), events=events, opened=self.rules.open_counts(), heat=None if self.live else heat,
+            valid_by_key={key: min(seconds, amount) for key, amount in self.valid_by_key.items()},
+            heat_valid=min(seconds, self.heat_seconds))
         if self.live and committed and heat is not None:
-            self.live.commit(self.channel, self.cursor.partition(".")[0], self.second, seconds, heat)
+            self.live.commit(self.channel, self.cursor.partition(".")[0], self.second,
+                             min(seconds, self.heat_seconds), heat)
         if self.audit is not None:
             self._audit(seconds, events)
         self._clear()
@@ -108,9 +187,10 @@ class Meter:
         if self.audit is None:
             return
         for key, kind in self.channel.kinds.items():
-            row: dict[str, object] = {"key": key, "kind": "sample", "at": self.second, "valid": seconds}
-            if kind != "door" and seconds:
-                row["count"] = self.people.get(key, 0.) / seconds
+            item_valid = min(seconds, self.valid_by_key[key])
+            row: dict[str, object] = {"key": key, "kind": "sample", "at": self.second, "valid": item_valid}
+            if kind != "door" and item_valid:
+                row["count"] = self.people.get(key, 0.) / item_valid
             print(json.dumps(row), file=self.audit)
         for event in events:
             print(json.dumps({"key": event.key, "kind": event.kind, "at": event.at, "seconds": event.seconds}),
@@ -124,10 +204,14 @@ class Meter:
         if target <= self.second:
             return True
         if not contiguous or target > self.second + 1:
-            self.cut()
+            self.gap(at)
         valid = self._commit(at)
         self.second += 1
         if target > self.second:
+            # 在有限业务记忆内逐秒保存缺测与待恢复状态，避免批量补缺提前截断它。
+            while target > self.second and any(self.rules.open_counts().values()):
+                self._commit(self.second + 1.)
+                self.second += 1
             self.store.gap(self.channel.key, self.channel.version, self.second,
                            target, self.cursor, self.channel.kinds)
             self.second = target
@@ -136,8 +220,14 @@ class Meter:
 
     def observe(self, at: float, tracks: list[Track]) -> None:
         """仅暂存成功的确认结果。超过合理帧率时整秒作废，内存占用有界。"""
+        if (not math.isfinite(at) or not self.accepts(at)
+                or self._accepted_at is not None and at <= self._accepted_at):
+            self.quality["clock"] += 1
+            return
         if len(self.observations) >= self.channel.fps * 2:
             self.quality["invalid"] += 1
             return
         self.observations.append((at, tracks))
+        self.closed = False
+        self._accepted_at = at
         self.quality["frames"] += 1

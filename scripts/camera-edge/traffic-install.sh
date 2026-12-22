@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 offline=""
-appearance=0
+optional=()
 peak=50
 while (( $# )); do
   case "$1" in
@@ -11,11 +11,15 @@ while (( $# )); do
       offline=$(realpath -e -- "${2:?需要离线资源目录}")
       [[ -d "$offline" ]]
       shift 2 ;;
-    --appearance) appearance=1; shift ;;
+    --appearance) optional=(--appearance); shift ;;
     --peak-p95) peak=${2:?需要整机其他业务的峰值 P95 百分比}; shift 2 ;;
-    *) echo "用法：bash traffic-install.sh [--offline DIR] [--appearance] [--peak-p95 50]" >&2; exit 2 ;;
+    *) echo "用法：bash traffic-install.sh --offline DIR [--appearance] [--peak-p95 50]" >&2; exit 2 ;;
   esac
 done
+if [[ -z "$offline" ]]; then
+  echo "请用 --offline 指定 traffic-models.sh 准备并核验的资源目录" >&2
+  exit 2
+fi
 cd "$(dirname "$0")"
 app="${HOME:?}/.local/share/nfc-camera-traffic"
 units="$HOME/.config/systemd/user"
@@ -57,7 +61,7 @@ print(limit)
 PY
 )
 mkdir -p "$HOME/.local/share" "$(dirname "$override")"
-mkdir "$app"
+bash traffic-runtime.sh "$app" "$offline" "${optional[@]}"
 published=()
 # 发布失败只回滚本次成功创建的程序与单元，保留已有数据、密钥和采集单元。
 rollback_install() {
@@ -67,45 +71,7 @@ rollback_install() {
   if (( ${#published[@]} )); then systemctl --user daemon-reload || true; fi
 }
 trap rollback_install EXIT
-mkdir "$app"/{camera_edge,traffic,monitor,models}
-install -m600 camera_edge/*.py "$app/camera_edge/"
-install -m600 traffic/*.py "$app/traffic/"
-install -m600 monitor/*.py "$app/monitor/"
-install -m700 traffic-budget.sh "$app/"
 printf '%s\n' "$quota" > "$app/quota"
-python3 -I -m venv "$app/venv"
-args=()
-if [[ -n "$offline" ]]; then args+=(--no-index --find-links "$offline"); fi
-"$app/venv/bin/python" -I -m pip install --disable-pip-version-check --no-cache-dir --require-hashes \
-  --only-binary=:all: "${args[@]}" -r monitor-requirements.txt
-models=(person-detection-retail-0013)
-if (( appearance )); then models+=(person-reidentification-retail-0288); fi
-for model in "${models[@]}"; do
-  for ext in bin xml; do
-    target="$app/models/$model.$ext"
-    if [[ -n "$offline" ]]; then
-      install -m600 "$offline/$model.$ext" "$target"
-    else
-      curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 --retry 2 \
-        "https://storage.openvinotoolkit.org/repositories/open_model_zoo/2023.0/models_bin/1/$model/FP32/$model.$ext" \
-        -o "$target"
-    fi
-  done
-done
-
-# 使用实际安装目录的推理器复核摘要与可加载性，避免另行维护第二套模型清单。
-(
-  cd "$app"
-  OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 "$app/venv/bin/python" -EB - "$appearance" <<'PY'
-from pathlib import Path
-import sys
-from traffic.inference import Detector
-Detector(Path("models/person-detection-retail-0013.xml"))
-if sys.argv[1] == "1":
-    from traffic.features import RetailEncoder
-    RetailEncoder(Path("models/person-reidentification-retail-0288.xml"))
-PY
-)
 require_stopped_capture
 # 使用禁止覆盖的重定向，原采集服务自身的 20-budget.conf 保持不变。
 set -C

@@ -1,11 +1,7 @@
 """P1 实时热度。按来源代次保留一小时内存环，在线仅发布最近五分钟的实时快照。"""
 
-import fcntl
 import json
-import os
 import socket
-import stat
-import struct
 import time
 from array import array
 from collections import deque
@@ -13,7 +9,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import copy, deepcopy
 from pathlib import Path
-from threading import Event, Lock, Thread
+from threading import Lock
 from typing import Literal, cast
 
 from camera_edge.config import private_dir
@@ -21,6 +17,7 @@ from camera_edge.operations import _revision
 
 from .config import Channel, Plan
 from .heat import HeatReport, blocked_cells, heat_report
+from .snapshot import check_peer, read_line, scope, serve_snapshot
 from .types import HEAT_HEIGHT as HEIGHT
 from .types import HEAT_WIDTH as WIDTH
 from .types import HeatDelta
@@ -196,39 +193,17 @@ class LiveHeat:
         return report
 
 
-def _peer(connection: socket.socket) -> None:
-    """双向检查 Unix 对端账号，拒绝目录外的其他本机用户。"""
-    _, uid, _ = struct.unpack("iII", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-    if uid != os.getuid():
-        raise PermissionError("本机热度接口仅限采集账号")
-
-
-def _line(connection: socket.socket, limit: int) -> dict[str, object]:
-    """每次短连接只消费一条有界 JSON 消息，分段发送不延长总期限。"""
-    deadline = time.monotonic() + (connection.gettimeout() or .25)
-    data = bytearray()
-    while not data.endswith(b"\n"):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or len(data) >= limit:
-            raise OSError("热度消息过长或超时")
-        connection.settimeout(remaining)
-        part = connection.recv(limit - len(data))
-        if not part:
-            raise OSError("热度消息不完整")
-        data.extend(part)
-    result = json.loads(data)
-    if not isinstance(result, dict):
-        raise OSError("热度消息格式无效")
-    return result
-
-
 def _scope(plan: Plan, channel: str) -> dict[str, object]:
-    """协议绑定整份授权有效期和当前通道的来源、规则、画幅及遮挡修订。"""
-    source = plan.channels.get(channel)
-    if not source or not source.heatmap:
+    """热度订阅额外限定在单独获准的机位。
+
+    :param plan: 当前分析计划。
+    :param channel: 机位标识。
+    :returns: 通过热度授权检查的作用范围。
+    """
+    request = scope(plan, channel)
+    if not plan.channels[channel].heatmap:
         raise PermissionError("未启用通道热度")
-    return {"shop": plan.shop, "gateway": plan.gateway, "start": plan.start, "end": plan.end,
-            "channel": channel, "version": source.version}
+    return request
 
 
 def read_live_heat(runtime: Path, plan: Plan, channel: str, epoch: str,
@@ -239,9 +214,9 @@ def read_live_heat(runtime: Path, plan: Plan, channel: str, epoch: str,
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(.6)
         connection.connect(str(runtime / _SOCKET))
-        _peer(connection)
+        check_peer(connection)
         connection.sendall(json.dumps(request).encode() + b"\n")
-        result = _line(connection, 32768)
+        result = read_line(connection, 32768)
     if result.get("denied") or not plan.active(time.time()):
         raise PermissionError("当前热度计划不可用")
     if result.get("paused"):
@@ -255,10 +230,8 @@ def read_live_heat(runtime: Path, plan: Plan, channel: str, epoch: str,
 
 def _respond(live: LiveHeat, connection: socket.socket, allowed: Callable[[], bool]) -> None:
     """只允许读取当前版本的聚合矩阵，时间取自服务端，交付前再次检查授权。"""
-    connection.settimeout(.25)
-    _peer(connection)
     try:
-        request = _line(connection, 1024)
+        request = read_line(connection, 1024)
         epoch, metric, period = (request.pop(key, None) for key in ("epoch", "metric", "period"))
         channel = request.get("channel")
         if (not allowed() or not isinstance(channel, str) or request != _scope(live.plan, channel)
@@ -282,38 +255,12 @@ def serve_heat(runtime: Path, live: LiveHeat, allowed: Callable[[], bool]) -> It
     if not any(c.heatmap for c in live.plan.channels.values()):
         yield
         return
-    private_dir(runtime)
-    path = runtime / _SOCKET
-    stopped = Event()
+    def respond(connection: socket.socket) -> None:
+        """按本轮热度授权读取汇总。
 
-    def listen() -> None:
-        """单线程串行短请求，超时或请求端离开即回收连接。"""
-        while not stopped.is_set():
-            try:
-                connection, _ = server.accept()
-                with connection:
-                    _respond(live, connection, allowed)
-            except OSError:
-                continue
+        :param connection: 已完成账号核验的连接。
+        """
+        _respond(live, connection, allowed)
 
-    with (socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server,
-          (runtime / "traffic-heat.lock").open("ab") as lock):
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if path.is_socket() and stat.S_ISSOCK(path.lstat().st_mode):
-            path.unlink()  # 持有独占锁后才清理上次异常退出遗留的套接字。
-        server.bind(str(path))
-        original = path.lstat()
-        try:
-            path.chmod(0o600)
-            server.settimeout(.1)
-            server.listen(8)
-            worker = Thread(target=listen, name="traffic-heat")
-            worker.start()
-            try:
-                yield
-            finally:
-                stopped.set()
-                worker.join()
-        finally:
-            if path.is_socket() and os.path.samestat(path.lstat(), original):
-                path.unlink()
+    with serve_snapshot(runtime, _SOCKET, respond):
+        yield

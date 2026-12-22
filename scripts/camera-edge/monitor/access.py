@@ -33,6 +33,7 @@ class Grant:
     actions: frozenset[str] = frozenset()
     # 滚动登录的空闲截止时间可以延长，续期本身不改变画面范围。
     idle: float = field(default=0., compare=False)
+    analyze: bool = False  # 查看行人框独立授权，普通预览和设备操作均不隐含此权限。
 
     @property
     def key(self) -> tuple[str, str]:
@@ -204,7 +205,8 @@ class Access:
         permitted = bool(actions) if row[2] else data.get("manage") is True
         return Grant(proof, shop, frozenset(data["channels"]).intersection(self.bridge.views),
                      data.get("heat") is True, row[1] / 1000,
-                     permitted and data.get("operate") is True, row[2], frozenset(actions), row[3] / 1000)
+                     permitted and data.get("operate") is True, row[2], frozenset(actions), row[3] / 1000,
+                     analyze=bool(row[2]) and data.get("analyze") is True)
 
     def redeem(self, proof: str, ticket: object) -> Grant:
         """票据一次使用，兑换时再次读取真实配对并绑定 HttpOnly Cookie。"""

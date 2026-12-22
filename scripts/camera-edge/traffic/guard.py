@@ -25,10 +25,14 @@ def _marker(path: Path | None) -> tuple[int, ...] | None:
 class PlanGuard:
     """固定本轮授权和时钟锚点。文件撤销不可恢复，时钟跳变也必须先清空旧会话。"""
 
-    def __init__(self, config: Path, runtime: Path, plan: Plan, *, install: bool = False) -> None:
+    def __init__(self, config: Path, runtime: Path, plan: Plan, *, install: bool = False,
+                 candidate: Path | None = None) -> None:
         """校验读取期间未更换计划。运行期间只比较文件身份，不逐帧反序列化。"""
         self.path, self.runtime, self.plan = config, runtime, plan
         self.stamp = _stamp(config)
+        self.candidate, self.approval = candidate, _marker(candidate)
+        if candidate and self.approval is None:
+            raise PermissionError("缺少核准候选")
         # 独占取景会自行创建待复核标记。普通服务在运行或校时期间看到标记变动必须停止。
         self.marker = None if install else config.parent / f".maintenance.{plan.shop}.{plan.gateway}.json"
         self.maintenance = _marker(self.marker)
@@ -45,7 +49,10 @@ class PlanGuard:
             try:
                 private_dir(self.path.parent)
                 private_dir(self.runtime)
-                if _stamp(self.path) == self.stamp and _marker(self.marker) == self.maintenance:
+                if self.candidate:
+                    private_dir(self.candidate.parent)
+                if (_stamp(self.path) == self.stamp and _marker(self.marker) == self.maintenance
+                        and _marker(self.candidate) == self.approval):
                     return True
             except (OSError, ValueError):
                 pass

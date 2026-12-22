@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import select
 import socket
 import socketserver
 import subprocess
@@ -20,7 +21,9 @@ if find_spec("trackers") is None:
 
 import cv2
 import numpy as np
+from inotify_simple import INotify, flags
 
+from camera_edge import DETAIL_SIZE
 from camera_edge.config import _publish, private_dir
 from camera_edge.decoder import HEIGHT, WIDTH
 from camera_edge.operations import _revision, operate, read_state
@@ -45,7 +48,8 @@ def _setup(root: Path, *, continuous: bool = False) -> Path:
     config = root / "plan.json"
     doc = dict(_SCOPE, start=end - 900, end=end + 3600, channels=[
         {"id": key, "label": label, "source_id": "source-" + key, "revision": 1, "authorized": True,
-         "heatmap": True, "size": [1280, 720], "exclude": _MASK if key == "a" else []}
+         "heatmap": True, "size": [1280, 720], "exclude": _MASK if key == "a" else [],
+         "position_regions": [[[0, 0], [1, 0], [1, 1], [0, 1]]]}
         for key, label in (("a", "测试-01"), ("b", "测试-02"))])
     if continuous:
         doc.pop("end")
@@ -53,7 +57,7 @@ def _setup(root: Path, *, continuous: bool = False) -> Path:
         _publish(root / "edge.json", {"channels": [{"id": k, "source_id": "source-" + k} for k in "ab"]}, False)
         for key in "ab":
             # 测试替身只检查绑定文件是否存在，永不向地址发出请求。
-            binding = {"kind": "rtsp", "url": f"rtsp://127.0.0.1:1/test-{key}"}
+            binding: dict[str, object] = {"kind": "rtsp", "url": f"rtsp://127.0.0.1:1/test-{key}"}
             _publish(root / f"{key}.source.json", binding, False)
             _publish(root / f"{key}.candidate.json", binding, False)
     _publish(config, doc, False)
@@ -83,7 +87,7 @@ def _advance(meter: Meter, start: int, until: int) -> None:
         else:
             x = (167 if lane % 3 else 382) + offset - 24 * step
             y = 114 + step * 145
-        meter.observe(at, [Track(1 + lane, (x - 18, y - 80, x + 18, y), .92)])
+        meter.observe(at, [Track(1 + lane, (x - 18, y - 80, x + 18, y), .92, position_valid=True)])
     meter.advance(until, contiguous=True)
 
 
@@ -129,12 +133,14 @@ def _image(key: str) -> bytes:
     return image.tobytes()
 
 
-class _Source(socketserver.UnixStreamServer):
+class _Source(socketserver.ThreadingUnixStreamServer):
     """可在单元测试中改变绑定、帧龄及在线状态的受控 P0 协议替身。"""
 
     def __init__(self, root: Path, config: Path | None = None, *, home: Path | None = None) -> None:
         """仅绑定临时目录内的 edge.sock，拒绝覆盖现有文件。"""
         super().__init__(str(root / "edge.sock"), _Serve)
+        (root / "edge.sock").chmod(0o600)
+        self.closed, self.stop = socket.socketpair()
         self.home = home
         self.config, self.next_seed = config, time.monotonic() + 30
         self.images = {k: _image(k) for k in ("a", "b")}
@@ -144,6 +150,12 @@ class _Source(socketserver.UnixStreamServer):
         self.width = 1280
         self.source = "source-"
         self.after: list[str] = []
+
+    def server_close(self) -> None:
+        """模拟采集进程退出，唤醒所有长连接后等待处理线程回收。"""
+        self.stop.close()
+        super().server_close()
+        self.closed.close()
 
     def service_actions(self) -> None:
         """仅在手动离线演示中持续补入合成统计，切换完整桶时仍可查看各时段。"""
@@ -165,8 +177,14 @@ class _Source(socketserver.UnixStreamServer):
                 return "disabled"
         return "online" if self.online else "offline"
 
-    def response(self, key: str, after: str) -> tuple[dict[str, object], bytes]:
-        """按 P0 实际协议提供状态、增量帧或失效信号，额外字段不应穿透到调用方。"""
+    def response(self, key: str, after: str, detail: bool = False) -> tuple[dict[str, object], bytes]:
+        """按 P0 实际协议提供状态、增量帧或失效信号。
+
+        :param key: 合成机位或空状态查询。
+        :param after: 客户端最后使用的游标。
+        :param detail: 请求细节尺寸的同帧测试卡。
+        :returns: 响应头及可选的紧凑 BGR24 帧。
+        """
         if not key:
             rows = {name: {"state": self.state(name), "configured_fps": 5,
                            "last_seen_ms": int(time.time() * 1000) - self.age,
@@ -188,7 +206,12 @@ class _Source(socketserver.UnixStreamServer):
                "source_width": self.width, "source_height": 720, "fps": 5, "configured_fps": 5,
                "pixel_format": "bgr24", "length": len(self.images[key]), "ready_mono_ns": ready,
                "recv_mono_ns": ready - 1_000_000, "observed_utc": datetime.now(UTC).isoformat()}
-        return doc, self.images[key]
+        pixels = self.images[key]
+        if detail:
+            image = np.frombuffer(pixels, np.uint8).reshape(HEIGHT, WIDTH, 3)
+            pixels = cv2.resize(image, DETAIL_SIZE).tobytes()
+            doc.update(width=DETAIL_SIZE[0], height=DETAIL_SIZE[1], length=len(pixels))
+        return doc, pixels
 
 
 class _Serve(socketserver.StreamRequestHandler):
@@ -200,8 +223,56 @@ class _Serve(socketserver.StreamRequestHandler):
         if not isinstance(self.server, _Source):
             raise TypeError("错误的合成数据源")
         request = json.loads(self.rfile.readline(1024))
-        meta, pixels = self.server.response(request["channel"], request["after"])
-        self.wfile.write(json.dumps(meta).encode() + b"\n" + pixels)
+        try:
+            if request == {"op": "status"}:
+                self._status(self.server)
+            elif request.get("op") == "subscribe":
+                self._frames(self.server, request)
+            else:
+                meta, pixels = self.server.response(request["channel"], request["after"], request.get("detail") is True)
+                self.wfile.write(json.dumps(meta).encode() + b"\n" + pixels)
+        except OSError:
+            return
+
+    def _status(self, source: _Source) -> None:
+        """首次返回目录，然后仅在演示机位配置变化时更新。
+
+        :param source: 私有目录中的合成数据源。
+        """
+        with INotify() as watcher:
+            if source.home:
+                watcher.add_watch(source.home, flags.CLOSE_WRITE | flags.MOVED_TO | flags.DELETE)
+            while True:
+                rows = source.response("", "")[0]["channels"]
+                self.wfile.write(json.dumps({"channels": rows}).encode() + b"\n")
+                active, _, _ = select.select([self.request, source.closed, watcher], [], [])
+                if watcher not in active:
+                    return
+                watcher.read()
+
+    def _frames(self, source: _Source, request: dict[str, object]) -> None:
+        """按合成 PTS 每 200 毫秒生成一帧，固定序号场景保持静止直至读者断开。
+
+        :param source: 私有目录中的合成数据源。
+        :param request: 同账号订阅的机位、源和游标。
+        """
+        key, mode, cursor = request["channel_id"], request["format"], request["after"]
+        if not isinstance(key, str) or not isinstance(cursor, str):
+            return
+        while source.state(key) == "online":
+            meta, pixels = source.response(key, cursor, mode == "detail")
+            if pixels:
+                if any(request.get(name) != meta[name] for name in ("source_id", "source_width", "source_height")):
+                    return
+                if mode == "native":
+                    image = np.frombuffer(pixels, np.uint8).reshape(HEIGHT, WIDTH, 3)
+                    pixels = cv2.resize(image, (source.width, 720)).tobytes()
+                    meta.update(width=source.width, height=720, length=len(pixels))
+                self.wfile.write(json.dumps(meta).encode() + b"\n" + pixels)
+                cursor = str(meta["cursor"])
+            delay = None if source.seq else (200_000_000 - time.monotonic_ns() % 200_000_000) / 1e9
+            if select.select([self.request, source.closed], [], [], delay)[0]:
+                return
 
 
 class MonitorTest(unittest.TestCase):

@@ -19,13 +19,14 @@ from pathlib import Path
 
 from .client import native_length
 from .config import Channel, Settings
-from .decoder import HEIGHT, MAX_AGE_NS, WIDTH
+from .decoder import DETAIL_FLAG, DETAIL_SIZE, HEIGHT, MAX_AGE_NS, SOURCE_FLAG, WIDTH
 from .inventory import InventoryError
 from .policy import Budget, p95
 from .recovery import Recovery
 
 LOG = logging.getLogger("edge")
 FRAME_BYTES = WIDTH * HEIGHT * 3  # 固定输出 BGR24 帧的字节数。
+_DETAIL_BYTES = DETAIL_SIZE[0] * DETAIL_SIZE[1] * 3  # 细节帧与普通帧共享一个序号和时钟。
 
 
 @asynccontextmanager
@@ -82,6 +83,13 @@ class Session:
         self.stats: Counter[str] = Counter()
         self.ages: deque[tuple[float, float]] = deque(maxlen=100)
         self.latest: tuple[dict[str, object], bytes] | None = None
+        self.source_pixels = self.detail = b""
+        self.source_subscribers = self.detail_subscribers = 0
+        self.changed = asyncio.Event()
+        self.status_listeners: set[asyncio.Event] = set()
+        self._last_status: tuple[object, ...] = ()
+        self._expires: asyncio.TimerHandle | None = None
+        self.detail_until = 0.
         self.last = self.started = 0.0
         self.error = ""
         self.first_ms: int | None = None
@@ -92,13 +100,50 @@ class Session:
         self._native_reader: asyncio.StreamWriter | None = None
 
     def transition(self, value: str) -> None:
-        """切换状态时立即使无效帧失效，日志只使用内部标识。"""
-        if value != "online":
-            self.latest = None
-            self.end_native()
+        """切换状态时立即使无效帧失效，日志只使用内部标识。
+
+        :param value: 当前健康状态。
+        """
         if self.state != value:
             LOG.info("channel=%s state=%s reason=%s", self.channel.id, value, self.error)
             self.state = value
+        if value != "online":
+            self.latest = None
+            self.source_pixels = self.detail = b""
+            self._notify()
+            self.detail_until = 0.
+            self.end_native()
+
+    def notify_status(self, *, force: bool = False) -> None:
+        """只在状态、代次、画幅、时效或操作策略变化时唤醒目录订阅者。
+
+        :param force: 复核配置后即使画面未变也要通知操作状态变化。
+        """
+        if self._expires:
+            self._expires.cancel()
+            self._expires = None
+        if not self.status_listeners:
+            return
+        media = self.latest[0] if self.latest else {}
+        # 与 status() 提供的整毫秒帧龄口径一致。新帧抵达就替换一次性期限。
+        remaining = self.last + (MAX_AGE_NS // 1_000_000 + 1) / 1000 - time.monotonic()
+        fresh = self.latest is not None and remaining > 0
+        if fresh:
+            self._expires = asyncio.get_running_loop().call_later(remaining, self.notify_status)
+        current = self.state, self.epoch, media.get("source_width"), media.get("source_height"), fresh
+        if force or current != self._last_status:
+            self._last_status = current
+            for listener in self.status_listeners:
+                listener.set()
+
+    def _notify(self) -> None:
+        """唤醒等待当前代次的全部读者，各连接自行跳至最新帧。
+
+        :returns: 无。
+        """
+        old, self.changed = self.changed, asyncio.Event()
+        old.set()
+        self.notify_status()
 
     def start_native(self, request: dict[str, object], writer: asyncio.StreamWriter) -> None:
         """只向同账号、核实过来源和画幅的唯一消费者开放当前代。仅移交连接，不外传回环地址。"""
@@ -173,15 +218,28 @@ class Session:
             ) if k in media},
         }
 
-    def snapshot(self, after: str) -> tuple[dict[str, object], bytes]:
-        """按消费方游标返回当前代次的有效帧，过期或未更新时返回空结果。"""
+    def snapshot(self, after: str, detail: bool = False, *, native: bool = False) -> tuple[dict[str, object], bytes]:
+        """按消费方游标返回当前代次的有效帧，细节订阅仅续租同一通道的下一次抽样。
+
+        :param native: 是否请求同次解码的源尺寸 BGR。
+        :param after: 调用方已消费的最后一个游标。
+        :param detail: 是否要求来自源帧的高分辨率抽样。
+        :returns: 经过新鲜度检查的同帧元数据和像素，或空响应。
+        """
         if self.latest and self.state == "online":
             meta, image = self.latest
             age = time.monotonic_ns() - int(str(meta["recv_mono_ns"]))
             if 0 <= age <= MAX_AGE_NS:
-                if meta["cursor"] == after:
+                if detail:
+                    self.detail_until = time.monotonic() + 1.5
+                if meta["cursor"] == after or (detail and not self.detail) or (native and not self.source_pixels):
                     return {"ok": False, "reason": "unchanged"}, b""
                 self.stats["snapshots"] += 1
+                if native:
+                    return dict(meta, width=meta["source_width"], height=meta["source_height"],
+                                length=len(self.source_pixels)), self.source_pixels
+                if detail:
+                    return dict(meta, width=DETAIL_SIZE[0], height=DETAIL_SIZE[1], length=_DETAIL_BYTES), self.detail
                 return meta, image
         return {"ok": False, "reason": "unavailable"}, b""
 
@@ -213,6 +271,13 @@ class Session:
         if not proc.stdout or meta.get("width") != WIDTH or meta.get("height") != HEIGHT:
             raise ValueError
         payload = await proc.stdout.readexactly(FRAME_BYTES)
+        extra = await proc.stdout.readexactly(_DETAIL_BYTES) if meta.pop("detail", False) is True else b""
+        original = b""
+        if meta.pop("source_pixels", False) is True:
+            width, height = meta["source_width"], meta["source_height"]
+            if type(width) is not int or type(height) is not int:
+                raise ValueError
+            original = await proc.stdout.readexactly(native_length(width, height) * 2)
         now = time.monotonic_ns()
         if self.last and now / 1e9 - self.last >= 3:
             self.error = "stream_gap"
@@ -242,12 +307,15 @@ class Session:
                     quality="reduced" if meta["fps"] != self.channel.fps else "normal",
                     observed_utc=datetime.now(UTC).isoformat())
         self.latest = meta, payload
+        self.detail, self.source_pixels = extra, original
+        self._notify()
 
     async def _receive(self, proc: asyncio.subprocess.Process) -> None:
         """预热及稳态按有效帧计时，心跳和拒收事件不能掩盖无帧。"""
         recorder = None
         monitor = None
         url = ""
+        options = 0
         try:
             while True:
                 now = time.monotonic()
@@ -258,10 +326,13 @@ class Session:
                     self.error = "frame_timeout"
                     raise TimeoutError
                 target = self.budget.rate(self.channel)
-                if self.effective != target and proc.stdin:
-                    proc.stdin.write(bytes([target]))
+                wanted = DETAIL_FLAG if self.detail_subscribers or time.monotonic() < self.detail_until else 0
+                if self.source_subscribers:
+                    wanted |= SOURCE_FLAG
+                if (self.effective != target or wanted != options) and proc.stdin:
+                    proc.stdin.write(bytes([target | wanted]))
                     await proc.stdin.drain()
-                    self.effective = target
+                    self.effective, options = target, wanted
                 try:
                     msg = await asyncio.wait_for(event(proc), 1)
                 except TimeoutError:

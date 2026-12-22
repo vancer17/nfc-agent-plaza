@@ -14,6 +14,7 @@ import socket
 import sqlite3
 import struct
 import time
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 from threading import Event
@@ -24,6 +25,7 @@ from camera_edge import bind_local
 
 from .sharing_store import WINDOW_MS, SharingStore, SourceInvalid, unique_fields
 
+_Responder = Callable[[SharingStore, bytes], dict[str, object]]
 _LOG = logging.getLogger(__name__)
 _LIMIT = 2048  # 仅限主体、操作、绑定摘要和授权起点。
 _TIMEOUT = .5  # 本机短请求读写预算，单位为秒。
@@ -63,12 +65,13 @@ def answer(store: SharingStore, line: bytes) -> dict[str, object]:
         return {"error": "unavailable"}
 
 
-def _client(peer: socket.socket, uid: int, store: SharingStore) -> None:
+def _client(peer: socket.socket, uid: int, store: SharingStore, respond: _Responder) -> None:
     """在解析任何输入之前核对内核提供的连接凭据，限制请求字节数和总时长。
 
     :param peer: 已建立的 Unix 流连接。
     :param uid: 唯一可信节点服务账号。
     :param store: 已固定路径的客流仓储。
+    :param respond: 此端点唯一允许的协议处理函数。
     """
     _, client, _ = struct.unpack("iII", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
     if client != uid:
@@ -86,35 +89,43 @@ def _client(peer: socket.socket, uid: int, store: SharingStore) -> None:
         line.extend(part)
     if line.index(b"\n") != len(line) - 1:
         return
-    result = answer(store, bytes(line))
+    result = respond(store, bytes(line))
     peer.settimeout(_TIMEOUT)
     peer.sendall(json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode() + b"\n")
 
 
-def serve(listener: socket.socket, uid: int, store: SharingStore, stop: Event) -> None:
+def serve(listener: socket.socket, uid: int, store: SharingStore, stop: Event,
+          respond: _Responder = answer) -> None:
     """串行处理单节点的短查询，慢调用不能派生无界任务或长期占用数据库。
 
     :param listener: 私有或由系统激活的监听端点。
     :param uid: 允许连接的本机账号。
     :param store: 固定本机数据源。
     :param stop: 关闭通知，当前连接处理完毕后退出。
+    :param respond: 此端点唯一允许的协议处理函数。
     """
-    listener.settimeout(.25)
+    listener.setblocking(True)
     while not stop.is_set():
         try:
             peer, _ = listener.accept()
-        except TimeoutError:
-            continue
+        except OSError:
+            if stop.is_set():
+                return
+            raise
         with peer:
             try:
-                _client(peer, uid, store)
+                _client(peer, uid, store, respond)
             except (OSError, UnicodeError):
                 _LOG.debug("客流短连接已中断")
 
 
-def main() -> None:
-    """核对本地部署参数，按需使用 systemd 传入的唯一监听套接字。"""
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_endpoint(respond: _Responder, description: str | None) -> None:
+    """核对本地部署参数，按需使用 systemd 传入的唯一监听套接字。
+
+    :param respond: 启动模块选定的唯一协议，互联与本机诊断不能相互调用。
+    :param description: 当前端点的命令行帮助。
+    """
+    parser = argparse.ArgumentParser(description=description)
     for key in ("config", "db", "access-db", "shops-db", "socket"):
         parser.add_argument(f"--{key}", required=True, type=Path)
     parser.add_argument("--origin", required=True)
@@ -131,6 +142,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO)
     store = SharingStore(args.config, args.db, args.access_db, args.shops_db, args.origin)
     stop = Event()
+    listener: socket.socket | None = None
 
     def shutdown(signum: int, frame: FrameType | None) -> None:
         """收到终止信号时通知主循环有序回收套接字。
@@ -139,6 +151,9 @@ def main() -> None:
         :param frame: 当前调用帧，不读取业务数据。
         """
         stop.set()
+        # 关闭本进程的监听描述符唤醒阻塞的 accept，已建立的短连接仍可完成。
+        if listener is not None:
+            listener.close()
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
@@ -151,11 +166,16 @@ def main() -> None:
                     or listener.getsockname() != str(args.socket)
                     or not listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)):
                 parser.error("监听端点与配置不符")
-            serve(listener, args.client_uid, store, stop)
+            serve(listener, args.client_uid, store, stop, respond)
     else:
-        with bind_local(args.socket, args.client_uid) as standalone:
-            serve(standalone, args.client_uid, store, stop)
+        with bind_local(args.socket, args.client_uid) as listener:
+            serve(listener, args.client_uid, store, stop, respond)
     _LOG.info("已停止客流只读入口")
+
+
+def main() -> None:
+    """互联入口仅注册目录与单窗查询。"""
+    run_endpoint(answer, __doc__)
 
 
 if __name__ == "__main__":

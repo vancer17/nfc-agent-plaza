@@ -4,10 +4,12 @@ import asyncio
 import json
 import tempfile
 import unittest
+from contextlib import aclosing
 from pathlib import Path
 from time import monotonic, monotonic_ns
 from unittest.mock import Mock
 
+from camera_edge import sample_frames, status_updates
 from camera_edge.config import (
     Channel,
     bind,
@@ -117,6 +119,91 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
             await control.sync()
             await control.sync()
             self.assertEqual(control.channels["door"].state, "unbound")
+
+    async def test_status_subscription(self) -> None:
+        """同一连接从无源到在线。连续帧不重发目录，帧过期、恢复和停机各自触发一次。"""
+        service = Service(self.settings, Path("unused"))
+        session = service.channels["door"]
+        server = await asyncio.start_unix_server(service.handle, path=self.home / "edge.sock")
+        source = status_updates(self.home)
+        async with server, asyncio.timeout(3), aclosing(source):
+            first = (await anext(source))["door"]
+            assert isinstance(first, dict)
+            self.assertEqual(first["state"], "unbound")
+            session.last = monotonic()
+            session.latest = ({"source_width": 1280, "source_height": 720}, b"frame")
+            session.transition("online")
+            session._notify()
+            online = (await anext(source))["door"]
+            assert isinstance(online, dict)
+            self.assertEqual(online["state"], "online")
+            session.last = monotonic()
+            session._notify()
+            expired = (await anext(source))["door"]
+            assert isinstance(expired, dict)
+            self.assertGreater(expired["last_frame_ms"], 1000)
+            session.last = monotonic()
+            session._notify()
+            recovered = (await anext(source))["door"]
+            assert isinstance(recovered, dict)
+            self.assertLess(recovered["last_frame_ms"], 1000)
+            service.stop.set()
+            with self.assertRaises(ConnectionError):
+                await anext(source)
+            self.assertFalse(session.status_listeners)
+
+    async def test_source_subscription(self) -> None:
+        """真实抽样连接必须绑定机位、来源和尺寸。验证慢端不影响新读者，撤销立即退订。
+
+        :returns: 无。
+        """
+        service = Service(self.settings, Path("unused"))
+        session = service.channels["door"]
+        path = self.home / "edge.sock"
+        server = await asyncio.start_unix_server(service.handle, path=path)
+        path.chmod(0o600)
+        pixels = bytes(1280 * 720 * 3)
+        session.epoch = "epoch"
+        session.transition("online")
+
+        def publish(seq: int) -> None:
+            """触发同尺寸抽样就绪事件。
+
+            :param seq: 本代单调序号。
+            :returns: 无。
+            """
+            session.source_pixels = pixels
+            session.latest = ({
+                "ok": True, "epoch": "epoch", "seq": seq, "cursor": f"epoch.{seq}",
+                "channel_id": "door", "source_id": "camera-a", "pixel_format": "bgr24",
+                "source_width": 1280, "source_height": 720, "recv_mono_ns": monotonic_ns(),
+            }, b"unused")
+            session._notify()
+
+        publish(1)
+        async with server, asyncio.timeout(4):
+            for source, size in (("camera-b", (1280, 720)), ("camera-a", (640, 360))):
+                with self.assertRaises(OSError):
+                    await anext(sample_frames(self.home, "door", source, size, native=True))
+            reader, slow = await asyncio.open_unix_connection(path, limit=1024)
+            try:
+                slow.write(json.dumps({"op": "subscribe", "channel_id": "door", "source_id": "camera-a",
+                                           "source_width": 1280, "source_height": 720, "format": "native", "after": ""}).encode()
+                           + b"\n")
+                self.assertEqual(json.loads(await reader.readline())["seq"], 1)
+                source_frames = sample_frames(self.home, "door", "camera-a", (1280, 720), native=True)
+                async with aclosing(source_frames):
+                    self.assertEqual((await anext(source_frames))[0]["seq"], 1)
+                    publish(2)
+                    meta, image = await anext(source_frames)
+                    self.assertEqual((meta["seq"], len(image)), (2, len(pixels)))
+                    session.transition("revoked")
+                    with self.assertRaises(OSError):
+                        await anext(source_frames)
+                await reader.read()
+                self.assertEqual(session.source_subscribers, 0)
+            finally:
+                slow.close()
 
     def test_snapshot_freshness(self) -> None:
         """慢订阅方不能取到相同游标、过期帧或已撤销的帧。"""
