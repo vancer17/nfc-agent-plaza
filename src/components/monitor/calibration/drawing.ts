@@ -5,7 +5,7 @@ import type { Draft, Geometry, Point } from "@/domain/calibration";
 export type Drawing = Pick<Draft, "geometry" | "names">;
 /** 每条门线有三种工具，其他图层用数组位置定位当前编辑对象。 */
 export type Layer = { kind: "line" | "outside" | "inside" } |
-  { kind: "exclude" | "heat_exclude" | "zones"; index: number };
+  { kind: "exclude" | "heat_exclude" | "position_regions" | "zones"; index: number };
 /** 绘制层名称与单镜业务口径一一对应。 */
 export const legends = {
   /** 仅穿过线段才可能产生进出事件。 */
@@ -16,6 +16,8 @@ export const legends = {
   inside: "门内确认区",
   /** 独立统计到访和停留。 */
   zones: "统计区",
+  /** 仅核准能可靠定位脚点的范围。 */
+  position_regions: "位置核准区",
   /** 供分析与预览共同使用。 */
   exclude: "隐私遮挡",
   /** 仅排除热度，不遮蔽画面。 */
@@ -54,7 +56,7 @@ export function replace(drawing: Drawing, layer: Layer, points: Point[], approve
 /** 枚举已有图层，未完成的图层也必须能在重开草稿后继续编辑。 */
 export function layers(geometry: Geometry): Layer[] {
   const items: Layer[] = [];
-  for (const kind of ["zones", "heat_exclude", "exclude"] as const) {
+  for (const kind of ["position_regions", "zones", "heat_exclude", "exclude"] as const) {
     for (let index = 0; index < geometry[kind].length; index++) items.push({ kind, index });
   }
   if (geometry.door) items.push({ kind: "outside" }, { kind: "inside" }, { kind: "line" });
@@ -77,7 +79,7 @@ export function changes(before: Geometry, after: Geometry): string[] {
   if (JSON.stringify(before.door) !== JSON.stringify(after.door)) {
     result.push(!before.door ? "新增门线及确认区" : !after.door ? "移除门线及确认区" : "调整门线或内外确认区");
   }
-  for (const kind of ["zones", "exclude", "heat_exclude"] as const) {
+  for (const kind of ["zones", "position_regions", "exclude", "heat_exclude"] as const) {
     const left = before[kind], right = after[kind];
     if (JSON.stringify(left) === JSON.stringify(right)) continue;
     result.push(legends[kind] + (left.length === right.length ? "点位调整" : " " + left.length + " → " + right.length + " 个"));

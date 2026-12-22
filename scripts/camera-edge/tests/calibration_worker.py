@@ -7,6 +7,7 @@ from pathlib import Path
 from traffic.config import load_plan
 from traffic.maintenance import camera_access
 from traffic.store import Store
+from traffic.types import HeatDelta
 
 
 def run(root: Path, analysis: bool) -> None:
@@ -30,7 +31,7 @@ def run(root: Path, analysis: bool) -> None:
             at, valid = command.split()
             for channel in plan.channels.values():
                 store.write(channel.key, channel.version, int(at), "fixture.1", channel.kinds,
-                            valid=float(valid), supplied=True)
+                            valid=float(valid), supplied=True, heat=HeatDelta() if channel.heatmap else None)
             print("ok", flush=True)
 
 

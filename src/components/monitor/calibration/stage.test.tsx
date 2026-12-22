@@ -9,7 +9,7 @@ import { Stage } from "./stage";
 
 const frame: CalibrationFrame = {
   base: "base", version: "v1", revision: 1, width: 848, height: 480, frameRef: "freeze", jpeg: "AA==",
-  geometry: { zones: [], exclude: [], heat_exclude: [] }, rollback: null,
+  geometry: { zones: [], exclude: [], position_regions: [], heat_exclude: [] }, rollback: null,
 };
 const square: Point[] = [[.2, .2], [.8, .2], [.8, .8], [.2, .8]];
 const zone = { kind: "zones", index: 0 } as const;

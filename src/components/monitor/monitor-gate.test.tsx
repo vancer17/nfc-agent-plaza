@@ -416,7 +416,7 @@ it("工作台内嵌标定停掉所有预览，返回先重验目录再恢复焦�
         if (command.op === "status") return Response.json({ data: { ...task, draft: null, job: null } });
         if (command.op === "frame") return Response.json({ data: {
           base: "base", frameRef: "test", version, revision: 1, width: 848, height: 480,
-          jpeg: "AA==", geometry: { zones: [], exclude: [], heat_exclude: [] }, rollback: null,
+          jpeg: "AA==", geometry: { zones: [], exclude: [], heat_exclude: [], position_regions: [] }, rollback: null,
         } });
         if (command.op === "watch" && command.source.frameRef === "test" && init?.signal) {
           const signal = init.signal;

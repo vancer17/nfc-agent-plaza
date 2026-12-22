@@ -130,12 +130,14 @@
 .app [data-layer=line] { --tone: #ffd045; }
 .app [data-layer=inside] { --tone: #3ae4aa; }
 .app [data-layer=outside] { --tone: #49beff; }
+.app [data-layer=position_regions] { --tone: #7de6eb; }
 .app [data-layer=zones] { --tone: #c597ff; }
 .app [data-layer=exclude] { --tone: #ff8968; }
 .app [data-layer=heat_exclude] { --tone: #f683cd; }
 .stage [data-layer] :is(polyline, polygon) { stroke: var(--tone); stroke-width: 2.25; fill: none; filter: drop-shadow(0 1px 1px #111829bd); }
 .stage [data-layer=line] polyline { stroke-width: 3; }
 .stage [data-layer=exclude] polygon { fill: #070c15; fill-opacity: 1; }
+.stage [data-layer=position_regions] polygon { stroke-dasharray: 8 4; fill: #7de6eb; fill-opacity: .06; }
 .stage [data-layer=heat_exclude] polygon { stroke-dasharray: 5 5; }
 .stage [data-active=true] :is(polyline, polygon), .arrow { filter: drop-shadow(0 1px 2px #111829a6); }
 .stage circle { stroke: #172232; stroke-width: 1.6; fill: var(--tone); cursor: move; }

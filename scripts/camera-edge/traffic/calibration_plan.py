@@ -24,7 +24,7 @@ from .types import Polygon
 
 type Document = dict[str, object]  # 仅在边缘进程内解析的 JSON 对象。
 type Raster = NDArray[np.uint8]  # 与 CPU 分析画幅对齐的二值几何栅格。
-_GROUPS = ("exclude", "heat_exclude", "zones")  # 缺省为空列表的可编辑字段。
+_GROUPS = ("exclude", "heat_exclude", "zones", "position_regions")  # 缺省为空列表的可编辑字段。
 
 
 def encoded(document: Document) -> bytes:
@@ -91,7 +91,7 @@ def geometry(row: Document) -> Document:
     """按白名单导出几何，避免把设备配置或隐含的授权字段发给标定员。
 
     :param row: 通过完整计划校验的通道行。
-    :returns: 单门线及三组几何列表。
+    :returns: 单门线、位置核准区及可编辑几何列表。
     """
     result = {field: row.get(field, []) for field in _GROUPS}
     if "door" in row:
@@ -138,6 +138,16 @@ def _coverage(channel: Channel) -> list[str]:
     denied = np.zeros((size[1], size[0]), np.uint8)
     for polygon in channel.exclude:
         cv2.fillPoly(denied, [_pixels(polygon, size)], 1)
+    approved = np.zeros_like(denied)
+    for polygon in channel.position_regions:
+        area = _raster(polygon, size)
+        if not (area & (1 - denied)).any():
+            raise ValueError("位置核准区没有可用像素，请核对遮挡和画面边界")
+        approved |= area
+    if not channel.position_regions:
+        if channel.door or channel.zones:
+            raise ValueError("请先核准可可靠定位脚点的范围，再发布门线或统计区")
+        warnings.append("尚未核准位置，区域人数、过线和热力统计保持未知")
     door = channel.door
     if door is not None:
         for name, points in (("门线", door.line), ("门外确认区", door.outside), ("门内确认区", door.inside)):
@@ -145,6 +155,10 @@ def _coverage(channel: Channel) -> list[str]:
             visible = area & (1 - denied)
             if not visible.any():
                 raise ValueError(f"{name}没有可用像素，请核对遮挡和画面边界")
+            if not (visible & approved).any():
+                raise ValueError(f"{name}不在位置核准范围内")
+            if (visible & (1 - approved)).any():
+                warnings.append(f"{name}部分未核准位置，空间统计可能缺测")
             if (area & denied).any():
                 warnings.append(f"{name}部分被遮挡，请确认脚点能连续出现")
             # 门线可见长度不足或确认区容不下小范围连续脚点时提示复核，不以此估计准确率。
@@ -155,6 +169,10 @@ def _coverage(channel: Channel) -> list[str]:
     overlap = False
     for zone in channel.zones:
         area = _raster(zone.polygon, size)
+        if not (area & approved & (1 - denied)).any():
+            raise ValueError(f"统计区 {zone.key} 不在可见的位置核准范围内")
+        if (area & (1 - denied) & (1 - approved)).any():
+            warnings.append(f"统计区 {zone.key} 部分未核准位置，人数可能未知")
         if not (area & (1 - denied)).any():
             warnings.append(f"统计区 {zone.key} 没有可见脚点，请核对遮挡")
         if (area & occupied).any():
@@ -198,11 +216,13 @@ def progress(db: Path, plan: Plan, *, observe: bool = False) -> dict[str, Progre
             seen = False
             if observe and cursor and cursor[0] == channel.version and cursor[1] >= plan.start:
                 # 预约在整桶边界生效，不用上个计划的历史有效秒确认本次恢复。
-                seen = conn.execute(
-                    "SELECT 1 FROM buckets WHERE channel=? AND version=? AND key=? AND start>=? AND start<=? "
-                    "AND json_extract(body,'$.valid_seconds')>0 LIMIT 1",
-                    (key, channel.version, channel.view, plan.start, cursor[1]),
-                ).fetchone() is not None
+                required = channel.kinds
+                observed = {row[0] for row in conn.execute(
+                    "SELECT DISTINCT key FROM buckets WHERE channel=? AND version=? AND start>=? AND start<=? "
+                    "AND json_extract(body,'$.valid_seconds')>0",
+                    (key, channel.version, plan.start, cursor[1]),
+                )}
+                seen = required.keys() <= observed
             revision, fingerprint, effective = current or (0, "", -1)
             result[key] = Progress(revision, fingerprint, effective, cursor[1] if cursor else -1, seen)
     return result
@@ -238,7 +258,7 @@ def candidate(config: Path, db: Path, channel: str, draft: Document, base: str,
     if plan.route and channel in plan.route.channels:
         raise PermissionError("此机位已有跨镜关联，请转专项复核")
     if (type(moved) is not bool or not isinstance(draft, dict) or draft.keys() - {"door", *_GROUPS}
-            or set(_GROUPS) - draft.keys()):
+            or set(_GROUPS[:-1]) - draft.keys()):
         raise ValueError("仅允许提交指定机位的标定几何")
     records, pending = review(config, plan, channel if moved else None)
     if moved and pending != channel:

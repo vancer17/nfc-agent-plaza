@@ -12,7 +12,7 @@ vi.mock("next/navigation", /** 测试仅提供返回原门店所需的路由器�
 
 const fixture: CalibrationFrame = {
   base: "base", version: "v1", revision: 1, width: 848, height: 480, frameRef: "freeze", jpeg: "AA==",
-  geometry: { zones: [], exclude: [[[0, 0], [.1, 0], [.1, 1], [0, 1]]], heat_exclude: [] }, rollback: null,
+  geometry: { zones: [], exclude: [[[0, 0], [.1, 0], [.1, 1], [0, 1]]], position_regions: [], heat_exclude: [] }, rollback: null,
 };
 
 /** 每次测试提供全新的临时会话，不从本地业务读取数据。 */
@@ -331,11 +331,11 @@ it("完成发布后允许载入前一版几何，必须重新保存预检，不�
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
-it("移机时只继承已批准遮挡，不自动套用原来的门线、分区与热度排除",
+it("移机时只继承已批准遮挡，位置核准、门线、分区与热度排除均需重画",
   /** 当前几何仅用于提交前的差异核对。 */
   async (): Promise<void> => {
     const original = { ...fixture.geometry, zones: [{ key: "old", polygon: [[0, 0], [1, 0], [.2, .5]] }],
-      door: { key: "exit", line: [[0, .4], [.9, .4]], inside: [], outside: [] }, heat_exclude: [[[0, 0], [1, 0], [.2, .5]]] };
+      door: { key: "exit", line: [[0, .4], [.9, .4]], inside: [], outside: [] }, position_regions: [[[.1, .1], [.9, .1], [.9, .9], [.1, .9]]], heat_exclude: [[[0, 0], [1, 0], [.2, .5]]] };
     stubTask(vi.fn().mockResolvedValueOnce(Response.json({ data: { ...status(), maintenance: true } }))
       .mockResolvedValueOnce(Response.json({ data: { ...fixture, geometry: original } })));
     render(<CalibrationEditor shop="shop" task="task" />);
@@ -347,6 +347,7 @@ it("移机时只继承已批准遮挡，不自动套用原来的门线、分区�
     click("复核");
     expect(screen.getByText("移除门线及确认区")).toBeVisible();
     expect(screen.getByText("统计区 1 → 0 个")).toBeVisible();
+    expect(screen.getByText("位置核准区 1 → 0 个")).toBeVisible();
   });
 
 it("维护核准后只复核终态，任务不通过已释放的维护桥继续索取定格",

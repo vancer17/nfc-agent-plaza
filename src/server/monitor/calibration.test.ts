@@ -18,7 +18,7 @@ import { createShop } from "@/server/shops/store";
 import { accountRequest, setupAccount, testPassword } from "@/test/account";
 
 const origin = "https://calibration.test";
-const geometry = { zones: [{ key: "lobby", polygon: [[0, 0], [1, 0], [0, 1]] }], exclude: [], heat_exclude: [] };
+const geometry = { zones: [{ key: "lobby", polygon: [[0, 0], [1, 0], [0, 1]] }], exclude: [], heat_exclude: [], position_regions: [] };
 const preview = { digest: "checked", changed: true, revision: 2, effectiveAt: 120000, warnings: [], channels: 2, sharedRisk: false };
 const frame = { base: "plan", frameRef: "capture", version: "p1.1.abc", revision: 1, width: 848, height: 480,
   jpeg: "c2FtcGxl", geometry, rollback: null };

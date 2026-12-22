@@ -310,6 +310,14 @@ test("双路合成标定、草稿冲突、全计划预检、受控发布与工�
       await expect(wall).toHaveURL(/\/merchant\/monitor/);
       const frame = page.getByTestId("calibration-frame");
       await expect(frame).toBeVisible({timeout:12000});
+      await button(page, "位置核准").click();
+      await button(page, "位置核准区 1").click();
+      await button(page, "删除位置核准区").click();
+      await button(page, "添加位置核准区").click();
+      await button(page, "矩形").click();
+      await drag(page, [.05, .02], [.98, .98]);
+      await expect(page.locator('g[data-layer="position_regions"] polygon').first()).toBeVisible();
+      await capture(page, "position");
       await manualDoor(page);
       await editZone(page);
       await button(page, "保存草稿").click();
@@ -324,6 +332,8 @@ test("双路合成标定、草稿冲突、全计划预检、受控发布与工�
       for (const point of door.inside) expect(point[1]).toBeGreaterThan(door.line[0][1]);
       for (const point of door.outside) expect(point[1]).toBeLessThan(door.line[0][1]);
       expect(geometry.zones[0].polygon).toHaveLength(4);
+      expect(geometry.position_regions).toHaveLength(1);
+      expect(geometry.position_regions[0]).toHaveLength(4);
       const frozen: CalibrationFrame = (await (await post({op:"frame"})).json()).data;
       expect(geometry.exclude).toEqual(frozen.geometry.exclude);
       expect((await post({op:"save",version:0,geometry,names,base,frameRef:frozen.frameRef})).status()).toBe(409);
@@ -423,6 +433,8 @@ test("双路合成标定、草稿冲突、全计划预检、受控发布与工�
       await expect(frame).toHaveCount(0,{timeout:12000});
       expect((await post({op:"frame"})).status()).toBe(403);
     } finally {
+      // 先结束浏览器的长订阅，合成控制器才能完成连接清理并退出。
+      await wall.close();
       if (lab.exitCode === null && lab.signalCode === null) {
         const ended = once(lab,"exit");
         lab.kill("SIGTERM");

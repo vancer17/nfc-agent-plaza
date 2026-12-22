@@ -382,7 +382,7 @@ class Publisher:
         if self._services.running() != expected:
             raise RuntimeError("原服务尚未恢复")
         job.resumed_at = int(self._clock() * 1000)
-        job.phase, job.state, job.message = "checking", "waiting", "等待新版本画面和有效观测"
+        job.phase, job.state, job.message = "checking", "waiting", "等待新版本画面及已配置统计项的有效观测"
         job.save(self._journal.current)
 
     def _observe(self, job: Job) -> None:
@@ -410,9 +410,10 @@ class Publisher:
             if status.observed and key not in job.observed:
                 job.observed[key] = status.second
         marker = observed[job.channel]
-        if marker.observed and (marker.revision, marker.fingerprint, marker.effective) == (
+        heat = not (channel.position_regions and channel.heatmap) or self._verify(context, "heat")
+        if marker.observed and heat and (marker.revision, marker.fingerprint, marker.effective) == (
                 channel.revision, channel.fingerprint, plan.start):
-            self._done(job, "active", "已核实新版本及有效观测")
+            self._done(job, "active", "已核实新版本及已配置统计项的有效观测")
             return
         if now >= job.activation + _OBSERVE:
             raise RuntimeError("新版本首帧或有效观测核验超时")

@@ -9,7 +9,7 @@ const line: Point[] = [[.25, .5], [.75, .5]];
 
 /** 构造一份只含手绘门线的旧草稿，确认本地检查不会重写点序。 */
 function draft(outside: Point[], inside: Point[], segment = line): Geometry {
-  return { zones: [], exclude: [], heat_exclude: [], door: { key: "main", line: segment, outside, inside } };
+  return { zones: [], exclude: [], position_regions: [], heat_exclude: [], door: { key: "main", line: segment, outside, inside } };
 }
 
 it("任意门线及其反向都按同一原图分割，压线点保持中性，遮罩只到真实画框",
@@ -80,7 +80,7 @@ it("绘制未完成、自交、重复和边界折返可定位到具体的多边�
     const geometry: Geometry = {
       zones: [{ key: "ok", polygon: valid }, { key: "unfinished", polygon: valid.slice(0, 2) }],
       exclude: [[[0, 0], [1, 1], [1, 0], [0, 1]]],
-      heat_exclude: [[...valid, valid[0]], [[0, 0], [.8, 0], [.2, 0], [0, .8]]],
+      position_regions: [], heat_exclude: [[...valid, valid[0]], [[0, 0], [.8, 0], [.2, 0], [0, .8]]],
     };
     expect(inspectGeometry(geometry, 848, 480)).toMatchObject([
       { layer: { kind: "zones", index: 1 }, message: expect.stringContaining("3 至 64") },
@@ -128,7 +128,7 @@ it("仅分区的草稿也能识别完整遮挡，部分被遮的分区不作整�
   /** 统计区无需门线，预警与整计划预检都只提示没有可见脚点的分区。 */
   (): void => {
     const geometry: Geometry = {
-      heat_exclude: [], exclude: [[[0, 0], [1, 0], [1, .5], [0, .5]]],
+      position_regions: [], heat_exclude: [], exclude: [[[0, 0], [1, 0], [1, .5], [0, .5]]],
       zones: [{ key: "partial", polygon: [[.25, .1], [.5, .5], [.25, .9]] },
         { key: "full", polygon: [[.25, .1], [.75, .1], [.75, .5]] }],
     };

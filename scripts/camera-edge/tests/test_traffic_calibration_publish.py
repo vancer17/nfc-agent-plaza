@@ -16,11 +16,13 @@ if find_spec("cv2") is None:
 from tests.sharing_fixture import seconds, seed
 from traffic import SharingStore, SourceInvalid
 from traffic.calibration_journal import Journal
-from traffic.calibration_plan import Document, snapshot
+from traffic.calibration_plan import Document, progress, snapshot
 from traffic.calibration_publish import MONITOR, TRAFFIC, Publisher, Services
+from traffic.calibration_receipt import receipt_name
 from traffic.config import load_plan
 from traffic.maintenance import camera_access, review
 from traffic.store import Store
+from traffic.types import HeatDelta
 
 _START = 1_800_000_000  # 合成授权窗口，精确对齐 UTC 五分钟。
 _KEY = "synthetic-job-1"  # 临时控制器的幂等键。
@@ -161,7 +163,7 @@ class PublishTests(unittest.TestCase):
         _write(self.config, {"shop": "demo", "gateway": "local", "mode": "continuous", "start": _START,
                              "channels": [
             {"id": "door", "label": "同名", "source_id": "a", "revision": 3, "authorized": True, "size": [848, 480],
-             "heatmap": True, "exclude": [_rect(0, .04)], "heat_exclude": [_rect(.41, .59)]},
+             "position_regions": [_rect(0, 1)], "heatmap": True, "exclude": [_rect(0, .04)], "heat_exclude": [_rect(.41, .59)]},
             {"id": "hall", "label": "同名", "source_id": "b", "revision": 1, "authorized": True, "size": [848, 480],
              "zones": [{"key": "shelf", "polygon": _rect(0, 1)}]}]})
         self.units = _Processes(self.root)
@@ -169,6 +171,7 @@ class PublishTests(unittest.TestCase):
         self.now = _START + 100
         self.revoked = False
         self.no_frame = False
+        self.no_heat = False
         self.publisher = self._controller()
         self.base = self.publisher.base()
         self.draft = self.publisher.geometry("door")
@@ -190,6 +193,8 @@ class PublishTests(unittest.TestCase):
         """
         if stage == "running":
             return not self.no_frame and context["publishedVersion"] == self.units.versions[MONITOR]
+        if stage == "heat":
+            return not self.no_heat and context["publishedVersion"] == self.units.versions[TRAFFIC]
         return not self.revoked and context == {"task": "trial"}
 
     def _controller(self) -> Publisher:
@@ -254,6 +259,54 @@ class PublishTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 self.publisher.preview("door", dict(self.draft, **{field: False}), self.base)
 
+    def test_position_approval(self) -> None:
+        """位置缺证、不可见及完全不相交阻断空间发布，部分覆盖只作明确预警。"""
+        for regions in ([], [_rect(0, .02)], [_rect(.94, 1)]):
+            with self.subTest(regions=regions), self.assertRaisesRegex(ValueError, "核准"):
+                self.publisher.preview("door", dict(self.draft, position_regions=regions), self.base)
+        partial = self.publisher.preview("door", dict(self.draft, position_regions=[_rect(.2, .8)]), self.base)
+        self.assertIn("部分未核准位置", str(partial["warnings"]))
+        # 没有空间规则的旧草稿可继续发布，但绝不继承此前核准范围。
+        legacy = {key: value for key, value in self.publisher.geometry("door").items() if key != "position_regions"}
+        result = self.publisher.preview("door", legacy, self.base)
+        self.assertTrue(result["changed"])
+        self.assertIn("尚未核准位置", str(result["warnings"]))
+
+    def test_spatial_receipt_after_view(self) -> None:
+        """画面、区域和门线有效秒先后提交，回执必须等待全部分项并再次唤醒。"""
+        raw = snapshot(self.config).raw
+        rows = raw["channels"]
+        assert isinstance(rows, list)
+        rows[0]["door"] = _gate()
+        rows[0]["zones"] = [{"key": "queue", "polygon": _rect(.2, .8)}]
+        _write(self.config, raw)
+        plan = load_plan(self.config)
+        channel = plan.channels["door"]
+        marker = self.db.parent / receipt_name(self.db, channel.key)
+        with Store(self.db, plan.shop, plan.gateway) as store:
+            store.bind(channel.key, channel.revision, channel.fingerprint, plan.start)
+            valid = dict.fromkeys(channel.kinds, 0.)
+            valid[channel.view] = .8
+            store.write(channel.key, channel.version, _START, "fixture.1", channel.kinds,
+                        valid=.8, supplied=True, valid_by_key=valid, heat_valid=0)
+            self.assertFalse(progress(self.db, plan, observe=True)["door"].observed)
+            first = marker.stat().st_ino
+            valid["queue"] = .8
+            store.write(channel.key, channel.version, _START + 1, "fixture.2", channel.kinds,
+                        valid=.8, supplied=True, valid_by_key=valid, heat_valid=0)
+            self.assertFalse(progress(self.db, plan, observe=True)["door"].observed)
+            self.assertNotEqual(first, marker.stat().st_ino)
+            second = marker.stat().st_ino
+            valid["front"] = .8
+            store.write(channel.key, channel.version, _START + 2, "fixture.3", channel.kinds,
+                        valid=.8, supplied=True, valid_by_key=valid, heat=HeatDelta(), heat_valid=.8)
+            self.assertTrue(progress(self.db, plan, observe=True)["door"].observed)
+            self.assertNotEqual(second, marker.stat().st_ino)
+            third = marker.stat().st_ino
+            store.write(channel.key, channel.version, _START + 3, "fixture.4", channel.kinds,
+                        valid=.8, supplied=True, valid_by_key=valid, heat=HeatDelta(), heat_valid=.8)
+            self.assertEqual(third, marker.stat().st_ino)
+
     def test_real_restart_and_recovery(self) -> None:
         """真实进程持锁、控制器在停稳后和落地后丢失内存，新版本需同时有遮挡帧和有效分析。"""
         original = snapshot(self.config)
@@ -293,7 +346,19 @@ class PublishTests(unittest.TestCase):
             self.assertEqual(log.prior, {"door": _START + 99, "hall": _START + 99})
             self.assertEqual(log.observed, {"door": _START + 301, "hall": _START + 301})
         self.assertEqual(self.publisher.rollback("door"), {"exclude": [_rect(0, .04)], "zones": [],
-                                                           "heat_exclude": [_rect(.41, .59)]})
+                                                           "heat_exclude": [_rect(.41, .59)], "position_regions": [_rect(0, 1)]})
+
+    def test_waits_for_current_live_heat(self) -> None:
+        """普通与空间桶已有效也需等同版实时热度，不能由离线表或旧图宣布发布成功。"""
+        self.units.start(_UNITS)
+        self.no_heat = True
+        self._publish()
+        self._tick(295, "switching")
+        self._tick(300, "waiting")
+        self.units.commit(_START + 300, .8)
+        self._tick(301, "waiting")
+        self.no_heat = False
+        self._tick(305, "active")
 
     def test_parked_and_rollback(self) -> None:
         """未启动过 P1 时不新建统计库，旧几何回退使用更高修订，历史任务仍可查询。"""
@@ -435,7 +500,7 @@ class PublishTests(unittest.TestCase):
         sharing = SharingStore(config, db, home / "monitor.sqlite", home / "shops.sqlite", "https://a.test")
         old = sharing.sources(owner)[0]["id"]
         pub = Publisher(config, self.runtime, db, self.state, self._verify, services=self.units, clock=self._clock)
-        new = dict(pub.geometry("front"), zones=[{"key": "queue", "polygon": _rect(.2, .7)}])
+        new = dict(pub.geometry("front"), position_regions=[_rect(0, 1)], zones=[{"key": "queue", "polygon": _rect(.2, .7)}])
         preview = pub.preview("front", new, pub.base())
         self.assertTrue(preview["sharedRisk"])
         pub.publish("front", new, pub.base(), False, _KEY, {"task": "trial"}, str(preview["digest"]))

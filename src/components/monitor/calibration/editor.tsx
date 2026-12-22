@@ -29,6 +29,8 @@ interface EditorProps extends TaskTarget {
 const steps = [
   /** 锁定已有遮挡，按需添加。 */
   { id: "mask", label: "遮挡", Icon: ShieldCheck },
+  /** 位置可靠范围需现场核准，不能由统计区推断。 */
+  { id: "position", label: "位置核准", Icon: Crosshair },
   /** 一个通道最多一条门线。 */
   { id: "door", label: "门线", Icon: DoorOpen },
   /** 自定义店内区域。 */
@@ -119,7 +121,7 @@ function Workspace({ shop, status, access, onExit, onPreview, ref }: WorkspacePr
   const stale = !!frame && !!history && (history.version !== (draft?.version ?? 0) || history.base !== frame.base);
   // 移机后仅保留既有隐私遮挡。旧门线、分区和热度排除只作差异参照。
   const saved: Drawing | null = matching ? { geometry: draft.geometry, names: draft.names } :
-    frame ? { geometry: maintenance ? { exclude: frame.geometry.exclude, zones: [], heat_exclude: [] } : frame.geometry,
+    frame ? { geometry: maintenance ? { exclude: frame.geometry.exclude, zones: [], heat_exclude: [], position_regions: [] } : frame.geometry,
       names: applied ? draft.names : {} } : null;
   const drawing = stale ? saved : history?.entries[history.index] ?? saved;
   const dirty = !!history && (!saved || stale || JSON.stringify(drawing) !== JSON.stringify(saved));
@@ -159,7 +161,7 @@ function Workspace({ shop, status, access, onExit, onPreview, ref }: WorkspacePr
   }
   /** 画布直接点选轮廓只切换对象，随后可整体拖动或点选顶点。 */
   function chooseLayer(target: Layer | null): void {
-    if (target) setStep(!("index" in target) ? "door" : target.kind === "zones" ? "zone" : "mask");
+    if (target) setStep(!("index" in target) ? "door" : target.kind === "zones" ? "zone" : target.kind === "position_regions" ? "position" : "mask");
     select(target);
     changeTool("select");
   }
@@ -174,7 +176,7 @@ function Workspace({ shop, status, access, onExit, onPreview, ref }: WorkspacePr
     const target = issue.layer;
     if (!canEdit || !frame || disabled) return;
     setCompare(false);
-    setStep(!("index" in target) ? "door" : target.kind === "zones" ? "zone" : "mask");
+    setStep(!("index" in target) ? "door" : target.kind === "zones" ? "zone" : target.kind === "position_regions" ? "position" : "mask");
     choose(target);
     setFocusIssue({ ...issue });
   }

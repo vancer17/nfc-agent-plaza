@@ -10,6 +10,8 @@ const ms = z.number().int().nonnegative();
 export const geometrySchema = z.strictObject({
   door: z.strictObject({ key: label, line: z.array(point).max(2), outside: polygon, inside: polygon }).optional(),
   zones: z.array(z.strictObject({ key: label, polygon })).max(16),
+  // 已保存的旧草稿缺少核准区域，恢复时仍视为位置未核准。
+  position_regions: z.array(polygon).max(16).default([]),
   exclude: z.array(polygon).max(16), heat_exclude: z.array(polygon).max(16),
 });
 /** 完整画幅内从左上角起算的归一化横纵坐标。 */

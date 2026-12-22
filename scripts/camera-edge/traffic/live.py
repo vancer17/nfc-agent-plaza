@@ -68,6 +68,7 @@ class _Ring:
         self.pending: _Counts | None = None
         self.ring: deque[_Counts | None] = deque(maxlen=_CAPACITY)
         self.total = _Counts()
+        self.observed = False  # 当前环首次封出有效热度片后只通知一次。
 
     def advance(self, end: int) -> None:
         """按时间淘汰而非按有效片数。长时间离线先结算尾片，再一次性丢弃过期环。"""
@@ -123,8 +124,15 @@ class _Ring:
 class LiveHeat:
     """一份授权计划的内存仓储。查询只取同一通道版本和当前 P0 代次，重启不回填历史。"""
 
-    def __init__(self, plan: Plan, start: int, *, home: Path | None = None) -> None:
-        """仅分配单独获准的通道。首次观测之前的等待时间也计入本轮覆盖分母。"""
+    def __init__(self, plan: Plan, start: int, *, home: Path | None = None,
+                 on_observed: Callable[[str, str], None] | None = None) -> None:
+        """仅分配获准通道，首次观测前的等待也计入覆盖分母。
+
+        :param plan: 当前授权和标定计划。
+        :param start: 本次实际开始积累的 UTC 秒。
+        :param home: 连续模式下用于复核分析开关的私有目录。
+        :param on_observed: 首个完整片可读后的通知，由应用入口装配，不参与计量。
+        """
         self.plan = plan
         self.start = max(start, plan.start)
         self.home = home if plan.mode == "continuous" else None
@@ -132,6 +140,7 @@ class LiveHeat:
         self._lock = Lock()
         self._rings = {key: _Ring(self.start) for key, c in plan.channels.items() if c.heatmap}
         self._blocked: dict[str, set[int]] = {}
+        self._on_observed = on_observed
 
     def set_analysis(self, key: str, enabled: bool, now: int, revision: str) -> None:
         """暂停立即丢弃该路历史，恢复从当前时刻重新积累，禁止重放停用前的热度。"""
@@ -148,6 +157,7 @@ class LiveHeat:
         """只在客流游标提交后调用。重放、启动前的补缺和旧修订均不能进入当次统计。"""
         if not channel.heatmap or self.plan.channels.get(channel.key) != channel:
             raise PermissionError("热度通道或版本未获授权")
+        notify = False
         with self._lock:
             ring = self._rings.get(channel.key)
             if ring is None or second <= ring.last or not self.plan.active(second):
@@ -159,6 +169,10 @@ class LiveHeat:
                     ring.epoch = epoch
             if epoch:
                 ring.commit(second, valid, delta)
+                if not ring.observed and ring.total.valid > 1e-8:
+                    ring.observed, notify = True, True
+        if notify and self._on_observed is not None:
+            self._on_observed(channel.key, channel.version)
 
     def read(self, channel: str, epoch: str, metric: Metric, period: Period, now: int) -> HeatReport:
         """交付经过最小样本和排除区筛选的当次热度，不交付原始格和历史参照。"""

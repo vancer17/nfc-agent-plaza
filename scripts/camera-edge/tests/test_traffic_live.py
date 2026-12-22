@@ -51,6 +51,36 @@ def _observe(meter: Meter, duration: int, epoch: str = "first") -> None:
 class LiveWindowTests(unittest.TestCase):
     """验证按完整五秒片滚动、跨日、断流、重启和代次的时间边界。"""
 
+    def test_first_readable_observation_notifies_once_per_ring(self) -> None:
+        """通知晚于完整片可读，先于展示样本门槛；换源或恢复新环均重新通知。"""
+        plan = _plan()
+        now, epoch = [_START + 5], ["first"]
+        notices: list[tuple[str, str, int]] = []
+
+        def observed(channel: str, version: str) -> None:
+            """在通知内实际读取，证明写锁已释放且本次有效片已经可见。"""
+            report = live.read(channel, epoch[0], "dwell", "5m", now[0])
+            self.assertGreater(report["coverage"], 0)
+            self.assertEqual(report["status"], "insufficient")
+            notices.append((channel, version, report["start"]))
+
+        live = LiveHeat(plan, _START, on_observed=observed)
+        _fill(live, _START, _START + 4)
+        self.assertFalse(notices)
+        self.assertEqual(live.read("a", "first", "dwell", "5m", _START + 4)["coverage"], 0)
+        _fill(live, _START + 4, _START + 10)
+        self.assertEqual(notices, [("a", plan.channels["a"].version, _START)])
+        epoch[0], now[0] = "next", _START + 15
+        _fill(live, _START + 10, _START + 15, epoch[0])
+        self.assertEqual(len(notices), 2)
+        self.assertEqual(notices[-1][2], _START + 10)
+        live.set_analysis("a", False, _START + 15, "paused")
+        live.set_analysis("a", True, _START + 16, "resumed")
+        now[0] = _START + 20
+        _fill(live, _START + 16, _START + 20, epoch[0])
+        self.assertEqual(len(notices), 3)
+        self.assertEqual(notices[-1][2], _START + 16)
+
     def test_rolling_windows_and_partial_slice(self) -> None:
         """跨过环形缓冲一圈，校验左右边界和未完成片，独立机位不得混合。"""
         live = LiveHeat(_plan(), _START)

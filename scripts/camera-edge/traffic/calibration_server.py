@@ -26,6 +26,7 @@ from .calibration_events import watch_access, watch_epoch
 from .calibration_frames import Freeze, binding, generation, masked_frame
 from .calibration_plan import Document, Snapshot, geometry, snapshot
 from .calibration_publish import Publisher, Services
+from .live import read_live_heat
 from .sharing_store import unique_fields
 
 _LOG = logging.getLogger("traffic.calibration")
@@ -71,11 +72,14 @@ class Controller:
         :returns: 只有真实来源、修订及授权全部相符才允许继续。
         """
         try:
-            if stage == "running":
+            if stage in {"running", "heat"}:
                 snap = snapshot(self.config)
                 key = _field(context, "channel")
                 if snap.plan.channels[key].version != context["publishedVersion"]:
                     return False
+                if stage == "heat":
+                    heat = read_live_heat(self.runtime, snap.plan, key, _field(context, "epoch"), "dwell", "5m")
+                    return heat["coverage"] > 0 and snap.plan.start <= heat["start"] < heat["end"]
                 cursor, _ = masked_frame(self.authority.bridge, snap.plan, key, False)
                 return cursor.split(".")[0] == context["epoch"]
             snap, grant = self._authorize(context)
@@ -105,10 +109,13 @@ class Controller:
             self._frames[token] = Freeze(_field(data, "task"), _field(data, "session"), base, cursor,
                                          now + _FRAME_SECONDS)
         channel = snap.plan.channels[key]
+        drawing = geometry(snap.row(key))
+        if grant.moved:
+            drawing["position_regions"] = []  # 移机后的旧位置依据不能作为新定格的核准结果。
         return {"base": base, "revision": channel.revision, "version": channel.version,
                 "label": channel.label, "canPublish": grant.can_publish,
                 "width": channel.size[0], "height": channel.size[1], "frameRef": token,
-                "jpeg": base64.b64encode(jpeg).decode("ascii"), "geometry": geometry(snap.row(key)),
+                "jpeg": base64.b64encode(jpeg).decode("ascii"), "geometry": drawing,
                 "rollback": rollback}
 
     def _operation(self, data: Document, snap: Snapshot, grant: Assignment) -> Document:

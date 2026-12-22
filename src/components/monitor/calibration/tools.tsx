@@ -7,7 +7,7 @@ import type { Tool } from "./stage";
 import styles from "./editor.module.css";
 
 /** 与工具栏一致的步骤，不将界面状态写入计划。 */
-export type Step = "mask" | "door" | "zone" | "review";
+export type Step = "mask" | "position" | "door" | "zone" | "review";
 /** 已批准几何用于锁定遮挡，其余修改统一进入上层撤销栈。 */
 interface ToolsProps {
   step: Step;
@@ -36,7 +36,7 @@ export function Tools({ step, channel, drawing, approved, active, choose, edit,
   const readonly = active && locked(active, approved);
 
   /** 不把新图形的默认坐标伪装成已确认的业务区。 */
-  function add(kind: "exclude" | "heat_exclude" | "zones"): void {
+  function add(kind: "exclude" | "heat_exclude" | "position_regions" | "zones"): void {
     const index = geometry[kind].length;
     if (index >= 16) return;
     if (kind === "zones") {
@@ -110,7 +110,7 @@ export function Tools({ step, channel, drawing, approved, active, choose, edit,
   }
 
   /** 遮挡、热度排除与统计区的上限相互独立。 */
-  function group(kind: "exclude" | "heat_exclude" | "zones", button: string): JSX.Element {
+  function group(kind: "exclude" | "heat_exclude" | "position_regions" | "zones", button: string): JSX.Element {
     const rows = geometry[kind];
     return <div className={styles.group}>
       {rows.map(/** 当前图形位置来自草稿顺序。 */ (_, index): JSX.Element => item({ kind, index }))}
@@ -127,6 +127,12 @@ export function Tools({ step, channel, drawing, approved, active, choose, edit,
       <h2>热力排除 <small>{geometry.heat_exclude.length} / 16</small></h2>
       <p>仅从热力图排除桌面等区域，画面仍然可见。</p>
       {group("heat_exclude", "添加热力排除")}
+    </>}
+    {step === "position" && <>
+      <h2>位置核准区 <small>{geometry.position_regions.length} / 16</small></h2>
+      <p>圈出能够可靠定位行人脚点的范围。桌椅遮挡、脚点不可见的区域不应核准；移机后需重新绘制。</p>
+      <p>未核准的位置不会用于区域人数、过线和热力统计；缺少位置证据显示为未知。</p>
+      {group("position_regions", "添加位置核准区")}
     </>}
     {step === "door" && <>
       <p>分别绘制门线和两侧区域，箭头应指向店内。仅统计分区时可跳过门线。</p>

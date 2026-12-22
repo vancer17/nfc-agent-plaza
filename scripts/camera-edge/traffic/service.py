@@ -25,6 +25,7 @@ from camera_edge import (
 )
 
 from .analysis import LiveAnalysis, serve_analysis
+from .calibration_receipt import CommitSignal
 from .config import Channel, Plan
 from .engine import Engine
 from .frames import Sample, subscribed
@@ -290,7 +291,16 @@ def _session(inputs: _Subscriptions, store: Store, detector: Detector, shutdown_
         """
         return not stop.is_set() and not shutdown_requested.is_set() and guard.active()
 
-    live = LiveHeat(plan, int(time.time()), home=home)
+    def heat_observed(channel: str, version: str) -> None:
+        """每个新环首次可读后唤醒标定，通知只表明应复查，不能代替实时快照。
+
+        :param channel: 已封出有效片的机位。
+        :param version: 该片所属标定版本。
+        """
+        # 每个环自行去重；短生命通知器不积累 epoch，也不会吞掉同版本换源后的通知。
+        CommitSignal(store.path).notify(channel, version, {"@heat"})
+
+    live = LiveHeat(plan, int(time.time()), home=home, on_observed=heat_observed)
     analysis = LiveAnalysis(plan, home=home)
     engine = Engine(plan, store, detector, live=live, analysis=analysis)
     slots = [_Slot(s.channel, s.meter.cursor) for s in engine.streams.values()]

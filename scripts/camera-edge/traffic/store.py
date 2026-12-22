@@ -169,6 +169,7 @@ class Store:
         if not identifier(shop) or not identifier(gateway):
             raise ValueError("门店或网关标识无效")
         self.shop, self.gateway = shop, gateway
+        self._path = path
         self._signal = CommitSignal(path)
         self._db = sqlite3.connect(path, timeout=2)
         try:
@@ -182,6 +183,11 @@ class Store:
         except BaseException:
             self._db.close()
             raise
+
+    @property
+    def path(self) -> Path:
+        """供启动层将实时观测通知绑定到当前仓库，不暴露数据库连接。"""
+        return self._path
 
     def __enter__(self) -> Self:
         """提供本地仓储生命周期。"""
@@ -395,7 +401,10 @@ class Store:
             self._db.execute("INSERT OR REPLACE INTO progress VALUES(?,?,?,?,?)",
                              (channel, version, until - 1, cursor, json.dumps(opened)))
         if rule and valid > 0:
-            self._signal.notify(channel, version)
+            facts = {key for key in kinds if valid_by_key.get(key, valid) > 0}
+            if heat is not None and heat_valid:
+                facts.add("@heat")
+            self._signal.notify(channel, version, facts)
         return True
 
     def gap(self, channel: str, version: str, start: int, end: int, cursor: str, kinds: dict[str, str]) -> None:

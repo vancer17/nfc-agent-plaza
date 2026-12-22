@@ -25,7 +25,7 @@ def receipt_name(db: Path, channel: str) -> str:
 
 
 class CommitSignal:
-    """每个写进程、每路、每次版本切换只发布一次。恢复依赖数据库，信号丢失由截止复核兜底。"""
+    """每路版本的各统计项首次有效时唤醒。恢复依赖数据库，信号丢失由截止复核兜底。"""
 
     def __init__(self, db: Path) -> None:
         """记住事务所属库，不在初始化时创建任何文件。
@@ -33,17 +33,21 @@ class CommitSignal:
         :param db: 当前写入的本地库路径。
         """
         self._db = db
-        self._sent: dict[str, str] = {}
+        self._sent: dict[str, tuple[str, set[str]]] = {}
 
-    def notify(self, channel: str, version: str) -> None:
+    def notify(self, channel: str, version: str, facts: set[str]) -> None:
         """在已批准的有效秒成功提交后调用，临时通知失败不能逆转已提交事务。
 
         :param channel: 已提交有效观测的机位。
         :param version: 当前批准的完整版本标识。
+        :param facts: 本次事务已有有效秒的业务项及热度项，不携带轨迹。
         """
-        if self._sent.get(channel) == version:
+        previous, seen = self._sent.get(channel, ("", set()))
+        if previous != version:
+            seen = set()
+        if facts <= seen:
             return
-        self._sent[channel] = version
+        self._sent[channel] = version, seen | facts
         try:
             marker = self._db.parent / receipt_name(self._db, channel)
             with tempfile.NamedTemporaryFile(dir=marker.parent, prefix=".signal-", delete_on_close=False) as temp:
