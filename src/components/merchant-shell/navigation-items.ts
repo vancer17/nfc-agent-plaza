@@ -1,5 +1,5 @@
 /** 工作台两个分组的栏目与业务地址。体验入口来自首页的 Agent 目录。 */
-import { Gauge, MessageSquareText, Nfc, Store, type LucideIcon } from "lucide-react";
+import { Cctv, Gauge, MessageSquareText, Nfc, Store, type LucideIcon } from "lucide-react";
 import { AGENT_CATALOG, AGENT_STATUS } from "@/domain/agent-catalog";
 import { SHOP_APPLICATIONS, type ShopApp } from "@/domain/shops";
 import { AGENT_ICONS } from "@/components/agent-market/agent-icons";
@@ -8,6 +8,8 @@ import { AGENT_ICONS } from "@/components/agent-market/agent-icons";
 export const MERCHANT_ROUTES = {
   STORES: "/merchant/stores",
   OVERVIEW: "/merchant",
+  /** 门店监控只供经营端查看。 */
+  MONITOR: "/merchant/monitor",
   REVIEWS: "/merchant/reviews",
   TOUCHPOINTS: "/merchant/touchpoints",
 } as const;
@@ -55,6 +57,7 @@ export const WORKSPACE_GROUPS: ReadonlyArray<{
     items: [
       { label: "经营总览", href: MERCHANT_ROUTES.OVERVIEW, icon: Gauge },
       { label: "门店管理", href: MERCHANT_ROUTES.STORES, icon: Store },
+      { label: "门店监控", href: MERCHANT_ROUTES.MONITOR, icon: Cctv },
       { label: "顾客反馈", href: MERCHANT_ROUTES.REVIEWS, icon: MessageSquareText },
       { label: "数据触点", href: MERCHANT_ROUTES.TOUCHPOINTS, icon: Nfc },
     ],

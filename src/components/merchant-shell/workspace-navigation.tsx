@@ -11,7 +11,7 @@ import { SHOP_APPLICATIONS } from "@/domain/shops";
 import { MERCHANT_ROUTES, WORKSPACE_GROUPS, workspaceAppHref, workspaceOverviewHref } from "./navigation-items";
 
 const scopedRoutes = new Set<string>([
-  MERCHANT_ROUTES.OVERVIEW, MERCHANT_ROUTES.REVIEWS, MERCHANT_ROUTES.TOUCHPOINTS,
+  MERCHANT_ROUTES.OVERVIEW, MERCHANT_ROUTES.MONITOR, MERCHANT_ROUTES.REVIEWS, MERCHANT_ROUTES.TOUCHPOINTS,
   "/agents/operation-diagnosis", "/agents/review-reply",
   ...Object.values(SHOP_APPLICATIONS).map(app => app.workspace),
 ]);
