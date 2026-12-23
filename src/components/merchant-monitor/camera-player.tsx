@@ -1,9 +1,12 @@
-/** 工作台单通道播放器。只接收视频，按需建立 WebRTC 会话，切店、翻页、换码流均释放旧连接。 */
+/** 单通道播放器。优先显示同帧行人识别，分析不可用时自动恢复原始 WebRTC 直播。 */
 "use client";
 
-import { CameraOff, RotateCw } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { CameraOff, RotateCw, UsersRound } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { MonitorCamera } from "@/domain/monitor";
+import type { AnalysisFrame } from "@/domain/monitor-analysis";
+import { AnalysisCanvas, FrameTime } from "./analysis-view";
+import { readAnalysisFrame, useAnalysisFrame } from "./use-analysis-frame";
 import styles from "./camera-player.module.css";
 
 /** 已通过本店机位配置筛选的预览目标。 */
@@ -12,6 +15,30 @@ interface PlayerProps {
   camera: MonitorCamera;
   quality: "main" | "sub";
   onLocked: () => void;
+}
+
+/** 只订阅可见机位。服务端等待下一帧，避免传回相同图片。无需配置或发布门线与区域。 */
+export function CameraPlayer(props: PlayerProps) {
+  const { shopId, camera, onLocked } = props;
+  const path = "/api/merchant/shops/" + encodeURIComponent(shopId) + "/monitor/cameras/" + encodeURIComponent(camera.id);
+  const read = useCallback((signal: AbortSignal, after?: Pick<AnalysisFrame, "session" | "sequence">) =>
+    readAnalysisFrame(path, { mode: "live", after }, signal, onLocked), [path, onLocked]);
+  const { frame, error } = useAnalysisFrame(read, 50);
+
+  if (!frame) {
+    if (!error) return <div className={styles.state} role="status"><span className={styles.wait}>正在连接…</span></div>;
+    return <>
+      <WebRTCPlayer {...props} />
+      <span className={styles.unavailable} title={error}>识别暂停 · 自动重试</span>
+    </>;
+  }
+  return <>
+    <AnalysisCanvas frame={frame} label={camera.name + "实时画面"} className={styles.video} />
+    <div className={styles.overlay}>
+      <span><UsersRound size={14} aria-hidden />识别 {frame.tracks.length} 人</span>
+      <FrameTime at={frame.at} />
+    </div>
+  </>;
 }
 
 /** 等待本机候选地址收集完毕，一次性发送完整 SDP，无需客户端访问网关信令端口。 */
@@ -32,7 +59,7 @@ function gather(peer: RTCPeerConnection, signal: AbortSignal): Promise<void> {
 }
 
 /** 每个已挂载的机位拥有一条接收连接。优先检查帧数避免断流时媒体时钟空转，失败后退避重试。 */
-export function CameraPlayer({ shopId, camera, quality, onLocked }: PlayerProps) {
+export function WebRTCPlayer({ shopId, camera, quality, onLocked }: PlayerProps) {
   const video = useRef<HTMLVideoElement>(null);
   const [retry, setRetry] = useState(0);
   const [state, setState] = useState("连接中");

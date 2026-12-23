@@ -41,6 +41,8 @@ jobs:
       - run: npm test
       - name: 验证生成服务离线检查脚本
         run: python3 -m unittest discover -s scripts/a2-generation
+      - name: 验证门店监控的门线、停留和分析会话
+        run: python3 -m unittest discover -s scripts/monitor
       - run: npm run build
 
   browser:

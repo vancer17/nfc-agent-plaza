@@ -1,0 +1,137 @@
+/* 门店监控标定。按弹窗内容宽度切换布局，画布与原始画幅严格对齐。 */
+.editor {
+  container: rule-editor / inline-size;
+  min-width: 0;
+  color: var(--ink);
+  font-size: .84rem;
+}
+.layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 16.5rem;
+  align-items: start;
+  gap: 1rem;
+}
+.main, .sidebar, .block, .zones {
+  display: grid;
+  min-width: 0;
+  gap: .7rem;
+}
+.tools, .feedback, .actions, .block h3, .row, .name, .editor button, .feedback span, .note {
+  display: flex;
+  align-items: center;
+  gap: .42rem;
+}
+.tools, .feedback { flex-wrap: wrap; }
+.editor button {
+  justify-content: center;
+  flex: none;
+  min-height: 2.12rem;
+  padding: .32rem .58rem;
+  color: #43516a;
+  font-weight: 550;
+  border: 1px solid transparent;
+  border-radius: .48rem;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.editor button:disabled {
+  cursor: default;
+  opacity: .55;
+}
+.tools button, .actions button { border-color: var(--line); }
+.tools button:last-child, .actions, .block small { margin-left: auto; }
+.editor button:enabled:hover { color: var(--accent-deep); background: #eef3ff; }
+.tools button[aria-pressed=true] {
+  color: var(--accent-deep);
+  background: #eef3ff;
+  border-color: #c8d6ff;
+  opacity: 1;
+}
+.actions .primary { background: var(--accent); color: white; border-color: transparent; }
+.actions .primary:enabled:hover { background: var(--accent-deep); color: white; }
+.canvas {
+  width: 100%;
+  height: auto;
+  margin-inline: auto;
+  border-radius: .45rem;
+  background: #192334;
+  user-select: none;
+  overflow: hidden;
+}
+.canvas[data-drawing=true] { cursor: crosshair; touch-action: manipulation; }
+/* 浏览器只看根 SVG 的手势策略，选中图形后避免页面滚动打断顶点拖动。 */
+.canvas[data-editing=true] { touch-action: none; }
+.targets { cursor: pointer; }
+.handle { cursor: grab; }
+.handle:active { cursor: grabbing; }
+.overlay {
+  font-weight: 650;
+  filter: drop-shadow(0 1px 2px #0719318c);
+}
+.overlay text {
+  paint-order: stroke fill;
+  stroke: #101c32c9;
+  stroke-width: .32em;
+  stroke-linejoin: round;
+}
+.feedback, .block p, .block small {
+  font-size: .8rem;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.feedback svg, .note svg { flex-shrink: 0; }
+.feedback [role=alert], .row .remove:enabled:hover { color: #b42318; }
+.block {
+  padding: .9rem;
+  border: 1px solid var(--line);
+  border-radius: .75rem;
+  background: var(--surface);
+}
+.block h3 { font-size: .9rem; font-weight: 650; }
+.block h3 svg { color: var(--accent-deep); }
+.block small { font-variant-numeric: tabular-nums; font-weight: 500; }
+.zones { gap: .25rem; max-height: 15rem; overflow: auto; }
+.row {
+  min-width: 0;
+  gap: .05rem;
+  border: 1px solid transparent;
+  border-radius: .55rem;
+  background: var(--canvas);
+}
+.row[data-selected=true] { background: #eef3ff; border-color: #cad7ff; }
+.row button, .name button { padding-inline: .45rem; font-size: .82rem; }
+.row button:first-child {
+  flex: 1 1 auto;
+  min-width: 0;
+  justify-content: flex-start;
+  color: var(--ink);
+}
+.row i { width: .58rem; height: .58rem; border-radius: .15rem; flex: none; }
+.row span { overflow: hidden; text-overflow: ellipsis; }
+.row .remove:enabled:hover { background: #fff1ef; }
+.note { align-items: flex-start; }
+.note svg { margin-top: .18rem; }
+.name input {
+  flex: 1;
+  min-width: 0;
+  min-height: 2.26rem;
+  padding: .35rem .5rem;
+  border: 1px solid #c8d2e2;
+  border-radius: .5rem;
+}
+@container rule-editor (max-width: 46rem) {
+  .layout { grid-template-columns: minmax(0, 1fr); }
+  .sidebar { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+}
+@container rule-editor (max-width: 34rem) {
+  .sidebar { grid-template-columns: minmax(0, 1fr); }
+  .editor button { min-height: 2.5rem; }
+  .name input { font-size: 1rem; }
+}
+@container (max-width: 34rem) {
+  .overlay text { font-size: 1.55em; }
+}
+@container rule-editor (max-width: 21rem) {
+  .tools, .tools button { gap: .25rem; }
+  .tools button { font-size: .8rem; padding-inline: .34rem; }
+}

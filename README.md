@@ -29,7 +29,7 @@ AI 超市提供 Agent 广场、经营管理工作台、A1 到店评价、A2 碰�
 | `/t/{cardId}` | 点位落地页，展示该店已开通的顾客服务 |
 | `/t/{cardId}/experience` | 该点位的到店评价入口 |
 | `/merchant`、`/merchant/reviews`、`/merchant/touchpoints` | 经营总览、顾客反馈、数据触点 |
-| `/merchant/monitor` | [门店监控](docs/merchant-monitor.md)，单店多路直播、机位管理和分屏设置，需独立的监控访问码 |
+| `/merchant/monitor` | [门店监控](docs/merchant-monitor.md)，多路直播、机位管理、门线和区域标定、CPU 行人检测试算，需监控访问码 |
 
 门店照片支持 JPEG、PNG 和 WebP，单文件上限 25 MiB。每张照片可设置说明、拍摄日期、顺序和顾客可见性，公开的门店照片可设为封面。上传后随当前配置保存生效。照片供顾客辨认门店和项目，草稿的事实来源是顾客的勾选和原话。
 

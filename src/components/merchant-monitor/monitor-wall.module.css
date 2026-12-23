@@ -51,7 +51,7 @@
 }
 .actions, .pager, .expand { margin-left: auto; }
 .pager + .expand { margin-left: 0; }
-.wall button, .toolbar select { color: inherit; }
+.wall :where(.toolbar, .footer, .tile) button, .toolbar select { color: inherit; }
 .toolbar button, .toolbar select, .footer button {
   display: inline-flex;
   justify-content: center;
@@ -125,6 +125,7 @@
 }
 .wall[data-full=true] .grid { max-height: 100cqh; }
 .tile, .slot {
+  container-type: inline-size;
   min-width: 0;
   min-height: 0;
   position: relative;
@@ -171,6 +172,11 @@
 }
 .caption button { flex-shrink: 0; padding: .43rem; pointer-events: auto; }
 .caption button:hover { background: #09111f; }
+.caption .calibrate { display: inline-flex; align-items: center; gap: .3rem; }
+.calibrate strong { font-size: .73rem; font-weight: 550; }
+@container (max-width: 420px) {
+  .calibrate strong { display: none; }
+}
 .tile button:focus-visible { outline-color: white; }
 .tile .target, .unavailable, .slot {
   display: flex;

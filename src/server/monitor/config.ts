@@ -45,3 +45,8 @@ export function gatewayAccess(key: string) {
 export function mediaPath(shopId: string, sourceId: string, quality: "main" | "sub"): string {
   return [shopId, sourceId, quality].join("/");
 }
+
+/** 试算进程只在本机受限目录内监听 Unix 套接字。 */
+export function analysisSocket(): string {
+  return resolve(/*turbopackIgnore: true*/ process.env.SHOP_DATA_DIR || ".shop-data", "monitor/analysis.sock");
+}

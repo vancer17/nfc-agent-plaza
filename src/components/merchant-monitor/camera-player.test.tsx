@@ -1,7 +1,8 @@
 /** 工作台播放器生命周期。用虚拟时钟、浏览器媒体桩和协商响应驱动真实组件，不连接摄像头。 */
 import { act, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { CameraPlayer } from "./camera-player";
+import type { AnalysisFrame } from "@/domain/monitor-analysis";
+import { CameraPlayer, WebRTCPlayer } from "./camera-player";
 
 const camera = { id: "one", name: "前门", group: "入口", enabled: true, sourceId: "door" };
 
@@ -34,7 +35,7 @@ function setup(frameCounter = true) {
     }
   });
   vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
-  const { unmount } = render(<CameraPlayer shopId="shop" camera={camera} quality="main" onLocked={onLocked} />);
+  const { unmount } = render(<WebRTCPlayer shopId="shop" camera={camera} quality="main" onLocked={onLocked} />);
   const video = screen.getByLabelText<HTMLVideoElement>("前门实时画面");
   const progress = { totalVideoFrames: 0 };
   Object.defineProperties(video, {
@@ -50,6 +51,63 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+/** 视频墙没有任何已发布规则，首帧包含一条已确认的行人轨迹。 */
+const live: AnalysisFrame = {
+  session: "door", sequence: 12, at: 1735000123456, width: 1280, height: 720, image: "/9j/2Q==",
+  tracks: [{ id: 3, x: .25, y: .75, box: [.125, .25, .375, .75], trail: [[.2, .7], [.25, .75]] }],
+  stats: null, applied: null,
+};
+
+it("默认绘制同帧行人框、编号、脚点和轨迹，下一帧无人时清空并显示零，离开时终止订阅", async () => {
+  vi.useFakeTimers();
+  const request = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(live))
+    .mockResolvedValueOnce(Response.json({ ...live, sequence: 13, image: "AAAA", tracks: [] }))
+    .mockReturnValue(new Promise(() => {}));
+  vi.stubGlobal("fetch", request);
+  vi.stubGlobal("Image", class { decode = vi.fn().mockResolvedValue(undefined); });
+  const { unmount } = render(<CameraPlayer shopId="shop" camera={camera} quality="sub" onLocked={vi.fn()} />);
+  await tick(0);
+  expect(request.mock.calls[0][0]).toBe("/api/merchant/shops/shop/monitor/cameras/one/analysis");
+  expect(JSON.parse(String(request.mock.calls[0][1]?.body))).toEqual({ mode: "live" });
+  const canvas = screen.getByRole("img", { name: "前门实时画面" });
+  const person = screen.getByLabelText("轨迹 3");
+  expect(person.querySelector("rect")).toHaveAttribute("width", "320");
+  expect(person.querySelector("circle")).toHaveAttribute("cy", "540");
+  expect(person.querySelector("polyline")).toBeInTheDocument();
+  expect(person).toHaveTextContent("#3");
+  expect(screen.getByText("识别 1 人")).toBeVisible();
+  await tick(50);
+  expect(JSON.parse(String(request.mock.calls[1][1]?.body))).toEqual({
+    mode: "live", after: { session: "door", sequence: 12 },
+  });
+  expect(canvas.querySelector("image")).toHaveAttribute("href", "data:image/jpeg;base64,AAAA");
+  expect(screen.queryByLabelText("轨迹 3")).toBeNull();
+  expect(screen.getByText("识别 0 人")).toBeVisible();
+  await tick(50);
+  unmount();
+  expect(request.mock.calls[2][1]?.signal?.aborted).toBe(true);
+});
+
+it("分析异常时撤下旧框和人数，恢复 WebRTC 预览，分析恢复后自动重新绘框", async () => {
+  vi.useFakeTimers();
+  const request = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(live))
+    .mockResolvedValueOnce(Response.json({ error: "分析任务已满" }, { status: 429 }))
+    .mockResolvedValueOnce(Response.json({ ...live, sequence: 21 }));
+  vi.stubGlobal("fetch", request);
+  vi.stubGlobal("Image", class { decode = vi.fn().mockResolvedValue(undefined); });
+  const { container } = render(<CameraPlayer shopId="shop" camera={camera} quality="main" onLocked={vi.fn()} />);
+  await tick(0);
+  expect(screen.getByText("识别 1 人")).toBeVisible();
+  await tick(50);
+  expect(screen.queryByText(/识别 \d+ 人/)).toBeNull();
+  expect(screen.queryByLabelText("轨迹 3")).toBeNull();
+  expect(container.querySelector("video")).toBeInTheDocument();
+  expect(screen.getByTitle("分析任务已满")).toHaveTextContent("自动重试");
+  await tick(3000);
+  expect(screen.getByLabelText("轨迹 3")).toBeInTheDocument();
+  expect(container.querySelector("video")).toBeNull();
 });
 
 it("媒体时钟空转时按实际帧数判断中断，清掉旧画面再重连，恢复直播后卸载释放资源", async () => {

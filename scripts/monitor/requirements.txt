@@ -1,0 +1,7 @@
+# 门店 CPU 校准与试算。使用 Python 3.13，CPU 推理由 OpenVINO 完成。
+av==19.1.0
+numpy==2.5.5
+opencv-python==5.1.0.95
+openvino==2026.5.1
+supervision==0.34.1
+trackers==2.7.1

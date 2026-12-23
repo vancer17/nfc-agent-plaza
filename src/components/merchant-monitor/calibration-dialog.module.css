@@ -1,0 +1,67 @@
+/* 监控标定沿用工作台表单与色彩，画布保留完整画幅，窄屏在弹窗内部滚动。 */
+.dialog {
+  margin: auto;
+  width: min(71rem, calc(100vw - 2rem));
+  max-width: 100vw;
+  max-height: 94dvh;
+  padding: 0;
+  overflow: hidden;
+  border-radius: 1rem;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: .85rem;
+  box-shadow: 0 1.4rem 5rem #101c3644;
+}
+.dialog[open] { display: flex; flex-direction: column; }
+.dialog::backdrop { background: rgb(12 21 37 / .62); }
+html:has(.dialog[open]) { overflow: hidden; }
+.dialog button:enabled { cursor: pointer; }
+.dialog button:disabled { cursor: default; opacity: .48; }
+.field { min-width: 0; margin: 0; padding: 0; border: none; }
+.header, .heading, .footer, .bar, .tabs, .status, .details, .history, .error, .placeholder {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .65rem;
+}
+.header, .bar, .error { justify-content: space-between; }
+.header, .footer { flex-shrink: 0; padding: .9rem 1.3rem; }
+.header { border-bottom: 1px solid var(--line); flex-wrap: nowrap; }
+.heading { min-width: 0; }
+.heading > svg { color: var(--accent-deep); }
+.heading h2 { font-size: 1.12rem; font-weight: 650; overflow-wrap: anywhere; }
+.heading span, .details, .footer span { color: var(--muted); font-size: .8rem; }
+.body { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 1.1rem 1.3rem; }
+.bar { margin-bottom: 1rem; }
+.tabs { gap: .22rem; border-radius: .65rem; padding: .23rem; background: #eef2f8; }
+.tabs button { flex: 1; white-space: nowrap; padding: .45rem .86rem; border-radius: .43rem; color: #526077; }
+.tabs button[aria-pressed=true] { background: white; color: var(--accent-deep); font-weight: 600; box-shadow: 0 1px 4px #0e234d19; }
+.status { color: #435675; font-size: .8rem; gap: .35rem; }
+.status svg { color: #008462; }
+.placeholder { min-height: 14rem; flex-direction: column; justify-content: center; color: var(--muted); text-align: center; }
+.details { margin-top: .85rem; }
+.history { margin-left: auto; }
+.footer { border-top: 1px solid var(--line); justify-content: flex-end; }
+.footer span { margin-right: auto; flex: 1 1 14rem; }
+.footer button, .details button, .history select, .error button, .placeholder button {
+  display: inline-flex; align-items: center; justify-content: center; gap: .38rem;
+  padding: .43rem .76rem; border-radius: .5rem; min-height: 2.15rem; white-space: nowrap;
+}
+.footer button:not(:global(.b-button-primary)), .details button, .history select, .error button, .placeholder button {
+  background: var(--surface); color: #43516a; border: 1px solid var(--line);
+}
+.details button:enabled:hover, .placeholder button:hover { color: var(--accent-deep); }
+.error, .notice { padding: .7rem .9rem; margin-bottom: .7rem; border-radius: .5rem; background: #fff4d9; color: #83530b; }
+.error { color: #aa2319; background: #fff0ef; }
+@media (max-width: 650px) {
+  .dialog { margin: auto 0 0; width: 100vw; max-height: 97dvh; border-radius: 1rem 1rem 0 0; }
+  .header, .footer, .body { padding: .8rem; }
+  .heading { gap: .38rem; }
+  .heading h2 { font-size: 1rem; }
+  .tabs { width: 100%; }
+  .tabs button { padding-inline: .3rem; font-size: .8rem; }
+  .footer span { flex-basis: 100%; }
+  .footer { padding-bottom: max(.8rem, env(safe-area-inset-bottom)); }
+  .history { margin-left: 0; gap: .32rem; }
+  .history select { min-width: 0; max-width: 48vw; }
+}

@@ -6,7 +6,7 @@ import { ShopError } from "@/server/shops/http";
 import { withShopDb } from "@/server/shops/store";
 
 /** 监控配置独立于门店对外资料，每个经营范围下的门店只保存一份带版本的配置。 */
-function withMonitorDb<T>(run: (db: DatabaseSync) => T): T {
+export function withMonitorDb<T>(run: (db: DatabaseSync) => T): T {
   return withShopDb(db => {
     db.exec(`CREATE TABLE IF NOT EXISTS monitor_configs (
       shop TEXT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
@@ -19,7 +19,7 @@ function withMonitorDb<T>(run: (db: DatabaseSync) => T): T {
 }
 
 /** 在当前连接中区分无权访问与尚未配置。读取已有配置时只接受当前领域契约。 */
-function currentConfig(db: DatabaseSync, owner: string, shopId: string): MonitorConfig {
+export function currentConfig(db: DatabaseSync, owner: string, shopId: string): MonitorConfig {
   const row = db.prepare(`SELECT m.payload FROM shops s
     LEFT JOIN monitor_configs m ON m.shop = s.id AND m.owner = s.owner
     WHERE s.id = ? AND s.owner = ?`).get(shopId, owner);

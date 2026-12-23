@@ -4,10 +4,11 @@
 import { useEffect, useRef, useState, type DragEvent, type TouchEvent } from "react";
 import {
   ArrowLeftRight, CameraOff, ChevronLeft, ChevronRight, Cctv, Expand, Fullscreen,
-  Minimize, Minimize2, Plus, Save, Settings2, Undo2, X,
+  Minimize, Minimize2, Plus, Save, ScanLine, Settings2, Undo2, X,
 } from "lucide-react";
 import type { MonitorCamera, MonitorConfig, MonitorLayout, MonitorSource } from "@/domain/monitor";
 import { CameraPlayer } from "./camera-player";
+import { CalibrationDialog } from "./calibration-dialog";
 import styles from "./monitor-wall.module.css";
 
 /** 父页持有已授权的单店数据和保存动作。视频墙只编辑布局及机位顺序。 */
@@ -49,6 +50,7 @@ export function MonitorWall({ shopId, config, sources, onSave, onManage, onLocke
   const [group, setGroup] = useState("");
   const [requestedPage, setPage] = useState(0);
   const [zoomId, setZoom] = useState<string | null>(null);
+  const [calibrating, setCalibrating] = useState<string | null>(null);
   // null 为正常巡看，空字符串为进入换位后等待选择第一个画面。
   const [swapId, setSwap] = useState<string | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
@@ -62,6 +64,7 @@ export function MonitorWall({ shopId, config, sources, onSave, onManage, onLocke
   const activeGroup = groups.includes(group) ? group : "";
   const cameras = activeGroup ? enabled.filter(camera => camera.group === activeGroup) : enabled;
   const zoomed = cameras.find(camera => camera.id === zoomId);
+  const selected = enabled.find(camera => camera.id === calibrating && sources.some(src => src.id === camera.sourceId));
   const size = zoomed ? 1 : layout;
   const { page, pages, visible } = visiblePage(cameras, size, zoomed ? cameras.indexOf(zoomed) : requestedPage);
   const swapping = swapId !== null;
@@ -231,11 +234,15 @@ export function MonitorWall({ shopId, config, sources, onSave, onManage, onLocke
               if (layout !== 1 && !swapping && !(event.target instanceof Element && event.target.closest("button"))) toggleZoom();
             }}>
             {source
-              ? <CameraPlayer shopId={shopId} camera={camera} onLocked={onLocked}
+              ? <CameraPlayer key={camera.sourceId} shopId={shopId} camera={camera} onLocked={onLocked}
                   quality={size !== 1 && source.hasSub ? "sub" : "main"} />
               : <span className={styles.unavailable}><CameraOff size={22} />视频源未配置</span>}
             <div className={styles.caption}>
               <span title={camera.name}><b>{String(number).padStart(2, "0")}</b>{camera.name}</span>
+              {source && !swapping && <button type="button" className={styles.calibrate}
+                aria-label={`标定${camera.name}`} title="AI 标定与试算" onClick={() => setCalibrating(camera.id)}>
+                <ScanLine size={16} /><strong>AI 标定</strong>
+              </button>}
               {layout !== 1 && !swapping && <button type="button" aria-label={zoomLabel} title={zoomLabel}
                 onClick={toggleZoom}>{zoomed ? <Minimize2 size={16} /> : <Expand size={16} />}</button>}
             </div>
@@ -275,5 +282,7 @@ export function MonitorWall({ shopId, config, sources, onSave, onManage, onLocke
         <span>{fullscreen ? "退出全屏" : "全屏"}</span>
       </button>
     </footer>
+    {selected && <CalibrationDialog key={selected.id + "/" + selected.sourceId}
+      shopId={shopId} camera={selected} onLocked={onLocked} onClose={() => setCalibrating(null)} />}
   </section>;
 }

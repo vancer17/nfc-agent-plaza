@@ -23,7 +23,9 @@ async function run() {
   try {
     const file = join(dir, "mediamtx.yml");
     await writeFile(file, JSON.stringify({
-      logLevel: "error", rtsp: false, rtmp: false, srt: false, hls: false, moq: false, webrtc: true,
+      logLevel: "error", rtmp: false, srt: false, hls: false, moq: false, webrtc: true,
+      // 分析进程在回环接口上以只读账号复用同一上游，只允许 TCP，避免开放额外的媒体端口。
+      rtsp: true, rtspAddress: "127.0.0.1:18554", rtspTransports: ["tcp"],
       webrtcAddress: address, webrtcAdditionalHosts: ["127.0.0.1"], webrtcLocalUDPAddress: ":18189",
       webrtcLocalTCPAddress: ":18189", paths,
       authInternalUsers: [{ user, pass: password, ips: ["127.0.0.1"], permissions: [{ action: "read" }] }],
@@ -47,6 +49,6 @@ async function run() {
 }
 
 run().catch(() => {
-  console.error("监控网关启动失败。请检查私有配置、MediaMTX v1.23.0 路径、18889 和 18189 端口。");
+  console.error("监控网关启动失败。请检查私有配置、MediaMTX v1.23.0 路径、18889、18554 和 18189 端口。");
   process.exitCode = 1;
 });

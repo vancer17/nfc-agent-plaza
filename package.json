@@ -9,6 +9,8 @@
     "monitor:setup": "node --env-file-if-exists=.env.local scripts/monitor/setup.mjs",
     "monitor:key": "node --env-file-if-exists=.env.local scripts/monitor/setup.mjs --key",
     "monitor:gateway": "node --env-file-if-exists=.env.local scripts/monitor/gateway.mjs",
+    "monitor:ai:install": "sh scripts/monitor/install-analysis.sh",
+    "monitor:ai": "node --env-file-if-exists=.env.local scripts/monitor/analysis.mjs",
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",

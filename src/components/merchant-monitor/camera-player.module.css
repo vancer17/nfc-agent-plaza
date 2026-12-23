@@ -7,6 +7,36 @@
 .state small { order:1; flex-basis:100%; text-align:center; color:#c2cee0; font-size:.72rem; }
 .state button { pointer-events:auto; display:flex; align-items:center; gap:.3rem; padding:.3rem .5rem; background:#33405a; border-radius:.35rem; }
 .wait { color:#b5c3d7; }
+.overlay, .unavailable {
+  position: absolute;
+  bottom: .5rem;
+  right: .55rem;
+  font-size: .75rem;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+.overlay {
+  left: .55rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  pointer-events: none;
+}
+.overlay span, .overlay time, .unavailable {
+  background: #09111fcb;
+  border-radius: .32rem;
+  line-height: 1.4;
+  padding: .23rem .46rem;
+}
+.overlay span { display: flex; gap: .33rem; align-items: center; color: #adff98; font-weight: 650; }
+.overlay time { font-size: .71rem; color: #e6eef9; }
+.unavailable { color: #ffcf85; }
+@container (max-width: 310px) {
+  .overlay time { display: none; }
+  .overlay, .unavailable { font-size: .66rem; bottom: .2rem; right: .2rem; }
+  .overlay { left: .2rem; }
+  .unavailable { bottom: 1.9rem; }
+}
 @media(max-width:640px) {
   .live { font-size:.66rem; bottom:.2rem; left:.2rem; padding:.15rem .3rem; }
   .state { gap:.15rem; font-size:.7rem; }
