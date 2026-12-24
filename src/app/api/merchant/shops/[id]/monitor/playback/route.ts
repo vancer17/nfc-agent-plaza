@@ -3,7 +3,7 @@ import { z } from "zod";
 import { monitorIdSchema } from "@/domain/monitor";
 import { requireMonitorAccess } from "@/server/monitor/access";
 import { gatewayAccess, mediaPath } from "@/server/monitor/config";
-import { readMonitorConfig } from "@/server/monitor/repository";
+import { requireOwnedShop } from "@/server/shops/store";
 import { ShopError, readShopJson, sameShopOrigin, shopEndpoint, shopIdentity } from "@/server/shops/http";
 
 export const runtime = "nodejs";
@@ -14,7 +14,7 @@ const offerSchema = z.object({
   sdp: z.string().startsWith("v=0").max(65536),
 }).strict();
 
-/** 先验证监控会话、门店归属、机位绑定与启用状态。浏览器无法指定 URL 或读取上游响应详情。 */
+/** 先验证监控会话、门店归属和边缘清单。浏览器无法指定 URL 或读取上游响应详情。 */
 export function POST(request: Request, context: { params: Promise<{ id: string }> }): Promise<Response> {
   return shopEndpoint(async () => {
     sameShopOrigin(request);
@@ -23,9 +23,9 @@ export function POST(request: Request, context: { params: Promise<{ id: string }
     const input = offerSchema.safeParse(await readShopJson(request));
     if (!input.success) throw new ShopError(422, "请检查播放请求。");
     const { cameraId, quality, sdp } = input.data;
-    const camera = readMonitorConfig(shopIdentity(request).owner, shopId).cameras
-      .find(item => item.id === cameraId && item.enabled);
-    const source = camera && config.sources.find(s => s.shopId === shopId && s.id === camera.sourceId);
+    requireOwnedShop(shopIdentity(request).owner, shopId);
+    const source = config.sources.find(/** 绕过布局存储，直接从本店清单解析启用的机位。 */ s =>
+      s.shopId === shopId && s.cameraId === cameraId && s.enabled);
     if (!source || !source[quality]) throw new ShopError(404, "机位已停用或没有可用码流。");
     const { address, user, password } = gatewayAccess(config.accessKey);
     const path = mediaPath(shopId, source.id, quality);

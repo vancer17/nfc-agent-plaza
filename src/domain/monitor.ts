@@ -1,14 +1,10 @@
-/** 经营管理 · 门店监控。前后端共用的机位与分屏契约，排除视频源地址和凭据。 */
+/** 经营管理 · 门店监控。边缘清单提供只读机位，工作台只保存分屏与画面顺序。 */
 import { z } from "zod";
 
-/** 单店机位编辑器与接口共用的上限。 */
+/** 单店视频墙和分析配置共用的上限。 */
 export const MONITOR_LIMITS = {
-  /** 可绑定机位数。 */
+  /** 允许分页显示的机位总数。 */
   cameras: 64,
-  /** 机位名称长度。 */
-  name: 32,
-  /** 分组名称长度。 */
-  group: 24,
 } as const;
 
 /** 摄像头和视频源使用稳定的短标识符，不接受 URL。 */
@@ -21,34 +17,35 @@ export interface MonitorSource {
   hasSub: boolean;
 }
 
-const cameraSchema = z.object({
-  id: monitorIdSchema,
-  sourceId: monitorIdSchema,
-  name: z.string().trim().min(1).max(MONITOR_LIMITS.name).regex(/^(?!.*rtsps?:\/\/)/i),
-  group: z.string().trim().min(1).max(MONITOR_LIMITS.group).regex(/^(?!.*rtsps?:\/\/)/i),
-  enabled: z.boolean(),
-}).strict();
+/** 由门店视频源清单生成的机位，不接收浏览器变更。 */
+export interface MonitorCamera {
+  id: string;
+  sourceId: string;
+  name: string;
+  group: string;
+  enabled: boolean;
+}
 
-/** 每个机位只占一个槽位，停用时保留顺序和绑定。 */
-export const monitorConfigSchema = z.object({
-  version: z.number().int().nonnegative(),
+/** 布局写入契约。停用机位也保留在顺序中，实际成员由服务端按本店清单核对。 */
+export const monitorLayoutSchema = z.strictObject({
+  version: z.int().nonnegative(),
   layout: z.union([z.literal(1), z.literal(2), z.literal(4), z.literal(6), z.literal(9)]),
-  cameras: z.array(cameraSchema).max(MONITOR_LIMITS.cameras),
-  order: z.array(monitorIdSchema).max(MONITOR_LIMITS.cameras),
-}).strict().refine(({ cameras, order }) => {
-  const ids = new Set(cameras.map(camera => camera.id));
-  return ids.size === cameras.length && new Set(cameras.map(camera => camera.sourceId)).size === cameras.length
-    && order.length === cameras.length && new Set(order).size === order.length && order.every(id => ids.has(id));
-}, "机位、来源及显示顺序必须一一对应。");
+  order: z.array(monitorIdSchema).max(MONITOR_LIMITS.cameras).refine(
+    /** 每个机位恰好占用一个槽位。 */ ids => new Set(ids).size === ids.length,
+    "机位顺序不可重复。",
+  ),
+});
 
-/** 单店的分屏配置及乐观并发版本。 */
-export type MonitorConfig = z.infer<typeof monitorConfigSchema>;
-/** 已绑定的单个机位。 */
-export type MonitorCamera = z.infer<typeof cameraSchema>;
+/** 单店可编辑的分屏、顺序和并发版本。 */
+export type MonitorLayoutInput = z.infer<typeof monitorLayoutSchema>;
+/** 合并本机视频源和门店布局后交给监控台的快照。 */
+export interface MonitorConfig extends MonitorLayoutInput {
+  cameras: MonitorCamera[];
+}
 /** 同时显示的画面数，其中 6 代表一大五小。 */
-export type MonitorLayout = MonitorConfig["layout"];
+export type MonitorLayout = MonitorLayoutInput["layout"];
 
-/** 初次添加机位时按启用数量选择最小合适的布局。 */
+/** 初次接入或增加机位时按启用数量选择最小合适的布局。 */
 export function defaultLayout(count: number): MonitorLayout {
   if (count <= 1) return 1;
   if (count <= 2) return 2;

@@ -25,7 +25,7 @@ async function setup() {
   const file = join(dir, "config.json");
   const config = await readPrivateConfig().catch(error => {
     if (error.code !== "ENOENT") throw error;
-    return { accessKey: randomBytes(24).toString("hex"), sources: [] };
+    return configSchema.parse({ accessKey: randomBytes(24).toString("hex"), sources: [] });
   });
   const old = config.sources.find(s => s.shopId === shopId && s.id === id);
   const silent = new Writable({ write(_chunk, _encoding, done) { done(); } });
@@ -41,13 +41,13 @@ async function setup() {
     const sub = (await rl.question("")).trim() || undefined;
     const next = { shopId, id, label: label.trim(), main, sub };
     if (old) Object.assign(old, next);
-    else config.sources.push(next);
-    const output = JSON.stringify(configSchema.parse(config), null, 2);
+    const sources = old ? config.sources : [...config.sources, next];
+    const output = JSON.stringify(configSchema.parse({ ...config, sources }), null, 2);
     if (Buffer.byteLength(output) > 1024 * 1024) throw new Error("配置过大");
     const temp = join(dir, randomBytes(12).toString("hex"));
     await writeFile(temp, output, { flag: "wx", mode: 0o600 });
     await rename(temp, file);
-    console.info("已保存，请启动或重启 npm run monitor:gateway。在私有终端运行 npm run monitor:key 查看访问码。");
+    console.info("已保存，运行中的网关将自动更新。未启动时执行 npm run monitor:gateway。在私有终端运行 npm run monitor:key 查看访问码。");
   } finally {
     rl.close();
   }

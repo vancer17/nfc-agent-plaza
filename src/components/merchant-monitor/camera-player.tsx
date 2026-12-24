@@ -4,6 +4,8 @@
 import { CameraOff, RotateCw } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { MonitorCamera } from "@/domain/monitor";
+import type { AnalysisFeed, Layers } from "./analysis-feed";
+import { AnalysisOverlay } from "./analysis-overlay";
 import styles from "./camera-player.module.css";
 
 /** 已通过本店机位配置筛选的预览目标。 */
@@ -12,6 +14,7 @@ interface PlayerProps {
   camera: MonitorCamera;
   quality: "main" | "sub";
   onLocked: () => void;
+  analysis?: { feed: AnalysisFeed; layers: Layers };
 }
 
 /** 等待本机候选地址收集完毕，一次性发送完整 SDP，无需客户端访问网关信令端口。 */
@@ -32,7 +35,7 @@ function gather(peer: RTCPeerConnection, signal: AbortSignal): Promise<void> {
 }
 
 /** 每个已挂载的机位拥有一条接收连接。优先检查帧数避免断流时媒体时钟空转，失败后退避重试。 */
-export function CameraPlayer({ shopId, camera, quality, onLocked }: PlayerProps) {
+export function CameraPlayer({ shopId, camera, quality, onLocked, analysis }: PlayerProps) {
   const video = useRef<HTMLVideoElement>(null);
   const [retry, setRetry] = useState(0);
   const [state, setState] = useState("连接中");
@@ -97,8 +100,10 @@ export function CameraPlayer({ shopId, camera, quality, onLocked }: PlayerProps)
         peer.onconnectionstatechange = () => {
           if (peer.connectionState === "failed") fail("网络中断");
         };
-        peer.ontrack = ({ track }) => {
+        peer.ontrack = ({ track, receiver }) => {
           if (signal.aborted) return;
+          // 20 FPS 下约两帧的播放余量，平滑局域网突发到帧。播放不等待分析结果。
+          if (receiver && "jitterBufferTarget" in receiver) receiver.jitterBufferTarget = 100;
           player.srcObject = new MediaStream([track]);
           void player.play().catch(() => fail("播放失败"));
         };
@@ -130,6 +135,7 @@ export function CameraPlayer({ shopId, camera, quality, onLocked }: PlayerProps)
   const live = state === "直播";
   return <>
     <video className={styles.video} ref={video} aria-label={camera.name + "实时画面"} muted autoPlay playsInline />
+    {live && analysis && <AnalysisOverlay {...analysis} video={video} id={id} sourceId={sourceId} quality={quality} />}
     {live ? <span className={styles.live}>直播 · {quality === "sub" ? "子码流" : "主码流"}</span>
       : <div className={styles.state} role="status">
         {state === "连接中" ? <span className={styles.wait}>{offlineSince ? "正在重连" : "正在连接"}</span>

@@ -1,12 +1,15 @@
-/** 门店监控的视频墙。仅挂载可见机位，布局按门店保存，临时放大、筛选和翻页不改变配置。 */
+/** 门店监控的视频墙。仅挂载可见机位，布局按门店保存，临时放大和翻页不改变配置。 */
 "use client";
 
 import { useEffect, useRef, useState, type DragEvent, type TouchEvent } from "react";
 import {
   ArrowLeftRight, CameraOff, ChevronLeft, ChevronRight, Cctv, Expand, Fullscreen,
-  Minimize, Minimize2, Plus, Save, Settings2, Undo2, X,
+  Minimize, Minimize2, Save, ScanLine, Undo2, X,
 } from "lucide-react";
-import type { MonitorCamera, MonitorConfig, MonitorLayout, MonitorSource } from "@/domain/monitor";
+import type { MonitorCamera, MonitorConfig, MonitorLayout, MonitorLayoutInput, MonitorSource } from "@/domain/monitor";
+import type { AnalysisRule } from "@/domain/monitor-analytics";
+import { AnalysisEditor } from "./analysis-editor";
+import { useAnalysisFeed, type Layers } from "./analysis-feed";
 import { CameraPlayer } from "./camera-player";
 import styles from "./monitor-wall.module.css";
 
@@ -15,8 +18,8 @@ interface WallProps {
   shopId: string;
   config: MonitorConfig;
   sources: MonitorSource[];
-  onSave: (config: MonitorConfig) => Promise<boolean>;
-  onManage: (config: MonitorConfig, changed: boolean) => void;
+  paused?: boolean;
+  onSave: (layout: MonitorLayoutInput) => Promise<boolean>;
   onLocked: () => void;
 }
 
@@ -29,7 +32,7 @@ const layouts: { size: MonitorLayout; label: string }[] = [
   { size: 9, label: "九宫格" },
 ];
 
-/** 计算当前页，主画面模式下始终固定本组的首个机位。 */
+/** 计算当前页，主画面模式下始终固定首个机位。 */
 function visiblePage(cameras: MonitorCamera[], size: MonitorLayout, requested: number) {
   const fixed = size === 6 ? 1 : 0;
   const perPage = size - fixed;
@@ -40,13 +43,23 @@ function visiblePage(cameras: MonitorCamera[], size: MonitorLayout, requested: n
   return { page, pages, visible };
 }
 
+/** 保留用户主动修改的字段，其余字段跟随边缘清单和已保存的布局。 */
+type Draft = Pick<MonitorLayoutInput, "version"> & Partial<Pick<MonitorLayoutInput, "layout" | "order">>;
+
+/** 机位增删不打乱换位草稿。撤回的机位立即消失，新机位按清单次序追加。 */
+function visibleOrder(current: string[], reordered?: string[]): string[] {
+  if (!reordered) return current;
+  const pending = new Set(current);
+  const kept = reordered.filter(/** 保留仍属于本店的机位，并从待追加集合移除。 */ id => pending.delete(id));
+  return kept.concat([...pending]);
+}
+
 /** 保留原配置作为撤销基础，仅在主动保存时向父页提交最新的全店通道顺序。 */
-export function MonitorWall({ shopId, config, sources, onSave, onManage, onLocked }: WallProps) {
+export function MonitorWall({ shopId, config, sources, paused, onSave, onLocked }: WallProps) {
   const root = useRef<HTMLElement>(null);
   const dragged = useRef<string | null>(null);
   const touch = useRef<{ x: number; y: number } | null>(null);
-  const [draft, setDraft] = useState<Pick<MonitorConfig, "version" | "layout" | "order"> | null>(null);
-  const [group, setGroup] = useState("");
+  const [draft, setDraft] = useState<Draft | null>(null);
   const [requestedPage, setPage] = useState(0);
   const [zoomId, setZoom] = useState<string | null>(null);
   // null 为正常巡看，空字符串为进入换位后等待选择第一个画面。
@@ -54,17 +67,27 @@ export function MonitorWall({ shopId, config, sources, onSave, onManage, onLocke
   const [fullscreen, setFullscreen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
-  const { layout, order } = draft?.version === config.version ? draft : config;
+  const [layers, setLayers] = useState<Layers>({ boxes: true, regions: true, counts: true, heat: "off" });
+  const [streams, setStreams] = useState(new Map<string, AnalysisRule["quality"]>());
+  const [editing, setEditing] = useState<{ camera: MonitorCamera; video: HTMLVideoElement | null;
+    quality: AnalysisRule["quality"]; hasSub: boolean }>();
+  const layout = draft?.layout ?? config.layout;
+  const order = visibleOrder(config.order, draft?.order);
   const changed = layout !== config.layout || order.some((id, i) => id !== config.order[i]);
   const byId = new Map(config.cameras.map(camera => [camera.id, camera]));
-  const enabled = order.map(id => byId.get(id)).filter((camera): camera is MonitorCamera => !!camera?.enabled);
-  const groups = Array.from(new Set(enabled.map(camera => camera.group))).filter(Boolean);
-  const activeGroup = groups.includes(group) ? group : "";
-  const cameras = activeGroup ? enabled.filter(camera => camera.group === activeGroup) : enabled;
+  const cameras = order.map(id => byId.get(id)).filter((camera): camera is MonitorCamera => !!camera?.enabled);
   const zoomed = cameras.find(camera => camera.id === zoomId);
   const size = zoomed ? 1 : layout;
   const { page, pages, visible } = visiblePage(cameras, size, zoomed ? cameras.indexOf(zoomed) : requestedPage);
   const swapping = swapId !== null;
+  const show = layers.boxes || layers.regions || layers.counts || layers.heat !== "off";
+  const visibleIds = visible.filter(/** 撤回的视频源不再订阅。 */ camera =>
+    sources.some(/** 用机位当前绑定的源匹配。 */ source => source.id === camera.sourceId))
+    .map(/** 订阅以机位编号为键。 */ camera => camera.id);
+  const feed = useAnalysisFeed(shopId, show && !paused ? visibleIds : []);
+  // 轮询撤回来源或暂停预览后，旧的标定静帧和编辑器不能在下次接入时重新出现。
+  if (editing && (paused || !visibleIds.includes(editing.camera.id) ||
+      byId.get(editing.camera.id)?.sourceId !== editing.camera.sourceId)) setEditing(undefined);
 
   useEffect(() => {
     /** 浏览器可通过 Esc 或系统手势退出全屏，保留原机位顺序与分页。 */
@@ -99,19 +122,30 @@ export function MonitorWall({ shopId, config, sources, onSave, onManage, onLocke
     }
   }
 
-  /** 切换分组或分屏后从首页开始，临时放大不覆盖可保存的布局。 */
+  /** 切换分屏后从首页开始，临时放大不覆盖可保存的布局。 */
   function resetView(): void {
     setPage(0);
     setZoom(null);
     setSwap(null);
+    setStreams(new Map());
     setError("");
   }
 
-  /** 在全店顺序中精确交换两个机位，保留其余分组和已停用机位的位置。 */
+  /** 未改动的字段跟随服务端更新，手动还原全部修改时清除草稿。 */
+  function adjust(nextLayout: MonitorLayout, nextOrder: string[]): void {
+    const reordered = nextOrder.some(/** 对比当前清单中的对应槽位。 */ (id, i) => id !== config.order[i]);
+    setDraft(nextLayout === config.layout && !reordered ? null : {
+      version: config.version,
+      layout: nextLayout === config.layout ? undefined : nextLayout,
+      order: reordered ? nextOrder : undefined,
+    });
+  }
+
+  /** 在全店顺序中精确交换两个机位，保留已停用机位的位置。 */
   function exchange(from: string | null, to: string): void {
     if (saving || !from || !cameras.some(camera => camera.id === from)) return;
     const next = order.map(id => id === from ? to : id === to ? from : id);
-    setDraft({ version: config.version, layout, order: next });
+    adjust(layout, next);
     setSwap(null);
     setError("");
   }
@@ -128,7 +162,7 @@ export function MonitorWall({ shopId, config, sources, onSave, onManage, onLocke
     setSaving(true);
     setError("");
     try {
-      if (await onSave({ ...config, layout, order })) setDraft(null);
+      if (await onSave({ version: config.version, layout, order })) setDraft(null);
       else setError("布局未保存，请重试。");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "布局保存失败，请重试。");
@@ -161,33 +195,22 @@ export function MonitorWall({ shopId, config, sources, onSave, onManage, onLocke
     if (target >= 0 && target < pages) navigate(target);
   }
 
-  /** 设备编辑从当前画面接续，保存新机位时也保留未提交的布局与换位。 */
-  function manage(): void {
-    onManage({ ...config, layout, order }, changed);
-  }
-
-  if (!enabled.length) return <section className={styles.empty}>
+  if (paused) return null;
+  if (!cameras.length) return <section className={styles.empty} role="status">
     <Cctv size={32} aria-hidden="true" />
-    <h2>{config.cameras.length ? "暂无启用的机位" : "尚未添加摄像头"}</h2>
-    <p>在设备管理中{config.cameras.length ? "启用机位" : "为本店绑定视频源"}后，即可查看实时画面。</p>
-    <button type="button" className="b-button-primary" onClick={manage}><Settings2 size={16} />设备管理</button>
+    <h2>等待视频源接入</h2>
+    <p>本店视频源接入后，画面会自动显示。</p>
   </section>;
 
   return <section ref={root} aria-label="实时监控" className={styles.wall} data-full={fullscreen}>
     <div className={styles.toolbar}>
-      <select aria-label="机位分组" value={activeGroup} onChange={event => {
-        setGroup(event.target.value);
-        resetView();
-      }}>
-        <option value="">全部机位 ({enabled.length})</option>
-        {groups.map(name => <option key={name}>{name}</option>)}
-      </select>
+      <span className={styles.sources}><Cctv size={16} aria-hidden />共 {cameras.length} 路画面</span>
       <div className={styles.layouts} role="group" aria-label="分屏布局">
         {layouts.map(({ size: count, label }) =>
           <button key={count} type="button" title={label} aria-label={label} aria-pressed={size === count}
             disabled={saving} onClick={() => {
               resetView();
-              setDraft({ version: config.version, layout: count, order });
+              adjust(count, order);
             }}>
             <span className={styles.symbol} data-layout={count} aria-hidden="true">
               {Array.from({ length: count }, (_, i) => <i key={i} />)}
@@ -201,14 +224,36 @@ export function MonitorWall({ shopId, config, sources, onSave, onManage, onLocke
         <button type="button" className={styles.save} disabled={saving || !changed} onClick={commit}>
           <Save size={16} />{saving ? "保存中" : "保存布局"}
         </button>
-        {!fullscreen && <button type="button" disabled={saving} onClick={manage}><Settings2 size={16} />设备管理</button>}
       </div>
+    </div>
+    <div className={styles.layers} role="group" aria-label="客流叠层">
+      <span>客流显示</span>
+      <button type="button" aria-pressed={layers.boxes}
+        onClick={/** 只切换动态绘制。 */ () => setLayers({ ...layers, boxes: !layers.boxes })}>检测框</button>
+      <button type="button" aria-pressed={layers.regions}
+        onClick={/** 标线与区域可以独立关闭。 */ () => setLayers({ ...layers, regions: !layers.regions })}>区域</button>
+      <button type="button" aria-pressed={layers.counts}
+        onClick={/** 隐藏实时汇总和区域标注人数。 */ () => setLayers({ ...layers, counts: !layers.counts })}>人数</button>
+      <select aria-label="热力图" value={layers.heat}
+        onChange={/** 热力采用最近五分钟的采集窗口。 */ event => {
+          const heat = event.target.value;
+          if (heat === "off" || heat === "dwell" || heat === "passages") setLayers({ ...layers, heat });
+        }}>
+        <option value="off">关闭热力</option>
+        <option value="dwell">停留热力</option>
+        <option value="passages">经过热力</option>
+      </select>
+      {layers.heat !== "off" ? <small>近 5 分钟　低<i />高</small>
+        : <small>点击画面上的 <ScanLine size={14} aria-hidden /> 设置客流分析</small>}
     </div>
     {error && <p className={styles.error} role="alert">{error}</p>}
     <div className={styles.stage}>
       <div className={styles.grid} data-layout={size} onTouchStart={startSwipe} onTouchEnd={finishSwipe}>
         {visible.map(camera => {
           const source = sources.find(item => item.id === camera.sourceId);
+          const quality = source?.hasSub ? streams.get(camera.id) ?? (size === 1 ? "main" : "sub") : "main";
+          const other = quality === "main" ? "sub" : "main";
+          const switchLabel = camera.name + "切换至" + (other === "main" ? "主" : "子") + "码流";
           const movable = size !== 1 && cameras.length > 1 && !swapping && !saving;
           const zoomLabel = zoomed ? `缩小${camera.name}` : `放大${camera.name}`;
           const number = config.cameras.indexOf(camera) + 1;
@@ -231,11 +276,18 @@ export function MonitorWall({ shopId, config, sources, onSave, onManage, onLocke
               if (layout !== 1 && !swapping && !(event.target instanceof Element && event.target.closest("button"))) toggleZoom();
             }}>
             {source
-              ? <CameraPlayer shopId={shopId} camera={camera} onLocked={onLocked}
-                  quality={size !== 1 && source.hasSub ? "sub" : "main"} />
-              : <span className={styles.unavailable}><CameraOff size={22} />视频源未配置</span>}
+              ? <CameraPlayer shopId={shopId} camera={camera} onLocked={onLocked} quality={quality}
+                  analysis={show ? { feed, layers } : undefined} />
+              : <span className={styles.unavailable}><CameraOff size={22} />等待视频源接入</span>}
             <div className={styles.caption}>
               <span title={camera.name}><b>{String(number).padStart(2, "0")}</b>{camera.name}</span>
+              {source?.hasSub && !swapping && <button type="button" title={switchLabel} aria-label={switchLabel}
+                className={styles.stream} onClick={/** 人工切换预览码流，不修改检测码流。 */ () =>
+                  setStreams(new Map(streams).set(camera.id, other))}>{quality === "main" ? "主" : "子"}</button>}
+              {source && !swapping && <button type="button" title="客流设置" aria-label={camera.name + "客流设置"}
+                onClick={/** 从已授权的当前媒体获取标定静帧。 */ event => setEditing({
+                  camera, quality, hasSub: source.hasSub, video: event.currentTarget.closest('[role="group"]')?.querySelector("video") ?? null,
+                })}><ScanLine size={16} /></button>}
               {layout !== 1 && !swapping && <button type="button" aria-label={zoomLabel} title={zoomLabel}
                 onClick={toggleZoom}>{zoomed ? <Minimize2 size={16} /> : <Expand size={16} />}</button>}
             </div>
@@ -246,8 +298,7 @@ export function MonitorWall({ shopId, config, sources, onSave, onManage, onLocke
           </div>;
         })}
         {Array.from({ length: size - visible.length }, (_, index) =>
-          <button type="button" key={`slot:${index}`} className={styles.slot} disabled={fullscreen || swapping || saving}
-            onClick={manage}>{!fullscreen && <Plus size={18} />}{fullscreen ? "空闲" : "管理机位"}</button>)}
+          <div key={`slot:${index}`} className={styles.slot} aria-hidden>空闲</div>)}
       </div>
     </div>
     <footer className={styles.footer}>
@@ -258,6 +309,7 @@ export function MonitorWall({ shopId, config, sources, onSave, onManage, onLocke
       </button>}
       <span className={styles.note} role="status">
         {swapping ? (swapId ? "再选择一个画面交换位置" : "请选择要移动的画面")
+          : changed && draft?.version !== config.version ? "其他终端更新了布局，请核对后保存或还原"
           : changed ? "布局尚未保存" : size !== 1 ? "双击画面放大" : "单路预览"}
       </span>
       {pages > 1 && <div className={styles.pager}>
@@ -275,5 +327,10 @@ export function MonitorWall({ shopId, config, sources, onSave, onManage, onLocke
         <span>{fullscreen ? "退出全屏" : "全屏"}</span>
       </button>
     </footer>
+    {editing && <AnalysisEditor shopId={shopId} {...editing}
+      onClose={/** 保存成功时立即撤下旧规则的叠层。 */ saved => {
+        if (saved && show) feed.configure(saved);
+        setEditing(undefined);
+      }} />}
   </section>;
 }
