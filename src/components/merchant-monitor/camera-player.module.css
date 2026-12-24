@@ -7,6 +7,24 @@
 .state small { order:1; flex-basis:100%; text-align:center; color:#c2cee0; font-size:.72rem; }
 .state button { pointer-events:auto; display:flex; align-items:center; gap:.3rem; padding:.3rem .5rem; background:#33405a; border-radius:.35rem; }
 .wait { color:#b5c3d7; }
+.picture,.picture canvas { position:absolute; pointer-events:none; }
+.picture canvas { inset:0; width:100%; height:100%; }
+.stats {
+  position:absolute; right:.55rem; bottom:.5rem; display:flex; flex-direction:column; align-items:end;
+  gap:.16rem; color:#e6f6ff; font-size:.77rem; pointer-events:none; font-variant-numeric:tabular-nums;
+}
+.stats span { border-radius:.32rem; padding:.22rem .45rem; background:#091526d9; }
+.stats span:empty { display:none; }
+.stats span + span { color:#ffe0a5; }
+@container tile (max-width:320px) {
+  .stats { right:.2rem; bottom:1.8rem; font-size:.66rem; }
+  .stats span { padding:.1rem .24rem; }
+}
+@container tile (max-width:260px) {
+  .stats { bottom:.2rem; flex-direction:column-reverse; }
+  .stats span + span:not(:empty) { margin-bottom:.16rem; }
+  .stats span:empty + span { margin-bottom:1.4rem; }
+}
 @media(max-width:640px) {
   .live { font-size:.66rem; bottom:.2rem; left:.2rem; padding:.15rem .3rem; }
   .state { gap:.15rem; font-size:.7rem; }

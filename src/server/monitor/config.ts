@@ -6,15 +6,31 @@ import { z } from "zod";
 
 const id = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/);
 const rtsp = z.url({ protocol: /^rtsps?$/ }).max(4096);
+const label = z.string().trim().min(1).regex(/^(?!.*rtsps?:\/\/)\P{Cc}+$/iu);
+const sourceSchema = z.strictObject({
+  shopId: z.string().regex(/^[a-zA-Z0-9_-]{1,90}$/),
+  id, label: label.max(32), main: rtsp, sub: rtsp.optional(),
+  cameraId: id.optional(), enabled: z.boolean().optional(), group: label.max(24).optional(),
+}).transform(/** 新机位直接使用源标识，迁移机位沿用关联历史统计的编号。 */ source => ({
+  ...source, cameraId: source.cameraId ?? source.id, enabled: source.enabled ?? true, group: source.group ?? "默认分组",
+}));
+
+/** 同店内分别保证机位、来源唯一，跨店可重用源名。 */
 export const configSchema = z.object({
   accessKey: z.string().regex(/^[a-f0-9]{48}$/),
-  sources: z.array(z.object({
-    shopId: z.string().regex(/^[a-zA-Z0-9_-]{1,90}$/),
-    id, label: z.string().trim().min(1).max(32).regex(/^(?!.*rtsps?:\/\/)/i),
-    main: rtsp, sub: rtsp.optional(),
-  }).strict()).max(512),
-}).strict().refine(({ sources }) =>
-  new Set(sources.map(s => s.shopId + "/" + s.id)).size === sources.length);
+  sources: z.array(sourceSchema).max(512),
+}).strict().refine(/** 先校验最终机位编号，避免兼容旧清单时产生歧义。 */ ({ sources }) => {
+  const aliases = new Set<string>();
+  const cameras = new Map<string, Set<string>>();
+  for (const source of sources) {
+    const ids = cameras.get(source.shopId) ?? new Set<string>();
+    const alias = source.shopId + "/" + source.id;
+    if (ids.size >= 64 || ids.has(source.cameraId) || aliases.has(alias)) return false;
+    aliases.add(alias);
+    cameras.set(source.shopId, ids.add(source.cameraId));
+  }
+  return true;
+});
 
 /** 原始地址仅供同机网关取流，各机位限所属门店使用。 */
 export type PrivateMonitorConfig = z.infer<typeof configSchema>;
@@ -25,7 +41,9 @@ export async function readPrivateConfig(): Promise<PrivateMonitorConfig> {
   const file = await open(path, "r");
   try {
     const stat = await file.stat();
-    if (!stat.isFile() || stat.size > 1024 * 1024 || (stat.mode & 0o077)) throw new Error("配置权限或大小错误");
+    // Windows 以目录 ACL 控制权限，Node 返回的模拟 POSIX 位不表示其他账户具有读取权限。
+    if (!stat.isFile() || stat.size > 1024 * 1024 ||
+        (process.platform !== "win32" && (stat.mode & 0o077))) throw new Error("配置权限或大小错误");
     return configSchema.parse(JSON.parse(await file.readFile("utf8")));
   } finally {
     await file.close();

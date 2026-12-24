@@ -1,10 +1,9 @@
-/** 工作台单店监控入口。负责监控解锁、读取和保存配置，定期检查权限和其他终端的配置更新。 */
+/** 工作台监控入口。由边缘服务提供本店可用机位，工作台只保存分屏与画面顺序。 */
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { LockKeyhole, ShieldCheck, VideoOff } from "lucide-react";
-import type { MonitorConfig, MonitorSource } from "@/domain/monitor";
-import { DeviceManager } from "./device-manager";
+import type { MonitorConfig, MonitorLayoutInput, MonitorSource } from "@/domain/monitor";
 import { MonitorWall } from "./monitor-wall";
 import styles from "./monitor-console.module.css";
 
@@ -12,17 +11,17 @@ import styles from "./monitor-console.module.css";
 type Snapshot = { config: MonitorConfig; sources: MonitorSource[] };
 /** 视频墙标记最近一次可见变更是否来自轮询。 */
 type Preview = Snapshot & { updated?: boolean };
-/** 弹窗固定打开时的版本与布局，避免轮询把未保存的草稿套在新版本上。 */
-type Editing = { config: MonitorConfig; saveLayout: boolean };
 const sessionPath = "/api/merchant/monitor-session";
 
-/** 旧轮询不可回退已保存的版本。同版本也需检查边缘设备上的授权源是否变化。 */
+/** 拒绝回退已保存的布局版本。同版本下仍检查边缘清单、机位名称及自动分屏变化。 */
 function applyPoll(current: Preview | null, next: Snapshot): Preview {
   if (!current) return next;
-  if (current.config.version > next.config.version ||
-      (current.config.version === next.config.version && JSON.stringify(current.sources) === JSON.stringify(next.sources))) {
-    return current;
-  }
+  if (current.config.version > next.config.version) return current;
+  const { version, layout, cameras, order } = current.config;
+  if (version === next.config.version && layout === next.config.layout &&
+      JSON.stringify(cameras) === JSON.stringify(next.config.cameras) &&
+      JSON.stringify(order) === JSON.stringify(next.config.order) &&
+      JSON.stringify(current.sources) === JSON.stringify(next.sources)) return current;
   return { ...next, updated: true };
 }
 
@@ -39,7 +38,6 @@ export function MonitorConsole({ shopId }: { shopId: string }) {
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(true);
   const [locked, setLocked] = useState(false);
-  const [editing, setEditing] = useState<Editing | null>(null);
   const [refresh, setRefresh] = useState(0);
   const session = useRef<AbortController | null>(null);
 
@@ -48,7 +46,6 @@ export function MonitorConsole({ shopId }: { shopId: string }) {
     session.current?.abort();
     setLocked(!shopMissing);
     setSnapshot(null);
-    setEditing(null);
     setMessage(shopMissing ? "找不到可管理的门店。" : "");
     setBusy(false);
   }, []);
@@ -124,14 +121,14 @@ export function MonitorConsole({ shopId }: { shopId: string }) {
     } finally { setBusy(false); }
   }
 
-  /** 设备与布局共用版本号，发生冲突时由调用方保留草稿和错误提示。 */
-  async function save(config: MonitorConfig): Promise<boolean> {
+  /** 仅提交用户可编辑的布局字段。版本冲突时由视频墙保留草稿和错误提示。 */
+  async function save({ version, layout, order }: MonitorLayoutInput): Promise<boolean> {
     const signal = session.current?.signal;
     if (!signal || signal.aborted) return false;
     let r: Response;
     try {
       r = await fetch(path, { method: "PUT", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(config), signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) });
+        body: JSON.stringify({ version, layout, order }), signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) });
     } catch { throw new Error("保存失败，请检查与门店服务的连接。"); }
     if (signal.aborted || revoked(r.status)) return false;
     if (!r.ok) throw new Error(await responseMessage(r));
@@ -140,11 +137,6 @@ export function MonitorConsole({ shopId }: { shopId: string }) {
     setMessage("");
     setSnapshot(current => current && current.config.version > data.config.version ? current : data);
     return true;
-  }
-
-  /** 打开时一并保留视频墙尚未保存的布局和分屏顺序。 */
-  function manage(config: MonitorConfig, saveLayout: boolean): void {
-    setEditing({ config, saveLayout });
   }
 
   const prompt = <section className={styles.prompt}>
@@ -168,12 +160,14 @@ export function MonitorConsole({ shopId }: { shopId: string }) {
 
   if (locked || !snapshot) return prompt;
   return <div className={styles.console}>
-    {message ? prompt : <MonitorWall shopId={shopId} {...snapshot} onManage={manage} onSave={save} onLocked={lock} />}
+    {message && prompt}
+    <MonitorWall shopId={shopId} {...snapshot} paused={!!message} onSave={save} onLocked={lock} />
     <div className={styles.bottom}>
-      <span role="status">{message ? "预览已暂停，30 秒后自动重试。" :
-        snapshot.updated ? "机位配置已更新，已重新载入。" : "实时预览 · 本机不录像"}</span>
+      <span role="status">{message ? "预览已暂停，30 秒后自动重试。"
+        : !snapshot.config.cameras.some(/** 暂时没有画面时告知自动刷新周期。 */ camera => camera.enabled)
+          ? "每 30 秒自动检查视频源"
+          : snapshot.updated ? "已同步本店画面与布局。" : "实时预览 · 本机不录像"}</span>
       <button onClick={logout}><LockKeyhole size={14} aria-hidden />锁定监控</button>
     </div>
-    {editing && <DeviceManager {...editing} sources={snapshot.sources} onSave={save} onClose={() => setEditing(null)} />}
   </div>;
 }

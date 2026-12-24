@@ -1,10 +1,11 @@
 /** 工作台监控访问控制。共享 Demo 的门店归属检查之外，额外校验本机独立访问码。 */
 import "server-only";
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
 import type { MonitorSource } from "@/domain/monitor";
 import { ShopError } from "@/server/shops/http";
 import { readPrivateConfig, type PrivateMonitorConfig } from "./config";
+import { activeMonitorSession, registerMonitorSession, revokeMonitorSession } from "./repository";
 
 const COOKIE = "plaza_monitor";
 const lifetime = 8 * 60 * 60;
@@ -23,8 +24,15 @@ export function listMonitorSources(shopId: string, { sources }: PrivateMonitorCo
 }
 
 /** 生成带有效期的监控会话签名，访问码轮换会使原会话失效。 */
-function signature(key: string, expiry: string): string {
-  return createHmac("sha256", key).update("monitor/session/" + expiry).digest("hex");
+function signature(key: string, id: string, expiry: string): string {
+  return createHmac("sha256", key).update("monitor/session/" + id + "/" + expiry).digest("hex");
+}
+
+/** 旧的无编号 Cookie 无法精确撤销，升级后须重新解锁。 */
+function sessionCookie(request: Request): RegExpMatchArray | null {
+  const cookie = request.headers.get("cookie")?.split(";").map(/** 去除分隔空格。 */ pair => pair.trim())
+    .find(/** 仅取监控台的 Cookie。 */ pair => pair.startsWith(COOKIE + "="))?.slice(COOKIE.length + 1);
+  return cookie?.match(/^([a-f0-9]{32})\.(\d{13})\.([a-f0-9]{64})$/) ?? null;
 }
 
 /** 以定长比较匹配十六进制访问码或会话签名。 */
@@ -38,8 +46,16 @@ function matches(actual: string, expected: string): boolean {
 export async function monitorSession(request: Request, key: string | null): Promise<Response> {
   const expires = key === null ? 0 : Date.now() + lifetime * 1000;
   if (key !== null && !matches(key, (await privateConfig()).accessKey)) throw new ShopError(401, "监控访问码不正确。");
+  const previous = sessionCookie(request);
+  if (previous) revokeMonitorSession(previous[1]);
+  let cookie = "";
+  if (key !== null) {
+    const id = randomBytes(16).toString("hex");
+    registerMonitorSession(id, expires);
+    cookie = id + "." + expires + "." + signature(key, id, String(expires));
+  }
   const response = NextResponse.json({ expires });
-  response.cookies.set(COOKIE, key === null ? "" : expires + "." + signature(key, String(expires)), {
+  response.cookies.set(COOKIE, cookie, {
     path: "/api/merchant", httpOnly: true, sameSite: "strict", secure: new URL(request.url).protocol === "https:",
     maxAge: key === null ? 0 : lifetime,
   });
@@ -48,11 +64,10 @@ export async function monitorSession(request: Request, key: string | null): Prom
 
 /** 无有效会话不得枚举机位或协商视频。 */
 export async function requireMonitorAccess(request: Request): Promise<PrivateMonitorConfig> {
-  const cookie = request.headers.get("cookie")?.split(";").map(pair => pair.trim())
-    .find(pair => pair.startsWith(COOKIE + "="))?.slice(COOKIE.length + 1);
-  const match = cookie?.match(/^(\d{13})\.([0-9a-f]{64})$/);
+  const match = sessionCookie(request);
   const config = await privateConfig();
-  if (!match || Number(match[1]) <= Date.now() || !matches(match[2], signature(config.accessKey, match[1]))) {
+  if (!match || Number(match[2]) <= Date.now() || !matches(match[3], signature(config.accessKey, match[1], match[2]))
+      || !activeMonitorSession(match[1])) {
     throw new ShopError(401, "请先验证监控访问码。");
   }
   return config;
