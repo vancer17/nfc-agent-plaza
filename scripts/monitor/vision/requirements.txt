@@ -1,0 +1,9 @@
+# 使用独立的 CPython 3.12 / 3.13 环境。Intel Mac 使用仍提供 x86_64 包的 OpenVINO。
+aiortc==1.17.2
+av==19.1.0
+numpy==2.2.4
+opencv-python==4.12.0.88
+supervision==0.33.4
+trackers==2.7.1
+openvino==2025.4.1 ; sys_platform == "darwin" and platform_machine == "x86_64"
+openvino==2026.5.1 ; sys_platform != "darwin" or platform_machine != "x86_64"
