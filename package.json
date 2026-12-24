@@ -5,6 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "next dev",
+    "monitor:install": "sh scripts/monitor/install.sh",
+    "monitor:setup": "node --env-file-if-exists=.env.local scripts/monitor/setup.mjs",
+    "monitor:key": "node --env-file-if-exists=.env.local scripts/monitor/setup.mjs --key",
+    "monitor:gateway": "node --env-file-if-exists=.env.local scripts/monitor/gateway.mjs",
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",

@@ -1,0 +1,15 @@
+/* 视频随格子等比缩放，停帧后立即遮盖，预览状态不遮挡上方的机位名。 */
+.video,.state { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; background:#101621; pointer-events:none; }
+.live,.state { display:flex; gap:.4rem; align-items:center; color:#f3f6ff; font-size:.77rem; }
+.live { position:absolute; left:.55rem; bottom:.5rem; padding:.22rem .45rem; background:#101522cf; border-radius:.32rem; pointer-events:none; }
+.live::before { content:""; width:.43rem; height:.43rem; border-radius:50%; background:#49de9d; }
+.state { justify-content:center; flex-wrap:wrap; align-content:center; padding-top:1.25rem; background:#171f2c; }
+.state small { order:1; flex-basis:100%; text-align:center; color:#c2cee0; font-size:.72rem; }
+.state button { pointer-events:auto; display:flex; align-items:center; gap:.3rem; padding:.3rem .5rem; background:#33405a; border-radius:.35rem; }
+.wait { color:#b5c3d7; }
+@media(max-width:640px) {
+  .live { font-size:.66rem; bottom:.2rem; left:.2rem; padding:.15rem .3rem; }
+  .state { gap:.15rem; font-size:.7rem; }
+  .state > svg { display:none; }
+  .state small { font-size:.62rem; }
+}

@@ -47,6 +47,7 @@ describe("商家工作台入口", () => {
   it.each([
     ["/merchant/stores/shop-one/experience/point/TABLE1/video", "shop=other", "/merchant?shop=shop-one"],
     ["/merchant/stores/shop-one", "q=keyword", "/merchant?shop=shop-one"],
+    ["/merchant/monitor", "shop=shop-one", "/merchant?shop=shop-one"],
     ["/merchant/reviews", "shop=shop-one&type=internal", "/merchant?shop=shop-one"],
     ["/agents/experience-assistant", "from=workspace&shop=shop-one&card=TABLE1", "/merchant?shop=shop-one"],
     ["/agents/tap-member", "shop=shop-one&card=TABLE1", "/merchant?shop=shop-one"],

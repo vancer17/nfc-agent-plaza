@@ -405,7 +405,7 @@ test("草稿按当前表单预览，仅开出片时仍能浏览已发布项目",
   }
 });
 
-test("工作台两组导航覆盖十个入口，高亮随切换、刷新和后退更新",
+test("工作台两组导航覆盖十一个入口，高亮随切换、刷新和后退更新",
   /** 预置门店，验证诊断页补齐会话地址后，进入回复页仍能沿用同一经营范围。 */
   async ({ page }): Promise<void> => {
   await registerStore(page, "工作台导航");
@@ -413,7 +413,7 @@ test("工作台两组导航覆盖十个入口，高亮随切换、刷新和后�
   await page.getByRole("link", { name: "工作台", exact: true }).click();
   await expect(page).toHaveURL("/merchant");
   const nav = page.getByRole("navigation", { name: "工作台导航" });
-  await expect(nav.getByRole("link")).toHaveText(["到店评价", "碰卡出片", "碰入会", "经营诊断", "评价回复", "内容工作台", "经营总览", "门店管理", "顾客反馈", "数据触点"]);
+  await expect(nav.getByRole("link")).toHaveText(["到店评价", "碰卡出片", "碰入会", "经营诊断", "评价回复", "内容工作台", "经营总览", "门店管理", "门店监控", "顾客反馈", "数据触点"]);
   await expect(nav.getByText("Agent 应用", { exact: true })).toBeVisible();
   await expect(nav.getByText("经营管理", { exact: true })).toBeVisible();
   const current = nav.locator('a[aria-current="page"]');
@@ -422,6 +422,7 @@ test("工作台两组导航覆盖十个入口，高亮随切换、刷新和后�
   for (const [label, route] of [
     ["到店评价", directoryPath + "?from=workspace"],
     ["门店管理", "/merchant/stores"],
+    ["门店监控", "/merchant/monitor"],
     ["碰卡出片", "/agents/tap-video"],
     ["碰入会", "/agents/tap-member"],
     ["经营诊断", "/agents/operation-diagnosis"],
@@ -456,6 +457,19 @@ test("工作台两组导航覆盖十个入口，高亮随切换、刷新和后�
   await expect(page.getByRole("heading", { name: "数据触点", level: 1 })).toBeVisible();
 });
 
+test("经营总览进入监控和顾客反馈保留同一门店，未配置网关时不加载视频", async ({ page }) => {
+  const shop = await registerStore(page, "监控配置体验店");
+  const suffix = "?shop=" + shop.merchant.id;
+  await page.goto("/merchant" + suffix);
+  const nav = page.getByRole("navigation", { name: "工作台导航" });
+  await nav.getByRole("link", { name: "门店监控" }).click();
+  await expect(page).toHaveURL("/merchant/monitor" + suffix);
+  await expect(page.getByRole("main").getByRole("alert")).toContainText("monitor:setup");
+  await expect(page.locator("video")).toHaveCount(0);
+  await nav.getByRole("link", { name: "顾客反馈" }).click();
+  await expect(page).toHaveURL("/merchant/reviews" + suffix);
+});
+
 test("手机仅有一套工作台菜单，切换、收起和当前项均可用", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/");
@@ -465,7 +479,7 @@ test("手机仅有一套工作台菜单，切换、收起和当前项均可用",
   await expect(menu).toBeHidden();
   await toggle.click();
   await expect(menu).toHaveCount(1);
-  await expect(menu.getByRole("link")).toHaveCount(10);
+  await expect(menu.getByRole("link")).toHaveCount(11);
   await expect(menu.locator('a[aria-current="page"]')).toHaveText("经营总览");
   await menu.getByRole("link", { name: "内容工作台" }).click();
   await expect(page).toHaveURL("/agents/content-workspace");
@@ -519,6 +533,7 @@ test("未登记门店的工作台与应用均为空", async ({ page }) => {
     ["碰卡出片", "b-a2-studio.png"],
     ["经营总览", "b-merchant-overview.png"],
     ["门店管理", "b-stores.png"],
+    ["门店监控", "b-monitor.png"],
     ["数据触点", "b-touchpoints.png"],
     ["顾客反馈", "b-feedback-queue.png"],
   ]) {
