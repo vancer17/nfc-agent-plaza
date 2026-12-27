@@ -6,6 +6,12 @@ on:
   push:
     branches: ["release/**"]
     tags: ["v*"]
+    paths-ignore:
+      - "docs/**"
+      - "**/README.md"
+      - "deploy/compose*.yaml"
+      - "deploy/config/**"
+      - "deploy/.env.example"
 
 permissions:
   contents: read

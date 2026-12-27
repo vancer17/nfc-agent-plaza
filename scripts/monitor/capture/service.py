@@ -1,5 +1,7 @@
 """门店小米采流服务。每路独立连接与恢复，材料保留在私有目录，向本机媒体网关提供固定 RTSP 端点。"""
 
+from __future__ import annotations
+
 import argparse
 import json
 import logging
@@ -13,9 +15,11 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-import av
+if TYPE_CHECKING:
+    import av
 
 from .gateway import check_gateway, gateway
 from .inventory import InventoryError, fetch_inventory, inventory_key, refreshed_source
@@ -223,6 +227,8 @@ def serve_channel(
     source_root: Path | None = None,
 ) -> None:
     """独立的每路重连循环；路由与可写设备来源目录分别挂载，媒体失败只替换该路网关。"""
+    import av
+
     path = (source_root or root) / (name + ".source.json")
     delay = 1
     connected_at = 0
@@ -319,6 +325,8 @@ def serve_channel(
 
 def main() -> None:
     """仅从参数获取非敏感路径，运行时可使用 systemd 的控制组统一停止子进程。"""
+    import av
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--sources", type=Path)

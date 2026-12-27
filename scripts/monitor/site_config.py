@@ -13,11 +13,12 @@ from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import yaml
 
-from .capture.network import normalize_mac, private_ip
+from .capture.network import normalize_mac, private_ip, verify_network
 from .capture.service import read_private
 from .capture.sources import parse_source
 from .live import lan
@@ -62,10 +63,12 @@ class Site:
     onvif_devices: dict[str, dict[str, Any]]
 
 
-def _mapping(value: object, name: str) -> dict[str, Any]:
-    """要求配置节点为映射，避免错误类型在更深层产生模糊报错。"""
+def _mapping(value: object, name: str, fields: tuple[str, ...] | None = None) -> dict[str, Any]:
+    """要求配置节点为映射，拒绝未知键，避免误拼读者范围后回退到整个局域网。"""
     if not isinstance(value, dict):
         raise ValueError(f"{name} 必须是对象")
+    if fields and value.keys() - set(fields):
+        raise ValueError(f"{name} 包含不支持的字段")
     return value
 
 
@@ -74,6 +77,14 @@ def _string(value: object, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} 必须是非空字符串")
     return value.strip()
+
+
+def _display(value: object, name: str, maximum: int) -> str:
+    """交给工作台展示的名称不能包含取流地址或控制字符。"""
+    text = _string(value, name)
+    if len(text) > maximum or not text.isprintable() or re.search("rtsps?://", text, re.I):
+        raise ValueError(f"{name} 不符合监控展示名称要求")
+    return text
 
 
 class _UniqueLoader(yaml.SafeLoader):
@@ -105,13 +116,13 @@ def read_site(path: Path) -> Site:
 
 def parse_site(raw: object, *, legacy: bool = False) -> Site:
     """校验单店拓扑，私有流名只能从旧部署迁移，禁止写入统一 YAML。"""
-    data = _mapping(raw, "monitor.site")
+    data = _mapping(raw, "monitor.site", ("version", "shopId", "capture", "relay", "lanRtsp", "onvif"))
     if type(data.get("version")) is not int or data["version"] != 1:
         raise ValueError("站点配置版本必须为 1")
     shop_id = _string(data.get("shopId"), "shopId")
     if not _SHOP.fullmatch(shop_id):
         raise ValueError("shopId 格式无效")
-    capture = _mapping(data.get("capture"), "capture")
+    capture = _mapping(data.get("capture"), "capture", ("channels",))
     raw_channels = _mapping(capture.get("channels"), "capture.channels")
     if not 1 <= len(raw_channels) <= 9:
         raise ValueError("监控通道数必须为 1 至 9")
@@ -120,7 +131,9 @@ def parse_site(raw: object, *, legacy: bool = False) -> Site:
         name = _string(raw_name, "通道名")
         if not _NAME.fullmatch(name) or name != raw_name:
             raise ValueError("通道名格式无效")
-        spec = _mapping(raw_spec, f"capture.channels.{name}")
+        spec = _mapping(raw_spec, f"capture.channels.{name}", (
+            "path", "port", "mac", "fps", "label", "group", "cameraId", "enabled",
+        ))
         if not legacy and "path" in spec:
             raise ValueError("monitor.site 禁止声明私有采流 path")
         channel_path = _string(spec.get("path"), f"{name}.path") if legacy else None
@@ -129,7 +142,7 @@ def parse_site(raw: object, *, legacy: bool = False) -> Site:
         fps = spec.get("fps")
         if type(fps) is not int or not 1 <= fps <= 60:
             raise ValueError(f"{name}.fps 必须为 1 至 60")
-        camera_id = _string(spec.get("cameraId") or name, f"{name}.cameraId")
+        camera_id = _string(spec.get("cameraId", name), f"{name}.cameraId")
         if not _NAME.fullmatch(camera_id):
             raise ValueError(f"{name}.cameraId 格式无效")
         enabled = spec.get("enabled", True)
@@ -142,8 +155,8 @@ def parse_site(raw: object, *, legacy: bool = False) -> Site:
                 path=channel_path,
                 mac=normalize_mac(spec.get("mac")),
                 fps=fps,
-                label=_string(spec.get("label") or name, f"{name}.label"),
-                group=_string(spec.get("group") or "默认分组", f"{name}.group"),
+                label=_display(spec.get("label", name), f"{name}.label", 32),
+                group=_display(spec.get("group", "默认分组"), f"{name}.group", 24),
                 camera_id=camera_id,
                 enabled=enabled,
             )
@@ -156,16 +169,16 @@ def parse_site(raw: object, *, legacy: bool = False) -> Site:
         raise ValueError("统计机位 cameraId 不能重复")
     if len({item.mac for item in channels}) != len(channels):
         raise ValueError("物理设备不能重复登记")
-    relay = _mapping(data.get("relay"), "relay")
-    relay_host = _string(relay.get("address") or "127.0.0.1", "relay.address")
+    relay = _mapping(data.get("relay"), "relay", ("address", "port"))
+    relay_host = _string(relay.get("address", "127.0.0.1"), "relay.address")
     if relay_host != "127.0.0.1":
         raise ValueError("本机媒体中继只允许 127.0.0.1")
     relay_port = _port(relay.get("port"), "relay.port")
-    lan_raw = _mapping(data.get("lanRtsp") or {"enabled": False}, "lanRtsp")
+    lan_raw = _mapping(data.get("lanRtsp", {}), "lanRtsp", ("enabled", "cameras", "readers", "port", "bind"))
     lan_enabled = lan_raw.get("enabled", False)
     if type(lan_enabled) is not bool:
         raise ValueError("lanRtsp.enabled 必须是布尔值")
-    lan_cameras = lan_raw.get("cameras") or []
+    lan_cameras = lan_raw.get("cameras", [])
     if not isinstance(lan_cameras, list) or any(
         not isinstance(item, str) or item not in {channel.name for channel in channels}
         for item in lan_cameras
@@ -173,7 +186,7 @@ def parse_site(raw: object, *, legacy: bool = False) -> Site:
         raise ValueError("lanRtsp.cameras 必须引用已登记通道")
     if len(set(lan_cameras)) != len(lan_cameras):
         raise ValueError("lanRtsp.cameras 不能重复")
-    readers_raw = lan_raw.get("readers") or []
+    readers_raw = lan_raw.get("readers", [])
     if not isinstance(readers_raw, list) or any(not isinstance(item, str) for item in readers_raw):
         raise ValueError("lanRtsp.readers 必须是 CIDR 列表")
     for reader in readers_raw:
@@ -184,7 +197,7 @@ def parse_site(raw: object, *, legacy: bool = False) -> Site:
         raise ValueError("lanRtsp.bind 必须是门店私网地址")
     if lan_enabled and not lan_cameras:
         raise ValueError("启用局域网 RTSP 时必须选择机位")
-    onvif_raw = _mapping(data.get("onvif") or {"enabled": False}, "onvif")
+    onvif_raw = _mapping(data.get("onvif", {}), "onvif", ("enabled", "host", "devices"))
     onvif_enabled = onvif_raw.get("enabled", False)
     if type(onvif_enabled) is not bool:
         raise ValueError("onvif.enabled 必须是布尔值")
@@ -193,12 +206,12 @@ def parse_site(raw: object, *, legacy: bool = False) -> Site:
     onvif_host = lan_bind if onvif_enabled else None
     if onvif_enabled and onvif_raw.get("host", lan_bind) != lan_bind:
         raise ValueError("onvif.host 必须与 lanRtsp.bind 一致")
-    onvif_devices_raw = _mapping(onvif_raw.get("devices") or {}, "onvif.devices")
+    onvif_devices_raw = _mapping(onvif_raw.get("devices", {}), "onvif.devices")
     onvif_devices: dict[str, dict[str, Any]] = {}
     for camera, raw_device in onvif_devices_raw.items():
         if camera not in {channel.name for channel in channels}:
             raise ValueError("onvif.devices 必须引用已登记通道")
-        device = _mapping(raw_device, f"onvif.devices.{camera}")
+        device = _mapping(raw_device, f"onvif.devices.{camera}", ("port", "name"))
         onvif_devices[str(camera)] = {
             "port": _port(device.get("port"), f"onvif.devices.{camera}.port"),
             "name": _string(device.get("name"), f"onvif.devices.{camera}.name"),
@@ -264,7 +277,7 @@ def _runtime_identity(runtime: Path) -> dict[str, Any]:
         return {}
     if not (monitor and routes and relay):
         raise ValueError("监控运行材料不完整，请先恢复设备密钥与机位配置")
-    users = {item["user"]: item["pass"] for item in relay["authInternalUsers"]}
+    users = {item["user"]: item for item in relay["authInternalUsers"]}
     uuids = {item["camera"]: item["uuid"] for item in onvif.get("devices", [])}
     sources = {item["id"]: item for item in monitor["sources"]}
     shops = {item["shopId"] for item in monitor["sources"]}
@@ -281,7 +294,14 @@ def _runtime_identity(runtime: Path) -> dict[str, Any]:
     channels = {}
     for name, route in routes.items():
         source = sources[name]
-        password = users["read" + name]
+        for action in ("read", "publish"):
+            user = users.get(action + name)
+            if (
+                not user or user.get("ips") != ["127.0.0.1"]
+                or user.get("permissions") != [{"action": action, "path": name}]
+            ):
+                raise ValueError("已有中继账号权限无法无损迁移")
+        password = users["read" + name]["pass"]
         if source.get("sub") or source["main"] != f"rtsp://read{name}:{password}@{relay['rtspAddress']}/{name}":
             raise ValueError("已有视频源无法无损映射至内部中继")
         channels[name] = {
@@ -289,7 +309,7 @@ def _runtime_identity(runtime: Path) -> dict[str, Any]:
             "cameraId": source.get("cameraId", name),
             "path": route["path"],
             "read": password,
-            "publish": users["publish" + name],
+            "publish": users["publish" + name]["pass"],
         }
         if name in uuids:
             channels[name]["uuid"] = uuids[name]
@@ -372,8 +392,9 @@ def render(
     private_state: Path | None = None,
     access_key_file: Path | None = None,
     source_dir: Path | None = None,
+    check_only: bool = False,
 ) -> dict[str, object]:
-    """生成编码、中继、网关、LAN RTSP、ONVIF 和视觉服务配置，并返回摘要。"""
+    """按同一规则装配监控配置。预检额外核验已登记设备的直连和 MAC，不发布任何文件。"""
     data = load_yaml(runtime_config) if runtime_config else {}
     monitor = _mapping(data.get("monitor", {}), "monitor")
     if site_path is not None:
@@ -383,6 +404,9 @@ def render(
     else:
         site = parse_site(monitor.get("site"))
     ports = validate_ports(site, monitor)
+    if check_only and source_dir is None:
+        raise ValueError("设备预检需要 --source-dir")
+    endpoints: dict[str, str] = {}
     if source_dir is not None:
         identities = set()
         for channel in site.channels:
@@ -390,6 +414,8 @@ def render(
             if source.identity in identities:
                 raise ValueError("采流来源重复")
             identities.add(source.identity)
+            if check_only:
+                endpoints[channel.name] = urlsplit(source.url).hostname or ""
     identity = monitor_identity(site, runtime_home, private_state, access_key_file)
     routes: dict[str, dict[str, object]] = {}
     encoder: dict[str, dict[str, object]] = {}
@@ -472,6 +498,19 @@ def render(
                 "devices": devices, "host": site.onvif_host,
                 "rtsp_port": site.lan_port, "allowed": reader["ips"],
             }
+    if check_only:
+        failures = []
+        for channel in site.channels:
+            try:
+                verify_network(endpoints[channel.name], channel.mac)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                reason = str(error)
+                if reason not in ("routed_network", "tunnel_route", "invalid_route", "neighbor_unconfirmed"):
+                    reason = "无法确认路由或邻居 MAC"
+                failures.append(f"{channel.name} {reason}")
+        if failures:
+            raise ValueError("设备直连预检失败 " + "，".join(failures))
+        return {"checked": len(site.channels), "files": []}
     if private_state:
         _write(private_state / "identity.json", identity)
     runtime_home.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -497,6 +536,7 @@ def main() -> None:
     parser.add_argument("--config", type=Path)
     parser.add_argument("--access-key-file", type=Path)
     parser.add_argument("--source-dir", type=Path)
+    parser.add_argument("--check-only", action="store_true", help="仅预检配置和登记设备直连，不写入私有状态或运行目录")
     args = parser.parse_args()
     if not args.site and not args.config:
         parser.error("需要 --config 指定统一配置")
@@ -508,6 +548,7 @@ def main() -> None:
         private_state=args.private_state,
         access_key_file=args.access_key_file,
         source_dir=args.source_dir,
+        check_only=args.check_only,
     )
     print(json.dumps(summary, ensure_ascii=False))
 

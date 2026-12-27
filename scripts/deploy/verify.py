@@ -19,7 +19,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 # 系统必备的长期服务，防止生产清单误删某一服务后反被判为全部通过。
 CORE = {
     "web", "monitor-capture", "monitor-relay", "monitor-encoder", "monitor-gateway",
-    "monitor-vision", "lianjing-db", "lianjing",
+    "monitor-vision", "lianjing-dns", "lianjing-db", "lianjing",
 }
 
 
@@ -122,7 +122,10 @@ def _vision(service: dict[str, Any], deadline: float) -> str:
         raise VerificationError("monitor-vision 私有配置权限不安全")
     monitor = json.loads(file.read_bytes())
     (shop,) = {entry["shopId"] for entry in monitor["sources"]}
-    rules = _rules(root, shop)
+    disabled = {
+        entry["id"] for entry in monitor["sources"] if entry.get("enabled", True) is False
+    }
+    rules = {camera: rule for camera, rule in _rules(root, shop).items() if rule[0] not in disabled}
     if not rules:
         return "未启用分析规则，供帧与客流写入尚未验证"
     key = monitor["accessKey"]
@@ -133,7 +136,15 @@ def _vision(service: dict[str, Any], deadline: float) -> str:
     path = "/snapshot?" + urlencode({"shopId": shop, "cameraIds": ",".join(rules)})
     previous: dict[str, tuple[str, int]] = {}
     while True:
-        rows = _frames(port, path, token)
+        try:
+            rows = _frames(port, path, token)
+        except (VerificationError, OSError, http.client.HTTPException):
+            # 视觉进程会先监听端口再读取首批规则，初始快照尚未加载时短暂拒绝访问。
+            if time.monotonic() >= deadline:
+                raise
+            previous.clear()
+            time.sleep(0.6)
+            continue
         current: dict[str, tuple[str, int]] = {}
         advanced = 0
         for camera, expected in rules.items():
@@ -179,6 +190,16 @@ def main(argv: list[str] | None = None) -> None:
     command = ["docker", "compose", "--env-file", str(args.env_file.resolve()), "-f", str(_ROOT / "deploy/compose.yaml")]
     if args.dev:
         command.extend(["-f", str(_ROOT / "deploy/compose.dev.yaml")])
+    if not args.profile and not args.dev:
+        # 独立验收与发布入口共享同一选型，防止现场漏验 LAN、回环或经营隧道。
+        if __package__:
+            from .apply import _env_file, _profiles, load_yaml
+        else:
+            from apply import _env_file, _profiles, load_yaml
+
+        values = _env_file(args.env_file.resolve())
+        config = Path(values.get("PLAZA_CONFIG_ROOT", "/etc/nfc-agent-plaza"))
+        args.profile = _profiles(load_yaml(config / "config/plaza.yaml"), [])
     for profile in args.profile:
         command.extend(["--profile", profile])
     services = json.loads(_compose(command, ["config", "--format", "json"]))["services"]

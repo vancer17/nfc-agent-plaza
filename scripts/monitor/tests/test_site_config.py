@@ -53,14 +53,18 @@ class SiteConfigTests(unittest.TestCase):
         self.site.write_text(yaml.safe_dump(self.data, allow_unicode=True), encoding="utf-8")
         os.chmod(self.site, 0o600)
 
-    def test_derives_internal_urls_and_preserves_secrets_on_rerender(self) -> None:
-        """重跑只更新期望拓扑，不轮换设备密钥、中继口令或已保存身份。"""
+    def write_source(self) -> None:
+        """准备已授权的合成采流来源，测试只模拟网络查询。"""
         source = self.source_dir / "door.source.json"
         source.write_text(json.dumps({
             "kind": "xiaomi", "url": "xiaomi://123:cn@192.168.50.2?did=1234&model=chuangmi.camera.81ac1",
             "token": "V1:example", "owner_confirmed": True,
         }), encoding="utf-8")
         os.chmod(source, 0o600)
+
+    def test_derives_internal_urls_and_preserves_secrets_on_rerender(self) -> None:
+        """重跑只更新期望拓扑，不轮换设备密钥、中继口令或已保存身份。"""
+        self.write_source()
         self.write_site()
         summary = render(self.site, self.runtime, source_dir=self.source_dir)
         self.assertEqual(summary["channels"], ["door"])
@@ -184,6 +188,48 @@ class SiteConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "密钥"):
             render(None, self.runtime, runtime_config=config, private_state=state)
         self.assertEqual(routes.read_bytes(), before)
+
+    def test_preflight_only_checks_registered_device_and_does_not_write(self) -> None:
+        """预检核对登记 IP 与 MAC，空目录不落盘，已部署时无论成功失败均不更新运行文件。"""
+        self.write_source()
+        config = self.root / "plaza.yaml"
+        state = self.root / "private"
+        del self.data["capture"]["channels"]["door"]["path"]
+        config.write_text(yaml.safe_dump({"monitor": {"site": self.data}}))
+
+        def run(check_only: bool) -> dict[str, object]:
+            """以相同输入分别触发预检和正式渲染。"""
+            return render(
+                None, self.runtime, runtime_config=config, private_state=state,
+                source_dir=self.source_dir, check_only=check_only,
+            )
+
+        def snapshot() -> dict[Path, tuple[bytes, int]]:
+            """比对持久目录所有文件的内容及修改时间。"""
+            return {
+                p: (p.read_bytes(), p.stat().st_mtime_ns)
+                for parent in (state, self.runtime) for p in parent.rglob("*") if p.is_file()
+            }
+
+        with mock.patch("scripts.monitor.site_config.verify_network") as network:
+            self.assertEqual(run(True), {"checked": 1, "files": []})
+            network.assert_called_once_with("192.168.50.2", "02:00:00:00:00:01")
+            self.assertFalse(state.exists())
+            self.assertFalse(self.runtime.exists())
+            network.reset_mock()
+            run(False)
+            network.assert_not_called()
+            before = snapshot()
+            self.data["capture"]["channels"]["door"]["fps"] = 12
+            config.write_text(yaml.safe_dump({"monitor": {"site": self.data}}))
+            run(True)
+            self.assertEqual(snapshot(), before)
+            network.side_effect = ValueError("routed_network")
+            with self.assertRaisesRegex(ValueError, "door routed_network"):
+                run(True)
+            self.assertEqual(snapshot(), before)
+        with self.assertRaisesRegex(ValueError, "source-dir"):
+            render(None, self.runtime, runtime_config=config, check_only=True)
 
 
 if __name__ == "__main__":

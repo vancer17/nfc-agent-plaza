@@ -44,7 +44,7 @@ def publish_to_memory(frames):
     source.decode.return_value = iter(frames)
     buffer = io.BytesIO()
     output = av.open(buffer, "w", format="mp4")
-    with patch.object(encoder.av, "open", side_effect=[source, output]):
+    with patch.object(av, "open", side_effect=[source, output]):
         try:
             encoder.publish(_CHANNEL, threading.Event(), MagicMock())
         except EOFError:
@@ -129,7 +129,7 @@ class EncoderTests(unittest.TestCase):
         stream.encode.return_value = [object()]
         stop = threading.Event()
         with (
-            patch.object(encoder.av, "open", side_effect=[source, output]),
+            patch.object(av, "open", side_effect=[source, output]),
             patch.object(encoder, "configure", return_value=stream),
             patch.object(encoder.signal, "alarm", create=True) as alarm,
             patch.object(stop, "wait", side_effect=lambda _: stop.set()),

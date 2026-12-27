@@ -1,5 +1,7 @@
 /** 部署入口。使用工作台同一份运行配置契约，按消费者派生受限文件，绝不输出原始配置。 */
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from "node:fs";
+import {
+  closeSync, constants, existsSync, fchmodSync, fstatSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import { ZodError } from "zod";
@@ -10,9 +12,19 @@ const output = process.env.PLAZA_GENERATED || "/var/lib/plaza/generated";
 const internal = process.env.PLAZA_PRIVATE_STATE || "/var/lib/plaza/private";
 const secrets = process.env.PLAZA_SECRET_ENV_FILE || "/run/secrets/plaza.env";
 
-/** 保持未变化文件的路径与 inode，仅在完整写入后原子替换。 */
+/** 重复部署也收紧旧文件权限，检查和改权使用同一文件描述符，避免操作链接指向的其他文件。 */
 function emit(path: string, body: string): void {
-  if (existsSync(path) && readFileSync(path, "utf8") === body) return;
+  if (existsSync(path)) {
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.nlink !== 1) {
+        throw new Error("派生配置必须是运行用户独占的普通文件");
+      }
+      if ((stat.mode & 0o7777) !== 0o600) fchmodSync(fd, 0o600);
+      if (readFileSync(fd, "utf8") === body) return;
+    } finally { closeSync(fd); }
+  }
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const temp = path + "." + randomUUID();
   writeFileSync(temp, body, { mode: 0o600, flag: "wx" });
@@ -37,7 +49,12 @@ function credentials(existing: boolean): Record<string,string> {
   if (existsSync(file)) {
     const saved = readSecrets(file, names);
     for (const name of names) {
-      if (!/^[a-f0-9]{64}$/.test(requireSecret(saved, name))) throw new Error(`内部凭据 ${name} 不完整，请恢复备份`);
+      const value = requireSecret(saved, name);
+      // 原生部署的两个连镜账号使用 24 字节十六进制口令，迁移时保留原值。
+      const account = name === "A2_LIANJING_ADMIN_PASSWORD" || name === "A2_LIANJING_PASSWORD";
+      if (!/^[a-f0-9]{64}$/.test(value) && !(account && /^[a-f0-9]{48}$/i.test(value))) {
+        throw new Error(`内部凭据 ${name} 不完整，请恢复备份`);
+      }
     }
     return saved;
   }
@@ -92,8 +109,9 @@ async function configure(): Promise<void> {
   const key = requireSecret(values,"ALIBABA_API_KEY");
   validateEndpoint(ai.a1.baseUrl);
   validateEndpoint(ai.a2Edit.baseUrl);
-  if (!values.B2_LLM_API_KEY) validateEndpoint(ai.b2.baseUrl);
-  if (!values.B1_VISION_API_KEY) validateEndpoint(ai.b1Vision.baseUrl);
+  // 复用同一密钥时，即使显式填在独立字段也不能绕过百炼端点限制。
+  if (!values.B2_LLM_API_KEY || values.B2_LLM_API_KEY === key) validateEndpoint(ai.b2.baseUrl);
+  if (!values.B1_VISION_API_KEY || values.B1_VISION_API_KEY === key) validateEndpoint(ai.b1Vision.baseUrl);
   validateEndpoint(a2.visionBaseUrl);
   validateEndpoint(a2.videoBaseUrl,true);
   const b1 = config.b1;

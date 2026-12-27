@@ -228,7 +228,7 @@ class ChannelTests(unittest.TestCase):
         service.warmup(stream, MagicMock())
 
     @patch.object(service, "gateway")
-    @patch.object(service.av, "open")
+    @patch.object(av, "open")
     @patch.object(service, "verify_network")
     @patch.object(service, "warmup")
     def test_stalled_channel_closes_gateway_before_retry(
@@ -250,7 +250,7 @@ class ChannelTests(unittest.TestCase):
         start.return_value.__exit__.assert_called_once()
 
     @patch.object(service, "gateway")
-    @patch.object(service.av, "open")
+    @patch.object(av, "open")
     @patch.object(service, "verify_network")
     def test_persist_only_after_warmup_and_second_identity_check(
         self, verify, open_rtsp, start

@@ -45,9 +45,33 @@ networks:
   database:
     internal: true
   # 连镜访问百炼并在本机回环提供业务接口。
-  generation: {}
+  generation:
+    ipam:
+      config:
+        - subnet: 172.30.242.0/28
 
 services:
+  # WSL 透明代理可能返回保留网段的虚拟地址。独立 DNS 仅服务本栈，保留连镜的公网校验。
+  lianjing-dns:
+    image: adguard/dnsproxy@sha256:96b6d2d336a5d530f59ada015b3090ab1b3492a0bf0c34528025e852347593a0
+    restart: unless-stopped
+    user: "${PLAZA_UID:-1000}:${PLAZA_GID:-1000}"
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    logging: *default-logging
+    networks:
+      generation:
+        ipv4_address: &resolver 172.30.242.2
+    volumes:
+      - ./docker/entrypoints/alidns.yaml:/opt/dnsproxy/config.yaml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "grep -qi ':0035 ' /proc/net/udp*"]
+      interval: 5s
+      timeout: 2s
+      retries: 4
+
   # 主配置只在该短任务中与外部密钥同时挂载。
   deploy-config:
     <<: *lianjing
@@ -93,6 +117,7 @@ services:
 
   # 只给连镜挂载数据库连接和服务密钥。媒体与数据库目录分开持久化。
   lianjing:
+    dns: [*resolver]
     <<: *lianjing
     networks: [database, generation]
     restart: unless-stopped
@@ -101,6 +126,8 @@ services:
       - ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/generated/lianjing-server.env:/run/secrets/lianjing-server.env:ro
       - ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/lianjing/storage:/var/lib/lianjing
     depends_on:
+      lianjing-dns:
+        condition: service_healthy
       lianjing-db:
         condition: service_healthy
     healthcheck:
@@ -124,6 +151,7 @@ services:
 
   # 常规核验只需工作台的普通服务账号。
   lianjing-check:
+    dns: [*resolver]
     <<: *lianjing
     profiles: [tools]
     network_mode: host
@@ -167,6 +195,7 @@ services:
 
   # 工作台与当前进程内后台任务；密钥文件由入口在进程内加载，不进入 Compose 配置。
   web:
+    dns: [*resolver]
     image: ${PLAZA_REGISTRY:?请设置 PLAZA_REGISTRY}/plaza-web:${PLAZA_IMAGE_TAG:?请设置 PLAZA_IMAGE_TAG}
     network_mode: host
     restart: unless-stopped
@@ -352,6 +381,11 @@ services:
       - type: bind
         source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/shop-data
         target: /var/lib/plaza/shop-data
+        read_only: true
+      # 门店主库仅供读取标定，只有独立的统计目录允许写入。
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/shop-data/monitor
+        target: /var/lib/plaza/shop-data/monitor
       - type: bind
         source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/models
         target: /var/lib/plaza/models

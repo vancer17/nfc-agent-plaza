@@ -1,5 +1,7 @@
 """本机 H.265 等视频转为单路低延迟 H.264。在预览与分析分流前转换，不读取检测状态。"""
 
+from __future__ import annotations
+
 import argparse
 import logging
 import os
@@ -11,9 +13,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-import av
+if TYPE_CHECKING:
+    import av
 
 from ..capture.service import read_private
 
@@ -108,6 +112,8 @@ def publish(
     channel: Channel, stop: threading.Event, progress: Callable[[], None]
 ) -> None:
     """每个输入帧只编码一次，独立推给本机中继。断流或画幅改变时重建该路会话。"""
+    import av
+
     with av.open(
         channel.source,
         format="rtsp",
@@ -176,6 +182,8 @@ def published() -> None:
 
 def supervise(channel: Channel, stop: threading.Event) -> None:
     """每路独立退避，不在日志中输出源、密码和第三方库异常详情。"""
+    import av
+
     delay = 1
     while not stop.is_set():
         began = time.monotonic()
@@ -208,6 +216,8 @@ def supervise(channel: Channel, stop: threading.Event) -> None:
 
 def main() -> None:
     """Linux 服务管理器按机位独立托管，单路解码或发布超时只会重启该路。"""
+    import av
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--channel", required=True)
