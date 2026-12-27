@@ -1,0 +1,31 @@
+# 只在独立打包分支和手动触发的干净 Apple Silicon 主机上生成无凭证制品。
+name: macOS 演示版
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/macos-demo]
+permissions:
+  contents: read
+env:
+  NEXT_TELEMETRY_DISABLED: "1"
+  MACOSX_DEPLOYMENT_TARGET: "14.0"
+jobs:
+  tools:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: 检查架构和菜单栏程序
+        run: |
+          test "$(uname -m)" = arm64
+          swiftc -swift-version 5 -O -target arm64-apple-macos14.0 deploy/macos/app/*.swift -o "$RUNNER_TEMP/AgentPlaza"
+      - uses: actions/cache@v5
+        id: ffmpeg
+        with:
+          path: build/multimedia
+          key: mac-arm-ffmpeg-${{ hashFiles('scripts/macos/ffmpeg.sh', 'scripts/macos/relocate.py') }}
+      - name: 构建图片与视频工具
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        run: bash scripts/macos/ffmpeg.sh "$PWD/build/multimedia"
