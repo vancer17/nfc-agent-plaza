@@ -8,7 +8,6 @@
     "monitor:install": "node scripts/monitor/install.mjs",
     "monitor:setup": "node --env-file-if-exists=.env.local scripts/monitor/setup.mjs",
     "monitor:migrate": "node --env-file-if-exists=.env.local scripts/monitor/migrate.mjs",
-    "monitor:key": "node --env-file-if-exists=.env.local scripts/monitor/setup.mjs --key",
     "monitor:gateway": "node --env-file-if-exists=.env.local scripts/monitor/gateway.mjs",
     "monitor:vision": "node --env-file-if-exists=.env.local scripts/monitor/vision.mjs service",
     "monitor:replay": "node --env-file-if-exists=.env.local scripts/monitor/vision.mjs replay",

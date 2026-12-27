@@ -9,6 +9,8 @@ import { GET as detail, PUT as update } from "@/app/api/merchant/shops/[id]/rout
 import { createShop, getShop, getShopByCard, listOwnedShops, listPublicShops, saveShop, withShopDb } from "./store";
 import { genericReviewFact, reviewReady } from "../../../test/fixtures/review";
 
+vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
+
 let dir: string;
 beforeEach(() => {
   vi.stubEnv("DEMO_MERCHANT_OWNER", "demo-test-owner");
@@ -128,7 +130,7 @@ it("自定义维度的正负选项各有稳定标识，对象中覆盖的选项�
   expect(shopTagOptions(saved, null).some((opt) => opt.tagId === "depth_small")).toBe(false);
 });
 
-it("管理 API 跨浏览器共享 Demo 数据，范围外门店与跨站写入仍拒绝", async () => {
+it("管理 API 的同一账号跨浏览器共享门店数据，范围外门店与跨站写入仍拒绝", async () => {
   const url = "http://site.test/api/merchant/shops";
   const created = await register(new Request(url, {
     method: "POST", body: JSON.stringify({ name: "云岭", category: "hotel" }),

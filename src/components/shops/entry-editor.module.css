@@ -1,0 +1,74 @@
+/* 经营侧应用、实体点位与公开分享仅布局自己的内容，抽屉外壳由工作台共用。 */
+.panel {
+  min-width: 0;
+  container-type: inline-size;
+  padding: 1.15rem 1.35rem .55rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: .85rem;
+}
+.heading, .row, .identity, .actions, .toggle, .experience {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .65rem;
+  align-items: center;
+}
+.heading, .row { justify-content: space-between; }
+.panel h2 { font-size: 1.12rem; font-weight: 700; line-height: 1.45; }
+.panel > h2, .heading { margin-bottom: .45rem; }
+.row { min-height: 3.65rem; padding: .46rem 0; }
+.row + .row { border-top: 1px solid var(--line); }
+.identity { min-width: 0; font-size: .91rem; overflow-wrap: anywhere; }
+.identity strong, .toggle { font-weight: 600; }
+.toggle { cursor: pointer; min-height: 2.5rem; gap: .5rem; }
+.toggle input { width: 1.05rem; height: 1.05rem; accent-color: var(--accent); }
+.glyph {
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: .55rem;
+  color: var(--accent-deep);
+  background: #edf2ff;
+  flex-shrink: 0;
+}
+.actions { margin-left: auto; gap: 1.25rem; }
+.actions > :is(button, a) { min-height: 2.5rem; }
+.panel button:disabled { opacity: .48; cursor: not-allowed; }
+.note, .state { font-size: .8rem; font-weight: 400; line-height: 1.55; color: var(--muted); overflow-wrap: anywhere; }
+.state[data-state="已开放"] { color: #067347; }
+.state[data-state="待保存"], .state[data-state="待开启"], .state[data-state="待关闭"], .state[data-state="待发布"] { color: #88570b; }
+.fields, .custom, .options, .share { display: grid; gap: 1rem; min-width: 0; }
+.fields > button { justify-self: start; }
+.fields input[aria-invalid="true"] { outline: 2px solid #b42318; }
+.options { gap: .6rem; }
+.option, .copyLine { display: grid; gap: .8rem; align-items: center; grid-template-columns: minmax(0,1fr) auto; }
+.custom { border-top: 1px solid var(--line); padding-top: 1rem; }
+.qr { width: min(100%, 11.25rem); height: auto; justify-self: center; }
+.warning { background: #fff4e1; color: #845509; padding: .65rem .8rem; border-radius: .5rem; font-size: .83rem; }
+.address {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--line);
+  padding: .6rem .75rem;
+  border-radius: .55rem;
+  background: #f8f9fc;
+  font-size: .84rem;
+  line-height: 1.6;
+}
+.experience { border-top: 1px solid var(--line); padding-top: 1.1rem; }
+@container (max-width: 32rem) {
+  .glyph { display: none; }
+  .row { gap: .15rem .5rem; }
+  .actions { gap: .85rem; }
+  .identity { gap: .45rem; }
+}
+@media (max-width: 720px) {
+  .panel { padding: 1rem 1rem .5rem; }
+  .heading { gap: .4rem; }
+  .copyLine { gap: .45rem; }
+}
+@media (pointer: coarse) {
+  .actions > :is(button, a), .toggle, .option button { min-height: 2.75rem; }
+  .fields input:not([type=file]), .address { font-size: 1rem; }
+}

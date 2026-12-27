@@ -10,6 +10,8 @@ from typing import Any
 
 import yaml
 
+from .ports import MonitorPorts
+
 
 def _connect(address: str, timeout: float = 2.0) -> None:
     """连接 IPv4 TCP 监听；连接拒绝或超时以非零状态退出。"""
@@ -48,17 +50,18 @@ def main() -> None:
         _connect(str(_json(args.file)[args.key]))
     elif args.mode == "gateway":
         data = yaml.safe_load(args.config.read_text(encoding="utf-8")) or {}
-        gateway_config = ((data.get("monitor") or {}).get("gateway") or {})
-        host = str(gateway_config.get("host") or "127.0.0.1")
-        for key in ("signalingPort", "rtspPort"):
-            _connect(f"{host}:{int(gateway_config.get(key))}")
+        ports = MonitorPorts.from_monitor(data.get("monitor", {}))
+        for port in (ports.signaling, ports.rtsp):
+            _connect(f"127.0.0.1:{port}")
     elif args.mode == "vision":
         data = _json(args.settings)
         _connect(f"127.0.0.1:{int(data['snapshotPort'])}")
     elif args.mode == "onvif":
         data = _json(args.devices)
-        entry = data["devices"][0]
-        _connect(f"{data['host']}:{int(entry['port'])}")
+        if not data["devices"]:
+            raise ValueError("未配置 ONVIF 设备")
+        for entry in data["devices"]:
+            _connect(f"{data['host']}:{int(entry['port'])}")
 
 
 if __name__ == "__main__":

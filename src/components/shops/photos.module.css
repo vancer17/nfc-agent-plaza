@@ -1,19 +1,5 @@
-.editor { padding-block: 1rem; border-top: 1px solid #e5e7eb; }
-.editorHead { display: flex; gap: .75rem; flex-wrap: wrap; align-items: center; justify-content: flex-start; }
-.upload, .actions button, .pager button { display: inline-flex; align-items: center; justify-content: center; gap: .4rem; border: 1px solid #d5dfef; background: #fff; border-radius: .6rem; padding: .42rem .66rem; font-size: .82rem; font-weight: 550; color: #244367; cursor: pointer; }
-.actions button:disabled,.upload:disabled,.pager button:disabled { opacity: .45; cursor: default; }
-.hidden { display: none; }
-.hint,.error { margin-top: .5rem; font-size: .78rem; color: #4c6079; }
-.error { color: #a21d35; }
-.editorRow { min-width: 0; display: grid; grid-template-columns: minmax(5rem,8rem) minmax(0,1fr); gap: .8rem; padding: .85rem 0; border: 0; border-bottom: 1px solid #e4e9f0; }
-.preview { position: relative; align-self: start; }
-.preview img { width: 100%; height: auto; aspect-ratio: 1.2; object-fit: cover; border-radius: .65rem; background: #f4f5f6; }
-.preview span,.tile span { position: absolute; bottom: .3rem; right: .35rem; background: rgba(24,35,51,.82); color: white; border-radius: .35rem; font-size: .72rem; padding: .1rem .35rem; }
-.fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: .5rem .7rem; }
-.fields label { font-size: .76rem; display: flex; flex-direction: column; gap: .15rem; color: #40506a; }
-.fields :is(input:not([type="checkbox"]),select) { min-width: 0; width: 100%; border: 1px solid #cfdae7; padding: .38rem; color: #142238; border-radius: .35rem; background: white; }
-.actions { display: flex; align-items: center; gap: .35rem; flex-wrap: wrap; grid-column: 1/-1; }
-.actions .checkbox { display: inline-flex; flex-direction: row; align-items: center; gap: .25rem; margin-right: .2rem; }
+/* 门店图库、大图手势与评价素材缩略图共用的样式。 */
+.tile > .count { position: absolute; bottom: .3rem; right: .35rem; background: rgba(24,35,51,.82); color: white; border-radius: .35rem; font-size: .72rem; padding: .1rem .35rem; }
 .gallery { min-width: 0; }
 .album { border-block: 1px solid #e1e6ec; margin-block: .55rem; padding-block: .35rem; }
 .album summary { display: flex; align-items: center; gap: .45rem; cursor: pointer; color: #213653; font-size: .9rem; padding-block: .5rem; font-weight: 600; }
@@ -21,8 +7,8 @@
 .album summary::after { content: "⌄"; }
 .album h3 { font-size: .77rem; color: #4d6077; margin-block: .6rem .3rem; }
 .tiles { display: flex; gap: .5rem; flex-wrap: wrap; }
-.tile { position: relative; display: inline-block; border: 0; padding: 0; cursor: zoom-in; max-width: min(7rem,100%); border-radius: .5rem; overflow: hidden; }
-.tile img { display: block; width: 7rem; aspect-ratio: 1.45; object-fit: cover; }
+.tile { position: relative; display: inline-block; width: 7rem; border: 0; padding: 0; cursor: zoom-in; max-width: min(7rem,100%); border-radius: .5rem; overflow: hidden; }
+.tile > img, .tile > [data-cover-frame] { display: block; width: 7rem; max-width: 100%; height: auto; aspect-ratio: 3 / 2; object-fit: cover; }
 .thumbnail[data-cover-frame] { width: 5rem; height: auto; aspect-ratio: 16 / 9; }
 .lightbox, .albumDialog {
   position: fixed;
@@ -77,26 +63,39 @@
 .categories { display: flex; flex-wrap: wrap; padding: 4px; gap: 3px; border-radius: 12px; background: #f1f4f9; }
 .categories button { flex: 1 0 auto; padding-inline: 7px; color: #59667c; font-size: 13px; }
 .categories button[aria-pressed=true] { background: white; color: var(--accent-deep); box-shadow: 0 1px 4px #11265018; }
-.albumGrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 14px; }
+.albumGrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.categories + .albumGrid { margin-top: 14px; }
 .albumGrid button { min-width: 0; padding: 0; border-radius: 8px; cursor: zoom-in; }
 .albumGrid img { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: inherit; background: #edf1f6; }
+.viewer { padding: 12px 16px; }
 .photoViewport {
+  display: grid;
+  place-items: center;
+  height: clamp(12rem, 64dvh, 40rem);
   width: 100%;
-  height: min(54dvh, 36rem);
-  overflow: auto;
-  overscroll-behavior: contain;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
   border-radius: 10px;
-  background: #f4f6fa;
+  background: var(--canvas);
 }
-.photoViewport img { display: block; max-width: none; object-fit: contain; user-select: none; }
-.zoom, .pager { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
-.zoom { justify-content: center; }
-.zoom button:disabled { color: #66768d; cursor: default; }
-.pager { justify-content: space-between; }
-.viewer p { margin: .45rem 0 .15rem; overflow-wrap: anywhere; font-weight: 600; }
-.viewer small { color: #53637a; }
+.photoViewport img {
+  display: block; width: 100%; min-width: 0; height: 100%; min-height: 0;
+  object-fit: contain; pointer-events: none;
+}
+.photoViewport:not([data-zoom="100"]) { cursor: grab; }
+.photoViewport:not([data-zoom="100"]):active { cursor: grabbing; }
+.controls, .zoom, .pager { display: flex; align-items: center; flex-wrap: wrap; justify-content: center; }
+.controls { margin-top: 6px; color: #475469; font-variant-numeric: tabular-nums; }
+.pager { margin-right: auto; }
+.pager span { font-size: .82rem; white-space: nowrap; }
+.zoom button { padding-inline: .25rem; font-size: .8rem; }
+.zoom button:disabled { color: #8b98ab; cursor: default; }
+.viewer p { overflow-wrap: anywhere; text-align: center; }
+.viewer small { color: #53637a; display: block; text-align: center; }
 @media (max-width: 520px) {
-  .editorRow { grid-template-columns: minmax(0,1fr); }
-  .preview { max-width: 7.5rem; }
-  .albumBody, .viewer { padding: 12px 14px 16px; }
+  .albumBody { padding: 12px 14px 16px; }
+  .viewer { padding: 10px; }
+  .photoViewport { height: min(60dvh, 116vw); }
+  .lightbox { width: calc(100vw - 16px); }
 }

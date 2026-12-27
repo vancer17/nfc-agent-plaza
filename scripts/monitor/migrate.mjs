@@ -33,7 +33,7 @@ function legacyCameras(root) {
   }
 }
 
-/** 每个来源只迁移一次，绝不修改访问码、媒体地址、规则、版本和历史桶。 */
+/** 每个来源只迁移一次，绝不修改设备密钥、媒体地址、规则、版本和历史桶。 */
 async function migrate() {
   const { values } = parseArgs({ options: { apply: { type: "boolean" } } });
   const root = resolve(process.env.SHOP_DATA_DIR || ".shop-data");

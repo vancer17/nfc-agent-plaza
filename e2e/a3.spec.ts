@@ -1,6 +1,6 @@
 /** 正式点位、真实 SQLite 以及独立顾客浏览器之间的匿名会员卡回归。 */
 import { randomUUID } from "node:crypto";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page } from "./fixtures";
 import type { ShopConfig } from "../src/domain/shops";
 
 async function newShop(page: Page): Promise<ShopConfig> {
@@ -29,20 +29,24 @@ test("仅开放碰入会：两题开卡、异点回访修改、两端核对首�
   const guest = await customer.newPage();
   try {
     await page.goto("/merchant/stores/" + shop.merchant.id);
-    await page.getByRole("checkbox", { name: "碰入会", exact: true }).check();
-    await page.getByText("入会偏好问题设置", { exact: true }).click();
-    await page.getByLabel("偏好问题").fill("来上网时，你最看重什么？");
+    await page.getByRole("button", { name: "偏好问题", exact: true }).click();
+    const preferences = page.getByRole("dialog", { name: "入会偏好问题" });
+    await preferences.getByLabel("偏好问题", { exact: true }).fill("来上网时，你最看重什么？");
     for (const [index, label] of ["电脑配置", "网络稳定", "座位舒适", "上机价格"].entries()) {
-      await page.getByLabel("偏好选项 " + (index + 1)).fill(label);
+      await preferences.getByRole("textbox", { name: "偏好选项 " + (index + 1), exact: true }).fill(label);
     }
+    await preferences.getByRole("button", { name: "应用到草稿" }).click();
+    await page.getByRole("checkbox", { name: "碰入会", exact: true }).check();
     await page.getByRole("button", { name: "发布门店" }).click();
-    const share = page.getByLabel("分享入口").first();
+    await page.getByRole("button", { name: "分享点位 · 临窗桌台" }).click();
+    const drawer = page.getByRole("dialog", { name: "分享 · 临窗桌台" });
+    const share = drawer.getByRole("combobox", { name: "体验与分享入口" });
     await expect(share.locator("option")).toHaveText(["门店首页", "碰入会"]);
     await share.selectOption("a3");
-    await expect(page.getByRole("link", { name: "打开碰入会" })).toHaveAttribute("href", new URL("/t/" + table.cardId + "/member", baseURL).href);
-    await page.getByRole("button", { name: "显示二维码" }).first().click();
-    const qr = page.locator('img[src*="/api/stores/entry/' + table.cardId + '/qr?app=a3"]');
-    await expect.poll(() => qr.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThan(0);
+    await expect(drawer.getByRole("link", { name: /以顾客身份打开碰入会/ })).toHaveAttribute("href", new URL("/t/" + table.cardId + "/member", baseURL).href);
+    const qr = drawer.locator('img[src*="/api/stores/entry/' + table.cardId + '/qr?app=a3"]');
+    await expect.poll(/** 等待二维码位图解码成功。 */ () => qr.evaluate(/** 检查真实图片宽度。 */ (el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThan(0);
+    await drawer.getByRole("button", { name: "关闭", exact: true }).click();
     expect((await customer.request.get("/api/stores/entry/" + table.cardId + "/qr?app=a1")).status()).toBe(404);
     const overview = "/merchant?shop=" + shop.merchant.id;
     await page.goto(overview);
@@ -101,8 +105,10 @@ test("仅开放碰入会：两题开卡、异点回访修改、两端核对首�
     expect((await customer.request.get(cardUrl)).status()).toBe(404);
     await page.goto(overview);
     await expect(page.getByRole("link", { name: "本周新增匿名会员卡，查看 1 张卡" })).toBeVisible();
-    // Demo 经营范围在各设备共享，匿名顾客凭据不决定后台数据归属。
-    expect((await customer.request.get(overview)).status()).toBe(200);
+    // 匿名会员卡不能恢复经营身份。
+    expect((await customer.request.get(managerUrl)).status()).toBe(401);
+    await guest.goto(overview);
+    await expect(guest).toHaveURL(url => url.pathname === "/login" && url.searchParams.get("next") === overview);
   } finally {
     await customer.close();
     const current: ShopConfig = (await (await page.request.get(managerUrl)).json()).shop;

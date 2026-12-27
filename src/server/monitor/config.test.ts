@@ -1,15 +1,17 @@
 // @vitest-environment node
-/** 监控配置接口集成测试。使用临时门店库、私有机位列表和真实监控会话，不连接外部设备。 */
+/** 监控配置接口集成测试。使用临时门店库、私有机位列表和真实经营会话，不连接外部设备。 */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { POST as unlock } from "@/app/api/merchant/monitor-session/route";
+import { loginFixture, revokeFixture } from "./session-fixture";
 import { GET, PUT } from "@/app/api/merchant/shops/[id]/monitor/route";
-import { POST as playback } from "@/app/api/merchant/shops/[id]/monitor/playback/route";
+import { DELETE as stop, POST as playback } from "@/app/api/merchant/shops/[id]/monitor/playback/route";
 import type { MonitorLayoutInput } from "@/domain/monitor";
 import { createShop } from "@/server/shops/store";
 import { configSchema } from "./config";
+import { checkMonitorPlayback, revokeMonitorPlayback } from "./playback";
+import { POST as legacyLogin } from "@/app/api/merchant/monitor-session/route";
 
 const owner = "monitor-owner";
 const site = "http://site.test";
@@ -44,20 +46,14 @@ function call(body?: unknown, headers: Record<string, string> = {}): Promise<Res
   return body === undefined ? GET(request, context) : PUT(request, context);
 }
 
-beforeEach(async () => {
+beforeEach(() => {
   directory = mkdtempSync(join(tmpdir(), "shop-monitor-api-"));
   vi.stubEnv("SHOP_DATA_DIR", directory);
-  vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
   shopId = createShop(owner, { name: "一店", category: "restaurant" }).merchant.id;
   otherId = createShop(owner, { name: "二店", category: "restaurant" }).merchant.id;
   mkdirSync(join(directory, "monitor"), { mode: 0o700 });
   setSources(true);
-  const response = await unlock(new Request(site + "/api/merchant/monitor-session", {
-    method: "POST", headers: { origin: site, "content-type": "application/json" }, body: JSON.stringify({ accessKey }),
-  }));
-  expect(response.ok).toBe(true);
-  cookie = response.headers.get("set-cookie")?.split(";")[0] ?? "";
-  expect(cookie).toBeTruthy();
+  cookie = loginFixture(owner).cookie;
 });
 
 afterEach(() => {
@@ -83,10 +79,11 @@ it("读写接口都限制会话、请求来源与门店归属，只向客户端�
     expect(unauthorized.headers.get("Cache-Control")).toBe("private, no-store");
     expect((await call(body, { origin: "https://outside.test" })).status).toBe(403);
   }
-  vi.stubEnv("DEMO_MERCHANT_OWNER", "another-owner");
+  const original = cookie;
+  cookie = loginFixture("another-owner").cookie;
   expect((await call()).status).toBe(404);
   expect((await call(layout)).status).toBe(404);
-  vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
+  cookie = original;
   expect((await (await call()).json()).config).toEqual({
     version: 0, layout: 2, order: ["one", "area"], cameras: [door, area],
   });
@@ -141,10 +138,10 @@ it("清单禁止同店来源或解析后的机位编号冲突，限制展示字�
   expect(configSchema.safeParse({ accessKey, sources: [...sources, { ...sources[0], shopId: otherId }] }).success).toBe(true);
 });
 
-it("轮换访问码后已签发的会话无法再访问配置，私有配置损坏时不暴露路径和内容", async () => {
+it("设备密钥轮换不影响经营会话，私有配置损坏时不暴露路径和内容", async () => {
   setSources(true, "b".repeat(48));
-  expect((await call()).status).toBe(401);
-  expect((await call(layout)).status).toBe(401);
+  expect((await call()).status).toBe(200);
+  expect((await call(layout)).status).toBe(200);
   setSources(true, "broken-secret");
   const failed = await call();
   expect(failed.status).toBe(503);
@@ -181,7 +178,7 @@ it("播放前拒绝失效权限、跨店机位和篡改的协商参数，所有�
   ]) {
     expect((await play(invalid)).status).toBe(422);
   }
-  vi.stubEnv("DEMO_MERCHANT_OWNER", "outside");
+  cookie = loginFixture("outside").cookie;
   expect((await play()).status).toBe(404);
   expect(gateway).not.toHaveBeenCalled();
 });
@@ -200,9 +197,10 @@ it("未配置子码流、停用机位和撤回视频源时均不发起播放协�
 it("播放协商仅转发 SDP 至固定网关，禁止重定向和缓存，过滤网关响应头与错误详情", async () => {
   const answer = "v=0\r\ns=answer\r\n";
   const secret = "private-gateway-detail";
+  const resource = `/${shopId}/door/sub/whep/cb5f2668-96cd-42b1-b998-f3adb2eedbe7`;
   const gateway = vi.fn<typeof fetch>()
     .mockResolvedValueOnce(new Response(answer, {
-      status: 201, headers: { "Content-Type": "application/sdp", Location: secret },
+      status: 201, headers: { "Content-Type": "application/sdp", Location: resource },
     }))
     .mockResolvedValueOnce(new Response(secret, { status: 401 }))
     .mockResolvedValueOnce(new Response(secret, { headers: { "Content-Type": "text/html" } }))
@@ -210,7 +208,9 @@ it("播放协商仅转发 SDP 至固定网关，禁止重定向和缓存，过�
   vi.stubGlobal("fetch", gateway);
   const ok = await play({ ...offer, quality: "sub" });
   expect(ok.status).toBe(200);
-  expect(await ok.json()).toEqual({ sdp: answer });
+  const result = await ok.json();
+  expect(result).toEqual({ sdp: answer, playbackId: expect.any(String) });
+  expect(resource).not.toContain(result.playbackId);
   expect(ok.headers.get("location")).toBeNull();
   expect(ok.headers.get("cache-control")).toBe("private, no-store");
   const [target, init] = gateway.mock.calls[0];
@@ -227,4 +227,104 @@ it("播放协商仅转发 SDP 至固定网关，禁止重定向和缓存，过�
     expect(message).not.toContain(accessKey);
   }
   expect(gateway).toHaveBeenCalledTimes(4);
+});
+
+it("旧入口停用，旧监控 Cookie 无法登录，匿名请求不能探知设备配置", async () => {
+  const retired = legacyLogin();
+  expect(retired.status).toBe(410);
+  expect(retired.headers.get("set-cookie")).toBeNull();
+  setSources(true, "broken-secret");
+  expect((await call(undefined, { cookie: "plaza_monitor=" + accessKey })).status).toBe(401);
+  expect((await call()).status).toBe(503);
+});
+
+it("工作台使用网关的运行时清单路径，不读取门店库目录里过时的配置", async () => {
+  const override = join(directory, "override.json");
+  writeFileSync(override, JSON.stringify({ accessKey, sources: [] }), { mode: 0o600 });
+  vi.stubEnv("PLAZA_MONITOR_CONFIG", override);
+  expect((await (await call()).json()).config.cameras).toEqual([]);
+});
+
+const remoteId = "cb5f2668-96cd-42b1-b998-f3adb2eedbe7";
+function answer(location = `/${shopId}/door/main/whep/${remoteId}`) {
+  return new Response("v=0\r\ns=answer\r\n", {
+    status: 201, headers: { "Content-Type": "application/sdp", Location: location },
+  });
+}
+
+it("拒绝无关门店、外部地址和不完整 WHEP 资源，失败时不交付 SDP", async () => {
+  const gateway = vi.fn<typeof fetch>();
+  vi.stubGlobal("fetch", gateway);
+  for (const path of [
+    `/${otherId}/door/main/whep/${remoteId}`,
+    `https://external.test/${shopId}/door/main/whep/${remoteId}`,
+    `/${shopId}/door/main/whep/..`, "",
+  ]) {
+    gateway.mockResolvedValueOnce(answer(path));
+    const r = await play();
+    expect(r.status).toBe(502);
+    expect(await r.text()).not.toContain(remoteId);
+  }
+  expect(gateway).toHaveBeenCalledTimes(4);
+});
+
+it("只有本次登录可释放自己的播放资源，浏览器不能决定网关地址", async () => {
+  const gateway = vi.fn<typeof fetch>().mockResolvedValueOnce(answer()).mockResolvedValueOnce(new Response());
+  vi.stubGlobal("fetch", gateway);
+  const { playbackId } = await (await play()).json();
+  async function close(auth: string, id: string, body: object = { playbackId }) {
+    return stop(new Request(`${site}/api/merchant/shops/${id}/monitor/playback`, {
+      method: "DELETE", headers: { origin: site, cookie: auth }, body: JSON.stringify(body),
+    }), { params: Promise.resolve({ id }) });
+  }
+  expect((await close("", shopId)).status).toBe(401);
+  expect((await close(cookie, shopId, { playbackId, resource: "/other" })).status).toBe(422);
+  expect((await close(loginFixture(owner).cookie, shopId)).status).toBe(204);
+  expect((await close(cookie, otherId)).status).toBe(204);
+  expect(gateway).toHaveBeenCalledOnce();
+  expect((await close(cookie, shopId)).status).toBe(204);
+  expect(gateway).toHaveBeenLastCalledWith(`http://127.0.0.1:18889/${shopId}/door/main/whep/${remoteId}`,
+    expect.objectContaining({ method: "DELETE", redirect: "error" }));
+  await close(cookie, shopId);
+  expect(gateway).toHaveBeenCalledTimes(2);
+});
+
+it("网关响应前撤权时回收待交付的连接，不能拿到 SDP", async () => {
+  const gateway = vi.fn<typeof fetch>().mockImplementationOnce(async () => {
+    revokeFixture(cookie);
+    return answer();
+  }).mockResolvedValueOnce(new Response());
+  vi.stubGlobal("fetch", gateway);
+  const result = await play();
+  expect(result.status).toBe(401);
+  expect(await result.text()).not.toContain("sdp");
+  expect(gateway.mock.lastCall?.[1]?.method).toBe("DELETE");
+});
+
+it("注销立即终止推流，断线期间失败的回收由后台任务重试", async () => {
+  const gateway = vi.fn<typeof fetch>().mockResolvedValueOnce(answer())
+    .mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(new Response(null, { status: 404 }));
+  vi.stubGlobal("fetch", gateway);
+  const session = loginFixture(owner);
+  expect((await play(offer, { cookie: session.cookie })).status).toBe(200);
+  revokeFixture(session.cookie);
+  await revokeMonitorPlayback(session.sessionId);
+  expect(gateway.mock.lastCall?.[1]?.method).toBe("DELETE");
+  await checkMonitorPlayback();
+  await checkMonitorPlayback();
+  expect(gateway).toHaveBeenCalledTimes(3);
+});
+
+it.each(["session", "camera"])("后台检测到 %s 失效后回收已播放资源，不依赖浏览器继续请求", async reason => {
+  const gateway = vi.fn<typeof fetch>().mockResolvedValueOnce(answer()).mockResolvedValueOnce(new Response());
+  vi.stubGlobal("fetch", gateway);
+  expect((await play()).status).toBe(200);
+  await checkMonitorPlayback();
+  expect(gateway).toHaveBeenCalledOnce();
+  if (reason === "session") revokeFixture(cookie);
+  else setSources(false);
+  await checkMonitorPlayback();
+  expect(gateway.mock.lastCall?.[1]?.method).toBe("DELETE");
+  await checkMonitorPlayback();
+  expect(gateway).toHaveBeenCalledTimes(2);
 });

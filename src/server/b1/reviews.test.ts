@@ -11,6 +11,8 @@ import {createShop,withShopDb} from "@/server/shops/store";
 import {createThread} from "./host-chat-store";
 import {prepareReviewEvidence,removeReviewEvidence} from "./reviews";
 
+vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
+
 const token="6".repeat(64),owner=createHash("sha256").update(token).digest("hex");
 const shopName="样例餐厅一店";
 let dir:string,shop:string,session:string;

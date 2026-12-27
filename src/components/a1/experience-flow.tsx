@@ -294,7 +294,15 @@ function customerNotePrompt(
 /** A1 顾客端完整体验流程。 */
 export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSource }: ExperienceFlowProps) {
   const Heading = customer ? "h2" : "h1";
-  const { merchant, items } = shop;
+  const { merchant } = shop;
+  // 有全店标签时任意项目均可评价，否则只列出具有已启用标签的项目。
+  const scopes = new Set<string | null>();
+  for (const fact of shop.facts) if (fact.enabled) scopes.add(fact.itemId);
+  const itemRequired = !scopes.has(null);
+  const items = itemRequired ? shop.items.filter(
+    /** 过滤缺少评价选项的项目，门店首页仍展示完整清单。 */
+    (item: CatalogItem): boolean => scopes.has(item.id),
+  ) : shop.items;
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState("");
   const inFlightSave = useRef(false);
@@ -404,6 +412,12 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
       if (requestController.current !== controller) return;
       if (controller.signal.aborted) throw new Error("Generation timed out");
 
+      if (response.status === 503 && raw && typeof raw === "object" && "code" in raw &&
+          raw.code === "model_not_configured" && "error" in raw && typeof raw.error === "string") {
+        dispatch({ type: "GENERATE_ERROR", message: raw.error +
+          (isRegeneration ? "已保留当前文字。" : "已保留你的选择和原话。") });
+        return;
+      }
       if (response.status >= 400 && response.status < 500 && raw && typeof raw === "object") {
         if ("code" in raw && raw.code === "unchanged_draft" && isRegeneration) {
           dispatch({ type: "GENERATE_ERROR", message: UNCHANGED_DRAFT });
@@ -616,7 +630,7 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
               你想评价哪一项？
             </Heading>
             <p className="mt-3 text-sm leading-6 text-stone-600">
-              可以选一个评价项目，再勾选符合实际的描述。
+              {itemRequired ? "请先选择一个项目，再勾选符合实际的描述。" : "可以选一个评价项目，再勾选符合实际的描述。"}
             </p>
             <div className="mt-6 grid gap-3">
               {items.map(
@@ -628,14 +642,17 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
                     selected={state.itemId === item.id}
                     onSelect={handleSelectItem}
                   />
-                  <ShopPhotoGallery shopId={merchant.id} photos={shop.photos} itemId={item.id} />
+                  <ShopPhotoGallery shopId={merchant.id} photos={shop.photos} itemId={item.id} mainPhotoId={item.mainPhotoId} />
                   </div>
                 ),
               )}
             </div>
           </div>}
 
-          <div className="surface-card p-6 sm:p-8">
+          {availableTags.length === 0 ? <>
+            {items.length === 0 && <p role="status" className="surface-card p-6">当前门店暂无可选的评价标签。</p>}
+            <button type="button" className="secondary-button w-full" onClick={handleBackToRating}>返回修改评分</button>
+          </> : <div className="surface-card p-6 sm:p-8">
             <div className="flex items-end justify-between gap-4">
               <div>
                 <p className="font-black text-stone-950">哪些情况符合这次到店感受？</p>
@@ -709,7 +726,7 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
                 返回修改评分
               </button>
             </div>
-          </div>
+          </div>}
         </fieldset>
       ) : null}
 

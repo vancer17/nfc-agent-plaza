@@ -3,7 +3,7 @@
  * 使用隔离门店数据库；成功生成仅替代模型边界，真实生成质量单独验收。
  */
 import { randomUUID } from "node:crypto";
-import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Page } from "./fixtures";
 import type { ShopConfig } from "../src/domain/shops";
 import type { B2Task, B2Workspace } from "../src/domain/b2/schema";
 import { reviewReady } from "../test/fixtures/review";
@@ -82,14 +82,20 @@ async function expectNavigation(page: Page) {
   if (await toggle.isVisible()) await page.keyboard.press("Escape");
 }
 
-test("清除浏览器凭据后仍能恢复已有 Demo 门店、回复草稿和工作台导航", async ({ page, context }) => {
+test("清除浏览器凭据后须重新登录，恢复已有门店、回复草稿和工作台导航", async ({ page, context, merchant }) => {
   const shop = await createShop(page.request);
   const { feedbackId } = await addFeedback(page.request, shop);
   const task = await createTask(page.request, shop.merchant.id, feedbackId);
   const draft = "已保存的回复草稿可在新的浏览器会话中继续处理。";
   await patchTask(page.request, task, { action: "save_draft", draft });
   await context.clearCookies();
-  await page.goto("/agents/review-reply?shop=" + shop.merchant.id + "&task=" + task.id);
+  const path = "/agents/review-reply?shop=" + shop.merchant.id + "&task=" + task.id;
+  await page.goto(path);
+  await expect(page).toHaveURL(url => url.pathname === "/login" && url.searchParams.get("next") === path);
+  await page.locator('input[name="username"]').fill(merchant.credentials.username);
+  await page.locator('input[name="password"]').fill(merchant.credentials.password);
+  await page.getByRole("button", { name: "登录", exact: true }).click();
+  await expect(page).toHaveURL(path);
   await expect(page.getByRole("heading", { name: /评价回复/, level: 1 })).toBeVisible();
   await expect(page.getByRole("textbox", { name: "回复草稿", exact: true })).toHaveValue(draft);
   expect((await workspace(page.request, shop.merchant.id)).currentShop?.id).toBe(shop.merchant.id);
@@ -206,7 +212,7 @@ test("改写服务失败保留旧稿及商家输入，仍可复制并刷新恢�
   await expect(editor).toHaveValue(draft);
 });
 
-test("真实反馈幂等、评价草稿排除和跨设备继续处理", async ({ page, browser, baseURL }) => {
+test("真实反馈幂等、评价草稿排除和跨设备继续处理", async ({ page, browser, baseURL, signIn }) => {
   const shop = await createShop(page.request);
   const internal = await addFeedback(page.request, shop);
   const guestDraft = await addFeedback(page.request, shop, 4);
@@ -219,6 +225,8 @@ test("真实反馈幂等、评价草稿排除和跨设备继续处理", async ({
   expect([404, 409, 422]).toContain(rejected.status());
   const other = await browser.newContext({ baseURL });
   try {
+    expect((await other.request.get("/api/b2/tasks/" + first.id)).status()).toBe(401);
+    await signIn(other.request);
     const otherShop = await createShop(other.request);
     expect((await currentTask(other.request, first.id)).id).toBe(first.id);
     expect((await workspace(other.request, shop.merchant.id)).currentShop?.id).toBe(shop.merchant.id);

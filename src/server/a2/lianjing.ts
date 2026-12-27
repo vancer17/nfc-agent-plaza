@@ -3,7 +3,6 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
 import { getA2LianjingConfig } from "@/config/runtime";
-import { A2Error } from "./http";
 
 export type ReferenceRole = "subject" | "environment" | "storefront";
 export interface PhotoRef { path: string; role: ReferenceRole; name: string }
@@ -15,14 +14,33 @@ export function lianjingConfig(): LianjingConfig {
   try {
     const config = getA2LianjingConfig();
     if (config) return config;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new A2Error(503, "无法读取连镜服务端配置，请联系门店。");
-  }
-  throw new A2Error(503, "门店的视频生成服务尚未配置，请联系经营者开通连镜。");
+  } catch { throw new GenerationNotReady("configuration"); }
+  throw new GenerationNotReady("configuration");
 }
 
+/** 连镜已脱敏的错误，按协议状态区分明确拒绝和暂时不可用。 */
 export class LianjingError extends Error {
-  constructor(message: string, readonly transient = false) { super(message); }
+  /** 错误类别独立于展示文案。 */
+  constructor(message: string, readonly transient = false, readonly authentication = false) { super(message); }
+}
+
+/** 服务依赖故障。仅经营端展示原因，存量任务可以从原阶段恢复。 */
+export class GenerationNotReady extends LianjingError {
+  /** 按已验证的本地故障类别给出处理建议，禁止复述上游响应。 */
+  constructor(readonly reason: "configuration" | "connection" | "version" | "authentication" | "account") {
+    super({
+      /** 环境凭据缺失或无法读取。 */
+      configuration: "出片服务尚未配置，请联系运维人员检查连镜地址和服务账号。",
+      /** 网络不可用或协议异常。 */
+      connection: "出片服务暂不可用，请检查连镜服务和网络连接。",
+      /** 不支持安全建单。 */
+      version: "当前连镜版本不支持无图创作或幂等建单，请联系运维人员升级。",
+      /** 连镜业务凭据失效。 */
+      authentication: "出片服务认证失败，请联系运维人员检查连镜账号和权限。",
+      /** 已有项目不允许切换上游经营身份。 */
+      account: "连镜账号已变更，请恢复原账号后继续。",
+    }[reason], true);
+  }
 }
 
 // 与连镜营销工作室的安全文案对齐。视频供应商可能返回原始响应，不能直接写入顾客的失败记录。
@@ -55,8 +73,8 @@ export function modelProblem(stage: "facts" | "plan" | "video", ...errors: (stri
 
 /** HTTP 错误优先使用连镜业务码。代理返回 HTML 时仍按 HTTP 状态判断是否可重试。 */
 function requestError(status: number, code?: number): LianjingError {
-  if (status === 401 || status === 403 || [20003, 40003, 40013, 50015, 68003, 68004].includes(code ?? 0))
-    return new LianjingError(messages.config);
+  if (status === 401 || status === 403 || code === 20003) return new LianjingError(messages.config, false, true);
+  if ([40003, 40013, 50015, 68003, 68004].includes(code ?? 0)) return new LianjingError(messages.config);
   if (status === 402 || code === 40001 || code === 40015) return new LianjingError(messages.balance);
   if (status === 429 || code === 10005 || code === 40002) return new LianjingError(messages.busy, true);
   if (status === 413 || code === 40009) return new LianjingError("素材过大，请换用较小的照片后重试");
@@ -66,7 +84,10 @@ function requestError(status: number, code?: number): LianjingError {
   return new LianjingError("出片请求未完成，请联系商家核对生成服务");
 }
 
-let session: { token: string; until: number; base: string; username: string } | undefined;
+let session: { token: string; until: number; key: string } | undefined;
+/** 每进程只保留当前服务的一次探测，既不缓存顾客请求，也不持有素材。 */
+interface Capabilities { visitText: boolean; idempotency: boolean }
+let probe: { key: string; until: number; result: Promise<Capabilities> } | undefined;
 const projectSchema = z.object({
   id: z.string().min(1),
   rounds: z.array(z.object({
@@ -87,9 +108,10 @@ const envelope = z.object({ code: z.number().int(), data: z.unknown().optional()
 export class LianjingClient {
   constructor(readonly config: LianjingConfig) {}
 
-  private async fetch(path: string, init: RequestInit, timeout = 25_000): Promise<Response> {
+  /** 普通请求各自限时，探测登录和能力查询共享同一个总截止时间。 */
+  private async fetch(path: string, init: RequestInit, signal = AbortSignal.timeout(25_000)): Promise<Response> {
     try {
-      return await fetch(this.config.base + path, { ...init, cache: "no-store", redirect: "error", signal: AbortSignal.timeout(timeout) });
+      return await fetch(this.config.base + path, { ...init, cache: "no-store", redirect: "error", signal });
     } catch { throw new LianjingError(messages.connection, true); }
   }
 
@@ -101,17 +123,26 @@ export class LianjingClient {
     return parsed.data.data;
   }
 
-  private async token(): Promise<string> {
-    const { base, username, password } = this.config;
-    if (session && session.base === base && session.username === username && Date.now() < session.until) return session.token;
-    const response = await this.fetch("/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username, password }) });
+  /** 配置轮换时旧令牌和旧探测均失效，不改变持久化项目的账号标识。 */
+  private get credentialKey(): string {
+    return createHash("sha256").update(JSON.stringify(this.config)).digest("hex");
+  }
+
+  /** 仅复用同一份配置签发且尚未临近过期的服务令牌。 */
+  private async token(signal?: AbortSignal): Promise<string> {
+    const { username, password } = this.config;
+    const key = this.credentialKey;
+    if (session && session.key === key && Date.now() < session.until) return session.token;
+    const response = await this.fetch("/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username, password }) }, signal);
     const auth = z.object({ token: z.string().min(1), expire_at: z.number() }).parse(await this.decode(response));
-    session = { token: auth.token, until: auth.expire_at * 1000 - 60_000, base, username };
+    session = { token: auth.token, until: auth.expire_at * 1000 - 60_000, key };
     return session.token;
   }
 
-  private async authorized(path: string, method: string, body?: BodyInit, json = false): Promise<Response> {
-    const send = async () => this.fetch(path, { method, headers: { Authorization: "Bearer " + await this.token(), ...(json ? { "Content-Type": "application/json" } : {}) }, body });
+  /** 使用服务账号发起授权请求；明确拒绝时至多刷新一次令牌。 */
+  private async authorized(path: string, method: string, body?: BodyInit, json = false, signal?: AbortSignal): Promise<Response> {
+    /** 共享探测截止时间，避免刷新令牌时延长超时。 */
+    const send = async (): Promise<Response> => this.fetch(path, { method, headers: { Authorization: "Bearer " + await this.token(signal), ...(json ? { "Content-Type": "application/json" } : {}) }, body }, signal);
     let response = await send();
     if (response.status === 401) { session = undefined; response = await send(); }
     return response;
@@ -128,11 +159,40 @@ export class LianjingClient {
       .parse(await this.decode(await this.authorized("/assets", "POST", form))).id;
   }
 
-  /** 旧版会静默丢弃未知的幂等键。先核实服务能力，避免超时后重复建单。 */
-  async capabilities() {
+  /** 只检查服务登录及工作室能力，不传顾客内容，也不创建项目。 */
+  private async inspectCapabilities(): Promise<Capabilities> {
+    const signal = AbortSignal.timeout(4000);
+    const result = await this.authorized("/marketing/options", "GET", undefined, false, signal);
     const data = z.object({ visit_text:z.boolean().optional(), project_idempotency:z.boolean().optional() })
-      .parse(await this.json("/marketing/options"));
+      .parse(await this.decode(result));
     return { visitText: !!data.visit_text, idempotency: !!data.project_idempotency };
+  }
+
+  /** 同配置共享正在进行的探测。通过时缓存十五秒，不可用时三秒后允许复查。 */
+  capabilities(): Promise<Capabilities> {
+    const key = this.credentialKey;
+    if (probe?.key === key && Date.now() < probe.until) return probe.result;
+    const result = this.inspectCapabilities();
+    const current = { key, until: Infinity, result };
+    probe = current;
+    void result.then(
+      /** 旧版本可能正在重启升级，缩短失败缓存。 */
+      (value: Capabilities): void => { current.until = Date.now() + (value.visitText && value.idempotency ? 15000 : 3000); },
+      /** 故障期间仍限制探测频率。 */
+      (): void => { current.until = Date.now() + 3000; },
+    );
+    return result;
+  }
+
+  /** 所有新任务必须支持纯文字与幂等建单，旧版已发出的请求只走对账。 */
+  async requireReady(): Promise<void> {
+    let capabilities: Capabilities;
+    try { capabilities = await this.capabilities(); }
+    catch (error) {
+      throw new GenerationNotReady(error instanceof LianjingError && error.authentication
+        ? "authentication" : "connection");
+    }
+    if (!capabilities.visitText || !capabilities.idempotency) throw new GenerationNotReady("version");
   }
 
   get account() {

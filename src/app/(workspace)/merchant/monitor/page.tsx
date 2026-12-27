@@ -1,13 +1,12 @@
-/** 经营管理 · 门店监控。服务端只传可管理门店的名称和 ID，不预取画面或机位。 */
+/** 经营管理 · 门店监控。服务端提供门店范围及隔离后的布局草稿键，不预取画面或机位。 */
+import { createHash } from "node:crypto";
 import { headers } from "next/headers";
 import { notFound } from "next/navigation";
-import Link from "next/link";
-import { Store } from "lucide-react";
+import { NoStores } from "@/components/merchant-dashboard/store-empty";
 import { MonitorHeading } from "@/components/merchant-monitor/monitor-header";
 import { MonitorConsole } from "@/components/merchant-monitor/monitor-console";
-import { MERCHANT_ROUTES } from "@/components/merchant-shell/navigation-items";
 import { resolveShopScope } from "@/domain/shop-scope";
-import { resolveMerchantContext } from "@/server/merchant-context";
+import { requireWorkspace } from "@/server/auth/page";
 import { listOwnedShops } from "@/server/shops/store";
 import styles from "@/components/merchant-monitor/monitor-console.module.css";
 
@@ -20,24 +19,21 @@ type Query = { shop?: string | string[]; scope?: string | string[]; camera?: str
 export default async function MonitorPage({ searchParams }: { searchParams: Promise<Query> }) {
   const query = await searchParams;
   const requestHeaders = await headers();
-  const { owner } = resolveMerchantContext(requestHeaders);
+  const { owner } = requireWorkspace(requestHeaders, "/merchant/monitor", query);
   const shops = listOwnedShops(owner).map(({ merchant }) => ({ id: merchant.id, name: merchant.name }));
   const scope = resolveShopScope(query, shops, requestHeaders);
   if (scope.type === "invalid") notFound();
   if (scope.type === "none") return <div className="b-workspace-page">
     <MonitorHeading shops={shops} />
-    <section className={styles.prompt}>
-      <Store size={32} aria-hidden />
-      <h2>尚未登记门店</h2>
-      <p>登记门店后，已接入的摄像头会自动显示。</p>
-      <Link className="b-button-primary" href={MERCHANT_ROUTES.STORES}>前往门店管理</Link>
-    </section>
+    <NoStores />
   </div>;
   const shopId = scope.type === "single" ? scope.shopId : undefined;
+  // 混合墙属于经营者，单店墙还需按门店隔离。浏览器不接收经营者标识。
+  const draftKey = "monitor-layout:v1:" + createHash("sha256").update(JSON.stringify([owner, shopId ?? null])).digest("hex");
   const camera = shopId && typeof query.camera === "string" ? query.camera : undefined;
   const edit = shopId && (query.edit === "tree" || query.edit === "analytics") ? query.edit : undefined;
   return <div className={styles.page}>
-    <MonitorConsole key={JSON.stringify([shopId, camera, edit])} shopId={shopId} shops={shops}
+    <MonitorConsole key={JSON.stringify([draftKey, camera, edit])} draftKey={draftKey} shopId={shopId} shops={shops}
       initialCamera={camera} initialEdit={edit} />
   </div>;
 }

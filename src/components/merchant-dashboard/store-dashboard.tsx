@@ -1,12 +1,11 @@
 /** 经营总览、顾客反馈和数据触点，按经营者有权访问的门店统计。 */
-import type { ReactNode } from "react";
 import Link from "next/link";
 import { headers } from "next/headers";
 import { notFound } from "next/navigation";
 import { ArrowRight, ClipboardCheck, MessageSquareWarning, Nfc, Tags } from "lucide-react";
 import type { ShopConfig } from "@/domain/shops";
 import { formatDateTime } from "@/lib/format";
-import { resolveMerchantContext } from "@/server/merchant-context";
+import { requireWorkspace } from "@/server/auth/page";
 import { listOwnedShops } from "@/server/shops/store";
 import { readActivity, type StoreVisit } from "@/server/shops/activity";
 import { MERCHANT_ROUTES } from "@/components/merchant-shell/navigation-items";
@@ -21,8 +20,10 @@ import { MemberPanel } from "./member-panel";
 import { memberUrl, type MemberQuery } from "./member-metrics";
 import { pointActivity } from "./point-activity";
 import { MetricCard } from "./metric-card";
+import { EmptyState, ManageEntriesLink, NoStores } from "./store-empty";
 import styles from "./dashboard.module.css";
 
+/** 经营页共用的门店、反馈和会员筛选，诊断下钻保留来源周期。 */
 export type DashboardQuery = MemberQuery & B1DrillQuery & { shop?: string; scope?: string; type?: string };
 const views = {
   overview: { title: "经营总览", path: MERCHANT_ROUTES.OVERVIEW },
@@ -30,8 +31,15 @@ const views = {
   touchpoints: { title: "数据触点", path: MERCHANT_ROUTES.TOUCHPOINTS },
 } as const;
 type View = keyof typeof views;
-type FeedbackType = "all" | "public" | "internal";
-const feedbackTypes = { all: "全部", public: "已确认草稿", internal: "内部反馈" } as const;
+const feedbackTypes = {
+  /** 全部门店反馈记录。 */
+  all: "全部",
+  /** 已由顾客确认的草稿，不推断第三方发布结果。 */
+  public: "已确认草稿",
+  /** 仅提交给门店的反馈。 */
+  internal: "内部反馈",
+} as const;
+type FeedbackType = keyof typeof feedbackTypes;
 
 /** 从总览和类型筛选进入反馈列表时带上当前门店。 */
 function feedbackUrl(shop?: string, type: FeedbackType = "all") {
@@ -42,45 +50,43 @@ function feedbackUrl(shop?: string, type: FeedbackType = "all") {
   return MERCHANT_ROUTES.REVIEWS + (params.size ? "?" + params.toString() : "");
 }
 
-/** 只在空状态展示与当前情形对应的操作。 */
-function EmptyState({ title, children }: { title: string; children?: ReactNode }) {
-  return <div className={styles.empty}><strong>{title}</strong>{children}</div>;
-}
-
 /** 已移除点位只展示留存的名称和访问量，保留来源门店。 */
-function TouchpointTable({ shops, visits, total, members }: {
-  shops: ShopConfig[]; visits: StoreVisit[]; total: number; members: MemberRecord[];
+function TouchpointTable({ shops, visits, total, members, selectedShop }: {
+  shops: ShopConfig[]; visits: StoreVisit[]; total: number; members: MemberRecord[]; selectedShop?: string;
 }) {
   const rows = pointActivity(shops, visits, members);
 
   return <section className={styles.panel}>
-    <div className={styles.panelHead}><h2 id="touchpoint-heading">各点位访问次数</h2></div>
-    <p className={styles.countNote}>点位访问统计通过碰卡、扫码或链接打开页面的次数，同一次访问只计一次。访问次数和新增会员卡数均不代表实际进店人数。</p>
-    {rows.length ? <table className={styles.points} aria-labelledby="touchpoint-heading">
-      <thead><tr><th scope="col">点位名称</th><th scope="col">点位类型</th><th scope="col">所属门店</th><th scope="col">累计新增会员卡</th><th scope="col">点位访问次数</th></tr></thead>
-      <tbody>{rows.map(row => <tr key={row.id}>
-        <th scope="row">{row.label}{row.removed && <span className={styles.archived}>已移除的点位</span>}</th>
-        <td data-label="点位类型">{row.type}</td><td data-label="所属门店">{row.shop}</td>
-        <td data-label="累计新增会员卡">{row.members > 0
-          ? <Link className={styles.pointCount} href={memberUrl(row.shopId, { memberScope: "point", point: row.id })}
-              aria-label={row.label + "累计新增 " + row.members + " 张卡，查看明细"}>{row.members}</Link>
-          : 0}</td><td data-label="点位访问次数">{row.count}</td>
-      </tr>)}</tbody>
-      <tfoot><tr><th scope="row" colSpan={3}>全部点位</th><td data-label="累计新增会员卡">{members.length}</td><td data-label="点位访问次数">{total}</td></tr></tfoot>
-    </table> : <EmptyState title="暂无点位"><p>在门店的「应用与入口」中添加顾客可以访问的点位。</p></EmptyState>}
+    <div className={styles.panelHead}><h2 id="touchpoint-heading">点位统计</h2>
+      {!!rows.length && selectedShop && <ManageEntriesLink shopId={selectedShop} label="管理点位" />}
+    </div>
+    {rows.length ? <>
+      <p className={styles.countNote}>碰卡、扫码或打开链接均按次统计。访问次数和开卡数均不代表实际进店人数。</p>
+      <table className={styles.points} aria-labelledby="touchpoint-heading">
+        <thead><tr><th scope="col">点位名称</th><th scope="col">点位类型</th><th scope="col">所属门店</th><th scope="col">累计新增会员卡</th><th scope="col">点位访问次数</th></tr></thead>
+        <tbody>{rows.map(/** 有开卡记录时可从当前点位查看明细。 */ row => <tr key={row.id}>
+          <th scope="row">{row.label}{row.removed && <span className={styles.archived}>已移除的点位</span>}</th>
+          <td data-label="点位类型">{row.type}</td><td data-label="所属门店">{row.shop}</td>
+          <td data-label="累计新增会员卡">{row.members > 0
+            ? <Link className={styles.pointCount} href={memberUrl(row.shopId, { memberScope: "point", point: row.id })}
+                aria-label={row.label + "累计新增 " + row.members + " 张卡，查看明细"}>{row.members}</Link>
+            : 0}</td><td data-label="点位访问次数">{row.count}</td>
+        </tr>)}</tbody>
+        <tfoot><tr><th scope="row" colSpan={3}>全部点位</th><td data-label="累计新增会员卡">{members.length}</td><td data-label="点位访问次数">{total}</td></tr></tfoot>
+      </table>
+    </> : <EmptyState title="暂无点位"><ManageEntriesLink shopId={selectedShop} label="管理点位" /></EmptyState>}
   </section>;
 }
 
 /** 共用当前门店范围，并为三类经营任务展示对应内容。 */
 export async function StoreDashboard({ view, query: filters }: { view: View; query: DashboardQuery }) {
   const requestHeaders = await headers();
-  const { owner } = resolveMerchantContext(requestHeaders);
+  const { owner } = requireWorkspace(requestHeaders, views[view].path, filters);
   const shops = listOwnedShops(owner);
   const scope = resolveShopScope(filters, shops.map(s => s.merchant), requestHeaders);
   if (scope.type === "invalid" || ((filters.funnel || filters.b1Fact) && !filters.shop)) notFound();
   const query = { ...filters, shop: scope.type === "single" ? scope.shopId : undefined };
-  const selected = query.shop ? shops.filter(shop => shop.merchant.id === query.shop) : shops;
-
+  const selected = query.shop ? shops.filter(/** 限定到本次选定的门店。 */ shop => shop.merchant.id === query.shop) : shops;
 
   if (query.funnel) {
     if (query.funnel !== "a1" || view !== "touchpoints" || !query.shop || selected.length !== 1) notFound();
@@ -91,21 +97,26 @@ export async function StoreDashboard({ view, query: filters }: { view: View; que
     return <B1EvidenceDetail shop={selected[0]} view={view} query={query} />;
   }
   const { title, path } = views[view];
+  if (!shops.length) return <div className="b-workspace-page">
+    <MerchantPageHeader title={title} />
+    <NoStores />
+  </div>;
   const feedbackType = view === "reviews" && (query.type === "public" || query.type === "internal") ? query.type : "all";
   const header = <MerchantPageHeader title={title}>
-    {shops.length > 0 && <ShopScopeSelect action={path} shops={shops.map(({ merchant }) => ({ id: merchant.id, name: merchant.name }))} selected={query.shop}
-      feedbackType={feedbackType === "all" ? undefined : feedbackType} />}
+    <ShopScopeSelect action={path} shops={shops.map(/** 选择器只需要店名及编号。 */
+      ({ merchant }) => ({ id: merchant.id, name: merchant.name }))} selected={query.shop}
+      feedbackType={feedbackType === "all" ? undefined : feedbackType} />
+    {view === "overview" && <Link className={"b-button-secondary " + styles.diagnose}
+      href={"/agents/operation-diagnosis?" + new URLSearchParams(query.shop ? { shop: query.shop } : { scope: "all" })}>
+      打开经营诊断<ArrowRight size={15} aria-hidden="true" />
+    </Link>}
   </MerchantPageHeader>;
 
-  const noShops = <EmptyState title="尚未登记门店"><p>登记门店并开放顾客入口后，可在这里查看经营数据。</p>
-    <Link href={MERCHANT_ROUTES.STORES}>前往门店管理<ArrowRight size={14} aria-hidden="true" /></Link>
-  </EmptyState>;
-  const { visits, feedbacks } = selected.length ? readActivity(selected) : { visits: [], feedbacks: [] };
-  const memberRecords = selected.length && view !== "reviews" ? readMemberRecords(selected) : [];
+  const { visits, feedbacks } = readActivity(selected);
+  const memberRecords = view !== "reviews" ? readMemberRecords(selected) : [];
   const total = visits.reduce((count, visit) => count + visit.count, 0);
   if (view === "touchpoints") return <div className="b-workspace-page">{header}
-    {shops.length ? <TouchpointTable shops={selected} visits={visits} total={total} members={memberRecords} />
-      : <section className={styles.panel}><div className={styles.panelHead}><h2>各点位访问次数</h2></div>{noShops}</section>}
+    <TouchpointTable shops={selected} visits={visits} total={total} members={memberRecords} selectedShop={query.shop} />
   </div>;
 
   const confirmed = feedbacks.filter(feedback => feedback.score >= 3).length;
@@ -123,16 +134,12 @@ export async function StoreDashboard({ view, query: filters }: { view: View; que
     feedbackType === "all" || (feedbackType === "internal" ? row.score < 3 : row.score >= 3));
   return <div className="b-workspace-page">{header}
     {view === "overview" && <section className={styles.metrics} aria-label="经营指标">
-      <MetricCard label="点位访问次数" value={total} detail="碰卡、扫码或打开链接" icon={Nfc} tone="blue" />
-      <MetricCard label="已确认草稿" value={confirmed} detail="顾客已确认的评论草稿" icon={ClipboardCheck} tone="green" />
-      <MetricCard label="内部反馈" value={counts.internal} detail="仅对门店可见的反馈" icon={MessageSquareWarning} tone="amber" />
-      <MetricCard label="评价维度" value={dimensions.size} detail="顾客已选择的不同维度" icon={Tags} tone="violet" />
+      <MetricCard label="点位访问次数" value={total} icon={Nfc} tone="blue" />
+      <MetricCard label={feedbackTypes.public} value={confirmed} icon={ClipboardCheck} tone="green" />
+      <MetricCard label={feedbackTypes.internal} value={counts.internal} icon={MessageSquareWarning} tone="amber" />
+      <MetricCard label="评价维度" value={dimensions.size} icon={Tags} tone="violet" />
     </section>}
-    {view === "overview" && selected.length > 0 && <div>
-      <Link className="b-button-secondary" href={"/agents/operation-diagnosis" +
-        (query.shop ? "?" + new URLSearchParams({ shop: query.shop }) : "?scope=all")}>打开经营诊断</Link>
-    </div>}
-    {view === "overview" && selected.length > 0 && <MemberPanel shops={selected} selectedShop={query.shop}
+    {view === "overview" && <MemberPanel shops={selected} selectedShop={query.shop}
       records={memberRecords} query={query} now={new Date()} />}
     <section className={styles.panel}>
       <div className={styles.panelHead}><h2>{view === "overview" ? "最近反馈" : "反馈记录"}</h2>
@@ -147,9 +154,11 @@ export async function StoreDashboard({ view, query: filters }: { view: View; que
       </nav>}
       {rows.length ? <FeedbackRecords key={query.shop + ":" + feedbackType}
         feedbacks={rows.map(row => ({ ...row, displayTime: formatDateTime(row.submitted) }))} />
-        : !shops.length ? noShops : feedbacks.length > 0 ? <EmptyState title={"暂无" + feedbackTypes[feedbackType]}>
+        : feedbackType !== "all" ? <EmptyState title={"暂无" + feedbackTypes[feedbackType]}>
           <Link href={feedbackUrl(query.shop)}>查看全部类型<ArrowRight size={14} aria-hidden="true" /></Link>
-        </EmptyState> : <EmptyState title="暂无反馈"><p>顾客确认评论草稿或提交内部反馈后，记录会出现在这里。</p></EmptyState>}
+        </EmptyState> : <EmptyState title="暂无反馈">
+          <ManageEntriesLink shopId={query.shop} label="管理评价入口" />
+        </EmptyState>}
     </section>
     {view === "overview" && dimensions.size > 0 && <section className={styles.panel}>
       <div className={styles.panelHead}><h2>评价维度分布</h2></div>

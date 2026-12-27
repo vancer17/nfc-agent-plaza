@@ -49,3 +49,19 @@ describe("customer public origin", () => {
     expect(JSON.stringify(data)).not.toContain("private-photo");
   });
 });
+
+/** 与门店目录使用相同的回退策略，不能误把项目主图用作分享图。 */
+it("未指定分享封面时优先选择公开外观图，忽略私有图和项目图", async (): Promise<void> => {
+  vi.stubEnv("CUSTOMER_PUBLIC_ORIGIN", "https://stores.example.com");
+  const shared = { caption: "", takenOn: "", uploadedAt: "2026-12-13T00:00:00Z", visible: true, cover: false };
+  const data = await customerPageMetadata({ status: "active", merchant: {
+    id: "shop", name: "测试", category: "other", categoryLabel: "其他",
+    description: "", address: "", businessHours: "", reviewTargets: [],
+  }, photos: [
+    { ...shared, id: "item-main", itemId: "room", category: "item" },
+    { ...shared, id: "hall", itemId: null, category: "interior" },
+    { ...shared, id: "private", itemId: null, category: "exterior", visible: false },
+    { ...shared, id: "facade", itemId: null, category: "exterior" },
+  ] }, "/s/shop", "门店首页");
+  expect(data.openGraph).toMatchObject({ images: [{ url: "https://stores.example.com/api/shop-photos/shop/facade" }] });
+});

@@ -9,15 +9,18 @@ import { MERCHANT_ROUTES } from "@/components/merchant-shell/navigation-items";
 import type { Layers } from "./analysis-feed";
 import styles from "./monitor-header.module.css";
 
+/** 已授权门店与当前范围，存在布局草稿时由监控墙负责确认离开。 */
 interface HeadingProps {
   shops: { id: string; name: string }[];
   shopId?: string;
+  confirmLeave?: () => boolean;
   children?: ReactNode;
 }
 
-export function MonitorHeading({ shops, shopId, children }: HeadingProps) {
+/** 监控首屏、暂停预览和监控墙均走同一范围选择器。 */
+export function MonitorHeading({ shops, shopId, confirmLeave, children }: HeadingProps) {
   const header = <MerchantPageHeader title="门店监控">
-    {shops.length > 0 && <ShopScopeSelect action={MERCHANT_ROUTES.MONITOR} shops={shops} selected={shopId} />}
+    {shops.length > 0 && <ShopScopeSelect action={MERCHANT_ROUTES.MONITOR} shops={shops} selected={shopId} confirmLeave={confirmLeave} />}
     {children}
   </MerchantPageHeader>;
   return children ? <div className={styles.heading}>{header}</div> : header;
@@ -37,7 +40,8 @@ interface Props extends HeadingProps {
   hasMenu: boolean;
 }
 
-export function MonitorHeader({ shops, shopId, heat, onHeat, changed, saving, compact, treeOpen, onToggleTree,
+/** 由实时监控状态决定可用的布局操作、热力图和机位菜单。 */
+export function MonitorHeader({ shops, shopId, confirmLeave, heat, onHeat, changed, saving, compact, treeOpen, onToggleTree,
   onReset, onSave, canHeat, hasMenu, children }: Props) {
   const [open, setOpen] = useState(false);
   const more = useRef<HTMLDivElement>(null);
@@ -82,7 +86,7 @@ export function MonitorHeader({ shops, shopId, heat, onHeat, changed, saving, co
         onClick={() => { setLastMode(value); onHeat(value); }}>{label}</button>)}
   </div>;
 
-  return <MonitorHeading shops={shops} shopId={shopId}>
+  return <MonitorHeading shops={shops} shopId={shopId} confirmLeave={confirmLeave}>
     <div className={styles.actions}>
       {compact && <button type="button" aria-expanded={treeOpen} aria-label="机位列表" title="机位列表" onClick={onToggleTree}>
         <PanelLeft />

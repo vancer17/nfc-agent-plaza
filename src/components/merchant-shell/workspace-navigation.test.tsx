@@ -39,9 +39,10 @@ describe("商家工作台入口", () => {
 
   it("广场评价按钮进入工作台，仍保留原公开目录地址", () => {
     const review = AGENT_CATALOG.find(agent => agent.id === "a1")!;
-    render(<AgentCard agent={review} />);
+    const view = render(<AgentCard agent={review} guest={false} />);
     expect(screen.getByRole("link", { name: "打开应用" })).toHaveAttribute("href", "/agents/experience-assistant?from=workspace");
-    expect(review.entryHref).toBe("/agents/experience-assistant");
+    view.rerender(<AgentCard agent={review} guest />);
+    expect(screen.getByRole("link", { name: "打开应用" })).toHaveAttribute("href", "/agents/experience-assistant");
   });
 
   it.each([

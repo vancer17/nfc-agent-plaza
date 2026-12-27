@@ -110,14 +110,14 @@ export class AnalysisFeed {
   }
 }
 
-/** 获取当前门店独立的分析地址，沿用监控会话和门店鉴权。 */
+/** 获取当前门店独立的分析地址，沿用经营会话和门店鉴权。 */
 export function analyticsPath(shopId?: string): string {
   if (shopId === undefined) return "/api/merchant/monitor/analytics";
   return "/api/merchant/shops/" + encodeURIComponent(shopId) + "/monitor/analytics";
 }
 
 /** SSE 由浏览器自动重连。隐藏、锁定、切店和可见机位变化时释放旧连接。 */
-export function useAnalysisFeed(shopId: string | undefined, ids: string[]): AnalysisFeed {
+export function useAnalysisFeed(shopId: string | undefined, ids: string[], onLocked?: (status: number) => void): AnalysisFeed {
   const selected = [...ids].sort().join(",");
   const path = selected ? analyticsPath(shopId) + "/stream?cameraIds=" + selected + "&states=1&occupancy=1&indicators=1" : "";
   const feed = useMemo(/** 每个订阅拥有独立的接收者列表。 */ () => new AnalysisFeed(), []);
@@ -169,10 +169,13 @@ export function useAnalysisFeed(shopId: string | undefined, ids: string[]): Anal
       stream.addEventListener("config", event => receive(event, "config"));
       stream.addEventListener("unavailable", event => receive(event, "unavailable"));
       stream.onmessage = event => receive(event, "snapshot");
-      stream.addEventListener("revoked", /** 撤权后停止自动重连。 */ () => {
+      stream.addEventListener("revoked", /** 撤权后停止自动重连。 */ event => {
         if (source !== stream) return;
         document.removeEventListener("visibilitychange", update);
         stop();
+        let status: number;
+        try { status = JSON.parse(event.data).status; } catch { return; }
+        if ([401, 403, 404].includes(status)) onLocked?.(status);
       });
       stream.onerror = /** 暂时断开时立即清理，重连后等待新的配置握手。 */ () => {
         if (source === stream) feed.clear("分析连接中断");
@@ -184,6 +187,6 @@ export function useAnalysisFeed(shopId: string | undefined, ids: string[]): Anal
       document.removeEventListener("visibilitychange", update);
       stop();
     };
-  }, [feed, path, selected, shopId]);
+  }, [feed, path, selected, shopId, onLocked]);
   return feed;
 }

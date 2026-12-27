@@ -15,6 +15,8 @@ export interface DraftGenerationInput extends DraftPromptEvidence {
 }
 
 const GENERATION_ERRORS = {
+  /** 未配置供应商密钥，请求尚未发往模型。 */
+  model_not_configured: { status: 503, message: "评价生成暂未开通，请联系门店。" },
   model_unavailable: { status: 503, message: "评价生成服务暂时不可用，请稍后重试。" },
   model_timeout: { status: 504, message: "这次生成等待时间较长，请重试。" },
   invalid_draft: { status: 502, message: "这次没能生成可编辑的评价，请重试。" },
@@ -41,7 +43,7 @@ export async function generateA1Draft(
   const timer = setTimeout(() => controller.abort(), config.timeoutMs);
 
   try {
-    if (!config.apiKey) throw new A1GenerationError("model_unavailable");
+    if (!config.apiKey) throw new A1GenerationError("model_not_configured");
     const system = await readFile(
       path.join(process.cwd(), "src/server/a1/review-writing/SKILL.md"),
       "utf8",

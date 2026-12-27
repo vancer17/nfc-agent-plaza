@@ -4,7 +4,7 @@ import { shopMapPinSchema } from "./shop-map";
 export type { ShopMapPin } from "./shop-map";
 import {
   CatalogItemSchema, MerchantCategorySchema, MerchantSchema, NfcCardSchema, TagOptionSchema,
-  type MerchantCategory, type NfcCard, type TagOption,
+  type CatalogItem, type MerchantCategory, type NfcCard, type ReviewTarget, type TagOption,
 } from "@/domain/a1/schema";
 
 const key = z.string().trim().regex(/^[a-zA-Z0-9_-]{1,90}$/u);
@@ -54,7 +54,7 @@ export const shopFactSchema = z.object({
   itemId: key.nullable(), enabled: z.boolean(),
 }).strict();
 
-/** 每张门店图独立保留取景。位置按可移动余量归一化，0.5 居中。 */
+/** 每张门店或项目照片独立保留取景。位置按可移动余量归一化，0.5 居中。 */
 export const coverViewSchema = z.discriminatedUnion("fit", [
   z.object({ fit: z.literal("contain") }).strict(),
   z.object({
@@ -64,6 +64,7 @@ export const coverViewSchema = z.discriminatedUnion("fit", [
 ]);
 export type CoverView = z.infer<typeof coverViewSchema>;
 
+/** 照片归属、展示、取景与出片授权独立保存，cover 仅供门店封面使用。 */
 export const shopPhotoSchema = z.object({
   id: key, itemId: key.nullable(),
   category: z.enum(["exterior", "interior", "facility", "kitchen", "other", "item"]),
@@ -74,11 +75,42 @@ export const shopPhotoSchema = z.object({
   /** 与评价相册独立。缺少用途标记的旧照片不进入视频生成。 */
   a2Enabled: z.boolean().optional(),
   a2Role: z.enum(["reference", "logo"]).optional(),
-}).strict().refine(photo => photo.itemId === null || photo.coverView === undefined, "只有门店照片可以设置封面取景。");
+}).strict();
 
 /** 各项顾客服务独立开放，共用门店点位。 */
 export const shopAppSchema = z.enum(["a1", "a2", "a3"]);
 export type ShopApp = z.infer<typeof shopAppSchema>;
+
+/** 应用设置和实体点位编辑共享的门店配置边界。 */
+export const SHOP_ENTRY_LIMITS = {
+  /** 入会单选题至少要有两个不同选项。 */
+  minPreferenceOptions: 2,
+  /** 入会单选题最多展示的选项数。 */
+  maxPreferenceOptions: 6,
+  /** 预设与自定义评价平台合并计数。 */
+  maxPlatforms: 8,
+  /** 仅统计经营者维护的实体点位。 */
+  maxPoints: 200,
+  /** 可选的原生应用跳转地址长度上限。 */
+  maxAppUrlLength: 256,
+} as const;
+
+/** 检查经营者填写的评价目的地，给抽屉提供字段定位，也供整店保存复核。 */
+export function reviewTargetIssue(target: ReviewTarget): {
+  field: "displayName" | "webUrl" | "appUrl";
+  message: string;
+} | null {
+  if (!target.displayName.trim()) return { field: "displayName", message: "请填写平台名称。" };
+  const url = URL.canParse(target.webUrl) ? new URL(target.webUrl) : null;
+  if (!url || url.protocol !== "https:" || url.username || url.password) {
+    return { field: "webUrl", message: "请填写不含登录凭据的 HTTPS 评价页面链接。" };
+  }
+  if (target.appUrl && (!/^[a-z][a-z0-9+.-]*:[^\s]+$/iu.test(target.appUrl) ||
+      target.appUrl.length > SHOP_ENTRY_LIMITS.maxAppUrlLength)) {
+    return { field: "appUrl", message: "评价平台 App 跳转地址格式无效。" };
+  }
+  return null;
+}
 
 /** 门店可选的入会偏好单选题；省略时使用通用默认问题。 */
 export const memberPreferenceSchema = z.object({
@@ -86,7 +118,7 @@ export const memberPreferenceSchema = z.object({
   options: z.array(z.object({
     id: key,
     label: shortName,
-  }).strict()).min(2).max(6),
+  }).strict()).min(SHOP_ENTRY_LIMITS.minPreferenceOptions).max(SHOP_ENTRY_LIMITS.maxPreferenceOptions),
 }).strict().refine(
   ({ options }) => new Set(options.map((option) => option.id)).size === options.length &&
     new Set(options.map((option) => option.label)).size === options.length,
@@ -101,27 +133,65 @@ export const SHOP_APPLICATIONS = {
   a3: { id: "a3", name: "碰入会", path: "/member", workspace: "/agents/tap-member" },
 } as const satisfies Record<ShopApp, { id: ShopApp; name: string; path: string; workspace: string }>;
 
+/** 门店草稿和上传前检查共用服务端保存上限。 */
+export const SHOP_CATALOG_LIMITS = {
+  /** 全店项目数。 */
+  items: 300,
+  /** 包括停用项在内的全店及专属标签总数。 */
+  facts: 1200,
+  /** 门店与所有项目共用的照片额度。 */
+  photos: 300,
+} as const;
+
 export const shopConfigSchema = z.object({
   merchant: MerchantSchema.extend({
     id: key, name: shortName, address: z.string().trim().max(200),
     mapPin: shopMapPinSchema.nullable().optional(),
     description: z.string().trim().max(600), businessHours: z.string().trim().max(100),
-    reviewTargets: MerchantSchema.shape.reviewTargets.max(8),
+    reviewTargets: MerchantSchema.shape.reviewTargets.max(SHOP_ENTRY_LIMITS.maxPlatforms),
   }),
   status: z.enum(["draft", "active", "paused"]),
   enabledApps: z.array(shopAppSchema).max(shopAppSchema.options.length).refine(apps => new Set(apps).size === apps.length, "开通应用不能重复。"),
   a2SamplePack: z.string().trim().regex(/^[a-z0-9_-]{1,40}$/u).nullable(),
   memberPreference: memberPreferenceSchema.nullable().optional(),
   version: z.number().int().positive(),
-  items: z.array(CatalogItemSchema.extend({ id: key, name: shortName, description: z.string().trim().max(600) })).max(300),
-  cards: z.array(draftCard).max(200),
-  facts: z.array(shopFactSchema).max(1200),
-  photos: z.array(shopPhotoSchema).max(300),
+  items: z.array(CatalogItemSchema.extend({
+    id: key, name: shortName, description: z.string().trim().max(600), mainPhotoId: key.nullish(),
+  })).max(SHOP_CATALOG_LIMITS.items),
+  cards: z.array(draftCard).max(SHOP_ENTRY_LIMITS.maxPoints),
+  facts: z.array(shopFactSchema).max(SHOP_CATALOG_LIMITS.facts),
+  photos: z.array(shopPhotoSchema).max(SHOP_CATALOG_LIMITS.photos),
 }).strict();
 
 export type ShopFact = z.infer<typeof shopFactSchema>;
 export type ShopPhoto = z.infer<typeof shopPhotoSchema>;
 export type ShopConfig = z.infer<typeof shopConfigSchema>;
+
+/** 顾客主页、目录和分享共用的门店封面。指定图优先，其次为首张公开外观图、首张公开门店图。 */
+export function selectShopCover(photos: readonly ShopPhoto[]): ShopPhoto | undefined {
+  let first: ShopPhoto | undefined;
+  let exterior: ShopPhoto | undefined;
+  for (const photo of photos) {
+    if (!photo.visible || photo.itemId !== null) continue;
+    if (photo.cover) return photo;
+    if (photo.category === "exterior") exterior ??= photo;
+    first ??= photo;
+  }
+  return exterior ?? first;
+}
+
+/** 只从本项目公开图中选主图，未指定或失效时使用首张，保持相册和出片素材的顺序。 */
+export function selectItemCover(
+  photos: readonly ShopPhoto[], item: Pick<CatalogItem, "id" | "mainPhotoId">,
+): ShopPhoto | undefined {
+  let first: ShopPhoto | undefined;
+  for (const photo of photos) {
+    if (!photo.visible || photo.itemId !== item.id) continue;
+    if (!item.mainPhotoId || photo.id === item.mainPhotoId) return photo;
+    first ??= photo;
+  }
+  return first;
+}
 
 /** 应用的公开状态取决于门店是否营业及经营者是否开通了这项服务。 */
 export function isShopAppOpen(shop: Pick<ShopConfig, "status" | "enabledApps">, app: ShopApp): boolean {
@@ -156,6 +226,19 @@ export function reviewSelectionKey(shop: ShopConfig, itemId: string | null, tagI
 export function publicShop(shop: ShopConfig): ShopConfig {
   const merchant = { ...shop.merchant };
   delete merchant.mapPin;
-  return { ...shop, merchant, photos: shop.status === "active" ? shop.photos.filter((p) => p.visible) : [],
-    facts: isShopAppOpen(shop, "a1") ? shop.facts.filter((f) => f.enabled) : [] };
+  const photos = shop.status === "active" ? shop.photos.filter(
+    /** 未开放相册展示的素材即使可出片也不进入公开列表。 */
+    (photo: ShopPhoto): boolean => photo.visible,
+  ) : [];
+  const items = shop.items.map(
+    /** 暂停、隐藏或失效的主图引用不能通过项目字段泄露照片编号。 */
+    (item: CatalogItem): CatalogItem => item.mainPhotoId && selectItemCover(photos, item)?.id !== item.mainPhotoId
+      ? { ...item, mainPhotoId: null } : item,
+  );
+  return { ...shop, merchant, items, photos,
+    facts: isShopAppOpen(shop, "a1") ? shop.facts.filter(
+      /** 仅公开已启用的评价标签。 */
+      (fact: ShopFact): boolean => fact.enabled,
+    ) : [],
+  };
 }

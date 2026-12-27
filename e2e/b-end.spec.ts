@@ -4,13 +4,13 @@
  * 通过用户可见的入口验证导航、入口访问、断点布局和焦点。
  */
 import { randomUUID } from "node:crypto";
-import { expect, test, type Locator, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "./fixtures";
 import type { ShopConfig } from "../src/domain/shops";
 import { reviewReady } from "../test/fixtures/review";
 
 const directoryPath = "/agents/experience-assistant";
 
-/** 用真实 Demo 经营 API 准备本用例独有的店和点位。 */
+/** 用已登录的经营 API 准备本用例独有的店和点位。 */
 async function registerStore(page: Page, title: string, active = true): Promise<ShopConfig> {
   const name = title + "-" + randomUUID().slice(0, 8);
   const response = await page.request.post("/api/merchant/shops", { data: { name, category: "restaurant" } });
@@ -266,7 +266,8 @@ test("顾客反馈在摘要和详情保留原文，门店与类型筛选可切�
   } finally { await guest.close(); }
 
   await page.goto("/merchant?shop=" + shop.merchant.id);
-  const metric = page.getByRole("article").filter({ hasText: "仅对门店可见的反馈" });
+  await expect(page.getByRole("link", { name: "打开经营诊断" })).toHaveAttribute("href", "/agents/operation-diagnosis?shop=" + shop.merchant.id);
+  const metric = page.getByRole("region", { name: "经营指标" }).getByRole("article").filter({ hasText: "内部反馈" });
   await expect(metric.locator("strong")).toHaveText("1");
   await page.getByRole("link", { name: "查看全部反馈" }).click();
   await expect(page.getByLabel("门店范围")).toHaveValue(shop.merchant.id);
@@ -285,6 +286,7 @@ test("顾客反馈在摘要和详情保留原文，门店与类型筛选可切�
   await expect(summary.getByRole("button", { name: "查看详情" })).toBeFocused();
   await filters.getByRole("link", { name: /已确认草稿/ }).click();
   await expect(page.getByText(comment, { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "查看全部类型" })).toHaveAttribute("href", "/merchant/reviews?shop=" + shop.merchant.id);
   await page.goBack();
   await expect(page).toHaveURL(internal);
   await expect(page.getByText(comment, { exact: true })).toHaveCount(1);
@@ -292,6 +294,7 @@ test("顾客反馈在摘要和详情保留原文，门店与类型筛选可切�
   await expect(page).toHaveURL(url => url.pathname === "/merchant/touchpoints" && url.searchParams.get("shop") === shop.merchant.id);
   await expect(page.getByRole("heading", { name: "数据触点", level: 1 })).toBeVisible();
   await expect(page.getByLabel("门店范围")).toHaveValue(shop.merchant.id);
+  await expect(page.getByRole("link", { name: "管理点位" })).toHaveAttribute("href", "/merchant/stores/" + shop.merchant.id + "#store-entries");
   await page.goBack();
   await expect(page).toHaveURL(internal);
   await page.getByLabel("门店范围").selectOption(other.merchant.id);
@@ -344,15 +347,13 @@ test("手机可按真实类型查阅项目，长资料可展开且浏览不重�
   await expect(page.getByRole("region", { name: "门店信息" }).getByText(address, { exact: true })).toBeVisible();
   await sections.getByRole("link", { name: "本店项目" }).click();
   const catalog = page.getByRole("region", { name: "本店项目" });
-  await expect(catalog.getByRole("button", { name: /临水包厢/ })).toHaveCount(0);
+  await expect(catalog.getByText("临水包厢")).toHaveCount(0);
   await catalog.getByRole("button", { name: "查看全部 7 项" }).click();
-  await expect(catalog.getByRole("button", { name: /临水包厢/ })).toBeVisible();
-  await catalog.getByRole("button", { name: "包厢", exact: true }).click();
-  await expect(catalog.getByRole("button", { name: /家常菜品/ })).toHaveCount(0);
-  await catalog.getByRole("button", { name: /临水包厢/ }).click();
-  await expect(page.getByRole("dialog", { name: "临水包厢" })).toBeVisible();
-  await page.keyboard.press("Escape");
-  await expect(catalog.getByRole("button", { name: /临水包厢/ })).toBeFocused();
+  await expect(catalog.getByText("临水包厢")).toBeVisible();
+  await catalog.getByRole("button", { name: "空间", exact: true }).click();
+  await expect(catalog.getByText(/家常菜品/)).toHaveCount(0);
+  await expect(catalog.getByText("临水包厢")).toBeVisible();
+  await expect(catalog.getByRole("button", { name: /临水包厢/ })).toHaveCount(0);
   expect(visits).toHaveLength(1);
 });
 
@@ -393,7 +394,7 @@ test("草稿按当前表单预览，仅开出片时仍能浏览已发布项目",
     await expect(customer.getByText("当前点位 · 临窗桌台", { exact: true })).toBeVisible();
     await expect(customer.getByRole("link", { name: "AI 帮我出片" })).toHaveAttribute("href", href + "/video");
     await expect(customer.getByRole("link", { name: "写到店评价" })).toHaveCount(0);
-    await expect(customer.getByRole("region", { name: "本店项目" }).getByRole("button", { name: /秋日私房菜/ })).toBeVisible();
+    await expect(customer.getByRole("region", { name: "本店项目" }).getByText("秋日私房菜")).toBeVisible();
     await expect(customer.getByRole("heading", { name: "门店相册" })).toHaveCount(0);
     await expect(customer.getByRole("navigation", { name: "本店栏目" })).toHaveCount(0);
     await customer.goto("/agents/tap-video");
@@ -441,6 +442,8 @@ test("工作台两组导航覆盖十一个入口，高亮随切换、刷新和�
       const scope = page.getByRole("combobox", { name: "门店范围" });
       await expect(scope).toBeVisible();
       await expect(scope.locator('option[value=""]')).toHaveText("所有门店");
+      await expect(page).toHaveURL(/** 等待初始化完成再切店，避免选择被首轮重定向覆盖。 */
+        (url: URL): boolean => url.pathname === route && url.searchParams.has("asOf"));
       if (await scope.inputValue() !== diagnosisShop) await scope.selectOption(diagnosisShop);
       await expect(page.getByRole("combobox", { name: "统计周期" })).toHaveCount(0);
       await expect(page.getByRole("button", { name: "区域经营", exact: true })).toHaveCount(0);
@@ -475,18 +478,46 @@ test("经营总览进入监控和顾客反馈保留同一门店，未配置网�
   await expect(page).toHaveURL("/merchant/reviews" + suffix);
 });
 
-test("监控解锁后仍在工作台内，分屏、全屏和设备树只改变监控区域", async ({ page }) => {
+/** 仅返回固定机位和分屏，不提供视频源，避免监控交互回归依赖实际网关。 */
+async function layoutStore(page: Page): Promise<string> {
   const shop = await registerStore(page, "监控布局体验店");
   const id = shop.merchant.id;
-  const choices = ["入口", "店内"].map((name, i) => ({
+  const choices = ["入口", "店内"].map(/** 两个稳定的机位槽位。 */ (name, i) => ({
     id: "camera" + i, sourceId: "source" + i, name, enabled: true, group: "",
   }));
-  // 机位有固定槽位但没有媒体来源，布局回归不依赖网关和摄像头。
-  await page.route("/api/merchant/shops/" + id + "/monitor", route => route.fulfill({ json: {
-    config: { version: 1, layout: 2, cameras: choices, order: choices.map(c => c.id) },
-    tree: { version: 0, groups: [], devices: choices.map(({ id, name }) => ({ id, name, groupId: null, hidden: false })) },
+  await page.route("/api/merchant/shops/" + id + "/monitor", /** 每次读取均返回双路，其他布局只能来自草稿。 */ route => route.fulfill({ json: {
+    config: { version: 1, layout: 2, cameras: choices, order: choices.map(/** 默认顺序。 */ c => c.id) },
+    tree: { version: 0, groups: [], devices: choices.map(/** 默认显示所有机位。 */ ({ id, name }) => ({ id, name, groupId: null, hidden: false })) },
     sources: [],
   } }));
+  return id;
+}
+
+test("监控布局可在历史导航和刷新后恢复，确认舍弃后不再带回", /** 同一标签页多次重建监控墙。 */ async ({ page }): Promise<void> => {
+  const id = await layoutStore(page);
+  const nav = page.getByRole("navigation", { name: "工作台导航" });
+  const four = page.getByRole("button", { name: "四宫格" });
+  const overview = "/merchant?shop=" + id;
+  page.on("dialog", /** 允许刷新，并在最后一次站内离开时确认舍弃。 */ async dialog => { await dialog.accept(); });
+  await page.goto(overview);
+  await nav.getByRole("link", { name: "门店监控" }).click();
+  await four.click();
+  await expect(four).toHaveAttribute("aria-pressed", "true");
+  await page.goBack();
+  await expect(page).toHaveURL(overview);
+  await page.goForward();
+  await expect(four).toHaveAttribute("aria-pressed", "true");
+  await page.reload();
+  await expect(four).toHaveAttribute("aria-pressed", "true");
+  await nav.getByRole("link", { name: "顾客反馈" }).click();
+  await expect(page).toHaveURL("/merchant/reviews?shop=" + id);
+  await page.goBack();
+  await expect(page.getByRole("button", { name: "双路" })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("button", { name: "保存布局" })).toHaveCount(0);
+});
+
+test("登录后直接进入监控，分屏、全屏和设备树只改变监控区域", /** 核验切店、布局、菜单与导航保护。 */ async ({ page }) => {
+  const id = await layoutStore(page);
   await page.goto("/merchant/monitor?shop=" + id);
   const button = (name: string) => page.getByRole("button", { name, exact: true });
   const nav = page.getByRole("navigation", { name: "工作台导航" });
@@ -495,6 +526,7 @@ test("监控解锁后仍在工作台内，分屏、全屏和设备树只改变�
   await expect(wall).toBeVisible();
   await expect(tree).toBeVisible();
   await expect(button("锁定监控")).toHaveCount(0);
+  await expect(page.getByText(/监控访问码/)).toHaveCount(0);
   await expect(button("热力图")).toHaveCount(0);
   await expect(page.locator("h1")).toHaveText("门店监控");
   await expect(page).toHaveURL(url => url.searchParams.get("shop") === id);
@@ -520,6 +552,17 @@ test("监控解锁后仍在工作台内，分屏、全屏和设备树只改变�
   await button("02 店内").click();
   await expect(tree).toBeHidden();
   await expect(button("选择店内画面")).toHaveAttribute("aria-pressed", "true");
+  const scope = page.getByRole("combobox", { name: "门店范围" });
+  const prompts: string[] = [];
+  page.on("dialog", /** 分别取消切店和站内跳转，保留当前布局。 */ async dialog => {
+    prompts.push(dialog.message());
+    await dialog.dismiss();
+  });
+  await scope.selectOption("");
+  await expect(scope).toHaveValue(id);
+  await nav.getByRole("link", { name: "顾客反馈" }).click();
+  expect(prompts).toEqual([expect.stringContaining("监控布局尚未保存"), expect.stringContaining("监控布局尚未保存")]);
+  await expect(button("九宫格")).toHaveAttribute("aria-pressed", "true");
   await page.setViewportSize({ width: 390, height: 844 });
   await button("更多操作").click();
   await expect(button("锁定监控")).toHaveCount(0);
@@ -529,6 +572,7 @@ test("监控解锁后仍在工作台内，分屏、全屏和设备树只改变�
   await nav.getByRole("link", { name: "顾客反馈" }).click();
   await expect(page).toHaveURL("/merchant/reviews?shop=" + id);
   await expect(wall).toHaveCount(0);
+  expect(prompts).toHaveLength(2);
 });
 
 test("手机仅有一套工作台菜单，切换、收起和当前项均可用", async ({ page }) => {
@@ -716,18 +760,18 @@ test("首页地图：封面首屏按需加载地图，点地址直接展开，�
     await tab("封面").click();
     await expect(hero).toHaveAttribute("data-media-mode", "album");
     await expect(hero.locator("[data-map-mode], .leaflet-container")).toHaveCount(0);
-    await tab("相册 1").click();
-    const gallery = customer.getByRole("dialog", { name: "门店相册" });
-    await gallery.locator('button[aria-haspopup="dialog"]').first().click();
-    await expect(customer.getByRole("dialog", { name: "商家照片" })).toBeVisible();
-    await customer.keyboard.press("Escape");
-    await expect(gallery).toBeVisible();
+    await expect(hero.getByRole("button", { name: /^相册/ })).toHaveCount(0);
+    await expect(customer.getByRole("region", { name: "门店相册" })).toHaveCount(0);
+    const fullCover = customer.getByRole("dialog", { name: "完整封面" });
+    await tab("查看完整封面").click();
+    await expect(fullCover).toBeVisible();
     await customer.goBack();
-    await expect(gallery).toHaveCount(0);
+    await expect(fullCover).toHaveCount(0);
+    await expect(tab("查看完整封面")).toBeFocused();
     await customer.setViewportSize({ width: 390, height: 844 });
     await expect(addressButton).toBeVisible();
     await expect(tab("展开门店位置地图")).toHaveCount(0);
-    await expect(customer.getByRole("dialog", { name: "商家照片" })).toHaveCount(0);
+    await expect(fullCover).toHaveCount(0);
     await addressButton.click({ trial: true });
     const mobile = await service.boundingBox();
     await addressButton.click();
@@ -768,7 +812,7 @@ test("首页地图：无照片门店独立显示标注，顾客只看到已保�
     const hero = customer.locator("[data-media-mode]");
     await expect(hero).toHaveAttribute("data-media-mode", "compact");
     await expectMapAt(hero, oldPin.lat, oldPin.lng);
-    await expect(hero.getByRole("button", { name: "相册", exact: true })).toHaveCount(0);
+    await expect(hero.getByRole("button", { name: /^相册/ })).toHaveCount(0);
     await expect(customer.getByRole("link", { name: "AI 帮我出片" })).toBeVisible();
     await customer.goto("/t/" + other.cards[0].cardId);
     await expectMapAt(hero, 25.04, 102.71);
@@ -869,7 +913,7 @@ test("编辑中的门店切换栏目需确认，关闭预览不修改工作台�
   const shop = await registerStore(page, "未保存保护");
   const path = "/merchant/stores/" + shop.merchant.id;
   const item = { id: randomUUID(), merchantId: shop.merchant.id, name: "家常菜", type: "dish" as const, description: "" };
-  await saveStore(page, { ...shop, items: [item], merchant: { ...shop.merchant, description: "门店简介" } });
+  await saveStore(page, { ...shop, items: [item], merchant: { ...shop.merchant, description: "门店简介".repeat(18) } });
   await page.goto(path);
   const input = page.getByLabel("门店名称", { exact: true });
   await input.fill("尚未保存的名称");
@@ -973,55 +1017,95 @@ test("门店旧草稿可核对但不会覆盖其他窗口已保存的版本", as
   await expect(page.getByText(/最新版本.*其他窗口的新名称/)).toBeVisible();
   await page.getByRole("button", { name: "舍弃旧草稿，使用最新版本" }).click();
   await expect(field).toHaveValue("其他窗口的新名称");
-  await expect(page.getByRole("button", { name: "保存修改", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "保存修改", exact: true })).toHaveCount(0);
 });
 
-test("首页地图：七个视口单栏展示，地图进出保持原位，相册独立分类", async ({ page }) => {
+test("首页地图：七个视口响应式分栏，地图进出保持原位，相册与项目照片独立", /** 核对实际画幅与布局。 */ async ({ page }) => {
   const shop = await registerStore(page, "湘江春精致湘菜");
+  const items: ShopConfig["items"] = Array.from({ length: 4 }, /** 为每一列准备独立项目。 */ (_, index) => ({
+    id: randomUUID(), merchantId: shop.merchant.id, type: "product", name: "招牌菜" + (index + 1), description: "",
+  }));
   const photos: ShopConfig["photos"] = [];
-  for (let i = 0; i < 4; i++) {
+  const gallerySize = 7;
+  for (let i = 0; i < gallerySize + items.length; i++) {
     const uploaded = await page.request.post("/api/merchant/shops/" + shop.merchant.id + "/photos", {
       multipart: { file: { name: "album-" + i + ".png", mimeType: "image/png", buffer: mapTilePng } },
     });
     expect(uploaded.status()).toBe(201);
-    photos.push({ ...(await uploaded.json()).photo, visible: true, cover: i === 0, category: i ? "interior" : "exterior" });
+    const item = items[i - gallerySize];
+    photos.push({ ...(await uploaded.json()).photo, visible: true, cover: i === 0, itemId: item?.id ?? null,
+      category: item ? "item" : i ? "interior" : "exterior" });
   }
   const address = "萧山区蜀山街道御湖城农业局右（邮政银行边上）";
   const mapPin = { source: "manual", crs: "wgs84", label: "门店位置", lat: 30.142, lng: 120.265 } as const;
-  await saveStore(page, { ...shop, enabledApps: ["a1", "a2", "a3"], photos,
+  await saveStore(page, { ...shop, enabledApps: ["a1", "a2", "a3"], items, photos,
     merchant: { ...shop.merchant, name: "湘江春精致湘菜", address, mapPin } });
   await serveMapTiles(page);
   await page.goto("/s/" + shop.merchant.id);
   const hero = page.locator("[data-store-media]").locator("..");
   const addressButton = hero.getByRole("button", { name: address });
   const actions = page.locator('[aria-label="到店服务"] a');
-  const positions = () => actions.evaluateAll(links => links.map(el => el.getBoundingClientRect().toJSON()));
+  const album = page.getByRole("region", { name: "门店相册" });
+  const thumbnails = album.getByRole("button", { name: /浏览第/ });
+  const next = album.getByRole("button", { name: "下一组照片" });
+  const previous = album.getByRole("button", { name: "上一组照片" });
+  const catalog = page.getByRole("region", { name: "本店项目" });
+  /** 记录服务入口的完整外框，以便原位切换前后比较。 */
+  const positions = () => actions.evaluateAll(/** 为各个服务读取独立位置。 */ links =>
+    links.map(/** 获取实际外框。 */ el => el.getBoundingClientRect().toJSON()));
   await expect(actions).toHaveCount(3);
   await expect(page.getByText("湘江春精致湘菜", { exact: true })).toHaveCount(1);
+  await expect(page.getByRole("navigation", { name: "本店栏目" })).toHaveCount(0);
+  await expect(thumbnails).toHaveCount(gallerySize);
+  await expect(thumbnails.first()).toHaveAccessibleName(/浏览第 2 张/);
+  await expect(thumbnails.last()).toHaveAccessibleName(/浏览第 1 张/);
   for (const [width, height] of [[1440, 900], [1280, 720], [1024, 768], [768, 1024], [390, 844], [360, 800], [320, 640]]) {
     await page.setViewportSize({ width, height });
     await addressButton.click({ trial: true });
     const media = (await hero.locator("[data-store-media]").boundingBox())!;
-    expect(media.width).toBeLessThanOrEqual(640);
+    const wide = width >= 1024;
+    const addressBox = (await addressButton.boundingBox())!;
+    if (wide) expect(addressBox.x).toBeGreaterThan(media.x + media.width);
+    else expect(addressBox.y).toBeGreaterThan(media.y + media.height);
     expect(media.width / media.height).toBeCloseTo(16 / 9, 1);
+    const frames = await catalog.locator("[data-cover-frame]").evaluateAll(/** 从实际渲染结果测量项目主图。 */ nodes =>
+      nodes.map(/** 保留画幅和所在行。 */ node => node.getBoundingClientRect().toJSON()));
+    expect(frames).toHaveLength(4);
+    expect(frames[0].width / frames[0].height).toBeCloseTo(3 / 2, 1);
+    expect(frames.filter(/** 统计首行项目列数。 */ frame => frame.y === frames[0].y)).toHaveLength(wide ? 4 : 2);
+    const albumButton = hero.getByRole("button", { name: "相册 " + gallerySize });
+    const albumBox = (await albumButton.boundingBox())!;
+    expect(media.x + media.width - albumBox.x - albumBox.width).toBeLessThan(24);
+    expect(media.y + media.height - albumBox.y - albumBox.height).toBeLessThan(24);
+    await expect(next).toHaveCount(wide ? 1 : 0);
+    const visible = await thumbnails.evaluateAll(/** 计算实际可见张数，包含部分露出的图。 */ nodes => {
+      const row = nodes[0].parentElement!.getBoundingClientRect();
+      return nodes.reduce(/** 只统计横向滚动区内的可见宽度。 */ (sum, node) => {
+        const box = node.getBoundingClientRect();
+        return sum + Math.max(0, Math.min(box.right, row.right) - Math.max(box.left, row.left)) / box.width;
+      }, 0);
+    });
+    if (wide) {
+      expect(visible).toBeGreaterThanOrEqual(3.99);
+      expect(visible).toBeLessThanOrEqual(6.01);
+    } else expect(visible).toBeCloseTo(2.3, 1);
     await expect(hero.locator("[data-cover-frame] img")).toHaveCSS("object-fit", "contain");
     if (width === 1440) {
-      await expect(page.getByRole("region", { name: "门店相册" })).toHaveCount(0);
-      await hero.getByRole("button", { name: "相册 4" }).click();
+      await albumButton.click();
       const gallery = page.getByRole("dialog", { name: "门店相册" });
       const thumbs = gallery.locator('button[aria-haspopup="dialog"]');
-      await expect(thumbs).toHaveCount(4);
+      await expect(thumbs).toHaveCount(gallerySize);
       expect((await thumbs.nth(1).boundingBox())!.y).toEqual((await thumbs.first().boundingBox())!.y);
       expect((await thumbs.nth(2).boundingBox())!.y).toBeGreaterThan((await thumbs.first().boundingBox())!.y);
-      await gallery.getByRole("button", { name: "环境", exact: true }).click();
-      await expect(thumbs).toHaveCount(3);
+      await gallery.getByRole("button", { name: "店内环境", exact: true }).click();
+      await expect(thumbs).toHaveCount(gallerySize - 1);
       await thumbs.first().click();
       const large = page.getByRole("dialog", { name: "商家照片" });
       await large.getByRole("button", { name: "放大图片" }).click();
       await expect(large.getByRole("button", { name: "还原图片" })).toContainText("150%");
       await page.goBack();
       await expect(large).toHaveCount(0);
-      await expect(thumbs).toHaveCount(3);
+      await expect(thumbs).toHaveCount(gallerySize - 1);
       await gallery.getByRole("button", { name: "关闭相册" }).click();
       await expect(gallery).toHaveCount(0);
     }
@@ -1039,6 +1123,28 @@ test("首页地图：七个视口单栏展示，地图进出保持原位，相�
     await hero.getByRole("button", { name: "封面", exact: true }).click();
     await expect(hero).toHaveAttribute("data-media-mode", "album");
   }
+  const thumbnail = thumbnails.first();
+  await thumbnail.click();
+  const viewer = page.getByRole("dialog", { name: "商家照片" });
+  await expect(viewer).toContainText("2 / " + gallerySize);
+  await page.keyboard.press("ArrowRight");
+  await expect(viewer).toContainText("3 / " + gallerySize);
+  await page.keyboard.press("Escape");
+  await expect(thumbnail).toBeFocused();
+  await thumbnail.press("End");
+  await expect(thumbnails.last()).toBeFocused();
+  await expect(thumbnails.last()).toBeInViewport({ ratio: .95 });
+  await thumbnails.last().press("Home");
+  await expect(thumbnail).toBeInViewport({ ratio: .95 });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect(previous).toBeDisabled();
+  await next.click();
+  await expect(thumbnails.last()).toBeInViewport({ ratio: .95 });
+  await expect(next).toBeDisabled();
+  await previous.click();
+  await expect(thumbnail).toBeInViewport({ ratio: .95 });
+  await album.getByRole("button", { name: "查看完整相册" }).click();
+  await expect(page.getByRole("dialog", { name: "门店相册" })).toBeVisible();
 });
 
 test("短栏目共用页底时，点击、后退和直达链接都高亮目标栏目", async ({ page }) => {
@@ -1047,7 +1153,7 @@ test("短栏目共用页底时，点击、后退和直达链接都高亮目标�
     multipart: { file: { name: "cover.png", mimeType: "image/png", buffer: mapTilePng } },
   });
   const { photo } = await uploaded.json();
-  await saveStore(page, { ...shop, merchant: { ...shop.merchant, description: "门店简介" },
+  await saveStore(page, { ...shop, merchant: { ...shop.merchant, description: "门店简介".repeat(18) },
     items: [{ id: randomUUID(), merchantId: shop.merchant.id, name: "家常菜", type: "dish", description: "" }],
     photos: [{ ...photo, visible: true, cover: true }] });
   await page.setViewportSize({ width: 390, height: 844 });

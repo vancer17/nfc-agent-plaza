@@ -3,7 +3,7 @@
  *
  * 覆盖高分草稿回流、低分内部反馈隔离、关键视觉页面和平台入口边界。
  */
-import { expect, test as base, type Page, type Request } from "@playwright/test";
+import { expect, test as base, type Page, type Request } from "./fixtures";
 import { mockNextDraft } from "./mock-a1-draft";
 import { countGraphemes } from "../src/domain/a1/draft-text";
 

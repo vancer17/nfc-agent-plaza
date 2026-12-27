@@ -23,6 +23,7 @@ from uuid import uuid4
 
 from av.error import FFmpegError
 
+from ..ports import MonitorPorts, port
 from .capture import CLOCK, Picture, Sampler, credentials, pictures
 from .detector import Detector, ensure_model
 from .engine import Engine
@@ -124,7 +125,7 @@ def load(
         private = json.load(fp)
     key = private["accessKey"]
     if not re.fullmatch("[0-9a-f]{48}", key):
-        raise ValueError("监控访问码无效")
+        raise ValueError("监控设备密钥无效")
     token = hmac.digest(key.encode(), b"monitor/analytics/snapshot", "sha256").hex()
     sources = _catalog(private["sources"])
     database = root / "shops.sqlite"
@@ -161,9 +162,11 @@ class Sample:
 class Reader:
     """每路独立地读取和解码，只为推理线程保留最后一帧。"""
 
-    def __init__(self, plan: Plan, wake: threading.Event) -> None:
+    def __init__(self, plan: Plan, wake: threading.Event, rtsp_port: int) -> None:
+        """接收已验证的网关端口，为当前机位创建单个读取线程。"""
         self.plan = plan
         self.wake = wake
+        self.rtsp_port = rtsp_port
         self.pending: deque[Sample] = deque(maxlen=1)
         self.stopped = threading.Event()
         self.sock: socket.socket | None = None
@@ -191,7 +194,7 @@ class Reader:
         while not self.stopped.is_set():
             try:
                 self.epoch = uuid4().hex
-                with socket.create_connection(("127.0.0.1", 18554), timeout=12) as sock:
+                with socket.create_connection(("127.0.0.1", self.rtsp_port), timeout=12) as sock:
                     self.sock = sock
                     if self.stopped.is_set():
                         return
@@ -253,8 +256,9 @@ class Reader:
 class Channel:
     """主调度线程独占跟踪器，HTTP 线程只读取一次性替换的观测快照。"""
 
-    def __init__(self, plan: Plan, wake: threading.Event, db: Path) -> None:
-        self.reader = Reader(plan, wake)
+    def __init__(self, plan: Plan, wake: threading.Event, db: Path, rtsp_port: int) -> None:
+        """用当前服务的网关端口取流，统计仍写入原机位的客流库。"""
+        self.reader = Reader(plan, wake, rtsp_port)
         self.db = db
         self.last_run = 0.0
         self.engine: Engine | None = None
@@ -348,9 +352,11 @@ class Channel:
 class Runtime:
     """共享单个推理请求。定期重读授权，按源覆盖旧帧，轮转时给入口少量优先权。"""
 
-    def __init__(self, root: Path, config_path: Path | None = None) -> None:
+    def __init__(self, root: Path, config_path: Path | None = None, rtsp_port: int = MonitorPorts().rtsp) -> None:
+        """每次启动固定网关端口，工作台重载只增删机位订阅。"""
         self.root = root
         self.config_path = config_path
+        self.rtsp_port = rtsp_port
         self.wake = threading.Event()
         self.active: tuple[str, dict[CameraKey, Channel]] = ("", {})
         self.failed = False
@@ -366,7 +372,7 @@ class Runtime:
                 with suppress(sqlite3.Error):
                     channel.stop()
         added = {
-            k: Channel(p, self.wake, self.root / "monitor/traffic.sqlite")
+            k: Channel(p, self.wake, self.root / "monitor/traffic.sqlite", self.rtsp_port)
             for k, p in plans.items()
             if k not in live
         }
@@ -553,12 +559,12 @@ def main() -> None:
     )
     parser.add_argument("--prepare", action="store_true", help="校验并试载模型后退出")
     args = parser.parse_args()
-    snapshot_port = 18555
-    if args.settings:
-        settings = json.loads(args.settings.read_bytes())
-        snapshot_port = settings.get("snapshotPort", snapshot_port)
-        if type(snapshot_port) is not int or not 1024 <= snapshot_port <= 65535:
-            raise ValueError("分析快照端口无效")
+    settings = json.loads(args.settings.read_bytes()) if args.settings else {}
+    if not isinstance(settings, dict):
+        raise ValueError("视觉配置必须是对象")
+    defaults = MonitorPorts()
+    snapshot_port = port(settings.get("snapshotPort", defaults.snapshot), "snapshotPort")
+    rtsp_port = port(settings.get("rtspPort", defaults.rtsp), "rtspPort")
     lower_priority()
     os.umask(0o077)
     path = ensure_model(args.model, args.models, args.download)
@@ -568,7 +574,7 @@ def main() -> None:
     if args.prepare:
         _LOG.info("模型校验与载入成功")
         return
-    runtime = Runtime(root, args.config)
+    runtime = Runtime(root, args.config, rtsp_port)
     stopped = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stopped.set())

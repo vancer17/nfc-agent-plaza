@@ -26,8 +26,7 @@ export default async function CustomerStores({ searchParams }: { searchParams: P
     redirect("/t/" + encodeURIComponent(card.toUpperCase()) + "/experience");
   }
 
-  const { card, shop, overviewHref } = await readWorkspaceEntry("a1", query);
-  const shops = listPublicShops("a1");
+  const { card, shop, overviewHref, shops } = await readWorkspaceEntry("a1", query);
   if (card === undefined) return <ShopAppDirectory app="a1" shops={shops} workspaceEntry={{ shop }} />;
 
   const code = card.toUpperCase();

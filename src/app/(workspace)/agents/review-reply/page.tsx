@@ -5,7 +5,7 @@ import { notFound } from "next/navigation";
 import { Store } from "lucide-react";
 import { MerchantPageHeader } from "@/components/merchant-dashboard/page-header";
 import { B2Workspace } from "@/components/b2/workspace";
-import { resolveMerchantContext } from "@/server/merchant-context";
+import { requireWorkspace } from "@/server/auth/page";
 import { listOwnedShops } from "@/server/shops/store";
 import styles from "@/components/b2/workspace.module.css";
 
@@ -16,7 +16,7 @@ interface PageQuery { shop?: string; feedback?: string; task?: string; mode?: st
 /** 门店范围在服务端确定；每次接口操作还会重新验证实际数据归属。 */
 export default async function Page({ searchParams }: { searchParams: Promise<PageQuery> }) {
   const query = await searchParams;
-  const { owner } = resolveMerchantContext(await headers());
+  const { owner } = requireWorkspace(await headers(), "/agents/review-reply", query);
   const shops = listOwnedShops(owner).map(({ merchant }) => ({
     id: merchant.id, name: merchant.name, categoryLabel: merchant.categoryLabel,
   }));

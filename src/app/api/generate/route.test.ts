@@ -8,6 +8,7 @@ import { NoOutputGeneratedError } from "ai";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ReviewDraftResponseSchema, type ReviewDraftRequest } from "@/domain/a1/schema";
 import { createShop, saveShop } from "@/server/shops/store";
+import { register } from "@/server/auth/accounts";
 import { configureRestaurant } from "../../../../test/fixtures/restaurant";
 import { POST } from "./route";
 
@@ -35,10 +36,10 @@ afterEach(() => vi.unstubAllEnvs());
 afterAll(() => rmSync(directory, { recursive: true, force: true }));
 
 /** 通过真实 HTTP 入口发起一次评价生成请求。 */
-function request(overrides: Partial<ReviewDraftRequest["payload"]> = {}) {
+function request(overrides: Partial<ReviewDraftRequest["payload"]> = {}, cookie = ""): Promise<Response> {
   return POST(new Request("http://localhost/api/generate", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", cookie },
     body: JSON.stringify({
       type: "review_draft",
       requestId,
@@ -154,9 +155,23 @@ describe("POST /api/generate", () => {
     expect(warn.mock.calls.flat().join(" ")).not.toContain(customerNote);
   });
 
-  it("缺少凭据时不调用模型且没有评价正文", async () => {
+  it("缺少凭据时不调用模型且没有评价正文", /** 匿名访问不披露配置细节。 */ async (): Promise<void> => {
     vi.stubEnv("ALIBABA_API_KEY", "");
-    await expectError(await request(), 503, "model_unavailable");
+    const result = await request();
+    expect(await result.clone().text()).not.toMatch(/ALIBABA|百炼/);
+    await expectError(result, 503, "model_not_configured");
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it("只向本店正式账号说明缺失的配置字段", /** 两个会话由真实注册接口绑定不同经营范围。 */ async (): Promise<void> => {
+    vi.stubEnv("DEMO_MERCHANT_OWNER", "test");
+    vi.stubEnv("ALIBABA_API_KEY", "");
+    const headers = new Headers({host:"localhost","x-plaza-local-peer":"1"});
+    const first = await register(headers, {username:"owner",displayName:"经营者",password:"test-password"});
+    const other = await register(headers, {username:"another",displayName:"其他店",password:"test-password"});
+    const managed = await request({}, "plaza_session=" + first.token);
+    expect(await managed.json()).toMatchObject({code:"model_not_configured",error:expect.stringContaining("ALIBABA_API_KEY")});
+    expect(await (await request({}, "plaza_session=" + other.token)).text()).not.toContain("ALIBABA_API_KEY");
     expect(generate).not.toHaveBeenCalled();
   });
 

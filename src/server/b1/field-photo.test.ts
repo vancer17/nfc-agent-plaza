@@ -14,6 +14,8 @@ import {saveWorkspaceUpload,getWorkspaceAttachments} from "./workspace-store";
 import {prepareWorkspaceInput} from "./chat-workspace-inputs";
 import {inspectFieldPhoto, removeFieldPhoto} from "./field-photo";
 
+vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
+
 const token = "4".repeat(64);
 const owner = createHash("sha256").update(token).digest("hex");
 let dir: string, shop: string;

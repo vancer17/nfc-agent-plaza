@@ -8,7 +8,7 @@ RUN npm ci
 
 FROM node-deps AS builder
 COPY . .
-RUN npm run build
+RUN npm run build && npm prune --omit=dev --ignore-scripts && rm -rf .next/cache
 
 FROM python:3.13-slim-bookworm AS vision-deps
 WORKDIR /app
@@ -38,16 +38,16 @@ COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/public ./public
 COPY --from=builder /app/scripts ./scripts
 COPY --from=builder /app/third-party ./third-party
+COPY --from=builder /app/src/config ./src/config
 COPY --from=builder /app/src/server/a1/review-writing ./src/server/a1/review-writing
 COPY --from=builder /app/src/server/b2/review-reply ./src/server/b2/review-reply
 COPY --from=node-deps /usr/local/bin/node /usr/local/bin/node
 COPY --from=vision-deps /opt/b1-vision /opt/b1-vision
-COPY deploy/docker/entrypoints/load-secrets.sh /usr/local/bin/plaza-load-secrets
-RUN chmod 0755 /usr/local/bin/plaza-load-secrets \
+RUN groupadd --gid 1000 plaza \
     && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin plaza \
     && chown -R plaza:plaza /app
 
 USER 1000:1000
 EXPOSE 3189
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/plaza-load-secrets"]
-CMD ["node", "node_modules/next/dist/bin/next", "start", "--hostname", "127.0.0.1", "--port", "3189"]
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["node", "--import", "./scripts/deploy/load-secrets.mts", "node_modules/next/dist/bin/next", "start", "--hostname", "127.0.0.1", "--port", "3189"]

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { GET, PUT } from "@/app/api/merchant/monitor/route";
 import { GET as stream } from "@/app/api/merchant/monitor/analytics/stream/route";
-import { POST as unlock } from "@/app/api/merchant/monitor-session/route";
+import { loginFixture } from "./session-fixture";
 import { createShop, withShopDb } from "@/server/shops/store";
 import { configSchema, type PrivateMonitorConfig } from "./config";
 import { readAnalysisConfig, readMonitorConfig, saveAnalysisConfig, saveMonitorLayout } from "./repository";
@@ -14,10 +14,9 @@ import { readMonitorTree, saveMonitorTree } from "./tree";
 const origin = "http://site.test", owner = "wall-owner", path = origin + "/api/merchant/monitor";
 let root: string, a: string, b: string, foreign: string, cookie: string, auth: PrivateMonitorConfig;
 
-beforeEach(async () => {
+beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "mixed-wall-"));
   vi.stubEnv("SHOP_DATA_DIR", root);
-  vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
   a = createShop(owner, { name: "一店", category: "restaurant" }).merchant.id;
   b = createShop(owner, { name: "二店", category: "restaurant" }).merchant.id;
   foreign = createShop("other", { name: "其他商户", category: "restaurant" }).merchant.id;
@@ -27,10 +26,7 @@ beforeEach(async () => {
       shopId, cameraId: "cam" + n, id: "src" + n, label: "摄像头", main: "rtsp://private/" + n,
     }))) });
   writeFileSync(join(root, "monitor", "config.json"), JSON.stringify(auth), { mode: 0o600 });
-  const response = await unlock(new Request(path + "-session", {
-    method: "POST", headers: { origin }, body: JSON.stringify({ accessKey: auth.accessKey }),
-  }));
-  cookie = response.headers.get("set-cookie")!.split(";")[0];
+  cookie = loginFixture(owner).cookie;
 });
 afterEach(() => {
   vi.unstubAllGlobals();

@@ -10,6 +10,8 @@ import { GET } from "@/app/api/merchant/shops/[id]/diagnosis/chat/history/route"
 import { createShop } from "@/server/shops/store";
 import { analyzeUploadedRows } from "./ava";
 
+vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
+
 vi.mock("./ava", () => ({ analyzeUploadedRows: vi.fn() }));
 const cookie = "b".repeat(64), outsider = "a".repeat(64);
 const owner = createHash("sha256").update(cookie).digest("hex");

@@ -16,6 +16,8 @@ import { reviewReady } from "../../../test/fixtures/review";
 import { createShop, saveShop } from "@/server/shops/store";
 import { RequestError } from "@/server/request";
 
+vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
+
 const generate = vi.hoisted(() => vi.fn());
 vi.mock("@/server/b2/generate", async original => ({
   ...(await original<typeof import("@/server/b2/generate")>()), generateB2Reply: generate,

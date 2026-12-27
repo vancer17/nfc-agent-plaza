@@ -1,5 +1,5 @@
-import { recordA2Entry } from "./entry-scope";
 /** 在服务进程中定时推进持久化任务，前端刷新或关页后仍可生成和取回成片。 */
+import { recordA2Entry } from "./entry-scope";
 import { mkdtemp, open, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { A2Error } from "./http";
@@ -8,7 +8,7 @@ import { applyA2Brand } from "./brand-film";
 import { SHOP_CATEGORIES, type ShopConfig } from "@/domain/shops";
 import { probe, requireVisual } from "@/server/media/processing";
 import { claimGeneration, checkpoint, completeGeneration, generationRefs, jobInput, releaseGeneration, type JobRow, type Progress } from "./generation-store";
-import { LianjingClient, LianjingError, lianjingConfig, modelProblem } from "./lianjing";
+import { GenerationNotReady, LianjingClient, LianjingError, lianjingConfig, modelProblem } from "./lianjing";
 
 /** 下载真实视频后再登记，失败时自动清理不完整的文件。 */
 async function collectFilm(row: JobRow, state: Progress, client: LianjingClient) {
@@ -63,33 +63,33 @@ function directorBrief(shop: ShopConfig, intent: string, textOnly: boolean) {
 
 /** 已发出的旧版请求只按独占上传编号对账。新版按服务账号和本地任务 UUID 重放同一份请求。 */
 async function createProject(row: JobRow, state: Progress, client: LianjingClient,
-  refs: ReturnType<typeof generationRefs>, brief: string) {
+  refs: ReturnType<typeof generationRefs>, brief: string): Promise<string> {
   if (state.creating) {
     const existing = await client.findProjectForUploads(state.uploads, row.created);
     if (!existing) throw new LianjingError("仍未确认已提交的编剧请求，请稍后查看。本次尚未提交视频。", true);
     return existing;
   }
-  const {visitText, idempotency} = await client.capabilities();
-  if (!refs.length && (!visitText || !idempotency))
-    throw new LianjingError("无图出片需要升级连镜服务，请联系经营者或添加参考照片。");
   if (state.pendingProject) {
-    if (!idempotency || state.pendingProject.account !== client.account)
-      throw new LianjingError("生成服务或账号已变更，无法安全重试，请联系经营者核对原任务。");
+    if (state.pendingProject.account !== client.account) throw new GenerationNotReady("account");
     return client.create(state.pendingProject.body);
   }
-  const body = client.projectRequest(state.uploads, refs, brief, idempotency ? row.id : undefined);
-  if (idempotency) state.pendingProject = { account:client.account, body };
-  else state.creating = true;
+  const body = client.projectRequest(state.uploads, refs, brief, row.id);
+  state.pendingProject = { account:client.account, body };
   checkpoint(row, state);
   return client.create(body);
 }
 
 /** 每轮只推进一项任务阶段，提交过的视频按同一幂等键和项目 ID 恢复。 */
-async function advance(row: JobRow, state: Progress, client: LianjingClient) {
+async function advance(row: JobRow, state: Progress, client: LianjingClient): Promise<void> {
   const entry = recordA2Entry(row.card);
   const input = { ...jobInput(row), cardId: entry.cardId };
+  const account = state.account ?? state.pendingProject?.account;
+  if (account && account !== client.account) throw new GenerationNotReady("account");
+  state.account = client.account;
   if (!state.project) {
     const refs = generationRefs(row.owner, input);
+    // 旧版在途请求只能按上传编号对账。新请求在上传和实际建单前再核验一次。
+    if (!state.creating) await client.requireReady();
     if (state.uploads.length < refs.length) {
       state.uploads.push(await client.upload(refs[state.uploads.length]));
       releaseGeneration(row, "planning", state);
@@ -109,15 +109,20 @@ async function advance(row: JobRow, state: Progress, client: LianjingClient) {
 
   if (state.script && !state.renderSubmitted) {
     if (state.renderAttempted) {
-      const previous = (await client.project(state.project)).rounds[0].scripts?.find(item=>item.id === state.script);
+      const previous = (await client.project(state.project)).rounds[0].scripts?.find(
+        /** 只核对已提交的这一份分镜。 */ (item): boolean => item.id === state.script);
       if (previous?.takes?.length) {
         state.renderSubmitted = true;
         releaseGeneration(row, "rendering", state);
         return;
       }
+      // 暂无渲染记录不代表请求没有生效，不重新发起可能计费的请求。
+      if (previous?.status === "failed") throw new LianjingError(modelProblem("video", previous.error));
+      throw new LianjingError("尚未确认视频提交结果，请继续核对原任务。", true);
     }
     // 审片期间经营者可能撤回用途或停用门店。提交付费视频前用当前权限再次解析全部素材。
     generationRefs(row.owner, input);
+    await client.requireReady();
     if (state.edited && row.plan && state.format) await client.edit(state.script, state.format, row.plan);
     state.renderAttempted = true;
     checkpoint(row, state);
@@ -158,18 +163,31 @@ async function advance(row: JobRow, state: Progress, client: LianjingClient) {
   releaseGeneration(row, state.renderSubmitted ? "rendering" : "planning", state, { delay: state.renderSubmitted ? 5000 : 2000 });
 }
 
+/** 推进一次租约。外部依赖短时中断时有限退避，超出预算也保留原任务和对账依据。 */
 export async function advanceGeneration(): Promise<boolean> {
   const row = claimGeneration();
   if (!row) return false;
   const state = JSON.parse(row.progress) as Progress;
+  const started = Date.now();
   try {
     await advance(row, state, new LianjingClient(lianjingConfig()));
+    if (row.attempts) console.info(`[A2] job=${row.id} stage=${row.status} recovered durationMs=${Date.now() - started}`);
   } catch (error) {
     const known = error instanceof LianjingError || error instanceof A2Error;
-    if (!known) console.error("[A2] 任务处理失败", row.id, error instanceof Error ? error.name : "unknown");
-    const retry = error instanceof LianjingError && error.transient && row.attempts < 6;
+    const interrupted = error instanceof LianjingError && (error.transient || error.authentication);
+    const retry = interrupted && row.attempts < 6;
+    if (interrupted && !retry && !state.output) state.resumeStage = row.status;
+    const category = error instanceof GenerationNotReady ? error.reason :
+      interrupted ? "interrupted" : known ? "rejected" : "unexpected";
+    if (!retry || !row.attempts) {
+      console.warn(`[A2] job=${row.id} stage=${row.status} error=${category} retry=${retry} durationMs=${Date.now() - started}`);
+    }
     const message = known ? error.message : "连镜返回的数据或成片无法读取，请联系经营者核对生成服务。";
-    releaseGeneration(row, retry ? row.status : "failed", state, { retry, error: retry ? undefined : message, delay: retry ? Math.min(60000, 3000 * 2**row.attempts) : 0 });
+    const pending = state.renderAttempted && !state.renderSubmitted
+      ? "正在核对视频提交结果，请勿重复创建任务。" : "出片服务暂时中断，已保留进度。";
+    releaseGeneration(row, retry ? row.status : "failed", state, {
+      retry, error: interrupted ? pending : message, delay: retry ? Math.min(60000, 3000 * 2**row.attempts) : 0,
+    });
   }
   return true;
 }

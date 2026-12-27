@@ -6,6 +6,7 @@
  */
 import { isShopAppOpen, reviewSelectionKey, shopTagOptions } from "@/domain/shops";
 import { getShopByCard } from "@/server/shops/store";
+import { canDiagnoseGeneration } from "@/server/shops/generation-access";
 import { getA1ServerConfig } from "@/config/server-env";
 import { ReviewDraftRequestSchema } from "@/domain/a1/schema";
 import { A1GenerationError, generateA1Draft } from "@/server/a1/generate-draft";
@@ -67,7 +68,12 @@ export async function POST(request: Request): Promise<Response> {
     return Response.json(draft);
   } catch (error) {
     if (error instanceof A1GenerationError) {
-      return Response.json({ code: error.code, error: error.message }, { status: error.status });
+      const message = error.code === "model_not_configured" && canDiagnoseGeneration(request, merchant.id)
+        ? "评价生成尚未配置百炼密钥，请联系运维人员配置 ALIBABA_API_KEY。"
+        : error.message;
+      return Response.json({ code: error.code, error: message }, {
+        status: error.status, headers: { "Cache-Control": "private, no-store", Vary: "Cookie" },
+      });
     }
     // 配置校验等内部错误可能含有供应商信息，不应传到顾客页面。
     console.error(`[A1] requestId=${input.requestId} error=generation_config`);

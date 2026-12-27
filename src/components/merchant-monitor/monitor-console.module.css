@@ -17,7 +17,3 @@
 }
 .prompt>svg {color:var(--accent-deep)}
 .prompt h2 {color:var(--ink); font-weight:650; font-size:1.15rem}
-.choices {display:flex; align-items:center; flex-wrap:wrap; gap:.6rem}
-.choices {max-width:100%; justify-content:center; margin-top:.5rem}
-.choices input {min-width:0; max-width:100%; border:1px solid var(--line); border-radius:.5rem; padding:.5rem .8rem; color:var(--ink)}
-.choices a {white-space:normal; overflow-wrap:anywhere; max-width:100%}

@@ -4,8 +4,8 @@ name: 发布容器镜像
 on:
   workflow_dispatch:
   push:
-    tags:
-      - "v*"
+    branches: ["release/**"]
+    tags: ["v*"]
 
 permissions:
   contents: read
@@ -27,6 +27,8 @@ jobs:
             dockerfile: deploy/docker/web.Dockerfile
           - image: plaza-monitor
             dockerfile: deploy/docker/monitor.Dockerfile
+          - image: plaza-lianjing
+            dockerfile: deploy/docker/lianjing.Dockerfile
           - image: plaza-tunnel
             dockerfile: deploy/docker/tunnel.Dockerfile
     steps:
@@ -38,19 +40,36 @@ jobs:
         run: echo "IMAGE_REPOSITORY=${REGISTRY}/${GITHUB_REPOSITORY_OWNER,,}/nfc-agent-plaza" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
+        if: startsWith(github.ref, 'refs/tags/')
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: 构建并推送 linux/amd64 镜像
+      - name: 多阶段构建并导出 linux/amd64 镜像
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64
-          push: true
-          tags: |
-            ${{ env.IMAGE_REPOSITORY }}/${{ matrix.image }}:${{ github.sha }}
-            ${{ env.IMAGE_REPOSITORY }}/${{ matrix.image }}:${{ github.ref_name }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # 发布分支先交付可校验的离线包，正式标签再推送镜像仓库。
+          push: ${{ startsWith(github.ref, 'refs/tags/') }}
+          tags: ${{ env.IMAGE_REPOSITORY }}/${{ matrix.image }}:${{ github.sha }}
+          outputs: ${{ !startsWith(github.ref, 'refs/tags/') && 'type=docker,dest=/tmp/image.tar' || '' }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,scope=${{ matrix.image }},mode=max
+      - name: 生成离线包和校验摘要
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        run: |
+          cd /tmp
+          gzip -1 image.tar
+          sha256sum image.tar.gz > image.sha256
+      - uses: actions/upload-artifact@v4
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        with:
+          name: ${{ matrix.image }}-${{ github.sha }}
+          path: |
+            /tmp/image.tar.gz
+            /tmp/image.sha256
+          compression-level: 0
+          retention-days: 2
+          if-no-files-found: error

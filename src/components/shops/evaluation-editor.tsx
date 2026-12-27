@@ -1,252 +1,306 @@
-/** 经营者配置通用和各评价项目专属的评价项、类型与照片。 */
+/** 门店工作台的本店项目和全店标签。项目、标签及关联照片只在抽屉确认时合并到门店草稿。 */
 "use client";
 
-import { useState } from "react";
-import { ArrowDown, ArrowUp, Armchair, Box, ChevronDown, DoorOpen, Package, Plus, Search, Trash2 } from "lucide-react";
+import { useEffect, useRef, useState, type ChangeEvent, type ReactElement } from "react";
+import { Armchair, Box, DoorOpen, Package, Plus, Search, Trash2 } from "lucide-react";
 import { CATALOG_ITEM_TYPE, type CatalogItem } from "@/domain/a1/schema";
 import {
-  CATALOG_ITEM_TYPE_OPTIONS,
-  catalogItemTypeLabel,
-  normalizedCatalogItemType,
-  type CatalogItemDisplayType,
+  CATALOG_ITEM_TYPE_OPTIONS, catalogItemTypeLabel, normalizedCatalogItemType, type CatalogItemDisplayType,
 } from "@/domain/catalog-items";
-import { orderedReviewTemplates } from "@/config/review-templates";
-import { shopTagOptions, type ShopConfig, type ShopFact } from "@/domain/shops";
+import { SHOP_CATALOG_LIMITS, selectItemCover, shopConfigSchema, shopFactSchema, type ShopConfig, type ShopFact, type ShopPhoto } from "@/domain/shops";
 import { createAnonymousId } from "@/lib/anonymous-id";
+import { EditorDrawer } from "@/components/merchant-shell/editor-drawer";
+import { ConfirmDialog } from "@/components/merchant-shell/confirm-dialog";
+import { CoverFrame } from "./cover-frame";
 import { ShopPhotoEditor } from "./photo-editor";
-import { EditorDrawer } from "./editor-drawer";
+import { TagFields } from "./tag-fields";
+import { hasStoreChanges } from "./store-draft";
+import { shopPhotoUrl } from "./store-gallery";
 import styles from "./stores.module.css";
 import layout from "./catalog-album.module.css";
 
 const ITEM_ICONS = {
+  /** 商品。 */
   product: Box,
+  /** 场地。 */
   space: DoorOpen,
+  /** 套餐。 */
   package: Package,
+  /** 服务。 */
   service: Box,
+  /** 座位。 */
   seat: Armchair,
+  /** 自定义类型。 */
   custom: Box,
 } as const satisfies Record<CatalogItemDisplayType, typeof Box>;
 
-type EditorProps = {
+/** 全店标签抽屉接收门店草稿及发布校验反馈。 */
+interface TagEditorProps {
   shop: ShopConfig;
   onChange: (next: ShopConfig) => void;
-  uploading: boolean;
-  onUploadingChange: (busy: boolean) => void;
-  onPhotosChange: (photos: ShopConfig["photos"]) => void;
-};
-
-/** 管理一组评价项的统计维度、顾客可选描述、启用状态和展示顺序。 */
-function FactEditor({ shop, itemId, onChange }: Pick<EditorProps, "shop" | "onChange"> & { itemId: string | null }) {
-  const [opened, setOpened] = useState<string | null>(null);
-  const [templateId, setTemplateId] = useState("");
-  const facts = shop.facts.filter((fact) => fact.itemId === itemId);
-  const inherited = itemId ? shopTagOptions(shop, itemId).filter((fact) => fact.itemId === null) : [];
-  const dimensionList = "dimensions-" + (itemId ?? "shop");
-  const templates = orderedReviewTemplates(shop.merchant.category);
-  const selectedTemplate = templates.find((template) => template.id === templateId);
-
-  /** 修改当前评价项并保持其他项目与通用配置不变。 */
-  function updateFact(id: string, patch: Partial<ShopFact>) {
-    onChange({
-      ...shop,
-      facts: shop.facts.map((fact) => fact.itemId === itemId && fact.id === id ? { ...fact, ...patch } : fact),
-    });
-  }
-
-  /** 在当前范围新增一项空白评价，统计维度可由经营者稍后补充。 */
-  function addFact(dimension = "", label = "") {
-    const id = createAnonymousId();
-    onChange({ ...shop, facts: [...shop.facts, { id, itemId, dimension, label, enabled: true }] });
-    setOpened(id);
-  }
-
-  /** 把显式选中的模板复制到通用评价项，已有同文案选项不重复添加。 */
-  function importTemplate() {
-    if (!selectedTemplate) return;
-    const labels = new Set(facts.map((fact) => fact.label));
-    const added = selectedTemplate.facts.filter((fact) => !labels.has(fact.label)).map((fact) => ({
-      id: createAnonymousId(),
-      itemId,
-      dimension: fact.dimension,
-      label: fact.label,
-      enabled: true,
-    }));
-    if (added.length) onChange({ ...shop, facts: [...shop.facts, ...added] });
-    setTemplateId("");
-  }
-
-  /** 在当前范围内交换两项的顺序，供顾客端按经营者期望展示。 */
-  function moveFact(fact: ShopFact, sibling: ShopFact) {
-    const ordered = [...shop.facts];
-    const from = ordered.indexOf(fact);
-    const to = ordered.indexOf(sibling);
-    [ordered[from], ordered[to]] = [ordered[to], ordered[from]];
-    onChange({ ...shop, facts: ordered });
-  }
-
-  return <section className={styles.section}>
-    <h3>{itemId ? "项目专属评价项" : "通用评价项"}</h3>
-    <p className={styles.hint}>{itemId ? "顾客选择这个项目后，可以勾选以下描述。" : "通用评价项适用于所有项目，顾客跳过项目时也可以选择。"}</p>
-    {!itemId && <div className={styles.actions}>
-      <label className={styles.field}>评价模板（可选）<select value={templateId} onChange={(event) => setTemplateId(event.target.value)}>
-        <option value="">选择评价模板</option>
-        {templates.map((template) => <option key={template.id} value={template.id}>{template.name}</option>)}
-      </select></label>
-      <button type="button" className="b-button-secondary" disabled={!selectedTemplate} onClick={importTemplate}>导入所选模板</button>
-      {selectedTemplate && <small>{selectedTemplate.description} 导入后仍可修改或删除。</small>}
-    </div>}
-    <datalist id={dimensionList}>{Array.from(new Set(shop.facts.map((fact) => fact.dimension).filter(Boolean))).map((dimension) => <option key={dimension} value={dimension} />)}</datalist>
-    {facts.length > 0 ? <div className={styles.facts}>{facts.map((fact, index) => <div key={fact.id} className={styles.fact}>
-      <div className={styles.factHead}>
-        <label className={styles.check} title={fact.enabled ? "停用此评价项" : "启用此评价项"}><input type="checkbox" checked={fact.enabled} aria-label={"启用 " + (fact.label || "新评价项")} onChange={(event) => updateFact(fact.id, { enabled: event.target.checked })} /></label>
-        <button type="button" className={styles.factToggle} aria-expanded={opened === fact.id} onClick={() => setOpened(opened === fact.id ? null : fact.id)}>
-          <span>{fact.label || "新评价项"}</span><small>{fact.dimension || "未分组"}</small><ChevronDown size={14} />
-        </button>
-        <button className={styles.iconBtn} type="button" disabled={index === 0} title="上移" aria-label={"上移 " + fact.label} onClick={() => moveFact(fact, facts[index - 1])}><ArrowUp size={15} /></button>
-        <button className={styles.iconBtn} type="button" disabled={index === facts.length - 1} title="下移" aria-label={"下移 " + fact.label} onClick={() => moveFact(fact, facts[index + 1])}><ArrowDown size={15} /></button>
-      </div>
-      {opened === fact.id && <div className={styles.factBody}>
-        <div className={styles.grid}>
-          <label className={styles.field}>统计维度（选填）<input list={dimensionList} maxLength={40} value={fact.dimension} placeholder="例如：服务、环境" onChange={(event) => updateFact(fact.id, { dimension: event.target.value })} /></label>
-          <label className={styles.field}>顾客可勾选描述<input maxLength={40} value={fact.label} placeholder="例如：服务态度友好" onChange={(event) => updateFact(fact.id, { label: event.target.value })} /></label>
-        </div>
-        <div className={styles.actions}>
-          <button className={styles.textAction} type="button" disabled={!fact.dimension.trim()} onClick={() => addFact(fact.dimension)}>给此维度添加另一项描述</button>
-          <button className={styles.subtleDanger} type="button" onClick={() => onChange({ ...shop, facts: shop.facts.filter((entry) => entry.itemId !== itemId || entry.id !== fact.id) })}><Trash2 size={14} />移除此评价项</button>
-        </div>
-      </div>}
-    </div>)}</div> : <div className={layout.empty}><p>{itemId ? "尚未添加项目专属评价项" : "尚未添加通用评价项"}</p><small>{itemId ? "可直接添加，或让顾客使用上方通用评价项。" : "可手动添加，也可从模板一次导入。"}</small></div>}
-    <div className={styles.actions}>
-      <button type="button" className="b-button-secondary" onClick={() => addFact()}><Plus size={15} />添加评价项</button>
-    </div>
-    {inherited.length > 0 && <div className={styles.inherited}><b>同时适用的通用评价项</b><div className={styles.chips}>{inherited.map((fact) => <span key={fact.tagId}>{fact.label}</span>)}</div></div>}
-  </section>;
+  onDismiss: () => void;
+  initialError?: string;
 }
 
-/** 展示并维护门店评价项目；项目类型仅作为选填展示属性，不随行业写死。 */
-export function EvaluationEditor({ shop, onChange, uploading, onUploadingChange, onPhotosChange }: EditorProps) {
-  const [selected, setSelected] = useState<string | null>(null);
-  const [commonOpen, setCommonOpen] = useState(false);
+/** 本店项目列表允许整店保存时打开待修正的旧草稿项目。 */
+interface EditorProps extends Pick<TagEditorProps, "shop" | "onChange"> {
+  uploading: boolean;
+  onUploadingChange: (busy: boolean) => void;
+  openItemId?: string | null;
+  onItemClose?: () => void;
+}
+
+/** 无项目时只维护全店标签，项目详情额外维护专属照片。 */
+interface ScopeProps extends TagEditorProps {
+  original?: CatalogItem;
+  uploading?: boolean;
+  onUploadingChange?: EditorProps["onUploadingChange"];
+}
+
+/** 标签校验错误携带范围内稳定编号，用于展开对应字段。 */
+interface TagIssue {
+  message: string;
+  id?: string;
+  itemId?: string | null;
+}
+
+/** 标签在同一范围内必须有内容且不能重名，允许专属标签覆盖同名全店标签。 */
+export function labelIssue(facts: ShopFact[], itemId?: string | null): TagIssue | undefined {
+  const labels = new Set<string>();
+  for (const fact of facts) {
+    if (itemId !== undefined && fact.itemId !== itemId) continue;
+    const scope = { id: fact.id, itemId: fact.itemId };
+    const label = fact.label.trim();
+    const key = JSON.stringify([fact.itemId, label]);
+    if (!label) return { ...scope, message: "请填写标签内容。" };
+    if (labels.has(key)) return { ...scope, message: "标签内容重复，请修改或移除。" };
+    if (!shopFactSchema.safeParse(fact).success) return { ...scope, message: "请检查标签内容与统计维度。" };
+    labels.add(key);
+  }
+}
+
+/** 将应用配置中的全店标签作为独立编辑入口。 */
+export function StoreTagEditor(props: TagEditorProps): ReactElement {
+  return <ScopeDrawer {...props} />;
+}
+
+/** 抽屉持有项目内容及照片副本，取消和关闭丢弃全部未应用的子编辑。 */
+function ScopeDrawer({ shop, original, onChange, onDismiss, initialError, uploading, onUploadingChange }: ScopeProps): ReactElement {
+  const [item, setItem] = useState(original);
+  const [draftPhotos, setPhotos] = useState(shop.photos);
+  // 编辑全店标签期间，门店相册可能仍有完成上传的照片。
+  const photos = original ? draftPhotos : shop.photos;
+  const [facts, setFacts] = useState(shop.facts);
+  const [removing, setRemoving] = useState(false);
+  const nameInput = useRef<HTMLInputElement>(null);
+  const itemId = original?.id ?? null;
+  const [error, setError] = useState<TagIssue | undefined>(
+    /** 旧草稿包含无效标签时直接展开需修正的标签。 */
+    (): TagIssue | undefined => labelIssue(shop.facts, itemId) ?? (initialError ? { message: initialError } : undefined),
+  );
+  const itemIndex = shop.items.findIndex(/** 按稳定标识定位原项目。 */ (entry: CatalogItem): boolean => entry.id === itemId);
+  const exists = itemIndex >= 0;
+  const missingName = exists && !original?.name.trim();
+  useEffect(
+    /** 恢复旧草稿时，优先定位缺少名称的项目。 */
+    (): void => { if (missingName) nameInput.current?.focus(); },
+    [missingName],
+  );
+  const dirty = JSON.stringify(item) !== JSON.stringify(original) || hasStoreChanges({ ...shop, facts, photos }, shop);
+
+  /** 写入项目局部字段，保留稳定编号和未修改的历史类型。 */
+  function patch(changes: Partial<CatalogItem>): void {
+    if (item) setItem({ ...item, ...changes });
+    setError(undefined);
+  }
+
+  /** 将显示类型选项映射回稳定类型。 */
+  function chooseType(event: ChangeEvent<HTMLSelectElement>): void {
+    for (const option of CATALOG_ITEM_TYPE_OPTIONS) {
+      if (option.value === event.target.value) patch({ type: option.value });
+    }
+  }
+
+  /** 归一化当前范围的标签，其他项目及停用标签继续保留。 */
+  function apply(): void {
+    if (item && !item.name.trim()) {
+      setError({ message: "请填写项目名称。" });
+      nameInput.current?.focus();
+      return;
+    }
+    const issue = labelIssue(facts, itemId);
+    if (issue) { setError(issue); return; }
+    if (!dirty) { onDismiss(); return; }
+    const next = { ...shop, photos, facts: facts.map(
+      /** 仅裁剪当前作用域的首尾空格。 */
+      (fact: ShopFact): ShopFact => fact.itemId === itemId
+        ? { ...fact, label: fact.label.trim(), dimension: fact.dimension.trim() } : fact,
+    ) };
+    if (item) {
+      const normalized = { ...item, name: item.name.trim(), description: item.description.trim() };
+      if (normalized.typeLabel !== undefined) normalized.typeLabel = normalized.typeLabel.trim() || undefined;
+      next.items = [...shop.items];
+      if (exists) next.items[itemIndex] = normalized;
+      else next.items.push(normalized);
+      if (!shopConfigSchema.shape.items.element.safeParse(normalized).success) {
+        setError({ message: "请检查项目名称与说明。" });
+        return;
+      }
+      if (!exists && next.items.length > SHOP_CATALOG_LIMITS.items) {
+        setError({ message: "项目数量已达上限。" });
+        return;
+      }
+    }
+    if (next.facts.length > SHOP_CATALOG_LIMITS.facts) {
+      setError({ message: "标签数量已达上限，请移除部分标签。" });
+      return;
+    }
+    if (hasStoreChanges(next, shop)) onChange(next);
+    onDismiss();
+  }
+
+  /** 确认后仅移除该项目及其专属标签和照片，保留全店配置。 */
+  function remove(): void {
+    if (!original || !exists) return;
+    onChange({
+      ...shop,
+      items: shop.items.filter(/** 保留其他项目。 */ (entry: CatalogItem): boolean => entry.id !== itemId),
+      facts: shop.facts.filter(/** 保留全店及其他项目标签。 */ (fact: ShopFact): boolean => fact.itemId !== itemId),
+      photos: shop.photos.filter(/** 保留其他归属的照片。 */ (photo: ShopPhoto): boolean => photo.itemId !== itemId),
+    });
+    onDismiss();
+  }
+
+  return <EditorDrawer title={original ? original.name || (exists ? "编辑项目" : "添加项目") : "全店标签"}
+    onDismiss={onDismiss} onApply={apply} dirty={dirty} error={missingName && !item?.name.trim() ? "请填写项目名称。" : error?.message} locked={uploading}
+    footer={exists && <button className={styles.subtleDanger} type="button" disabled={uploading}
+      onClick={/** 展示移除影响。 */ (): void => setRemoving(true)}><Trash2 size={15} />移除项目</button>}>
+    {item && <section className={layout.formBlock}>
+      <div className={styles.grid}>
+        <label className={styles.field}>项目名称<input ref={nameInput} maxLength={80} value={item.name}
+          onChange={/** 更新项目名称。 */ (event: ChangeEvent<HTMLInputElement>): void => patch({ name: event.target.value })} /></label>
+        <label className={styles.field}>项目类型<select value={normalizedCatalogItemType(item.type)} onChange={chooseType}>
+          {CATALOG_ITEM_TYPE_OPTIONS.map(
+            /** 通用展示类型不含旧领域标识。 */
+            (option): ReactElement => <option key={option.value} value={option.value}>{option.label}</option>,
+          )}
+        </select></label>
+        <label className={styles.field}>类型显示名称（选填）<input maxLength={24} value={item.typeLabel ?? ""} placeholder="如房型、护理项目"
+          onChange={/** 修改类型展示文案。 */ (event: ChangeEvent<HTMLInputElement>): void => patch({ typeLabel: event.target.value || undefined })} /></label>
+      </div>
+    </section>}
+    {item && <ShopPhotoEditor shopId={shop.merchant.id} itemId={item.id} photos={photos} onChange={setPhotos}
+      mainPhotoId={item.mainPhotoId} onUploadingChange={onUploadingChange}
+      onMainPhotoChange={/** 应用项目时一并合并主图引用和照片。 */ (mainPhotoId: string | null): void => patch({ mainPhotoId })} />}
+    {item && <label className={styles.field}>项目说明（选填）<input maxLength={600} value={item.description}
+      onChange={/** 更新项目说明。 */ (event: ChangeEvent<HTMLInputElement>): void => patch({ description: event.target.value })} /></label>}
+    <TagFields shop={{ ...shop, facts }} itemId={itemId} invalid={error?.id}
+      onChange={/** 编辑后撤销当前标签的错误提示。 */ (next: ShopFact[]): void => { setFacts(next); setError(undefined); }} />
+    {removing && <ConfirmDialog title="移除项目" confirmLabel="确认移除" onConfirm={remove}
+      onCancel={/** 继续编辑。 */ (): void => setRemoving(false)}>同时移除「{original?.name || "未命名项目"}」的专属标签和照片。保存门店后生效。</ConfirmDialog>}
+  </EditorDrawer>;
+}
+
+/** 列出本店项目，在单独抽屉内创建和修改。 */
+export function EvaluationEditor({ shop, onChange, uploading, onUploadingChange, openItemId, onItemClose }: EditorProps): ReactElement {
+  const [selected, setSelected] = useState<CatalogItem | null>(null);
   const [query, setQuery] = useState("");
   const [type, setType] = useState<CatalogItemDisplayType | "all">("all");
-  const [newId, setNewId] = useState<string | null>(null);
-  const item = shop.items.find((entry) => entry.id === selected);
-  const common = shop.facts.filter((fact) => !fact.itemId && fact.enabled);
+  const current = shop.items.find(
+    /** 旧草稿校验优先打开定位的项目。 */
+    (entry: CatalogItem): boolean => entry.id === openItemId,
+  ) ?? selected;
   const toolsVisible = shop.items.length > 6;
   const term = toolsVisible ? query.trim().toLocaleLowerCase() : "";
-  const activeType = toolsVisible ? type : "all";
-  const visible = shop.items.filter((entry) => {
-    const normalized = normalizedCatalogItemType(entry.type);
-    return (activeType === "all" || normalized === activeType) && entry.name.toLocaleLowerCase().includes(term);
-  });
-  const availableTypes = new Set(shop.items.map((entry) => normalizedCatalogItemType(entry.type)));
-  const typeOptions = CATALOG_ITEM_TYPE_OPTIONS.filter((option) => availableTypes.has(option.value));
-  const photos = new Map<string, ShopConfig["photos"]>();
+  const availableTypes = new Set<CatalogItemDisplayType>();
+  for (const item of shop.items) availableTypes.add(normalizedCatalogItemType(item.type));
+  const activeType = toolsVisible && type !== "all" && availableTypes.has(type) ? type : "all";
+  const visible = shop.items.filter(
+    /** 搜索与类型筛选共同决定列表。 */
+    (entry: CatalogItem): boolean => (activeType === "all" || normalizedCatalogItemType(entry.type) === activeType)
+      && entry.name.toLocaleLowerCase().includes(term),
+  );
+  const typeOptions = CATALOG_ITEM_TYPE_OPTIONS.filter(
+    /** 只提供本店已有类型。 */
+    (option): boolean => availableTypes.has(option.value),
+  );
+  const photos = new Map<string, ShopPhoto[]>();
   for (const photo of shop.photos) {
     if (!photo.itemId) continue;
     const group = photos.get(photo.itemId);
     if (group) group.push(photo);
     else photos.set(photo.itemId, [photo]);
   }
-  const factCounts = new Map<string, number>();
+  const counts = new Map<string, number>();
   for (const fact of shop.facts) {
-    if (fact.itemId && fact.enabled) factCounts.set(fact.itemId, (factCounts.get(fact.itemId) ?? 0) + 1);
+    if (fact.itemId && fact.enabled) counts.set(fact.itemId, (counts.get(fact.itemId) ?? 0) + 1);
   }
 
-  /** 新增通用项目，类型默认未分类；列表正在按某类型筛选时才沿用该类型。 */
-  function addItem() {
-    const id = createAnonymousId();
-    const defaultType = activeType === "all" ? CATALOG_ITEM_TYPE.CUSTOM : activeType;
-    onChange({ ...shop, items: [...shop.items, { id, merchantId: shop.merchant.id, type: defaultType, name: "", description: "" }] });
-    setNewId(id);
-    setSelected(id);
-  }
-
-  /** 修改当前项目的名称、说明或展示类型，保持稳定标识不变。 */
-  function patchItem(changes: Partial<CatalogItem>) {
-    if (item) onChange({ ...shop, items: shop.items.map((entry) => entry.id === item.id ? { ...entry, ...changes } : entry) });
-  }
-
-  /** 关闭新建抽屉时清理完全空白的项目，避免留下无名称记录。 */
-  function closeItem() {
-    if (item && item.id === newId && !item.name.trim() && !item.description.trim() && !item.typeLabel?.trim()
-      && !shop.facts.some((fact) => fact.itemId === item.id) && !photos.has(item.id)) {
-      onChange({ ...shop, items: shop.items.filter((entry) => entry.id !== item.id) });
-    }
-    setNewId(null);
-    setSelected(null);
-  }
-
-  /** 删除项目及其专属评价项、照片；通用评价项保持不变。 */
-  function removeItem() {
-    if (!item || !window.confirm("从门店移除这个评价项目及其专属评价项、照片？保存后生效。")) return;
-    onChange({
-      ...shop,
-      items: shop.items.filter((entry) => entry.id !== item.id),
-      facts: shop.facts.filter((fact) => fact.itemId !== item.id),
-      photos: shop.photos.filter((photo) => photo.itemId !== item.id),
+  /** 新增项目仅创建局部对象，不污染外部门店草稿。 */
+  function addItem(): void {
+    setSelected({
+      id: createAnonymousId(), merchantId: shop.merchant.id, name: "", description: "",
+      type: activeType === "all" ? CATALOG_ITEM_TYPE.CUSTOM : activeType,
     });
-    setNewId(null);
-    setSelected(null);
   }
 
-  return <div className={styles.stack}>
-    <section className={layout.panel}>
-      <header className={layout.panelHead}>
-        <div><h2>评价项目 <span className={layout.count}>({shop.items.length})</span></h2><p>顾客可以选择具体商品、服务或空间；不选择项目时也可使用通用评价。</p></div>
-        <button type="button" className="b-button-primary" disabled={uploading} onClick={addItem}><Plus size={16} />添加评价项目</button>
-      </header>
-      <div className={layout.generalGroup} aria-label="通用评价">
-        <div className={layout.generalHead}>
-          <div><strong>通用评价</strong><small>不选择具体项目时使用，也适用于所有项目。</small></div>
-          <button className={layout.textButton} type="button" onClick={() => setCommonOpen(true)}>{common.length ? "管理通用评价项" : "添加或导入通用评价项"}</button>
-        </div>
-        <div className={layout.chipList}>{common.slice(0, 6).map((fact) => <span className={layout.pill} key={fact.id}>{fact.label}</span>)}
-          {common.length === 0 && <small>尚未启用通用评价项，可从模板导入或手动添加。</small>}{common.length > 6 && <small>共 {common.length} 项</small>}</div>
-      </div>
-      {toolsVisible && <div className={layout.toolbar}>
-        <label className={layout.search}><Search size={16} /><input aria-label="搜索评价项目" placeholder="搜索评价项目" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
-        {typeOptions.length > 1 && <select className={layout.select} aria-label="按项目类型筛选" value={type} onChange={(event) => setType(event.target.value as typeof type)}>
-          <option value="all">全部类型</option>{typeOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-        </select>}
-      </div>}
-      {visible.length ? <table className={layout.table}><thead><tr><th scope="col">项目名称</th><th scope="col">项目类型</th><th scope="col">专属评价项</th><th scope="col">项目照片</th><th scope="col">操作</th></tr></thead>
-        <tbody>{visible.map((entry) => {
-          const pictures = photos.get(entry.id) ?? [];
-          const thumb = pictures.find((photo) => photo.visible) ?? pictures[0];
-          const normalized = normalizedCatalogItemType(entry.type);
-          const Icon = ITEM_ICONS[normalized];
-          const name = entry.name || "未命名项目";
-          return <tr key={entry.id}>
-            <th scope="row"><div className={layout.identity}><span className={layout.thumb} data-kind={normalized}>
-              {thumb ? /* eslint-disable-next-line @next/next/no-img-element -- 私有缩略图需要携带经营者凭证。 */
-                <img alt="" src={`/api/merchant/shops/${encodeURIComponent(shop.merchant.id)}/photos/${thumb.id}?size=thumb`} /> : <Icon size={19} />}
-            </span><strong>{name}</strong></div></th>
-            <td><span className={layout.pill}>{catalogItemTypeLabel(entry)}</span></td><td data-label="专属评价项">{factCounts.get(entry.id) ?? 0} 项</td><td data-label="照片">{pictures.length} 张</td>
-            <td><button type="button" className={layout.textButton} aria-label={"管理" + name} onClick={() => setSelected(entry.id)}>管理</button></td>
-          </tr>;
-        })}</tbody></table> : <div className={layout.empty}><p>{shop.items.length ? "未找到符合条件的评价项目" : "尚未添加评价项目"}</p>
-          {shop.items.length > 0 && toolsVisible && <button type="button" className={layout.textButton} onClick={() => { setQuery(""); setType("all"); }}>清除筛选</button>}
-          {shop.items.length === 0 && <small>先添加一个顾客能够辨认的具体项目，也可以只配置通用评价项。</small>}
-        </div>}
-    </section>
-    {commonOpen && <EditorDrawer title="通用评价项" onDismiss={() => setCommonOpen(false)}>
-      <FactEditor shop={shop} itemId={null} onChange={onChange} />
-    </EditorDrawer>}
-    {item && <EditorDrawer title={item.name || "添加评价项目"} locked={uploading} onDismiss={closeItem}
-      footer={<button className={styles.subtleDanger} type="button" disabled={uploading} onClick={removeItem}><Trash2 size={15} />移除评价项目</button>}>
-      <section className={layout.formBlock}><h3>项目资料</h3>
-        <div className={styles.grid}>
-          <label className={styles.field}>项目名称<input maxLength={80} value={item.name} placeholder="填写顾客熟悉的名称" onChange={(event) => patchItem({ name: event.target.value })} /></label>
-          <label className={styles.field}>项目类型<select value={normalizedCatalogItemType(item.type)} onChange={(event) => patchItem({ type: event.target.value as CatalogItemDisplayType, typeLabel: undefined })}>
-            {CATALOG_ITEM_TYPE_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-          </select></label>
-          <label className={styles.field}>类型显示名称（选填）<input maxLength={24} value={item.typeLabel ?? ""} placeholder="例如：餐品、房型、护理项目" onChange={(event) => patchItem({ typeLabel: event.target.value || undefined })} /></label>
-          <label className={styles.field}>项目说明（选填）<input maxLength={300} value={item.description} onChange={(event) => patchItem({ description: event.target.value })} /></label>
-        </div>
-      </section>
-      <FactEditor key={"facts:" + item.id} shop={shop} itemId={item.id} onChange={onChange} />
-      <ShopPhotoEditor key={"photos:" + item.id} shopId={shop.merchant.id} itemId={item.id} photos={shop.photos} onChange={onPhotosChange} onUploadingChange={onUploadingChange} />
-    </EditorDrawer>}
-  </div>;
+  /** 关闭当前抽屉并释放整店校验定位。 */
+  function close(): void {
+    setSelected(null);
+    onItemClose?.();
+  }
+
+  /** 按可选类型处理筛选，清空时恢复展示全部。 */
+  function filter(event: ChangeEvent<HTMLSelectElement>): void {
+    for (const option of typeOptions) if (option.value === event.target.value) { setType(option.value); return; }
+    setType("all");
+  }
+
+  /** 显示顾客可见的主图，只有私有照片的项目沿用类型图标。 */
+  function row(entry: CatalogItem): ReactElement {
+    const pictures = photos.get(entry.id) ?? [];
+    const thumb = selectItemCover(pictures, entry);
+    const normalized = normalizedCatalogItemType(entry.type);
+    const Icon = ITEM_ICONS[normalized];
+    const name = entry.name || "未命名项目";
+    return <tr key={entry.id}>
+      <th scope="row"><div className={layout.identity}>{thumb
+        ? <span className={layout.itemThumb}><CoverFrame alt="" loading="lazy" view={thumb.coverView}
+            src={shopPhotoUrl(shop.merchant.id, thumb.id, true, true)} /></span>
+        : <span className={layout.thumb} data-kind={normalized}><Icon size={19} /></span>}
+      <strong>{name}</strong></div></th>
+      <td><span className={layout.pill}>{catalogItemTypeLabel(entry)}</span></td>
+      <td data-label="专属标签">{counts.get(entry.id) ?? 0} 个</td><td data-label="照片">{pictures.length} 张</td>
+      <td><button type="button" className={layout.textButton} disabled={uploading} aria-label={"管理" + name}
+        onClick={/** 打开该项目的临时副本。 */ (): void => setSelected(entry)}>管理</button></td>
+    </tr>;
+  }
+
+  const addButton = <button type="button" className="b-button-secondary" disabled={uploading} onClick={addItem}>
+    <Plus size={16} />添加项目
+  </button>;
+  return <section className={layout.panel}>
+    <header className={layout.panelHead}>
+      <h2>本店项目 <span className={layout.count}>({shop.items.length})</span></h2>
+      {shop.items.length > 0 && addButton}
+    </header>
+    {toolsVisible && <div className={layout.toolbar}>
+      <label className={layout.search}><Search size={16} /><input aria-label="搜索项目" placeholder="搜索项目" value={query}
+        onChange={/** 更新名称筛选。 */ (event: ChangeEvent<HTMLInputElement>): void => setQuery(event.target.value)} /></label>
+      {typeOptions.length > 1 && <select className={layout.select} aria-label="按项目类型筛选" value={activeType} onChange={filter}>
+        <option value="all">全部类型</option>{typeOptions.map(
+          /** 根据现有项目提供筛选类型。 */
+          (option): ReactElement => <option key={option.value} value={option.value}>{option.label}</option>,
+        )}
+      </select>}
+    </div>}
+    {visible.length ? <table className={layout.table}><thead><tr><th scope="col">项目名称</th><th scope="col">项目类型</th><th scope="col">专属标签</th>
+      <th scope="col">项目照片</th><th scope="col">操作</th></tr></thead>
+      <tbody>{visible.map(row)}</tbody></table> : <div className={layout.empty}>{shop.items.length ? <p>未找到符合条件的项目</p> : addButton}
+      {shop.items.length > 0 && <button type="button" className={layout.textButton}
+        onClick={/** 重置全部筛选条件。 */ (): void => { setQuery(""); setType("all"); }}>清除筛选</button>}
+    </div>}
+    {current && <ScopeDrawer key={current.id} shop={shop} original={current} onChange={onChange} onDismiss={close}
+      uploading={uploading} onUploadingChange={onUploadingChange} />}
+  </section>;
 }

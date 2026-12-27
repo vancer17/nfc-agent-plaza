@@ -9,33 +9,6 @@ import { withShopDb } from "@/server/shops/store";
 import { cameraNames, displayRules, savedTree, saveZoneNames } from "./display";
 import type { PrivateMonitorConfig } from "./config";
 
-/** 本机解锁记录供多个工作进程共同核验，表内不保存 Cookie 签名或访问码。 */
-function sessionDb<T>(run: (db: DatabaseSync) => T): T {
-  return withShopDb(/** 只存临时编号与到期时间。 */ db => {
-    db.exec("CREATE TABLE IF NOT EXISTS monitor_sessions (id TEXT PRIMARY KEY, expires INTEGER NOT NULL)");
-    return run(db);
-  });
-}
-
-/** 解锁时生成独立会话记录，并清理已经自然到期的记录。 */
-export function registerMonitorSession(id: string, expires: number): void {
-  sessionDb(/** 两次登录不会共用一个撤销标记。 */ db => {
-    db.prepare("DELETE FROM monitor_sessions WHERE expires <= ?").run(Date.now());
-    db.prepare("INSERT INTO monitor_sessions(id,expires) VALUES (?,?)").run(id, expires);
-  });
-}
-
-/** 显式锁定同时中断沿用旧 Cookie 的长连接，无需等待其自然过期。 */
-export function revokeMonitorSession(id: string): void {
-  sessionDb(/** 撤销操作幂等。 */ db => db.prepare("DELETE FROM monitor_sessions WHERE id=?").run(id));
-}
-
-/** 所有同源工作进程看到一致的撤销结果。 */
-export function activeMonitorSession(id: string): boolean {
-  return sessionDb(/** 只检查请求自身的随机编号。 */ db =>
-    !!db.prepare("SELECT 1 FROM monitor_sessions WHERE id=? AND expires>?").get(id, Date.now()));
-}
-
 /** 仅从旧记录读取布局字段。清单提供机位身份，设备树提供显示名。 */
 export function currentConfig(db: DatabaseSync, owner: string, shopId: string, auth: PrivateMonitorConfig): MonitorConfig {
   db.exec(`CREATE TABLE IF NOT EXISTS monitor_configs (

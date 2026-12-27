@@ -19,6 +19,8 @@ import { searchNativeWorkspace,openNativeWorkspaceFile } from "./workspace-host"
 import { bindWorkspaceDraft,getWorkspaceAttachments,getWorkspaceItem,linkWorkspaceInputs,linkWorkspaceRecall,listWorkspace,purgeWorkspaceSession,
   releaseWorkspaceDraft,saveWorkspaceNote,saveWorkspaceUpload,shareWorkspaceItem } from "./workspace-store";
 
+vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
+
 const cookie="b".repeat(64),owner=createHash("sha256").update(cookie).digest("hex");
 let root:string,shop:string;
 beforeEach(()=>{

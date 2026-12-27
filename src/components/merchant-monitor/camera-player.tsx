@@ -13,7 +13,7 @@ interface PlayerProps {
   shopId: string;
   camera: MonitorCamera;
   quality: "main" | "sub";
-  onLocked: () => void;
+  onLocked: (status?: number) => void;
   analysis?: { wallId?: string; feed: AnalysisFeed; layers: Layers; onDetails?: () => void; onHeatState?: ReportHeat };
 }
 
@@ -59,7 +59,17 @@ export function CameraPlayer({ shopId, camera, quality, onLocked, analysis }: Pl
         return;
       }
       setState("连接中");
+      const path = "/api/merchant/shops/" + encodeURIComponent(shopId) + "/monitor/playback";
       const peer = new RTCPeerConnection({ iceServers: [] });
+      let playbackId: string | undefined;
+      function release() {
+        if (!playbackId) return;
+        void fetch(path, {
+          method: "DELETE", keepalive: true, headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ playbackId }),
+        }).catch(() => { /* 浏览器离线时由服务端回收会话。 */ });
+        playbackId = undefined;
+      }
       const controller = new AbortController();
       const { signal } = controller;
       let last = -1, seen = performance.now(), playing = false;
@@ -70,6 +80,7 @@ export function CameraPlayer({ shopId, camera, quality, onLocked, analysis }: Pl
         peer.onconnectionstatechange = null;
         peer.ontrack = null;
         peer.close();
+        release();
         player.srcObject = null;
       }
       /** 清除旧帧，不将最后一次收到的画面误显示为直播。 */
@@ -113,18 +124,20 @@ export function CameraPlayer({ shopId, camera, quality, onLocked, analysis }: Pl
         await peer.setLocalDescription(await peer.createOffer());
         await gather(peer, signal);
         if (signal.aborted) return;
-        const response = await fetch("/api/merchant/shops/" + encodeURIComponent(shopId) + "/monitor/playback", {
+        const response = await fetch(path, {
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ cameraId: id, quality, sdp: peer.localDescription?.sdp }), signal,
         });
         if (signal.aborted) return;
-        if (response.status === 401) { close(); onLocked(); return; }
+        if (response.status === 401 || response.status === 403) { close(); onLocked(response.status); return; }
         if (!response.ok) {
           fail(response.status === 503 ? "视频服务暂不可用" : response.status === 404 ? "机位不可用" : "视频离线");
           return;
         }
-        const { sdp } = await response.json() as { sdp: string };
-        if (!signal.aborted) await peer.setRemoteDescription({ type: "answer", sdp });
+        const answer = await response.json() as { sdp: string; playbackId: string };
+        playbackId = answer.playbackId;
+        if (signal.aborted) return release();
+        await peer.setRemoteDescription({ type: "answer", sdp: answer.sdp });
       } catch {
         fail("连接失败");
       }

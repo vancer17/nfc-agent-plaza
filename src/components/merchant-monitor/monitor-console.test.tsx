@@ -5,6 +5,9 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { MonitorCamera, MonitorConfig, MonitorLayout } from "@/domain/monitor";
 import { MonitorConsole } from "./monitor-console";
 
+const redirectToLogin = vi.hoisted(() => vi.fn());
+vi.mock("@/components/auth/session", () => ({ redirectToLogin }));
+
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
 
 vi.mock("./camera-player", () => ({
@@ -13,9 +16,11 @@ vi.mock("./camera-player", () => ({
 }));
 
 const request = vi.fn<typeof fetch>();
+const draftKey = "monitor-layout:console";
 
 /** 用可控制的定时器验证清单轮询与会话撤销。 */
 beforeEach(() => {
+  redirectToLogin.mockClear();
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   vi.stubGlobal("fetch", request.mockReset());
 });
@@ -24,6 +29,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  sessionStorage.removeItem(draftKey);
 });
 
 /** 按指定版本构造一台可见机位，用名称区分不同响应。 */
@@ -45,7 +51,9 @@ function snapshot(version: number, layout: MonitorLayout = 1, name = `机位${ve
 
 /** 严格模式额外执行一次挂载检查，也应只发送一个初始化请求。 */
 async function open(shops = [{ id: "shop", name: "门店" }]): Promise<void> {
-  await act(async () => { render(<StrictMode><MonitorConsole shops={shops} shopId="shop" /></StrictMode>); });
+  await act(/** 按单店范围初始化监控台。 */ async () => {
+    render(<StrictMode><MonitorConsole draftKey={draftKey} shops={shops} shopId="shop" /></StrictMode>);
+  });
 }
 
 /** 推进计时器并等待异步响应及界面提交完成。 */
@@ -100,25 +108,26 @@ it("首次请求只发一次，连续失败后仍每 30 秒校验并自动恢复
   expect(request).toHaveBeenCalledTimes(3);
 });
 
-it("授权过期会取消保存，旧会话的迟到响应无法恢复预览或覆盖新会话", async () => {
+it("登录过期时取消保存并跳转，迟到响应无法恢复预览", async () => {
   const pending = Promise.withResolvers<Response>();
   request.mockResolvedValueOnce(snapshot(1, 2, undefined, true)).mockReturnValueOnce(pending.promise)
-    .mockResolvedValueOnce(new Response(null, { status: 401 })).mockResolvedValueOnce(new Response()).mockResolvedValueOnce(snapshot(2));
+    .mockResolvedValueOnce(new Response(null, { status: 401 }));
   await open();
   expect(request).toHaveBeenCalledOnce();
   await click("四宫格");
+  expect(sessionStorage.getItem(draftKey)).not.toBeNull();
   await click("保存布局");
   expect(request.mock.calls[1][1]?.method).toBe("PUT");
   await advance(30000);
+  expect(sessionStorage.getItem(draftKey)).toBeNull();
   expect(request.mock.calls[1][1]?.signal?.aborted).toBe(true);
   expect(screen.queryByText("机位1预览")).not.toBeInTheDocument();
   await advance(60000);
   expect(request).toHaveBeenCalledTimes(3);
-  fireEvent.change(screen.getByLabelText("监控访问码"), { target: { value: "test" } });
-  await click("解锁");
-  expect(screen.getByText("机位2预览")).toBeVisible();
+  expect(redirectToLogin).toHaveBeenCalledOnce();
+  expect(screen.queryByLabelText("监控访问码")).toBeNull();
   await act(async () => { pending.resolve(snapshot(3)); });
-  expect(screen.getByText("机位2预览")).toBeVisible();
+  expect(screen.queryByText("机位3预览")).toBeNull();
 });
 
 it("已保存的分屏不被稍后返回的旧轮询覆盖，也不会触发额外校验请求", async () => {
@@ -174,7 +183,9 @@ it.each([401, 403, 404])("校验返回 %i 时立即撤下预览并停止轮询",
   await open();
   await advance(30000);
   expect(screen.queryByText("机位1预览")).not.toBeInTheDocument();
-  expect(screen.getByText(status === 404 ? "找不到可管理的门店。" : "解锁门店监控")).toBeVisible();
+  expect(screen.getByText(status === 401 ? "登录已失效，正在前往登录页。" :
+    status === 403 ? "没有查看监控的权限。" : "找不到可管理的门店。")).toBeVisible();
+  expect(redirectToLogin).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
   await advance(60000);
   expect(request).toHaveBeenCalledTimes(2);
 });
@@ -229,7 +240,9 @@ it("所有门店读写独立布局，门店设置保持单店入口，临时缺�
   request.mockResolvedValueOnce(Response.json(wall))
     .mockResolvedValueOnce(Response.json({ ...wall, unavailableShops: [] }))
     .mockResolvedValueOnce(Response.json({ ...wall, unavailableShops: [], config: { ...config, layout: 4, version: 1 } }));
-  await act(async () => { render(<MonitorConsole shops={shops} />); });
+  await act(/** 混合墙使用独立于单店的布局草稿键。 */ async () => {
+    render(<MonitorConsole draftKey={draftKey} shops={shops} />);
+  });
   expect(screen.getByRole("combobox", { name: "门店范围" })).toHaveValue("");
   expect(screen.getByText("暂时无法读取")).toBeVisible();
   expect(screen.getByText("一店 · 摄像头 01预览")).toBeVisible();

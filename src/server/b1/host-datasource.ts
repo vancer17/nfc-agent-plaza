@@ -5,23 +5,14 @@ import { createConnection } from "node:net";
 import { join, isAbsolute, resolve } from "node:path";
 import { z } from "zod";
 import type { ShopConfig } from "@/domain/shops";
-import { getServerRuntimeConfig } from "@/config/runtime";
+import { getServerRuntimeConfig, hostBindingSchema as binding, hostBindingsSchema as bindings } from "@/config/runtime";
 import { shopDataRoot } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
 import { refreshShopSnapshot } from "./host-snapshot";
 import { refreshGroupSnapshot } from "./group-snapshot";
 
-const absolutePath = z.string().refine(isAbsolute);
-const binding = z.strictObject({
-  datasourceId: z.string().trim().min(1),
-  dataFile: absolutePath,
-  socket: absolutePath.optional(),
-});
+/** 已通过公共配置契约校验的单个资料来源。 */
 type Binding = z.infer<typeof binding>;
-const bindings = z.strictObject({
-  shops: z.record(z.string().min(1), binding).optional(),
-  groups: z.record(z.string().min(1), binding).optional(),
-});
 
 function lookup(kind: "shops" | "groups", key: string): Binding | undefined {
   const config = getServerRuntimeConfig().b1;

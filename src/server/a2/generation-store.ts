@@ -1,5 +1,5 @@
-import { currentA2Entry, historicalStoreCards, recordA2Entry } from "./entry-scope";
 /** 碰卡导演任务的持久状态、素材授权、跨进程领取和私有成片登记。 */
+import { currentA2Entry, historicalStoreCards, recordA2Entry, requireContentCard } from "./entry-scope";
 import { randomUUID } from "node:crypto";
 import { renameSync, rmSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
@@ -26,6 +26,10 @@ const schema = z.object({
 type Input = z.infer<typeof schema>;
 export interface Progress {
   uploads: number[];
+  /** 保持已上传素材和上游项目的账号归属。 */
+  account?: string;
+  /** 临时中断超过自动重试预算时保留原阶段，须由任务拥有者主动恢复。 */
+  resumeStage?: GenerationStatus;
   /** 旧版连镜或升级前的在途请求，仅能按独占的上传 ID 找回。 */
   creating?: boolean;
   /** 首次发送前固定请求与账号，重试时不受门店资料、模型配置变动影响。 */
@@ -55,13 +59,16 @@ export function withGenerationLibrary<T>(run: (db: DatabaseSync) => T): T {
 
 export function jobInput(row: JobRow): Input { return JSON.parse(row.payload) as Input; }
 
+/** 只投影顾客可见字段，保留恢复动作但不泄露上游编号。 */
 function view(row: JobRow): A2GenerationJob {
   const input = jobInput(row);
+  const progress = JSON.parse(row.progress) as Progress;
   return { id: row.id, cardId: row.card, intent: input.intent, mode: input.mode, status: row.status,
     autoCreative: input.autoCreative, referenceCount: input.customerAssetIds.length + input.merchantPhotoIds.length,
     plan: row.plan, error: row.error, asset: row.asset ? JSON.parse(row.asset) as A2Asset : null, workId: row.work,
     createdAt: row.created, updatedAt: row.updated,
-    canRecoverOutput: row.status === "failed" && !!(JSON.parse(row.progress) as Progress).output };
+    canRecoverOutput: row.status === "failed" && !!progress.output,
+    canResume: row.status === "failed" && !!progress.resumeStage && !progress.output };
 }
 
 export function shopAt(card: string) {
@@ -109,10 +116,14 @@ export function generationRefs(owner: string, input: Input): PhotoRef[] {
   return refs;
 }
 
-export function createGeneration(owner: string, raw: unknown): A2GenerationJob {
+/** 在调用外部服务前核验输入和归属。已落库的同键请求即使服务中断也应返回原任务。 */
+export function inspectGeneration(owner: string, raw: unknown, merchantOwner?: string): {
+  input: Input; previous?: A2GenerationJob;
+} {
   const result = schema.safeParse(raw);
   if (!result.success) throw new A2Error(422, "请检查所选照片、生成方式和创作要求。");
   const input = result.data;
+  requireContentCard(input.cardId, merchantOwner);
   const ids = [...input.customerAssetIds, ...input.merchantPhotoIds];
   if (ids.length > 4 || new Set(ids).size !== ids.length) throw new A2Error(422, "最多选择 4 张不重复的参考照片。");
   if (!ids.length && !input.intent && !input.autoCreative)
@@ -120,18 +131,28 @@ export function createGeneration(owner: string, raw: unknown): A2GenerationJob {
   // 具体创作要求和参考图优先，兼容仍带有默认选项的客户端。
   if (ids.length || input.intent || !input.autoCreative) delete input.autoCreative;
   if (Object.keys(input.customerRoles ?? {}).some(id => !input.customerAssetIds.includes(id))) throw new A2Error(422, "素材用途只能指定给本次选中的顾客照片。");
-  const existing = () => withGenerationLibrary(db => db.prepare("SELECT * FROM a2_generations WHERE owner=? AND request_key=?").get(owner, input.requestId)) as unknown as JobRow | undefined;
-  const recover = (row: JobRow) => {
-    if (row.payload !== JSON.stringify(input)) throw new A2Error(409, "本次提交编号已用于其他创作要求，请重新发起。");
-    return view(row);
-  };
-  const previous = existing();
-  if (previous) return recover(previous);
-  generationRefs(owner, input);
+  const previous = submittedGeneration(owner, input);
+  if (!previous) generationRefs(owner, input);
+  return { input, previous };
+}
+
+/** 按所属会话和幂等键找回原单，同键不同内容一律拒绝。 */
+function submittedGeneration(owner: string, input: Input): A2GenerationJob | undefined {
+  const row = withGenerationLibrary(/** 仅查本次请求键。 */ (db: DatabaseSync) =>
+    db.prepare("SELECT * FROM a2_generations WHERE owner=? AND request_key=?").get(owner, input.requestId)) as unknown as JobRow | undefined;
+  if (!row) return undefined;
+  if (row.payload !== JSON.stringify(input)) throw new A2Error(409, "本次提交编号已用于其他创作要求，请重新发起。");
+  return view(row);
+}
+
+/** 就绪探测期间素材可能撤回，写入前复查授权与并发提交，不跨网络持有写锁。 */
+export function createGeneration(owner: string, raw: unknown, merchantOwner?: string, account?: string): A2GenerationJob {
+  const { input, previous } = inspectGeneration(owner, raw, merchantOwner);
+  if (previous) return previous;
   const id = randomUUID(), now = new Date().toISOString();
   withGenerationLibrary(db => db.prepare("INSERT INTO a2_generations (id,owner,card,request_key,payload,status,progress,created,updated) VALUES(?,?,?,?,?,'queued',?,?,?) ON CONFLICT(owner,request_key) DO NOTHING")
-    .run(id, owner, input.cardId, input.requestId, JSON.stringify(input), JSON.stringify({ uploads: [] }), now, now));
-  return recover(existing()!);
+    .run(id, owner, input.cardId, input.requestId, JSON.stringify(input), JSON.stringify({ uploads: [], account }), now, now));
+  return submittedGeneration(owner, input)!;
 }
 
 export function listGenerations(owner: string, card: string): A2GenerationJob[] {
@@ -148,7 +169,18 @@ export function getGeneration(owner: string, id: string, cardId: string | null =
   return view(row);
 }
 
+/** 确认分镜、仅重取成片或恢复原任务，不为中断的生成分配新项目。 */
 export function approveGeneration(owner: string, id: string, raw: unknown): A2GenerationJob {
+  if (z.strictObject({resume:z.literal(true)}).safeParse(raw).success) {
+    const changed = withGenerationLibrary(/** 按服务端记录的阶段恢复，历史终态没有此字段。 */ (db: DatabaseSync) =>
+      db.prepare(`UPDATE a2_generations SET status=json_extract(progress,'$.resumeStage'),
+        progress=json_remove(progress,'$.resumeStage'),error=NULL,attempts=0,due=0,updated=?
+        WHERE id=? AND owner=? AND status='failed' AND json_extract(progress,'$.resumeStage')
+          IN ('queued','planning','rendering','finalizing')`).run(new Date().toISOString(),id,owner)).changes;
+    const job = getGeneration(owner, id);
+    if (!changed && job.status === "failed") throw new A2Error(409, "该任务无法从原进度恢复。");
+    return job;
+  }
   if (z.object({retryOutput:z.literal(true)}).strict().safeParse(raw).success) {
     const changed = withGenerationLibrary(db => db.prepare("UPDATE a2_generations SET status='finalizing',error=NULL,attempts=0,due=0,updated=? WHERE id=? AND owner=? AND status='failed' AND json_type(progress,'$.output')='integer'")
       .run(new Date().toISOString(), id, owner)).changes;

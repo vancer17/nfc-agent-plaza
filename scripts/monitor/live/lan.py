@@ -12,6 +12,7 @@ from pathlib import Path
 
 from ..capture.network import private_ip
 from ..capture.service import read_private, routes
+from ..ports import port as checked_port
 from .deploy import BASE, LIVE
 from .encoder import channels
 
@@ -69,8 +70,9 @@ def sources(home: Path, cameras: list[str]) -> dict[str, str]:
     inputs = {item.name: item.source for item in channels(home / "encoder.json")}
     relay = read_private(home / "relay.json")
     address = relay["rtspAddress"]
-    if address != "127.0.0.1:29554":
+    if not isinstance(address, str) or not re.fullmatch(r"127\.0\.0\.1:[1-9][0-9]{3,4}", address):
         raise ValueError("中继地址无效")
+    checked_port(int(address.split(":")[1]), "relay.port")
     result = {}
     for name in cameras:
         route = mapping[name]

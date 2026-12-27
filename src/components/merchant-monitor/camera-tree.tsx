@@ -1,6 +1,7 @@
 /** 机位导航只读取本店设备树和当前画格状态，不挂载播放器或探测网络。 */
 "use client";
 
+import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import {
   ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Folder, FolderOpen,
@@ -119,8 +120,8 @@ export function CameraTree({ tree, visibleIds, selectedId, open, onClose, onSele
             onClick={() => setFolded(collapsed ? folded.filter(id => id !== group.id) : [...folded, group.id])}>
             <Arrow size={14} /><Icon size={16} /><span>{group.name}</span><small>{node.count}</small>
           </button>
-          {shop && !unavailable && <a href={MERCHANT_ROUTES.MONITOR + "?shop=" + encodeURIComponent(group.id) + "&edit=tree"}
-            aria-label={group.name + "设备管理"} title={"前往" + group.name + "管理设备"}><Settings2 size={14} /></a>}
+          {shop && !unavailable && <Link prefetch={false} href={MERCHANT_ROUTES.MONITOR + "?shop=" + encodeURIComponent(group.id) + "&edit=tree"}
+            aria-label={group.name + "设备管理"} title={"前往" + group.name + "管理设备"}><Settings2 size={14} /></Link>}
           </div>
           {!collapsed && <ul aria-label={group.name} className={depth < 4 ? styles.nested : undefined}>
             {children.length ? draw(children, depth + 1) : <li className={styles.none}>{unavailable ? "暂时无法读取" : "暂无机位"}</li>}

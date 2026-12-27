@@ -19,6 +19,7 @@ class SiteConfigTests(unittest.TestCase):
     """验证站点 YAML 是唯一边界，内部地址和口令由渲染器派生且不漂移。"""
 
     def setUp(self) -> None:
+        """准备兼容旧独立文件的站点样本，所有配置只写入临时目录。"""
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -52,9 +53,12 @@ class SiteConfigTests(unittest.TestCase):
         os.chmod(self.site, 0o600)
 
     def test_derives_internal_urls_and_preserves_secrets_on_rerender(self) -> None:
-        """重跑只更新期望拓扑，不轮换访问码、中继口令或已保存身份。"""
+        """重跑只更新期望拓扑，不轮换设备密钥、中继口令或已保存身份。"""
         source = self.source_dir / "door.source.json"
-        source.write_text('{"kind":"test","url":"rtsp://camera","token":"private"}', encoding="utf-8")
+        source.write_text(json.dumps({
+            "kind": "xiaomi", "url": "xiaomi://123:cn@192.168.50.2?did=1234&model=chuangmi.camera.81ac1",
+            "token": "V1:example", "owner_confirmed": True,
+        }), encoding="utf-8")
         os.chmod(source, 0o600)
         self.write_site()
         summary = render(self.site, self.runtime, source_dir=self.source_dir)
@@ -78,32 +82,35 @@ class SiteConfigTests(unittest.TestCase):
 
     def test_lan_and_onvif_share_derived_scope_and_preserve_uuid(self) -> None:
         """局域网出口和 ONVIF 只派生一次，重渲染保留设备 UUID。"""
+        self.data["capture"]["channels"]["area"] = {
+            "port": 28555, "path": "b" * 64, "mac": "02:00:00:00:00:02", "fps": 20,
+        }
+        self.data["relay"]["port"] = 30554
         self.data["lanRtsp"] = {
             "enabled": True,
             "bind": "192.168.50.20",
-            "port": 8554,
-            "cameras": ["door"],
+            "port": 9554,
+            "cameras": ["door", "area"],
             "readers": ["192.168.50.0/24"],
         }
         self.data["onvif"] = {
             "enabled": True,
-            "host": "192.168.50.20",
-            "devices": {"door": {"port": 18081, "name": "Door"}},
+            "devices": {"door": {"port": 18081, "name": "Door"}, "area": {"port": 18082, "name": "Area"}},
         }
         self.write_site()
-        outbound = {
-            "rtspAddress": "192.168.50.20:8554",
-            "authInternalUsers": [{"user": "any", "ips": ["192.168.50.0/24"]}],
-            "paths": {"door/h264": {}, "door/h265": {}},
-        }
-        with mock.patch("scripts.monitor.site_config.lan.configuration", return_value=outbound):
+        devices = [{"addr_info": [{"local": "192.168.50.20", "prefixlen": 24}]}]
+        with mock.patch("scripts.monitor.live.lan.subprocess.check_output", return_value=json.dumps(devices)):
             render(self.site, self.runtime)
             first = json.loads((self.runtime / "onvif/devices.json").read_text(encoding="utf-8"))
             render(self.site, self.runtime)
             second = json.loads((self.runtime / "onvif/devices.json").read_text(encoding="utf-8"))
         self.assertEqual(first["devices"][0]["uuid"], second["devices"][0]["uuid"])
         self.assertEqual(second["allowed"], ["192.168.50.0/24"])
-        self.assertEqual(second["rtsp_port"], 8554)
+        self.assertEqual(second["host"], "192.168.50.20")
+        self.assertEqual(second["rtsp_port"], 9554)
+        outbound = json.loads((self.runtime / "lan/mediamtx.json").read_bytes())
+        self.assertEqual(outbound["rtspAddress"], "192.168.50.20:9554")
+        self.assertIn("@127.0.0.1:30554/door", outbound["paths"]["door/h264"]["source"])
 
     def test_rejects_duplicate_ports_and_unreadable_source_directory(self) -> None:
         """输入冲突或来源缺失时在启动服务前失败，不生成半成品。"""

@@ -122,6 +122,6 @@ async function run() {
 }
 
 run().catch(() => {
-  console.error("监控网关启动失败。请检查私有配置、MediaMTX v1.23.0 路径、18554、18889 和 18189 端口。");
+  console.error("监控网关启动失败。请检查私有配置、MediaMTX v1.23.0 路径与 monitor.gateway 各端口。");
   process.exitCode = 1;
 });

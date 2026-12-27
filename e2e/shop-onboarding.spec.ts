@@ -1,5 +1,5 @@
 /** 同一家真实门店的资料、照片、两个独立应用与顾客跨浏览器提交回归。 */
-import { expect, test, type APIRequestContext } from "@playwright/test";
+import { expect, test, type APIRequestContext } from "./fixtures";
 import { mockNextDraft } from "./mock-a1-draft";
 import type { ShopConfig } from "../src/domain/shops";
 
@@ -11,7 +11,7 @@ function picture(name: string): { name: string; mimeType: string; buffer: Buffer
   return { name: name + ".png", mimeType: "image/png", buffer: fixtureImage };
 }
 
-/** 在独立浏览器验证 Demo 共享管理、本店照片归属和跨站写入边界。 */
+/** 在已登录工作台验证本店照片归属和跨站写入边界。 */
 async function checkSharedAccess(request: APIRequestContext, active: ShopConfig, privateId: string): Promise<void> {
   const management = "/api/merchant/shops/" + active.merchant.id;
   const shared = await request.get(management);
@@ -21,7 +21,7 @@ async function checkSharedAccess(request: APIRequestContext, active: ShopConfig,
   const crossSite = await request.put(management, { headers: { Origin: "https://other.example" }, data: active });
   expect(crossSite.status()).toBe(403);
 
-  // 同一 Demo 下另开一家已发布门店，避免把草稿拒绝访问误当作跨店保护。
+  // 同一账号下另开一家已发布门店，避免把草稿拒绝访问误当作跨店保护。
   const registered = await request.post("/api/merchant/shops", {
     data: { name: active.merchant.name + "分店", category: "restaurant" },
   });
@@ -77,36 +77,31 @@ test("同一门店分别开通评价和出片，独立顾客确认评论并保�
     await customer.goto("/agents/experience-assistant");
     await expect(customer.getByText(name, { exact: true })).toHaveCount(0);
     await page.getByLabel("上传门店照片").setInputFiles([picture("后厨"), picture("后厨留档")]);
-    await page.getByRole("button", { name: "编辑第 2 张门店照片" }).click();
-    const kitchen = page.getByRole("dialog", { name: "第 2 张门店照片" });
-    const privateKitchen = page.getByRole("dialog", { name: "第 3 张门店照片" });
-    await kitchen.getByLabel("照片说明").fill("明档操作台");
+    await page.getByRole("button", { name: "第 2 张门店照片更多操作", exact: true }).click();
+    await page.getByRole("button", { name: "更改分类", exact: true }).click();
+    const kitchen = page.getByRole("dialog", { name: "更改分类", exact: true });
     await kitchen.getByLabel("照片分类").selectOption("facility");
-    await kitchen.getByLabel("可见范围").selectOption("public");
-    await kitchen.getByRole("button", { name: "完成", exact: true }).click();
-    await page.getByRole("button", { name: "编辑第 3 张门店照片" }).click();
-    await privateKitchen.getByLabel("照片说明").fill("后台留档");
-    await privateKitchen.getByLabel("照片分类").selectOption("facility");
-    await expect(privateKitchen.getByLabel("可见范围")).toHaveValue("private");
-    await privateKitchen.getByRole("button", { name: "完成", exact: true }).click();
+    await kitchen.getByRole("button", { name: "应用到草稿", exact: true }).click();
+    await page.getByRole("button", { name: "第 3 张门店照片更多操作", exact: true }).click();
+    await page.getByRole("button", { name: "隐藏照片", exact: true }).click();
+    await expect(page.getByRole("button", { name: "查看第 3 张门店照片", exact: true })).toContainText("已隐藏");
 
-    await page.getByRole("button", { name: "添加评价项目" }).click();
+    await page.getByRole("button", { name: "添加项目" }).click();
     await page.getByLabel("项目名称", { exact: true }).fill("葱油拌面");
-    await page.getByRole("button", { name: "添加评价项", exact: true }).click();
+    await page.getByRole("button", { name: "添加标签", exact: true }).click();
     await page.getByLabel("统计维度（选填）").fill("面条口感");
-    await page.getByLabel("顾客可勾选描述").fill("面条有嚼劲");
+    await page.getByLabel("标签内容").fill("面条有嚼劲");
     await page.getByLabel("上传项目照片").setInputFiles(picture("葱油面"));
-    await page.getByRole("button", { name: "编辑第 1 张项目照片" }).click();
-    const itemPhoto = page.getByRole("dialog", { name: "第 1 张项目照片" });
-    await itemPhoto.getByLabel("照片说明").fill("本店葱油拌面");
-    await itemPhoto.getByLabel("可见范围").selectOption("public");
-    await itemPhoto.getByRole("button", { name: "完成", exact: true }).click();
-    await page.getByRole("button", { name: "完成", exact: true }).click();
+    await expect(page.getByRole("button", { name: "查看第 1 张项目照片", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "应用到草稿", exact: true }).click();
+    expect((await read()).photos).toEqual(draft.photos);
     const a1 = page.getByRole("checkbox", { name: "到店评价", exact: true });
     const a2 = page.getByRole("checkbox", { name: "碰卡出片", exact: true });
     await a1.check();
     await page.getByRole("button", { name: "发布门店" }).click();
-    const point = page.getByRole("group", { name: "点位入口 · " + draft.cards[0].pointLabel, exact: true });
+    const openShare = page.getByRole("button", { name: "分享点位 · " + draft.cards[0].pointLabel, exact: true });
+    const point = page.getByRole("dialog", { name: "分享 · " + draft.cards[0].pointLabel, exact: true });
+    await openShare.click();
     const mainEntry = point.getByRole("link", { name: "以顾客身份打开门店首页 · 新窗口", exact: true });
     await expect(mainEntry).toHaveAttribute("href", new URL(landing, baseURL).href);
     const share = point.getByRole("combobox", { name: "体验与分享入口", exact: true });
@@ -120,7 +115,6 @@ test("同一门店分别开通评价和出片，独立顾客确认评论并保�
     await expect(entry).toHaveAttribute("href", new URL(landing + "/experience", baseURL).href);
     await expect(entry).toHaveAttribute("target", "_blank");
     const href = landing + "/experience";
-    await page.getByRole("button", { name: "显示二维码" }).click();
     const qr = page.locator('img[src*="/api/stores/entry/' + code + '/qr?app=a1"]');
     await expect(qr).toBeVisible();
     await expect.poll(() => qr.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThan(0);
@@ -128,34 +122,49 @@ test("同一门店分别开通评价和出片，独立顾客确认评论并保�
     expect(active.status).toBe("active");
     expect(active.enabledApps).toEqual(["a1"]);
     expect((await guest.request.get(coverUrl)).headers()["content-type"]).toMatch(/image\/webp/);
-    const privatePhoto = active.photos.find(/** 定位留档照片，避免误选其他私有照片。 */ photo => photo.caption === "后台留档");
-    if (!privatePhoto) throw new Error("门店资料缺少留档照片");
-    expect(privatePhoto.visible).toBe(false);
+    const storePhotos = active.photos.filter(/** 按门店相册顺序核对两张新增照片。 */ photo => photo.itemId === null);
+    expect(storePhotos).toHaveLength(3);
+    const [, facilityPhoto, privatePhoto] = storePhotos;
+    expect(facilityPhoto).toMatchObject({ category: "facility", visible: true, caption: "", takenOn: "" });
+    expect(privatePhoto).toMatchObject({ visible: false, caption: "", takenOn: "" });
+    const dish = active.items.find(/** 核对照片与生成素材都归属本次添加的项目。 */ item => item.name === "葱油拌面");
+    if (!dish) throw new Error("发布后缺少已添加的项目");
+    const dishPhoto = active.photos.find(/** 按项目编号定位自动公开的项目照片。 */ photo => photo.itemId === dish.id);
+    if (!dishPhoto) throw new Error("发布后缺少项目照片");
+    expect(dishPhoto).toMatchObject({ category: "item", visible: true, caption: "", takenOn: "" });
     const privateId = privatePhoto.id;
     expect((await guest.request.get(`/api/shop-photos/${id}/${privateId}`)).status()).toBe(404);
-    await checkSharedAccess(guest.request, active, privateId);
+    expect((await guest.request.get(management)).status()).toBe(401);
+    await checkSharedAccess(page.request, active, privateId);
     await customer.goto("/agents/experience-assistant");
     await expect(customer.getByRole("heading", { name, exact: true })).toBeVisible();
     const experience = await customer.goto(href);
     expect(experience?.status()).toBe(200);
     const html = await experience?.text();
-    expect(html).toContain("明档操作台");
+    expect(html).toContain(facilityPhoto.id);
+    expect(html).toContain(dishPhoto.id);
     expect(html).not.toContain(privateId);
-    expect(html).not.toContain("后台留档");
+    expect(html).not.toContain("后厨留档");
     await customer.locator("summary").filter({ hasText: "门店实景" }).click();
-    await customer.getByRole("button", { name: "查看明档操作台大图" }).click();
-    await expect(customer.getByRole("dialog")).toContainText("商家提供");
+    await customer.getByRole("button", { name: "查看工作区/设施大图", exact: true }).click();
+    const viewer = customer.getByRole("dialog", { name: "商家照片" });
+    await expect(viewer.getByRole("img")).toHaveAttribute("src", `/api/shop-photos/${id}/${facilityPhoto.id}`);
+    await expect(viewer).not.toContainText(/商家提供|拍摄于|更新于/);
     await customer.keyboard.press("Escape");
-    await expect(customer.getByText("后台留档")).toHaveCount(0);
+    await expect(viewer).toHaveCount(0);
+    await expect(customer.locator(`img[src*="${privateId}"]`)).toHaveCount(0);
     await customer.getByRole("button", { name: "4 星" }).click();
     await customer.getByRole("button", { name: "葱油拌面", exact: true }).click();
-    await expect(customer.getByRole("button", { name: "查看本店葱油拌面大图" })).toBeVisible();
+    await customer.getByRole("button", { name: "查看项目照片大图", exact: true }).click();
+    await expect(viewer.getByRole("img")).toHaveAttribute("src", `/api/shop-photos/${id}/${dishPhoto.id}`);
+    await customer.keyboard.press("Escape");
+    await expect(viewer).toHaveCount(0);
     await customer.getByRole("button", { name: "面条有嚼劲", exact: true }).click();
     await mockNextDraft(customer, "这碗面嚼着挺合我意。");
     const generateRequest = customer.waitForRequest("**/api/generate");
     await customer.getByRole("button", { name: "生成评论草稿" }).click();
     const materials = (await generateRequest).postDataJSON().payload;
-    expect(materials.itemId).toBe(active.items.find((item) => item.name === "葱油拌面")?.id);
+    expect(materials.itemId).toBe(dish.id);
     expect(materials.tagIds).toEqual([active.facts.find((fact) => fact.label === "面条有嚼劲")?.id]);
     expect(JSON.stringify(materials)).not.toMatch(/后厨|操作台|卫生/);
     const editor = customer.getByRole("textbox", { name: "可编辑评论草稿" });
@@ -175,8 +184,11 @@ test("同一门店分别开通评价和出片，独立顾客确认评论并保�
     await record.getByRole("button", { name: "查看详情" }).click();
     await expect(feedback.getByRole("dialog", { name: "反馈详情" })).toContainText(finalText);
 
+    await page.keyboard.press("Escape");
     await a2.check();
     await page.getByRole("button", { name: "保存修改" }).click();
+    await expect(page.getByText("门店配置已保存。")).toBeVisible();
+    await openShare.click();
     await expect(share.locator("option")).toHaveText(["门店首页", "到店评价", "碰卡出片"]);
     await share.selectOption("a2");
     await expect(point.getByRole("link", { name: "以顾客身份打开碰卡出片 · 新窗口", exact: true })).toHaveAttribute("href", new URL(video, baseURL).href);
@@ -195,8 +207,11 @@ test("同一门店分别开通评价和出片，独立顾客确认评论并保�
     await customer.getByRole("button", { name: "AI 帮我剪", exact: true }).click();
     await expect(customer.getByRole("form", {name:"AI 辅助剪辑"})).toBeVisible({timeout:30_000});
 
+    await page.keyboard.press("Escape");
     await a1.uncheck();
     await page.getByRole("button", { name: "保存修改" }).click();
+    await expect(page.getByText("门店配置已保存。")).toBeVisible();
+    await openShare.click();
     await expect(share.locator("option")).toHaveText(["门店首页", "碰卡出片"]);
     await customer.goto("/agents/experience-assistant");
     await expect(customer.getByRole("heading", { name, exact: true })).toHaveCount(0);
@@ -208,16 +223,23 @@ test("同一门店分别开通评价和出片，独立顾客确认评论并保�
     expect((await guest.request.get(qrPath + "?app=a1")).status()).toBe(404);
     expect((await (await guest.request.get(library)).json()).works).toContainEqual(expect.objectContaining({ name: "到访剪影", cardId: code }));
 
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "更多操作", exact: true }).click();
     await page.getByRole("button", { name: "暂停门店" }).click();
+    await page.getByRole("button", { name: "确认暂停" }).click();
     await expect(page.getByRole("button", { name: "恢复门店" })).toBeVisible();
     await customer.goto(href);
     await expect(customer.getByRole("heading", { name: "门店暂时暂停开放", exact: true })).toBeVisible();
     expect((await guest.request.get(coverUrl)).status()).toBe(404);
     expect((await guest.request.get(library)).status()).toBe(404);
     await page.getByRole("button", { name: "恢复门店" }).click();
+    await openShare.click();
     await expect(share.locator("option")).toHaveText(["门店首页", "碰卡出片"]);
     expect((await (await guest.request.get(library)).json()).works).toHaveLength(1);
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "更多操作", exact: true }).click();
     await page.getByRole("button", { name: "暂停门店" }).click();
+    await page.getByRole("button", { name: "确认暂停" }).click();
     await expect(page.getByRole("button", { name: "恢复门店" })).toBeVisible();
   } finally { await guest.close(); }
 });
@@ -259,7 +281,7 @@ test("手机共享门店清单正确显示筛选无结果，返回后保留门�
   await expect(page.getByRole("rowheader", { name: other.merchant.name })).toHaveCount(0);
   await page.getByRole("link", { name: "管理" + name }).click();
   await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
-  await page.getByRole("textbox", { name: "搜索评价项目" }).fill("临窗");
+  await page.getByRole("textbox", { name: "搜索项目" }).fill("临窗");
   await page.getByRole("combobox", { name: "按项目类型筛选" }).selectOption("space");
   const manageRoom = page.getByRole("button", { name: "管理临窗包厢" });
   await manageRoom.click();
@@ -268,7 +290,7 @@ test("手机共享门店清单正确显示筛选无结果，返回后保留门�
   await expect.poll(() => drawer.evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
   await page.keyboard.press("Escape");
   await expect(manageRoom).toBeFocused();
-  await expect(page.getByRole("textbox", { name: "搜索评价项目" })).toHaveValue("临窗");
+  await expect(page.getByRole("textbox", { name: "搜索项目" })).toHaveValue("临窗");
   await expect(page.getByRole("combobox", { name: "按项目类型筛选" })).toHaveValue("space");
   await expect(page.getByRole("rowheader", { name: "临窗套餐" })).toHaveCount(0);
 
@@ -282,3 +304,57 @@ test("手机共享门店清单正确显示筛选无结果，返回后保留门�
   await expect(page.getByRole("rowheader", { name: other.merchant.name })).toBeVisible();
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
+
+test("窄屏下按需分享实体点位，偏好校验和撤销移除都不会意外发布",
+  /** 多点位下核对草稿的边界，地址仍使用发布时的短码。 */
+  async ({ page }): Promise<void> => {
+    await page.setViewportSize({ width: 320, height: 660 });
+    const response = await page.request.post("/api/merchant/shops", {
+      data: { name: "沿街店-" + crypto.randomUUID().slice(0, 8), category: "restaurant" },
+    });
+    expect(response.status()).toBe(201);
+    const shop: ShopConfig = (await response.json()).shop;
+    const api = "/api/merchant/shops/" + shop.merchant.id;
+    const cards = Array.from({ length: 12 }, /** 真实分配独立短码。 */ (_, i) => ({
+      ...shop.cards[0], pointId: crypto.randomUUID(), pointLabel: "区位" + (i + 1), cardId: "",
+    }));
+    const write = await page.request.put(api, { data: { ...shop, cards, status: "active", enabledApps: ["a2"] } });
+    expect(write.status()).toBe(200);
+    const saved: ShopConfig = (await write.json()).shop;
+    const requests: string[] = [];
+    page.on("request", /** 不预取每一行的二维码和分享地址。 */ req => {
+      if (req.url().includes("/api/stores/")) requests.push(new URL(req.url()).pathname);
+    });
+    await page.goto("/merchant/stores/" + shop.merchant.id + "#store-entries");
+    const nav = page.getByRole("navigation", { name: "门店配置分区" });
+    await expect(nav.locator("[aria-current=location]")).toHaveText("应用与入口");
+    const save = page.getByRole("button", { name: "保存修改" });
+    const preferences = page.getByRole("button", { name: "偏好问题" });
+    const panel = page.getByRole("dialog", { name: "入会偏好问题" });
+    await preferences.click();
+    const second = panel.getByLabel("偏好选项 2", { exact: true });
+    await second.fill(await panel.getByLabel("偏好选项 1", { exact: true }).inputValue());
+    await panel.getByRole("button", { name: "应用到草稿" }).click();
+    await expect(panel.getByRole("alert")).toContainText("重复");
+    await expect(second).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(preferences).toBeFocused();
+    await expect(save).toHaveCount(0);
+    await page.getByRole("button", { name: "编辑点位 · 区位11", exact: true }).click();
+    await page.getByRole("button", { name: "移除点位" }).click();
+    await page.getByRole("button", { name: "确认移除" }).click();
+    await expect(save).toBeVisible();
+    const undo = page.getByRole("button", { name: "撤销移除" });
+    await expect(undo).toBeFocused();
+    await undo.click();
+    await expect(save).toHaveCount(0);
+    expect(requests).toEqual([]);
+    await page.getByRole("button", { name: "分享点位 · 区位11", exact: true }).click();
+    const point = saved.cards[10];
+    await expect(page.getByLabel("顾客链接")).toHaveValue(new URL("/t/" + point.cardId, page.url()).href);
+    await expect(page.getByAltText("顾客页面二维码")).toBeVisible();
+    expect(requests).toEqual(["/api/stores/entry/" + point.cardId + "/share", "/api/stores/entry/" + point.cardId + "/qr"]);
+    await page.keyboard.press("Escape");
+    expect(await page.evaluate(/** 窄屏页面没有被操作按钮撑宽。 */ () => document.documentElement.scrollWidth)).toBe(320);
+    expect((await (await page.request.get(api)).json()).shop).toEqual(saved);
+  });

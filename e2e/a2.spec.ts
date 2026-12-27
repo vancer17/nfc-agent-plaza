@@ -1,6 +1,6 @@
 /** 通过真实登记的门店和独立顾客设备验证剪辑、跨次母版复用和应用启停。 */
 import { randomUUID } from "node:crypto";
-import { expect, test as base, type APIRequestContext, type Page, type Route } from "@playwright/test";
+import { expect, test as base, type APIRequestContext, type Page, type Route } from "./fixtures";
 import { readFile } from "node:fs/promises";
 import type { A2GenerationJob } from "../src/domain/a2/generation";
 import type { A2Record, A2Asset } from "../src/domain/a2/model";

@@ -5,6 +5,8 @@ import { ShopScopeSelect } from "@/components/merchant-dashboard/shop-scope-sele
 import { resolveShopScope } from "@/domain/shop-scope";
 import { WorkspaceNavigation } from "./workspace-navigation";
 
+vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
+
 const route = vi.hoisted(() => ({ push: vi.fn(), shops: ["a", "b"] }));
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: route.push }),

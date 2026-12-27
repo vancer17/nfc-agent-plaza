@@ -1,3 +1,4 @@
+/** 连镜 HTTP 边界错误，不共享不同测试账号的服务探测缓存。 */
 import { afterEach, expect, it, vi } from "vitest";
 import { LianjingClient } from "./lianjing";
 
@@ -13,7 +14,7 @@ it.each([
   { status: 429, code: null, message: "AI 生成服务繁忙，请稍后重试", transient: true },
   { status: 502, code: null, message: "AI 生成服务连接异常，请稍后重试", transient: true },
 ])("连镜 HTTP $status 业务码 $code 只返回本地文案并区分可重试错误", async ({ status, code, message, transient }) => {
-  const client = new LianjingClient({ base: "https://example.invalid", username: "test", password: "", video: "", vision: "" });
+  const client = new LianjingClient({ base: "https://example.invalid", username: "test-" + status + "-" + code, password: "", video: "", vision: "" });
   const msg = "provider error: 10.0.0.1:8080 password=internal /srv/private.key";
   const response = code === null ? new Response(msg, { status }) : Response.json({ code, msg }, { status });
   vi.stubGlobal("fetch", vi.fn()

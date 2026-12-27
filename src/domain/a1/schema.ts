@@ -175,6 +175,8 @@ export const CatalogItemSchema = z.object({
   type: CatalogItemTypeSchema.default(CATALOG_ITEM_TYPE.CUSTOM),
   /** 商户自定义的类型展示名称，不改变稳定类型。 */
   typeLabel: z.string().trim().max(24).optional(),
+  /** 指定本项目的公开主图；null 恢复自动选取，旧版项目可省略。 */
+  mainPhotoId: z.string().trim().min(1).nullish(),
 });
 
 /** 体验项目数据类型。 */

@@ -1,7 +1,8 @@
-/** 目标机验收用的独立 Chromium 观看者。只在指定的本机工作台解锁，不修改标定和布局。 */
+/** 目标机验收用的独立 Chromium 观看者。只在指定的本机工作台登录，不修改标定和布局。 */
 import { parseArgs } from "node:util";
 import { chromium } from "playwright-core";
-import { readPrivateConfig } from "../../src/server/monitor/config.ts";
+import { createInterface } from "node:readline/promises";
+import { Writable } from "node:stream";
 
 /** 在应用脚本运行前记录连接。@param {boolean} hidden 只在验收窗口中排除检测框。 */
 function instrument(hidden) {
@@ -84,15 +85,23 @@ async function run() {
       !Number.isInteger(seconds) || seconds < 1 || seconds > 7200) {
     throw new Error("请指定 --shop 门店ID，可选 --port 本机端口、--seconds 1到7200 和 --hidden");
   }
-  const { accessKey } = await readPrivateConfig();
+  if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error("需要交互终端");
+  const silent = new Writable({ write(_chunk, _encoding, done) { done(); } });
+  const prompt = createInterface({ input: process.stdin, output: silent, terminal: true, historySize: 0 });
+  let username, password;
+  try {
+    console.info("输入本机工作台用户名并回车，输入不回显。");
+    username = (await prompt.question("")).trim();
+    console.info("输入登录密码并回车，输入不回显。");
+    password = await prompt.question("");
+  } finally { prompt.close(); }
   const browser = await chromium.launch();
   try {
     const page = await browser.newPage({
       baseURL: "http://127.0.0.1:" + port, viewport: { width: 1640, height: 940 },
     });
-    const session = "/api/merchant/monitor-session";
-    const auth = await page.request.post(session, { data: { accessKey }, maxRedirects: 0 });
-    if (!auth.ok()) throw new Error("解锁失败，请检查工作台端口及私有配置");
+    const auth = await page.request.post("/api/auth/login", { data: { username, password }, maxRedirects: 0 });
+    if (!auth.ok()) throw new Error("请检查工作台端口及登录凭据。");
     try {
       await page.addInitScript(instrument, !!values.hidden);
       await page.goto("/merchant/monitor?shop=" + values.shop, { waitUntil: "domcontentloaded" });
@@ -115,7 +124,7 @@ async function run() {
       console.info(JSON.stringify({ browser: browser.version(), seconds, fps, peers: end.peers, timed: end.timed,
         dropped: end.dropped - start.dropped, freezes: end.freezes - start.freezes, boxesDrawn: end.draws - start.draws }));
     } finally {
-      await page.request.delete(session, { maxRedirects: 0 });
+      await page.request.post("/api/auth/logout", { data: {}, maxRedirects: 0 });
     }
   } finally {
     await browser.close();

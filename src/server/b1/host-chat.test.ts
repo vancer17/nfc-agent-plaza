@@ -20,6 +20,8 @@ import { readB1Evidence } from "./evidence";
 import { createShop, getShop, saveShop } from "@/server/shops/store";
 import type { ChatEvent } from "./host-chat-events";
 
+vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
+
 const key = "c".repeat(64), owner = createHash("sha256").update(key).digest("hex");
 const asOf = "2026-01-10T04:00:00.000Z";
 let dir: string, shop: string, clarificationConflictOnce: boolean, holdEvents: boolean, readbackStatus: string, readbackEvents: Response|undefined, eventReads: number;

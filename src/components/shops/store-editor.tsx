@@ -1,40 +1,35 @@
-/** 单店管理工作台。保存整份配置后，顾客端才读取已生效的资料。 */
+/** 单店管理工作台。分区编辑统一合入门店草稿，只有整店保存成功后才更新顾客可见版本。 */
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, ChevronRight, Eye } from "lucide-react";
-import { isShopAppOpen, type ShopConfig } from "@/domain/shops";
-import { merchantExperienceHref } from "@/components/agent-experience/merchant-experience";
-import { EntryEditor } from "./entry-editor";
-import { WorkspaceExperienceLink } from "./storefront-links";
-import { EvaluationEditor } from "./evaluation-editor";
+import { useCallback, useEffect, useRef, useState, type ReactElement } from "react";
+import { ChevronRight } from "lucide-react";
+import { isShopAppOpen, memberPreferenceSchema, reviewTargetIssue, shopConfigSchema, type ShopConfig } from "@/domain/shops";
+import { useUnsavedGuard } from "@/components/merchant-shell/use-unsaved-guard";
+import { EntryEditor, type EntryEditorHandle } from "./entry-editor";
+import { EvaluationEditor, labelIssue, StoreTagEditor } from "./evaluation-editor";
 import { ShopPhotoEditor } from "./photo-editor";
 import { StoreMapField } from "./store-map-field";
-import { clearDraft, keepDraft, readDraft, type StoreDraft } from "./store-draft";
+import { clearDraft, hasStoreChanges, keepDraft, readDraft, type StoreDraft } from "./store-draft";
 import { StoreDraftRecovery } from "./store-draft-recovery";
+import { StoreSectionNav } from "./storefront-nav";
+import { StoreHeader, StoreSaveBar } from "./store-actions";
 import { StorefrontPreview, storefrontStatusNote } from "./storefront-preview";
 import { directoryQuery, getDirectoryFilters } from "./store-filters";
-import { CATEGORY_LABELS, errorText, SHOP_ENDPOINT, shopRequest, STATUS_LABELS, writeShop } from "./shop-admin";
+import { errorText, SHOP_ENDPOINT, shopRequest, writeShop } from "./shop-admin";
 import styles from "./stores.module.css";
 import layout from "./directory-editor.module.css";
 
-type Section = "info" | "catalog" | "album" | "entries";
+/** 门店首次载入及经营页深链共用的分区标识。 */
+const sections = [
+  { id: "store-info", label: "门店资料" },
+  { id: "store-catalog", label: "本店项目" },
+  { id: "store-album", label: "门店相册" },
+  { id: "store-entries", label: "应用与入口" },
+];
 
-/** 保存前定位常见缺项，便于经营者在对应分区完成输入。 */
-function incomplete(shop: ShopConfig): { section: Section; message: string } | null {
-  if (!shop.merchant.name.trim()) return { section: "info", message: "请填写门店名称。" };
-  if (shop.items.some((item) => !item.name.trim())) return { section: "catalog", message: "有评价项目尚未填写名称，请在项目列表中选择并补全。" };
-  if (shop.facts.some((fact) => !fact.label.trim())) return { section: "catalog", message: "请补全评价项中顾客可勾选的描述。" };
-  if (shop.cards.some((card) => !card.pointLabel.trim())) return { section: "entries", message: "请给每个顾客入口填写点位名称。" };
-  if (shop.merchant.reviewTargets.some((target) => !target.displayName.trim())) return { section: "entries", message: "请给自定义评价平台填写平台名称。" };
-  if (shop.merchant.reviewTargets.some((target) => !URL.canParse(target.webUrl) || new URL(target.webUrl).protocol !== "https:")) return { section: "entries", message: "请输入以 https:// 开头的有效平台地址，或清空未使用的平台。" };
-  if (isShopAppOpen(shop, "a1") && !shop.facts.some((fact) => fact.enabled)) return { section: "catalog", message: "请至少启用一个通用或项目专属评价项后再开通到店评价。" };
-  return null;
-}
-
-/** 先核验门店，再提供当前标签页的草稿。未上传完成的原始文件不写入存储。 */
-export function StoreEditor({ id, draftKey }: { id: string; draftKey: string }) {
+/** 先核验门店，再允许恢复当前标签页的草稿。 */
+export function StoreEditor({ id, draftKey }: { id: string; draftKey: string }): ReactElement {
   const [saved, setSaved] = useState<ShopConfig | null>(null);
   const [shop, setShop] = useState<ShopConfig | null>(null);
   const [recovery, setRecovery] = useState<StoreDraft | null>(null);
@@ -43,28 +38,21 @@ export function StoreEditor({ id, draftKey }: { id: string; draftKey: string }) 
   const [busy, setBusy] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [request, setRequest] = useState(0);
+  const [resetKey, setResetKey] = useState(0);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [tagMessage, setTagMessage] = useState<string | null>(null);
+  const [openItemId, setOpenItemId] = useState<string>();
   const [directoryHref, setDirectoryHref] = useState("/merchant/stores");
   const saving = useRef(false);
-  const infoSection = useRef<HTMLElement>(null);
-  const catalogSection = useRef<HTMLDivElement>(null);
-  const albumSection = useRef<HTMLDivElement>(null);
-  const entriesSection = useRef<HTMLDivElement>(null);
-  const dirty = !!shop && shop !== saved;
+  const nameInput = useRef<HTMLInputElement>(null);
+  const entries = useRef<EntryEditorHandle>(null);
+  const ready = !!shop && !!saved && !recovery;
+  const dirty = !!shop && !!saved && hasStoreChanges(shop, saved);
 
-  /** 平铺布局下定位到需要处理的区域，并把键盘焦点带到该区域首个控件。 */
-  function goToSection(section: Section, focus = true) {
-    const target = { info: infoSection.current, catalog: catalogSection.current, album: albumSection.current, entries: entriesSection.current }[section];
-    window.requestAnimationFrame(() => {
-      target?.scrollIntoView({ behavior: "smooth", block: "start" });
-      if (focus) target?.querySelector<HTMLElement>("input, textarea, select, button")?.focus({ preventScroll: true });
-    });
-  }
-
-  useEffect(() => {
+  useEffect(/** 切店或冲突重载时取消旧请求。 */ () => {
     const controller = new AbortController();
     shopRequest<{ shop: ShopConfig }>(SHOP_ENDPOINT + "/" + id, { signal: controller.signal })
-      .then(({ shop }) => {
+      .then(/** 复核门店版本，保留清单返回时的筛选。 */ ({ shop }) => {
         if (controller.signal.aborted) return;
         setShop(shop);
         setSaved(shop);
@@ -72,76 +60,105 @@ export function StoreEditor({ id, draftKey }: { id: string; draftKey: string }) 
         setError("");
         setDirectoryHref("/merchant/stores" + directoryQuery(getDirectoryFilters(window.location.search)));
       })
-      .catch((cause: unknown) => { if (!controller.signal.aborted) setError(errorText(cause)); });
-    return () => controller.abort();
+      .catch(/** 网络失败时允许重试。 */ (cause: unknown) => { if (!controller.signal.aborted) setError(errorText(cause)); });
+    return /** 不让迟到的响应覆盖新配置。 */ () => controller.abort();
   }, [id, request, draftKey]);
 
-  // 浏览器后退和前进不会经过链接点击或 beforeunload，因此在编辑时保留草稿。
-  useEffect(() => {
+  useEffect(/** 清单或数据触点带锚点进入时，等待控件挂载后定位。 */ () => {
+    if (!ready) return;
+    const target = window.location.hash.slice(1);
+    if (sections.some(/** 仅定位到本页的已知锚点。 */ section => section.id === target)) {
+      document.getElementById(target)?.scrollIntoView({ block: "start" });
+    }
+  }, [ready]);
+
+  useEffect(/** 后退、前进或刷新后，可在当前标签页重新打开整店草稿。 */ () => {
     if (!shop || recovery) return;
     if (dirty || uploading) keepDraft(draftKey, { shop, uploading });
     else clearDraft(draftKey);
   }, [draftKey, shop, dirty, uploading, recovery]);
 
-  useEffect(() => {
-    if (!dirty && !uploading && !busy) return;
-    function guard(event: BeforeUnloadEvent) {
-      event.preventDefault();
-      event.returnValue = "";
-    }
-    // Next.js 站内切换不触发 beforeunload。统一保护面包屑、工作台导航和品牌链接。
-    function guardLink(event: MouseEvent) {
-      if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-      const link = event.target instanceof Element && event.target.closest<HTMLAnchorElement>("a[href]");
-      if (!link || link.hasAttribute("download") || (link.target && link.target !== "_self")) return;
-      const { origin, pathname, search } = window.location;
-      if (link.origin !== origin || (link.pathname === pathname && link.search === search)) return;
-      const message = busy ? "正在保存门店配置，离开后将无法查看保存结果。仍要离开吗？"
-        : uploading ? "照片仍在上传，离开后将丢失未保存的修改。仍要离开吗？"
-        : "离开后将舍弃尚未保存的修改。仍要离开吗？";
-      if (!window.confirm(message)) {
-        event.preventDefault();
-        event.stopPropagation();
-      } else if (!busy) {
-        clearDraft(draftKey);
-      }
-    }
-    window.addEventListener("beforeunload", guard);
-    document.addEventListener("click", guardLink, true);
-    return () => {
-      window.removeEventListener("beforeunload", guard);
-      document.removeEventListener("click", guardLink, true);
-    };
-  }, [dirty, uploading, busy, draftKey]);
+  useEffect(/** 短暂反馈成功结果，不长期占用表单空间。 */ () => {
+    if (!notice || dirty || !saved || saved.status !== "active") return;
+    const timeout = window.setTimeout(/** 成功消息到期。 */ () => setNotice(""), 3600);
+    return /** 不清除后续操作产生的提示。 */ () => window.clearTimeout(timeout);
+  }, [notice, saved, dirty]);
 
-  const changePhotos = useCallback((photos: ShopConfig["photos"]) => {
-    setShop((previous) => previous ? { ...previous, photos } : previous);
+  const discard = useCallback(/** 仅在确认舍弃后清理表单备份。 */ () => clearDraft(draftKey), [draftKey]);
+  useUnsavedGuard(busy ? "正在保存门店配置，仍要离开吗？" : uploading ? "照片仍在上传，离开将丢失未保存的修改。继续离开？"
+    : dirty ? "离开将舍弃未保存的修改。继续离开？" : "", busy ? undefined : discard);
+
+  /** 仅替换照片分支，保留上传过程中填写的其他资料。 */
+  const changePhotos = useCallback(/** 收到相册已应用的照片列表。 */ (photos: ShopConfig["photos"]): void => {
+    setShop(/** 基于最新表单更新。 */ previous => previous ? { ...previous, photos } : previous);
     setNotice("");
+    setError("");
   }, []);
 
-  function change(next: ShopConfig) {
+  /** 收到用户更改即清除过时的结果消息。 */
+  function change(next: ShopConfig): void {
     setShop(next);
     setNotice("");
     setError("");
   }
 
-  async function save(status: ShopConfig["status"]) {
+  /** 放弃未发布的所有分区修改，清理本地上传重试队列。 */
+  function reset(): void {
+    if (!saved) return;
+    change(saved);
+    setResetKey(resetKey + 1);
+    setNotice("未保存的修改已取消。");
+  }
+
+  /** 旧草稿可能包含未填完的行。打开对应对象，避免用户在整页查找隐藏字段。 */
+  function validate(next: ShopConfig): boolean {
+    if (!next.merchant.name.trim()) {
+      setError("请填写门店名称。");
+      nameInput.current?.focus();
+      return false;
+    }
+    for (const item of next.items) {
+      if (!item.name.trim()) { setOpenItemId(item.id); return false; }
+    }
+    const tagIssue = labelIssue(next.facts);
+    if (tagIssue) {
+      if (tagIssue.itemId) setOpenItemId(tagIssue.itemId);
+      else setTagMessage(tagIssue.message);
+      return false;
+    }
+    for (const card of next.cards) {
+      if (!card.pointLabel.trim()) { entries.current?.editPoint(card.pointId); return false; }
+    }
+    for (const target of next.merchant.reviewTargets) {
+      if (reviewTargetIssue(target)) { entries.current?.editPlatforms(); return false; }
+    }
+    if (next.memberPreference && !memberPreferenceSchema.safeParse(next.memberPreference).success) {
+      entries.current?.editPreference();
+      return false;
+    }
+    if (isShopAppOpen(next, "a1") && !next.facts.some(/** 全店或项目专属标签均可。 */ fact => fact.enabled)) {
+      setTagMessage("开放到店评价前，请启用至少一个全店标签或项目专属标签。");
+      return false;
+    }
+    return true;
+  }
+
+  /** 对本次目标状态做校验，保存成功后用服务端分配的版本、照片与短码刷新所有入口。 */
+  async function save(status: ShopConfig["status"]): Promise<void> {
     if (!shop || saving.current || uploading) return;
     const next = { ...shop, status };
-    const invalid = incomplete(next);
-    if (invalid) { setError(invalid.message); setNotice(""); goToSection(invalid.section); return; }
-    saving.current = true;
-    setBusy(true);
     setError("");
     setNotice("");
+    if (!validate(next)) return;
+    saving.current = true;
+    setBusy(true);
     try {
       const result = await writeShop(next);
       clearDraft(draftKey);
       setSaved(result);
       setShop(result);
       if (saved?.status !== "active" && status === "active") {
-        setNotice("门店已发布，可以分享顾客入口。");
-        goToSection("entries", false);
+        setNotice(saved?.status === "paused" ? "门店已恢复。" : "门店已发布。");
       } else {
         setNotice(status === "paused" ? "门店已暂停，顾客入口已关闭。" : "门店配置已保存。");
       }
@@ -153,79 +170,75 @@ export function StoreEditor({ id, draftKey }: { id: string; draftKey: string }) 
     }
   }
 
-  const previewButton = <button className="b-button-secondary" type="button" aria-haspopup="dialog" disabled={busy || uploading} onClick={() => setPreviewOpen(true)}>
-    <Eye size={16} aria-hidden="true" />预览门店首页
-  </button>;
-  const previewNote = saved ? storefrontStatusNote(saved, dirty) : "";
-  return <div className="b-workspace-page">
-    <nav aria-label="当前位置" className={layout.breadcrumb}><span>经营管理</span><ChevronRight size={13} aria-hidden="true" />
-      <Link href={directoryHref}>门店管理</Link>{saved && <><ChevronRight size={13} aria-hidden="true" /><span aria-current="page">{saved.merchant.name}</span></>}
-    </nav>
-    {!shop || !saved ? <section className={styles.panel}>
-      <h1>门店配置</h1>{error ? <div role="alert" className={styles.error}>{error} <button type="button" className={styles.textAction} onClick={() => setRequest((n) => n + 1)}>重新读取</button></div> : <p role="status">正在读取门店资料…</p>}
-    </section> : recovery ? <StoreDraftRecovery draft={recovery} saved={saved}
-      onRestore={() => {
+  /** 冲突重载仍走原草稿核对流程，避免直接覆盖较新配置。 */
+  function reload(): void {
+    setRequest(request + 1);
+  }
+
+  /** 读取失败或等待恢复时不挂载编辑抽屉。 */
+  function content(): ReactElement {
+    if (!shop || !saved) return <section className={styles.panel}>
+      <h1>门店配置</h1>{error ? <div role="alert" className={styles.error}>{error} <button type="button" className={styles.textAction} onClick={reload}>重新读取</button></div> : <p role="status">正在读取门店资料…</p>}
+    </section>;
+    if (recovery) return <StoreDraftRecovery draft={recovery} saved={saved}
+      onRestore={/** 恢复同版本草稿，上传中断时提示重选。 */ () => {
         setShop(recovery.shop);
         setRecovery(null);
         setNotice(recovery.uploading ? "已恢复表单，请重新选择未上传完成的照片。" : "已恢复上次未保存的修改。");
       }}
-      onDiscard={() => { clearDraft(draftKey); setRecovery(null); }} /> : <>
-      <header className={layout.detailHeader}>
-        <div className={layout.detailLine}>
-          <div>
-            <div className={styles.titleRow}><h1>{saved.merchant.name}</h1><span className={styles.status} data-state={saved.status}>{STATUS_LABELS[saved.status]}</span></div>
-            <p>{CATEGORY_LABELS[saved.merchant.category]}<span aria-hidden="true"> · </span>{saved.cards.length} 个点位</p>
-          </div>
-          <div className={styles.actions}>
-            {saved.status === "active" && <WorkspaceExperienceLink href={merchantExperienceHref(saved.merchant.id)} />}
-            {previewButton}
-          </div>
-        </div>
-        {previewNote && <p className={layout.detailNote}>{previewNote}</p>}
-      </header>
-      <fieldset className={layout.flatSections} disabled={busy}>
-        <section ref={infoSection} id="store-info" aria-labelledby="store-info-title" className={styles.panel}>
+      onDiscard={/** 明确舍弃旧版后清除备份。 */ () => { discard(); setRecovery(null); }} />;
+    const merchant = shop.merchant;
+    return <>
+      <StoreHeader saved={saved} locked={busy || uploading} dirty={dirty}
+        onPreview={/** 预览当前版本。 */ () => setPreviewOpen(true)}
+        onPause={/** 暂停时一并提交已确认的修改。 */ () => void save("paused")} />
+      <StoreSectionNav sections={sections} label="门店配置分区" className={layout.sectionNav} />
+      <fieldset className={layout.flatSections} disabled={busy} key={resetKey}>
+        <section id="store-info" aria-labelledby="store-info-title" className={styles.panel}>
           <h2 id="store-info-title">门店资料</h2>
-          <div className={styles.grid}>
-            <label className={styles.field}>门店名称<input maxLength={80} value={shop.merchant.name} onChange={(e) => change({ ...shop, merchant: { ...shop.merchant, name: e.target.value } })} /></label>
-            <label className={styles.field}>所属行业<input value={CATEGORY_LABELS[shop.merchant.category]} readOnly /></label>
+          <div className={layout.infoGrid} data-pin={!!merchant.mapPin || undefined}>
+            <div className={layout.profile}>
+              <div className={styles.grid}>
+                <label className={styles.field}>门店名称<input ref={nameInput} maxLength={80} value={merchant.name}
+                  onChange={/** 仅变更门店展示名。 */ e => change({ ...shop, merchant: { ...merchant, name: e.target.value } })} /></label>
+                <label className={styles.field}>营业时间（选填）<input maxLength={100} value={merchant.businessHours}
+                  onChange={/** 保留原有自由文本营业时间。 */ e => change({ ...shop, merchant: { ...merchant, businessHours: e.target.value } })} /></label>
+              </div>
+              <label className={styles.field}>地址（选填）<input maxLength={200} value={merchant.address}
+                onChange={/** 文字地址不自动移动标记。 */ e => change({ ...shop, merchant: { ...merchant, address: e.target.value } })} /></label>
+              <label className={styles.field}>门店简介（选填）<textarea maxLength={shopConfigSchema.shape.merchant.shape.description.maxLength ?? undefined} rows={2} value={merchant.description}
+                onChange={/** 编辑顾客主页文案。 */ e => change({ ...shop, merchant: { ...merchant, description: e.target.value } })} /></label>
+            </div>
+            <StoreMapField merchant={merchant} savedAddress={saved.merchant.address} savedPin={saved.merchant.mapPin}
+              onChange={/** 选点与其余资料一起保存。 */ mapPin => change({ ...shop, merchant: { ...merchant, mapPin } })} />
           </div>
-          <div className={styles.grid}>
-            <label className={styles.field}>地址（选填）<input maxLength={200} value={shop.merchant.address} onChange={(e) => change({ ...shop, merchant: { ...shop.merchant, address: e.target.value } })} /></label>
-            <label className={styles.field}>营业时间（选填）<input maxLength={100} value={shop.merchant.businessHours} onChange={(e) => change({ ...shop, merchant: { ...shop.merchant, businessHours: e.target.value } })} /></label>
-          </div>
-          <StoreMapField merchant={shop.merchant} savedAddress={saved.merchant.address} savedPin={saved.merchant.mapPin}
-            onChange={mapPin => change({ ...shop, merchant: { ...shop.merchant, mapPin } })}/>
-          <label className={styles.field}>门店简介（选填）<textarea maxLength={500} rows={2} value={shop.merchant.description} onChange={(e) => change({ ...shop, merchant: { ...shop.merchant, description: e.target.value } })} /></label>
         </section>
-        <div ref={catalogSection} id="store-catalog" className={layout.sectionAnchor}>
-          <EvaluationEditor shop={shop} uploading={uploading} onChange={change} onPhotosChange={changePhotos} onUploadingChange={setUploading} />
+        <div id="store-catalog" className={layout.sectionAnchor}>
+          <EvaluationEditor shop={shop} uploading={uploading} onChange={change} onUploadingChange={setUploading}
+            openItemId={openItemId} onItemClose={/** 允许再次定位同一个未完成项目。 */ () => setOpenItemId(undefined)} />
         </div>
-        <div ref={albumSection} id="store-album" className={layout.sectionAnchor}>
-          <ShopPhotoEditor shopId={id} itemId={null} photos={shop.photos} hasPin={Boolean(shop.merchant.mapPin)}
+        <div id="store-album" className={layout.sectionAnchor}>
+          <ShopPhotoEditor shopId={id} itemId={null} photos={shop.photos} hasPin={Boolean(merchant.mapPin)}
             onChange={changePhotos} onUploadingChange={setUploading} />
         </div>
-        <div ref={entriesSection} id="store-entries" className={layout.sectionAnchor}>
-          <h2 className={layout.groupTitle}>应用与入口</h2>
-          <EntryEditor shop={shop} saved={saved} onChange={change} />
+        <div id="store-entries" className={layout.sectionAnchor}>
+          <EntryEditor ref={entries} shop={shop} saved={saved} onChange={change} uploading={uploading} onUploadingChange={setUploading}
+            onEditTags={/** 编辑跨项目评价标签。 */ () => setTagMessage("")} />
         </div>
       </fieldset>
-      {previewOpen && <StorefrontPreview shop={shop} statusNote={previewNote} onClose={() => setPreviewOpen(false)} />}
-      <div className={styles.saveBar}>
-        {error && <div role="alert" className={styles.error}>{error}{error.includes("重新载入") && <button type="button" className={styles.textAction} onClick={() => {
-          if (window.confirm("重新载入最新版本后可核对当前草稿，继续？")) setRequest((n) => n + 1);
-        }}>重新载入门店</button>}</div>}
-        {notice && <p role="status" className={styles.notice}><Check size={16} />{notice}</p>}
-        <div className={layout.saveLine}>
-          <span className={layout.saveStatus} data-dirty={dirty || undefined} role="status">{uploading ? "正在上传照片…" : dirty ? "有未保存的修改" : "当前配置已保存"}</span>
-          <div className={styles.actions}>
-          <button className={saved.status === "active" ? "b-button-primary" : "b-button-secondary"} type="button" disabled={busy || uploading || !dirty} onClick={() => save(shop.status)}>{busy ? "正在保存…" : saved.status === "draft" ? "保存草稿" : "保存修改"}</button>
-          {saved.status !== "active" ? <button className="b-button-primary" type="button" disabled={busy || uploading} onClick={() => save("active")}>{saved.status === "draft" ? "发布门店" : "恢复门店"}</button>
-            : <button className={styles.subtleDanger} type="button" disabled={busy || uploading} onClick={() => save("paused")}>{dirty ? "保存并暂停门店" : "暂停门店"}</button>}
-          {dirty && <button className={styles.textAction} disabled={busy || uploading} type="button" onClick={() => { setShop(saved); setError(""); setNotice("未保存的修改已取消。"); }}>取消修改</button>}
-          </div>
-        </div>
-      </div>
-    </>}
+      {tagMessage !== null && <StoreTagEditor shop={shop} initialError={tagMessage} onChange={change}
+        onDismiss={/** 关闭标签编辑。 */ () => setTagMessage(null)} />}
+      {previewOpen && <StorefrontPreview shop={shop} statusNote={storefrontStatusNote(saved, dirty)}
+        onClose={/** 关闭只读预览。 */ () => setPreviewOpen(false)} />}
+      <StoreSaveBar saved={saved} busy={busy} uploading={uploading} dirty={dirty} error={error}
+        notice={notice} onReload={reload} onReset={reset} onSave={save} />
+    </>;
+  }
+
+  return <div className={"b-workspace-page " + layout.editor}>
+    <nav aria-label="当前位置" className={layout.breadcrumb}><span>经营管理</span><ChevronRight size={13} aria-hidden="true" />
+      <Link href={directoryHref}>门店管理</Link>{saved && <><ChevronRight size={13} aria-hidden="true" /><span aria-current="page">{saved.merchant.name}</span></>}
+    </nav>
+    {content()}
   </div>;
 }

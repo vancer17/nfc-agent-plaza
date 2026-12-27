@@ -18,10 +18,10 @@ export function GET(request: Request): Promise<Response> {
 export function POST(request: Request): Promise<Response> {
   return endpoint(async () => {
     sameOrigin(request);
-    const { owner } = identity(request);
+    const { owner, merchantOwner } = identity(request);
     const raw = await boundedBody(request, 64 * 1024);
     let value: unknown;
     try { value = JSON.parse(raw.toString("utf8")); } catch { throw new A2Error(400, "请求数据格式错误。"); }
-    return contentJson(request, { record: saveRecord(owner, value) });
+    return contentJson(request, { record: saveRecord(owner, value, merchantOwner) });
   });
 }

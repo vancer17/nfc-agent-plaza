@@ -1,7 +1,7 @@
 /** 服务端统一配置入口。业务模块只读取校验后的运行配置，环境变量负责密钥与兼容覆盖。 */
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { parseEnv } from "node:util";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
@@ -14,6 +14,37 @@ const modelConfigSchema = z
     model: z.string().trim().min(1).optional(),
   })
   .strict();
+
+/** 单店或跨店资料连接。导出文件和快照套接字仅允许由部署方指定绝对路径。 */
+export const hostBindingSchema = z.strictObject({
+  datasourceId: z.string().trim().min(1),
+  dataFile: z.string().refine(isAbsolute),
+  socket: z.string().refine(isAbsolute).optional(),
+});
+
+/** 经营资料与门店、门店组的绑定。供迁移校验与运行时选择复用。 */
+export const hostBindingsSchema = z.strictObject({
+  shops: z.record(z.string().min(1), hostBindingSchema).optional(),
+  groups: z.record(z.string().min(1), hostBindingSchema).optional(),
+});
+
+/** 连镜的逻辑模型键同时用于渠道注册、验收和业务建单。 */
+const aliases = {
+  /** 分镜导演的服务内标识。 */
+  textAlias: "a2-vision",
+  /** 带文字及参考图的成片模型标识。 */
+  videoAlias: "wan3.0-video",
+} as const;
+
+const generationSchema = z.strictObject({
+  /** 视觉模型与视频模型分开配置，名称来自供应商。 */
+  visionModel: z.string().trim().min(1),
+  videoModel: z.string().trim().min(1),
+  /** 百炼原生视频接口不使用文本兼容路径。 */
+  videoBaseUrl: z.string().url(),
+  /** 独立的百炼视觉接口，省略时沿用百炼文本连接。 */
+  visionBaseUrl: z.string().url().optional(),
+});
 
 /** 挂载到容器的非敏感 YAML 配置契约，缺省值保持现有单机运行行为。 */
 export const plazaConfigFileSchema = z
@@ -36,7 +67,12 @@ export const plazaConfigFileSchema = z
     ai: z
       .object({
         /** A1 到店评价模型连接。 */
-        a1: modelConfigSchema.default({}),
+        a1: modelConfigSchema.extend({
+          /** 生成超时须短于浏览器的取消时间。 */
+          timeoutMs: z.number().int().min(1000).max(7500).optional(),
+        }).default({}),
+        /** A2 出片需要连镜，独立于本地剪辑意图。 */
+        a2Generation: generationSchema.optional(),
         /** A2 剪辑意图模型；未填写时沿用 A1。 */
         a2Edit: modelConfigSchema.default({}),
         /** B1 经营诊断模型；未填写时沿用 A1。 */
@@ -44,7 +80,10 @@ export const plazaConfigFileSchema = z
         /** B1 现场照片视觉模型；未填写时沿用 A1。 */
         b1Vision: modelConfigSchema.default({}),
         /** B2 评价回复模型；未填写时沿用 A1。 */
-        b2: modelConfigSchema.default({}),
+        b2: modelConfigSchema.extend({
+          timeoutMs: z.number().int().min(1000).max(60000).optional(),
+          maxSteps: z.number().int().min(2).max(6).optional(),
+        }).default({}),
       })
       .strict()
       .default({ a1: {}, a2Edit: {}, b1: {}, b1Vision: {}, b2: {} }),
@@ -52,6 +91,22 @@ export const plazaConfigFileSchema = z
       .object({
         /** QwenPaw-Data Host 的本机或隧道地址。 */
         hostUrl: z.string().url().optional(),
+        /** 单店数据源使用的门店标识。 */
+        hostShopId: z.string().min(1).optional(),
+        /** 远端经营资料标识。 */
+        hostDatasourceId: z.string().min(1).optional(),
+        /** 主机侧快照数据库。 */
+        hostDataFile: z.string().refine(isAbsolute).optional(),
+        /** 本地上传代理的监听套接字。 */
+        hostSnapshotSocket: z.string().refine(isAbsolute).optional(),
+        /** 多门店及门店组的显式授权。 */
+        hostBindings: hostBindingsSchema.optional(),
+        /** 记忆服务所属门店。 */
+        remeShopId: z.string().min(1).optional(),
+        /** SSH 客户端的非敏感转发策略。 */
+        sshConfig: z.string().trim().min(1).optional(),
+        /** 由快照代理负责校验具体监听器和接收端字段。 */
+        snapshot: z.strictObject({ sockets: z.record(z.string(), z.record(z.string(), z.unknown())) }).optional(),
         /** ReMe 本地记忆服务端口。 */
         remePort: z.coerce.number().int().min(1).max(65535).optional(),
       })
@@ -72,6 +127,8 @@ export const plazaConfigFileSchema = z
       .default({ osmFallback: true, osmDemoRouting: false }),
     monitor: z
       .object({
+        /** 站点拓扑由独立部署的 Python 渲染器负责语义校验。 */
+        site: z.record(z.string(), z.unknown()).optional(),
         /** 生成的私有监控清单路径；未配置时沿用门店数据目录。 */
         privateConfigPath: z.string().trim().min(1).optional(),
         /** 内部门户与媒介网关的网络边界。 */
@@ -119,6 +176,9 @@ export const plazaConfigFileSchema = z
       }),
     security: z
       .object({
+        /** 原部署的首次绑定范围，已有账号以数据库为准。 */
+        demoMerchantOwner: z.string().min(1).optional(),
+        demoContentOwner: z.string().min(1).optional(),
         /** 顾客匿名会话有效期，限制在一周内。 */
         anonymousSessionTtlHours: z.coerce.number().int().min(1).max(168).default(24),
         /** 顾客主页和分享链接使用的公开站点地址。 */
@@ -140,7 +200,7 @@ function env(name: string): string | undefined {
 }
 
 /** 读取非敏感 YAML 配置；仅按文件和修改时间缓存，测试改变环境变量时仍会重新装配。 */
-function readConfigFile(): PlazaConfigFile {
+export function readConfigFile(): PlazaConfigFile {
   const configured = env("PLAZA_CONFIG_FILE");
   if (!configured) return plazaConfigFileSchema.parse({});
   const path = resolve(configured);
@@ -187,7 +247,7 @@ export function getServerRuntimeConfig() {
   const alibabaApiKey = env("ALIBABA_API_KEY") ?? null;
   const a1Base = env("A1_LLM_BASE_URL") ?? file.ai.a1.baseUrl ?? "https://dashscope.aliyuncs.com/compatible-mode/v1";
   const a1Model = env("A1_LLM_MODEL") ?? file.ai.a1.model ?? "qwen-plus";
-  const a1TimeoutMs = envInteger("A1_LLM_TIMEOUT_MS", 7500, 1000, 7500) || 7500;
+  const a1TimeoutMs = envInteger("A1_LLM_TIMEOUT_MS", file.ai.a1.timeoutMs ?? 7500, 1000, 7500);
   const a2Base = env("A2_EDIT_BASE_URL") ?? file.ai.a2Edit.baseUrl ?? env("A1_LLM_BASE_URL") ?? file.ai.a1.baseUrl ?? a1Base;
   const a2Model = env("A2_EDIT_MODEL") ?? file.ai.a2Edit.model ?? env("A1_LLM_MODEL") ?? file.ai.a1.model ?? a1Model;
   const b1Model = env("B1_LLM_MODEL") ?? file.ai.b1.model ?? env("A1_LLM_MODEL") ?? file.ai.a1.model ?? a1Model;
@@ -220,6 +280,12 @@ export function getServerRuntimeConfig() {
       alibabaApiKey,
       a1: { apiKey: alibabaApiKey, baseUrl: a1Base, model: a1Model, timeoutMs: a1TimeoutMs },
       a2Edit: { baseUrl: a2Base, model: a2Model },
+      a2Generation: file.ai.a2Generation && {
+        ...file.ai.a2Generation,
+        ...aliases,
+        baseUrl: "http://127.0.0.1:38180/api/v1",
+        visionBaseUrl: file.ai.a2Generation.visionBaseUrl ?? a1Base,
+      },
       b1: { model: b1Model },
       b1Vision: {
         baseUrl: b1VisionBase,
@@ -230,19 +296,19 @@ export function getServerRuntimeConfig() {
         apiKey: env("B2_LLM_API_KEY") ?? alibabaApiKey,
         baseUrl: b2Base,
         model: b2Model,
-        timeoutMs: envInteger("B2_LLM_TIMEOUT_MS", 45000, 1000, 60000),
-        maxSteps: envInteger("B2_LLM_MAX_STEPS", 4, 2, 6),
+        timeoutMs: envInteger("B2_LLM_TIMEOUT_MS", file.ai.b2.timeoutMs ?? 45000, 1000, 60000),
+        maxSteps: envInteger("B2_LLM_MAX_STEPS", file.ai.b2.maxSteps ?? 4, 2, 6),
       },
     },
     b1: {
       hostUrl: (env("B1_HOST_URL") ?? file.b1.hostUrl ?? "http://127.0.0.1:8766").replace(/\/+$/, ""),
       token: env("QWENPAW_DATA_API_TOKEN") ?? null,
-      hostShopId: env("B1_HOST_SHOP_ID") ?? null,
-      hostDatasourceId: env("B1_HOST_DATASOURCE_ID") ?? null,
-      hostDataFile: env("B1_HOST_DATA_FILE") ?? null,
-      hostSnapshotSocket: env("B1_HOST_SNAPSHOT_SOCKET") ?? null,
-      hostBindings: env("B1_HOST_BINDINGS") ?? "",
-      remeShopId: env("B1_REME_SHOP_ID") ?? env("B1_HOST_SHOP_ID") ?? null,
+      hostShopId: env("B1_HOST_SHOP_ID") ?? file.b1.hostShopId ?? null,
+      hostDatasourceId: env("B1_HOST_DATASOURCE_ID") ?? file.b1.hostDatasourceId ?? null,
+      hostDataFile: env("B1_HOST_DATA_FILE") ?? file.b1.hostDataFile ?? null,
+      hostSnapshotSocket: env("B1_HOST_SNAPSHOT_SOCKET") ?? file.b1.hostSnapshotSocket ?? null,
+      hostBindings: env("B1_HOST_BINDINGS") ?? (file.b1.hostBindings ? JSON.stringify(file.b1.hostBindings) : ""),
+      remeShopId: env("B1_REME_SHOP_ID") ?? file.b1.remeShopId ?? env("B1_HOST_SHOP_ID") ?? file.b1.hostShopId ?? null,
       remePort: envPort("B1_REME_PORT", file.b1.remePort ?? 2379),
     },
     maps: {
@@ -264,8 +330,8 @@ export function getServerRuntimeConfig() {
       visionSnapshotPort: envPort("MONITOR_VISION_SNAPSHOT_PORT", file.monitor.vision.snapshotPort),
     },
     identity: {
-      demoMerchantOwner: env("DEMO_MERCHANT_OWNER") ?? null,
-      demoContentOwner: env("DEMO_CONTENT_OWNER") ?? null,
+      demoMerchantOwner: env("DEMO_MERCHANT_OWNER") ?? file.security.demoMerchantOwner ?? null,
+      demoContentOwner: env("DEMO_CONTENT_OWNER") ?? file.security.demoContentOwner ?? null,
       anonymousSessionTtlHours: envInteger(
         "ANONYMOUS_SESSION_TTL_HOURS",
         file.security.anonymousSessionTtlHours,
@@ -279,7 +345,17 @@ export function getServerRuntimeConfig() {
 
 /** 读取连镜生成服务的密钥文件与环境覆盖；缺文件或字段不全时返回 null，由业务入口给出用户提示。 */
 export function getA2LianjingConfig() {
-  const file = getServerRuntimeConfig().storage.lianjingEnvFile;
+  const runtime = getServerRuntimeConfig();
+  const managed = runtime.ai.a2Generation;
+  if (managed) {
+    const username = env("A2_LIANJING_USERNAME");
+    const password = env("A2_LIANJING_PASSWORD");
+    return username && password ? {
+      base: managed.baseUrl, username, password, video: managed.videoAlias, vision: managed.textAlias,
+    } : null;
+  }
+  // 独立部署的旧连镜仍使用原用户文件。纳入统一编排后不再读取该路径。
+  const file = runtime.storage.lianjingEnvFile;
   let stored: Record<string, string | undefined> = {};
   try {
     stored = parseEnv(readFileSync(file, "utf8"));
@@ -299,8 +375,8 @@ export function getA2LianjingConfig() {
       base: value("A2_LIANJING_BASE_URL"),
       username: value("A2_LIANJING_USERNAME"),
       password: value("A2_LIANJING_PASSWORD"),
-      video: value("A2_LIANJING_VIDEO_MODEL") || "wan3.0-video",
-      vision: value("A2_LIANJING_TEXT_MODEL") || "a2-vision",
+      video: value("A2_LIANJING_VIDEO_MODEL") || aliases.videoAlias,
+      vision: value("A2_LIANJING_TEXT_MODEL") || aliases.textAlias,
     });
   return parsed.success ? parsed.data : null;
 }

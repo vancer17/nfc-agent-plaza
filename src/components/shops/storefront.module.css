@@ -1,7 +1,7 @@
+/* 门店预览与顾客页面以各自实际可用宽度排版，封面和地图共享固定画幅。 */
 .storefront {
   container: storefront / inline-size;
   width: 100%;
-  max-width: 640px;
   min-width: 0;
   margin-inline: auto;
   color: #172238;
@@ -42,52 +42,49 @@ html:has(dialog[open] .storefront), html:has(.storefront dialog[open]),
 }
 .coverButton:focus-visible { outline: 3px solid #85acff; outline-offset: -4px; }
 
-/* 编辑器复用同一工具栏。透明边框把实际点击高度扩至 44px，不额外遮挡照片。 */
-.mediaTabs {
+/* 编辑器与顾客端复用同一工具层。空白处保留拖动取景、查看原图或展开地图的交互。 */
+.mediaTools {
   position: absolute;
   z-index: 2;
-  bottom: 12px;
-  left: 14px;
+  inset: auto 12px 10px;
   display: flex;
   align-items: center;
-  gap: 1px;
-  padding: 3px;
+  gap: 6px;
+  pointer-events: none;
+}
+.mediaTools[data-map=true] { bottom: 22px; }
+.mediaTabs, .albumButton {
+  display: flex;
+  align-items: center;
   border-radius: 30px;
   color: #fff;
-  background: #0b1424a6;
+  background: #0b1424b8;
   backdrop-filter: blur(12px);
 }
-.mediaTabs > :is(button, span) {
+.mediaTabs { padding: 3px; }
+.mediaTools button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: 6px;
   min-width: 44px;
   min-height: 44px;
-  margin-block: -6px;
-  padding: 0 12px;
+  padding: 0 11px;
   border: 0 solid transparent;
-  border-block-width: 6px;
   border-radius: 40px;
-  color: inherit;
   background-clip: padding-box;
-  font-size: 12px;
-  font-weight: 550;
+  font-size: 13px;
+  font-weight: 600;
   line-height: 1.55;
   white-space: nowrap;
 }
-.mediaTabs > button { cursor: pointer; }
-.mediaTabs > button:hover { background-color: #ffffff29; }
-.mediaTabs > [aria-pressed=true] { background-color: #fff; color: #192332; }
-.mediaTabs > :last-child { padding-right: 6px; border-radius: 0 20px 20px 0; }
-.mediaTabs > :last-child::before {
-  content: "";
-  width: 1px;
-  height: 11px;
-  margin-inline: -8px 6px;
-  background: #ffffff4a;
-}
-.mediaTabs > button:focus-visible { outline: 2px solid #85acff; outline-offset: -3px; }
+.mediaTabs > button { margin-block: -6px; border-block-width: 6px; color: inherit; }
+.mediaTools .albumButton { margin-left: auto; border-block-width: 3px; }
+.mediaTools:not([inert]) button { pointer-events: auto; cursor: pointer; }
+.mediaTabs > button[aria-pressed=false]:hover { background-color: #ffffff29; }
+.mediaTabs > button[aria-pressed=true] { background-color: #fff; color: #192332; }
+.albumButton:hover { background-color: #0b1424de; }
+.mediaTools button:focus-visible { outline: 2px solid #85acff; outline-offset: -3px; }
 .mapToggle {
   position: absolute;
   inset: 0 0 20px;
@@ -147,6 +144,7 @@ html:has(dialog[open] .storefront), html:has(.storefront dialog[open]),
 
 .summary { min-width: 0; padding: 20px 25px 22px; }
 .identity { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 11px; }
+.introduction { margin: 5px 0 6px; color: #4c5b71; overflow-wrap: anywhere; }
 .name {
   min-width: 0;
   margin: 0;
@@ -268,14 +266,36 @@ html:has(dialog[open] .storefront), html:has(.storefront dialog[open]),
 .fullFacts { gap: .5rem; }
 .fullFacts dt { color: var(--muted); font-weight: 500; }
 
+/* 双栏只在画面和服务都能完整显示的容器内启用，避免窄预览跟随桌面视口。 */
+@container storefront (min-width: 800px) {
+  .hero[data-has-media=true] {
+    display: grid;
+    grid-template-columns: minmax(0, 1.22fr) minmax(0, 1fr);
+    align-items: center;
+    gap: 1.5rem;
+    padding: 16px;
+  }
+  .cover { border-radius: 13px; }
+  .hero[data-has-media=true] .summary { padding: 4px 10px 4px 0; }
+  .hero[data-has-media=false] .summary:has(.services) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-content: center;
+    column-gap: 24px;
+  }
+  .hero[data-has-media=false] .summary > .services {
+    grid-area: 1 / 2 / span 4;
+    margin: 0;
+    padding: 0 0 0 24px;
+    border-top: none;
+    border-left: 1px solid #e5eaf2;
+  }
+}
 @container storefront (max-width: 470px) {
   .hero, .details { border-radius: 16px; }
-  .mediaTabs { bottom: 10px; left: 10px; }
-  .mediaTabs > :is(button, span) { padding-inline: 10px; }
-  .mediaTabs > :last-child { padding-right: 6px; }
   .summary { padding: 16px 16px 19px; }
   .name { font-size: 21px; }
-  .facts, .point { font-size: 13px; }
+  .facts, .point, .introduction { font-size: 13px; }
   .services { margin-top: 15px; padding-top: 14px; }
   .facts + .services { margin-top: 4px; }
   .actions { font-size: 13px; gap: 0; margin: 5px -8px 0; }

@@ -8,7 +8,7 @@ import { afterEach,beforeEach,describe,expect,it,vi } from "vitest";
 import { createShop,saveShop,getShopByCard } from "@/server/shops/store";
 import * as shopPhotos from "@/server/shops/a2-photos";
 import { insertAsset,listLibrary,mediaPath,withLibrary } from "./library";
-import { approveGeneration,createGeneration,getGeneration,claimGeneration,releaseGeneration,completeGeneration,generationGallery,generationRefs } from "./generation-store";
+import { approveGeneration,createGeneration,getGeneration,claimGeneration,releaseGeneration,completeGeneration,generationGallery,generationRefs,withGenerationLibrary } from "./generation-store";
 import { advanceGeneration } from "./generation-worker";
 import { LianjingClient,LianjingError } from "./lianjing";
 
@@ -85,16 +85,21 @@ describe("真实生成链路", () => {
     expect(withLibrary(db=>db.prepare("SELECT json_extract(progress,'$.project') AS project FROM a2_generations WHERE id=?").get(first.id)?.project)).toBe("first");
   });
 
-  it("无图不向旧版连镜提交，空上传列表不能用于找回其他人的项目", async () => {
+  it("无图不向旧版连镜提交，恢复后仍处理原单", /** 模拟入队后上游被替换，验证保留阶段。 */ async (): Promise<void> => {
     const prototype = LianjingClient.prototype;
     vi.mocked(prototype.capabilities).mockResolvedValue({visitText:false,idempotency:false});
-    const create = vi.spyOn(prototype,"create");
+    const create = vi.spyOn(prototype,"create").mockResolvedValue("first-project");
     const job = createGeneration(owner,{...input("auto"),customerAssetIds:[]});
     await advanceGeneration();
-    expect(getGeneration(owner,job.id)).toMatchObject({status:"failed",error:expect.stringContaining("升级")});
+    expect(getGeneration(owner,job.id)).toMatchObject({status:"queued",error:expect.stringContaining("保留进度")});
     expect(create).not.toHaveBeenCalled();
     const client = new LianjingClient({base:"",username:"",password:"",video:"",vision:""});
     expect(await client.findProjectForUploads([],job.createdAt)).toBeNull();
+    vi.mocked(prototype.capabilities).mockResolvedValue({visitText:true,idempotency:true});
+    makeDue(job.id);
+    await advanceGeneration();
+    expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({idempotency_key:job.id}));
+    expect(getGeneration(owner,job.id)).toMatchObject({status:"planning",error:null});
   });
 
   it.each([
@@ -251,19 +256,18 @@ describe("真实生成链路", () => {
     expect(readFileSync(output,"utf8")).toBe("good-generation");
   });
 
-  it("在连镜建项目的成功响应丢失时按上传图 ID 对账，不再次写剧本",async() => {
+  it("旧版连镜已提交的项目按上传图 ID 对账，不再次写剧本", /** 恢复历史进度格式。 */ async (): Promise<void> => {
     const prototype = LianjingClient.prototype;
     vi.mocked(prototype.capabilities).mockResolvedValue({visitText:false,idempotency:false});
-    vi.spyOn(prototype,"upload").mockResolvedValue(91);
-    const create = vi.spyOn(prototype,"create").mockRejectedValueOnce(new LianjingError("网络连接中断",true));
+    const create = vi.spyOn(prototype,"create");
     const find = vi.spyOn(prototype,"findProjectForUploads").mockResolvedValue("aa");
     vi.spyOn(prototype,"project").mockResolvedValue(project("ready","draft"));
     vi.spyOn(prototype,"prompt").mockResolvedValue({format:"generic",prompt});
     const job=createGeneration(owner,input("review"));
+    const old = claimGeneration()!;
+    releaseGeneration(old,"planning",{uploads:[91],creating:true});
     await advanceGeneration(); await advanceGeneration();
-    withLibrary(db=>db.prepare("UPDATE a2_generations SET due=0 WHERE id=?").run(job.id));
-    await advanceGeneration(); await advanceGeneration();
-    expect(create).toHaveBeenCalledTimes(1);
+    expect(create).not.toHaveBeenCalled();
     expect(find.mock.calls[0][0]).toEqual([91]);
     expect(getGeneration(owner,job.id).status).toBe("review");
   });
@@ -276,4 +280,49 @@ describe("真实生成链路", () => {
     expect(getGeneration(owner,job.id)).toMatchObject({status:"failed",asset:null,workId:null,error:"本次素材未通过模型审核"});
     expect(listLibrary(owner,cardId).works).toHaveLength(0);
   });
+});
+
+/** 只推进测试库中指定任务的退避时间，保留租约、尝试次数与上游标识。 */
+function makeDue(job: string): void {
+  withGenerationLibrary(/** 允许当前测试轮次立即领取。 */ db =>
+    db.prepare("UPDATE a2_generations SET due=0 WHERE id=?").run(job));
+}
+
+it("连镜配置中断后退避并暂停，恢复原任务不生成新单", /** 持久化待恢复阶段。 */ async (): Promise<void> => {
+  const prototype = LianjingClient.prototype;
+  const create = vi.spyOn(prototype,"create").mockResolvedValue("project");
+  const job = createGeneration(owner, {...input("auto"), customerAssetIds:[]});
+  vi.stubEnv("A2_LIANJING_ENV_FILE",join(dir,"missing.env"));
+  vi.stubEnv("A2_LIANJING_PASSWORD","");
+  for (let i = 0; i < 7; i++) {
+    makeDue(job.id);
+    expect(await advanceGeneration()).toBe(true);
+    expect(await advanceGeneration()).toBe(false);
+  }
+  expect(getGeneration(owner,job.id)).toMatchObject({status:"failed",canResume:true});
+  expect(create).not.toHaveBeenCalled();
+  vi.stubEnv("A2_LIANJING_PASSWORD","updated");
+  expect(approveGeneration(owner,job.id,{resume:true})).toMatchObject({status:"queued",canResume:false});
+  await advanceGeneration();
+  expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({idempotency_key:job.id}));
+});
+
+it("视频提交结果未知且暂时没有镜次时只对账，找到记录后沿用原项目", /** 确认旧项目而不重发渲染。 */ async (): Promise<void> => {
+  const prototype = LianjingClient.prototype;
+  vi.spyOn(prototype,"create").mockResolvedValue("project");
+  const inspect = vi.spyOn(prototype,"project").mockResolvedValue(project("ready","draft"));
+  vi.spyOn(prototype,"prompt").mockResolvedValue({format:"generic",prompt});
+  const render = vi.spyOn(prototype,"render").mockRejectedValue(new LianjingError("超时",true));
+  const job = createGeneration(owner, {...input("auto"), customerAssetIds:[]});
+  for (let i=0; i<3; i++) await advanceGeneration();
+  makeDue(job.id);
+  await advanceGeneration();
+  expect(getGeneration(owner,job.id)).toMatchObject({status:"rendering",error:expect.stringContaining("核对")});
+  inspect.mockResolvedValue(project("ready","done",true));
+  makeDue(job.id);
+  await advanceGeneration();
+  await advanceGeneration();
+  expect(getGeneration(owner,job.id).status).toBe("finalizing");
+  expect(render).toHaveBeenCalledExactlyOnceWith("bb",job.id);
+  expect(inspect).toHaveBeenLastCalledWith("project");
 });

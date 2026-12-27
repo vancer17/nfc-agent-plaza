@@ -35,7 +35,7 @@
   a2-cutout/
 ```
 
-`runtime` 是 `monitor-config` 生成目录，包含中继口令、监控访问码和 ONVIF UUID，不应手工编辑。`secrets/monitor/capture` 只挂载给配置校验和采流容器，其中 `*.source.json` 会被采流进程在 token 刷新后原子更新。
+`runtime` 是 `monitor-config` 生成目录，包含中继口令、监控设备密钥和 ONVIF UUID，不应手工编辑。`secrets/monitor/capture` 只挂载给配置校验和采流容器，其中 `*.source.json` 会被采流进程在 token 刷新后原子更新。
 
 从示例建立主机配置：
 
@@ -104,7 +104,7 @@ docker buildx build --platform linux/amd64 \
 
 ## 配置变更
 
-- 修改机位、端口、帧率或局域网范围：编辑 `/etc/nfc-agent-plaza/monitor/site.yaml`，再执行 `scripts/deploy/apply.py`。渲染器会保留访问码、内部口令和 ONVIF UUID。
+- 修改机位、端口、帧率或局域网范围：编辑 `/etc/nfc-agent-plaza/monitor/site.yaml`，再执行 `scripts/deploy/apply.py`。渲染器会保留设备密钥、内部口令和 ONVIF UUID。
 - 修改模型、网关端口或公开站点：编辑 `plaza.yaml` 后重建 `web`、`monitor-gateway`、`monitor-vision`；不需要重新发布镜像。
 - 修改 API Key 或 Token：更新只读挂载的 `web.env`，重建 `web`。
 - 修改代码：由 CI 发布新镜像标签，更新 `deploy/.env` 的 `PLAZA_IMAGE_TAG`，在现场只执行拉取与重建。
