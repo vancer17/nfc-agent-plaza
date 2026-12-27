@@ -5,7 +5,7 @@
  * 页面、API 与测试只从这里派生类型，避免复制状态和字段定义。
  */
 import { z } from "zod";
-import { containsContact, experienceDetailsSchema, experienceOptionSchema, photoObservationsSchema } from "../vision/evidence";
+import { containsContact, photoObservationsSchema } from "../vision/evidence";
 import { countGraphemes, DRAFT_MAX_LENGTH, NOTE_MAX_LENGTH } from "./draft-text";
 
 /** 商户经营品类。 */
@@ -250,6 +250,11 @@ export type NfcCard = z.infer<typeof NfcCardSchema>;
 const draftText = z.string().refine((value) => countGraphemes(value) <= DRAFT_MAX_LENGTH, {
   message: `草稿最多 ${DRAFT_MAX_LENGTH} 字`,
 });
+
+/** 候选和成稿共用字数边界，独立识图接口仍使用自己的短选项。 */
+export const reviewParagraphSchema = draftText.trim().min(1);
+export const MAX_REVIEW_PARAGRAPHS = 4;
+const experienceDetailsSchema = z.array(reviewParagraphSchema).max(MAX_REVIEW_PARAGRAPHS);
 const customerNote = z.string().refine((value) => countGraphemes(value) <= NOTE_MAX_LENGTH, {
   message: `体验补充最多 ${NOTE_MAX_LENGTH} 字`,
 });
@@ -290,7 +295,7 @@ export const ReviewPhotoRequestSchema = z
         selectionKey: z.string().max(1200).optional(),
         /** 顾客自述的体验细节。 */
         customerNote: customerNote.optional(),
-        /** 顾客当前编辑的全文，供模型换稿时保留顾客修改的意思。 */
+        /** 合入新增感受或换稿时保留顾客正在编辑的全文。 */
         previousDraft: draftText.optional(),
         /** 本次生成的版本序号。 */
         variation: z.number().int().min(1).max(3),
@@ -351,7 +356,7 @@ export const ReviewDraftResponseSchema = z.object({
   /** 草稿采用了顾客补充，旧客户端可以省略。 */
   usedCustomerNote: z.boolean().optional(),
   /** 未点选的感受不作为反馈或评价正文。 */
-  suggestions: z.array(experienceOptionSchema).max(4).optional(),
+  suggestions: experienceDetailsSchema.optional(),
   /** 本次表达风格。 */
   style: ReviewDraftStyleSchema,
 });
@@ -364,7 +369,7 @@ export const ReviewGenerationResultSchema = z.discriminatedUnion("kind", [
   ReviewDraftResponseSchema,
   z.strictObject({
     kind: z.literal("review_suggestions"), requestId: z.string().uuid(),
-    suggestions: z.array(experienceOptionSchema).min(2).max(4),
+    suggestions: experienceDetailsSchema.min(2),
   }),
 ]);
 export type ReviewGenerationResult = z.infer<typeof ReviewGenerationResultSchema>;

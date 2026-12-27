@@ -8,30 +8,36 @@ import { generateText, NoObjectGeneratedError, NoOutputGeneratedError, Output, s
 import { z } from "zod";
 import type { A1ServerConfig } from "@/config/server-env";
 import { buildDraftMessages, type DraftPromptEvidence } from "@/domain/a1/prompt";
-import { ReviewDraftModelOutputSchema, type ReviewGenerationResult } from "@/domain/a1/schema";
+import { MAX_REVIEW_PARAGRAPHS, reviewParagraphSchema, ReviewDraftModelOutputSchema, type ReviewGenerationResult } from "@/domain/a1/schema";
 import { DRAFT_MAX_LENGTH, countGraphemes } from "@/domain/a1/draft-text";
-import { containsContact, experienceOptionSchema, visionKey } from "@/domain/vision/evidence";
+import { containsContact, visionKey } from "@/domain/vision/evidence";
 import { validateReviewDraft } from "@/domain/a1/validation";
 
 export interface DraftGenerationInput extends DraftPromptEvidence {
   requestId: string;
 }
 
-/** 允许模型在没有事实时只给候选，字段缺失时不声称采用了任何门店标签。 */
-const generationOutput = ReviewDraftModelOutputSchema.extend({
-  text: z.string().describe("可直接编辑的短评。只有无法成稿时才留空"),
-  sourceTagIds: ReviewDraftModelOutputSchema.shape.sourceTagIds.default([]),
+/** 已确认感受或正在编辑时，只请模型成稿。忽略额外返回的候选，不让顾客重复确认。 */
+const draftOutput = ReviewDraftModelOutputSchema.strip().extend({
+  text: z.string().min(1).describe("根据顾客点选的感受和原话整理好的口语短评，保留顾客对当前稿的修改"),
+  // 模型偶尔把感受文字也填进来源。由 validateReviewDraft 取本次已选 ID 的交集，保留有效正文。
+  sourceTagIds: z.array(z.string()).default([]).describe("仅填正文用到的已选标签 ID，未使用标签时留空数组"),
   sourceItemId: ReviewDraftModelOutputSchema.shape.sourceItemId.default(null),
   usedCustomerNote: z.boolean().default(false),
-  suggestions: z.array(z.string()).optional().describe("围绕顾客关注的话题，给出好坏不同的感受选项。最多四项，一项一个感受，不编数字和情节"),
+});
+
+/** 首次起草可以请顾客补充实际感受，也可以直接返回正文。 */
+const generationOutput = draftOutput.extend({
+  text: z.string().describe("可直接编辑的短评。照片可以提供可见的细节。仅有话题时留空"),
+  suggestions: z.array(z.string()).optional().describe("缺少感受时供顾客多选的 2–4 个口语短语，每项只有一个意思"),
 });
 
 function distinctSuggestions(values: string[] = []): string[] {
   const choices = new Map<string, string>();
   for (const value of values) {
-    const parsed = experienceOptionSchema.safeParse(value);
+    const parsed = reviewParagraphSchema.safeParse(value);
     if (parsed.success && !containsContact(parsed.data)) choices.set(visionKey(parsed.data), parsed.data);
-    if (choices.size === 4) break;
+    if (choices.size === MAX_REVIEW_PARAGRAPHS) break;
   }
   return choices.size < 2 ? [] : [...choices.values()];
 }
@@ -69,8 +75,10 @@ export async function generateA1Draft(
 
   try {
     if (!config.apiKey) throw new A1GenerationError("model_not_configured");
+    // 成稿请求不再向模型描述候选任务，避免已选的感受被当作新话题。
+    const draftOnly = Boolean(input.previousDraft || input.experienceDetails?.length || input.variation > 1);
     const system = await readFile(
-      path.join(process.cwd(), "src/server/a1/review-writing/SKILL.md"),
+      path.join(process.cwd(), "src/server/a1/review-writing", draftOnly ? "SKILL.md" : "initial.md"),
       "utf8",
     );
     abortSignal.throwIfAborted();
@@ -79,7 +87,7 @@ export async function generateA1Draft(
       model: alibaba(config.model),
       system,
       messages: buildDraftMessages(input),
-      output: Output.object({ schema: generationOutput }),
+      output: Output.object({ schema: draftOnly ? draftOutput : generationOutput }),
       temperature: input.variation > 1 ? 0.75 : 0.35,
       providerOptions: { alibaba: { enableThinking: false } },
       maxOutputTokens: 900,
@@ -106,8 +114,8 @@ export async function generateA1Draft(
       output = (await generateText(options)).output;
     }
     abortSignal.throwIfAborted();
-    const suggestions = distinctSuggestions(output.suggestions);
-    if (!output.text.trim() && suggestions.length && !input.previousDraft && !input.experienceDetails?.length) {
+    const suggestions = draftOnly ? [] : distinctSuggestions(output.suggestions);
+    if (!output.text.trim() && suggestions.length) {
       return { kind: "review_suggestions", requestId: input.requestId, suggestions };
     }
     if (containsContact(output.text)) throw new A1GenerationError("invalid_draft");
@@ -118,7 +126,7 @@ export async function generateA1Draft(
       customerNote: input.customerNote,
     });
     if (!checked.ok) throw new A1GenerationError("invalid_draft");
-    if (input.variation > 1 && checked.value.text === input.previousDraft?.trim()) {
+    if (input.previousDraft && checked.value.text === input.previousDraft.trim()) {
       throw new A1GenerationError("unchanged_draft");
     }
     console.info(`[A1] requestId=${input.requestId} source=live durationMs=${Date.now() - startedAt}`);

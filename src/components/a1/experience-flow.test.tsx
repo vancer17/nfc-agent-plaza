@@ -258,7 +258,7 @@ it("平台确认复制当前稿，原文不被覆盖，单独发商家失败仍�
   expect(screen.getByText(text)).toBeVisible();
 });
 
-it("先选项目再评分，点选感受直接成稿，无需二次请求即可前往所有平台", async () => {
+it("仅提交顾客确认的感受，合成后可编辑并前往所有平台", async () => {
   const save = vi.spyOn(visits, "sendVisit").mockResolvedValue();
   const launch = vi.spyOn(visits, "noteReviewLaunch").mockImplementation(vi.fn());
   const copy = vi.spyOn(clipboard, "copyText").mockResolvedValue(true);
@@ -268,23 +268,39 @@ it("先选项目再评分，点选感受直接成稿，无需二次请求即可�
   expect(generate).toBeDisabled();
   fireEvent.click(screen.getByRole("button", { name: "1 星" }));
   expect(generate).toBeEnabled();
+  const draft = "这次头发剪得有点短，沟通倒是挺耐心的。";
   const api = vi.fn(async (url: string, init: RequestInit): Promise<Response> => {
     if (url !== "/api/generate") return new Response();
-    const { requestId } = JSON.parse(String(init.body));
-    return Response.json({
-      kind: "review_suggestions", requestId, suggestions: ["剪得太短", "长短合适"],
+    const { requestId, payload } = JSON.parse(String(init.body));
+    return Response.json(payload.experienceDetails ? {
+      requestId, kind: "review_draft", text: draft, style: "natural",
+      sourceItemId: "b", sourceTagIds: [], fallback: false,
+    } : {
+      kind: "review_suggestions", requestId, suggestions: ["剪得太短", "长短合适", "沟通很耐心"],
     });
   });
   vi.stubGlobal("fetch", api);
   fireEvent.click(generate);
   const options = await screen.findByRole("region", { name: "补充真实感受" });
+  expect(generate).toBeDisabled();
+  const choose = (name: string) => fireEvent.click(within(options).getByRole("button", { name }));
+  choose("长短合适");
+  choose("剪得太短");
+  choose("长短合适");
+  choose("沟通很耐心");
+  expect(within(options).getByRole("button", { name: "长短合适" })).toHaveAttribute("aria-pressed", "false");
   expect(screen.queryByLabelText("可编辑评价草稿")).toBeNull();
   expect(screen.getByRole("textbox", { name: "补充感受" })).toHaveValue("");
-  fireEvent.click(within(options).getByRole("button", { name: "剪得太短" }));
+  const calls = () => api.mock.calls.filter(([url]) => url === "/api/generate");
+  expect(calls()).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "生成评价（2）" }));
   const editor = await screen.findByLabelText("可编辑评价草稿");
-  const calls = api.mock.calls.filter(([url]) => url === "/api/generate");
-  expect(calls).toHaveLength(1);
-  expect(editor).toHaveValue("剪得太短");
+  expect(calls()).toHaveLength(2);
+  const request = calls()[1][1];
+  expect(JSON.parse(String(request.body)).payload).toMatchObject({
+    experienceDetails: ["剪得太短", "沟通很耐心"], score: 1, variation: 1,
+  });
+  expect(editor).toHaveValue(draft);
   expect(screen.queryByText("长短合适")).toBeNull();
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(screen.getByRole("button", { name: "复制并去大众点评写评价" })).toBeEnabled();
@@ -335,4 +351,42 @@ it("流式换稿过程不可复制或发送，取消后保留顾客手改内容"
   expect(editor).toHaveValue(text);
   expect(editor).not.toHaveAttribute("readonly");
   expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("手改后只合入增选感受，连续换稿不重新提交之前删去的内容", async () => {
+  start(shop.facts);
+  const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+  fireEvent.click(screen.getByRole("button", { name: /剪发/ }));
+  const payloads: Record<string, unknown>[] = [];
+  const versions = ["剪得短了点。", "我挺喜欢这个长度，店里也干净。", "长度合适，店里挺干净的。", "店里很干净，头发长短也挺合适。"];
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
+    if (url !== "/api/generate") return new Response();
+    const { requestId, payload } = JSON.parse(String(init.body));
+    payloads.push(payload);
+    return Response.json(payloads.length === 1
+      ? { kind: "review_suggestions", requestId, suggestions: ["剪得太短", "店里干净"] }
+      : { kind: "review_draft", requestId, text: versions[payloads.length - 2], style: "natural",
+          sourceItemId: "b", sourceTagIds: [], fallback: false });
+  }));
+  click("AI 帮我写评价");
+  fireEvent.click(await screen.findByRole("button", { name: "剪得太短" }));
+  click("生成评价（1）");
+  const editor = await screen.findByLabelText("可编辑评价草稿");
+  fireEvent.change(editor, { target: { value: "" } });
+  expect(screen.getByRole("button", { name: "换一版" })).toBeDisabled();
+  const correction = "我挺喜欢这个长度。";
+  fireEvent.change(editor, { target: { value: correction } });
+  click("修改素材");
+  click("店里干净");
+  click("生成评价（2）");
+  await screen.findByDisplayValue(versions[1]);
+  expect(payloads[2]).toMatchObject({ previousDraft: correction, experienceDetails: ["店里干净"], variation: 1 });
+  for (const variation of [2, 3]) {
+    click("换一版");
+    await screen.findByDisplayValue(versions[variation]);
+    expect(payloads[variation + 1]).toMatchObject({
+      variation, previousDraft: versions[variation - 1],
+    });
+    expect(payloads[variation + 1]).not.toHaveProperty("experienceDetails");
+  }
 });

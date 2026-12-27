@@ -41,11 +41,11 @@ import { noteReviewLaunch, noteTaskScreen, recordTapOnce, restartVisit, sendVisi
 import { countGraphemes, DRAFT_MAX_LENGTH } from "@/domain/a1/draft-text";
 import {
   A1_SCREEN,
+  canReopenDraft,
   createInitialA1FlowState,
   reduceA1Flow,
 } from "@/domain/a1/flow-state";
 import {
-  REVIEW_DRAFT_STYLE,
   type CatalogItem,
   type Merchant,
   type NfcCard,
@@ -294,20 +294,35 @@ function FlowHeader({ card, merchant, homeHref, customer }: FlowHeaderProps) {
   );
 }
 
-/** 只有模型认为需要补充时才展示。每次只取顾客主动选择的一条，其他候选不作为事实。 */
-function ExperienceDetails({ options, onChoose }: { options?: string[]; onChoose: (value: string) => void }) {
+/** 选项是可修改的素材。点选只切换勾选状态，顾客主动确认后才合成。 */
+function ExperienceDetails({ options, selected, onToggle }: {
+  options: string[];
+  selected: string[];
+  onToggle: (value: string) => void;
+}) {
   const choices = useRef<HTMLElement>(null);
   useEffect(() => {
-    if (options?.length) choices.current?.scrollIntoView?.({ block: "nearest" });
+    choices.current?.scrollIntoView?.({ block: "nearest" });
   }, [options]);
-  if (!options?.length) return null;
-  return <section ref={choices} className="grid scroll-mb-24 gap-2" aria-label="补充真实感受">
-    <p className="text-sm font-semibold text-slate-700">哪句符合你的感受？</p>
-    <div className="flex flex-wrap gap-2">
-      {options.map(value => <button type="button" key={value} onClick={() => onChoose(value)}
-        className="min-h-11 rounded-full border border-blue-200 bg-blue-50 px-3 py-2 text-sm font-semibold text-blue-700 [overflow-wrap:anywhere]">
-        {value}
-      </button>)}
+  return <section ref={choices} className="grid min-w-0 scroll-mt-20 scroll-mb-24 gap-2" aria-label="补充真实感受">
+    <div className="flex flex-wrap items-center justify-between gap-1">
+      <p className="text-sm font-bold">哪些符合你的感受？</p>
+      <span className="text-xs text-slate-500">可多选</span>
+    </div>
+    <div className="flex min-w-0 flex-wrap gap-2">
+      {options.map(value => {
+        const active = selected.includes(value);
+        return <button type="button" key={value} aria-pressed={active} onClick={() => onToggle(value)}
+          className={`flex min-h-11 min-w-[calc(50%_-_0.25rem)] max-w-full flex-auto scroll-mt-20 scroll-mb-24 items-start gap-1.5 rounded-xl border px-2 py-2.5 text-left transition-colors ${
+            active ? "border-blue-500 bg-blue-50 text-blue-700" :
+              "border-slate-200 bg-white text-slate-700 hover:border-blue-300"
+          }`}>
+          <span aria-hidden="true" className={`mt-0.5 grid size-4 shrink-0 place-items-center rounded-[.3rem] border ${
+            active ? "border-blue-600 bg-blue-600 text-white" : "border-slate-300"
+          }`}>{active && <Check size={13} strokeWidth={3} />}</span>
+          <span className="min-w-0 text-sm leading-5 font-medium [overflow-wrap:anywhere]">{value}</span>
+        </button>;
+      })}
     </div>
   </section>;
 }
@@ -331,7 +346,6 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
   const noteField = useRef<HTMLTextAreaElement>(null);
   const draftField = useRef<HTMLTextAreaElement>(null);
   const [photo, setPhoto] = useState<File>();
-  const [details, setDetails] = useState<string[]>([]);
   const [copyResult, setCopyResult] = useState<{ text: string; success: boolean }>();
   const [showAllItems, setShowAllItems] = useState(false);
   const { items } = shop;
@@ -363,7 +377,13 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
   const lastTagId = state.selectedTagIds.at(-1);
   const lastTagLabel = availableTags.find((option) => option.tagId === lastTagId)?.label;
   const customerNote = state.customerNote.trim();
-  const hasMaterial = Boolean(photo || selectedItem || customerNote || state.selectedTagIds.length);
+  const detailCount = state.selectedDetails.length;
+  const reopen = canReopenDraft(state);
+  // 纯增选沿用当前稿。取消或替换了某项时重新从素材起草，避免把旧感受带回。
+  const merging = Boolean(state.draft && detailCount > state.appliedDetails.length &&
+    state.appliedDetails.every(value => state.selectedDetails.includes(value)));
+  const hasMaterial = Boolean(photo || selectedItem || customerNote || state.selectedTagIds.length || detailCount);
+  const needsChoice = state.suggestionSet && !detailCount && !customerNote && !reopen && !photo;
   const visibleItems = showAllItems || items.length <= 3 ? items : items.slice(0, 3);
   // 项目折叠后，保留已选项目供顾客取消。
   const extraItem = selectedItem && !visibleItems.includes(selectedItem) ? selectedItem : null;
@@ -385,7 +405,6 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
   /** 记录评分步骤，原文和评分只在主动发送后进入门店记录。 */
   function handleSelectRating(rating: number): void {
     if (state.rating === rating) return;
-    setDetails([]);
     dispatch({ type: "SELECT_RATING", rating });
     startRating(card.cardId);
     noteTaskScreen(card.cardId, "details", true, taskSource);
@@ -396,7 +415,6 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
   function handleSelectItem(id: string): void {
     const itemId = id === state.itemId ? null : id;
     setSaveError("");
-    setDetails([]);
     dispatch({ type: "SELECT_ITEM", itemId, retainedTagIds: retainedShopTags(shop, availableTags, state.selectedTagIds, itemId) });
   }
 
@@ -404,7 +422,6 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
   function changePhoto(file?: File): void {
     cancelGeneration();
     setPhoto(file);
-    setDetails([]);
     setSaveError("");
     dispatch({ type: "CHANGE_PHOTO" });
   }
@@ -417,23 +434,22 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
 
   function handleToggleTag(tagId: string): void {
     setSaveError("");
-    setDetails([]);
     dispatch({ type: "TOGGLE_TAG", tagId });
   }
 
   /** 同一请求同时携带本次照片及文字素材。取消、卸载后忽略所有迟到的片段及结果。 */
-  async function generateDraft(isRegeneration: boolean, chosen?: string): Promise<void> {
+  async function generateDraft(isRegeneration: boolean): Promise<void> {
     if (!state.rating || !hasMaterial || inFlightSave.current || state.busy || requestController.current) return;
-    if (isRegeneration && generationRound >= 3) return;
+    if (isRegeneration && (generationRound >= 3 || !state.editableText.trim())) return;
     const variation = isRegeneration ? generationRound + 1 : 1;
     const controller = new AbortController();
     requestController.current = controller;
     setSaveError("");
     setCopyResult(undefined);
     dispatch({ type: "GENERATE_START" });
-    const additions = chosen ? [chosen] : isRegeneration && state.editableText !== state.draft?.text
-      ? details.filter(value => state.editableText.includes(value)) : details;
-    if (chosen) setDetails(additions);
+    // 改过正文再换稿时只沿用当前稿的意思，避免把顾客删掉的感受重新写回。
+    const previousDraft = isRegeneration || merging ? state.editableText.trim() : "";
+    const additions = state.selectedDetails.filter(value => !previousDraft || !state.appliedDetails.includes(value));
     const requestBody: ReviewDraftRequest = {
       type: "review_draft",
       requestId: createAnonymousId(),
@@ -445,7 +461,7 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
         tagIds: state.selectedTagIds,
         ...(customerNote ? { customerNote } : {}),
         ...(additions.length ? { experienceDetails: additions } : {}),
-        ...(isRegeneration ? { previousDraft: state.editableText } : {}),
+        ...(previousDraft ? { previousDraft } : {}),
         variation,
       },
     };
@@ -459,8 +475,8 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
       });
       if (requestController.current !== controller) return;
       if (result.kind === "review_suggestions") {
-        dispatch(isRegeneration
-          ? { type: "GENERATE_ERROR", message: REWRITE_UNAVAILABLE }
+        dispatch(isRegeneration || additions.length
+          ? { type: "GENERATE_ERROR", message: isRegeneration ? REWRITE_UNAVAILABLE : GENERATION_UNAVAILABLE }
           : { type: "SUGGEST_EXPERIENCE", suggestionSet: result });
         return;
       }
@@ -470,7 +486,7 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
         return;
       }
       dispatch({ type: "GENERATE_SUCCESS", draft: result });
-      if (!isRegeneration) noteTaskScreen(card.cardId, "draft", false, taskSource);
+      if (state.screen !== A1_SCREEN.DRAFT) noteTaskScreen(card.cardId, "draft", false, taskSource);
       setGenerationRound(variation);
     } catch (error) {
       if (requestController.current !== controller) return;
@@ -493,7 +509,7 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
   function handleGenerate(): void {
     setSaveError("");
     setCopyResult(undefined);
-    if (state.draft) {
+    if (reopen) {
       dispatch({ type: "OPEN_DRAFT" });
       noteTaskScreen(card.cardId, "draft", false, taskSource);
     } else {
@@ -520,38 +536,10 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
     await generateDraft(true);
   }
 
-  /** 只有话题时，点选的模型短句就是第一版，避免再次生成补出未经确认的经历。 */
-  function chooseSuggestion(value: string): void {
-    const choices = state.suggestionSet;
-    if (state.busy || !choices?.suggestions.includes(value)) return;
-    if (customerNote) {
-      void generateDraft(false, value);
-      return;
-    }
-    setDetails([value]);
+  function toggleDetail(value: string): void {
     setSaveError("");
-    setGenerationRound(1);
-    dispatch({
-      type: "GENERATE_SUCCESS",
-      draft: {
-        kind: "review_draft", requestId: choices.requestId, text: value,
-        sourceTagIds: [], sourceItemId: null, fallback: false, style: REVIEW_DRAFT_STYLE.NATURAL,
-      },
-    });
-    noteTaskScreen(card.cardId, "draft", false, taskSource);
-  }
-
-  /** 点选体验短语即写入当前稿，不改手写原话，也不自动重写已有内容。 */
-  function addDetail(value: string): void {
-    const current = state.editableText.trimEnd();
-    const text = current + (current && !/[。！？.!?]$/u.test(current) ? "。" : "") +
-      value + (/[。！？.!?]$/u.test(value) ? "" : "。");
-    if (countGraphemes(text) > DRAFT_MAX_LENGTH) {
-      setSaveError("评价已接近字数上限，请精简后再补充。");
-      return;
-    }
-    setDetails([...details.filter(detail => current.includes(detail)), value].slice(-2));
-    editText(text);
+    setReplaceEditedVersion(false);
+    dispatch({ type: "TOGGLE_DETAIL", value });
   }
 
   /** 编辑草稿文本并退出替换提示。 */
@@ -595,7 +583,6 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
         contentKind: assisted ? "assisted" : "original",
       }, reviewSelectionKey(shop, state.itemId, state.selectedTagIds));
       setPhoto(undefined);
-      setDetails([]);
       dispatch({ type: "CONFIRM" });
     } catch (error) {
       setSaveError(error instanceof Error ? error.message : "保存失败，请重试。");
@@ -619,6 +606,11 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
     void recordTapOnce(card.cardId).catch(() => {});
   }
 
+  const choices = !state.busy && state.suggestionSet && (
+    <ExperienceDetails options={state.suggestionSet.suggestions} selected={state.selectedDetails} onToggle={toggleDetail} />
+  );
+  const generateLabel = reopen ? "查看评价草稿" : detailCount ? `生成评价（${detailCount}）` :
+    state.suggestionSet ? "生成评价" : state.error ? "重新生成" : "AI 帮我写评价";
   const cancelButton = state.busy && (
     <button type="button" className="secondary-button shrink-0 px-3 text-sm" onClick={cancelGeneration}>取消生成</button>
   );
@@ -694,7 +686,6 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
                   onChange={(event) => {
                     setCopyResult(undefined);
                     setSaveError("");
-                    setDetails([]);
                     dispatch({ type: "EDIT_NOTE", text: event.target.value });
                   }}
                   placeholder={customerNotePrompt(selectedItem, lastTagLabel)}
@@ -706,16 +697,15 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
                 {copyResult?.text === state.customerNote && (copyResult.success ? "原文已复制" : "已选中文字，请手动复制。")}
               </div>
             </div>
+            {choices && <div className="mt-4 sm:mt-5">{choices}</div>}
           </fieldset>
           {errorPanelView}
-          {!state.busy && <ExperienceDetails options={state.suggestionSet?.suggestions} onChoose={chooseSuggestion} />}
           <div className={styles.generate}>
-            <button type="button" onClick={handleGenerate} disabled={state.busy || saving || !state.rating || !hasMaterial}
+            <button type="button" onClick={handleGenerate} disabled={state.busy || saving || !state.rating || !hasMaterial || Boolean(needsChoice)}
               className="primary-button min-w-0 flex-1 gap-2 px-2 disabled:opacity-50" aria-live="polite">
               {state.busy ? <LoaderCircle aria-hidden="true" className="size-4 animate-spin" /> :
                 <Sparkles aria-hidden="true" className="size-4" />}
-              {state.busy ? "正在生成评价…" :
-                state.draft ? "查看评价草稿" : state.error ? "重新生成" : "AI 帮我写评价"}
+              {state.busy ? "正在生成评价…" : generateLabel}
             </button>
             {cancelButton}
           </div>
@@ -759,11 +749,18 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
               <span>{countGraphemes(state.preview || state.editableText)}/{DRAFT_MAX_LENGTH}</span>
             </div>
           </div>
-          {!state.busy && !state.draft?.suggestions?.some(value => state.editableText.includes(value)) && <ExperienceDetails
-            options={state.draft?.suggestions}
-            onChoose={addDetail} />}
+          {!state.appliedDetails.length && choices}
           {errorPanelView}
-          <div className="grid gap-2">
+          {merging ? <div className="flex gap-2">
+            <button type="button" className="primary-button min-w-0 flex-1 gap-2 px-2 text-sm" disabled={state.busy}
+              onClick={handleGenerate} aria-live="polite">
+              {state.busy ? <LoaderCircle aria-hidden="true" className="size-4 animate-spin" /> :
+                <Sparkles aria-hidden="true" className="size-4" />}
+              {state.busy ? "正在生成评价…" : `融入评价（${detailCount}）`}
+            </button>
+            {state.busy ? cancelButton : <button type="button" className="secondary-button shrink-0 px-3 text-sm"
+              onClick={() => dispatch({ type: "UNDO_DETAIL_CHANGES" })}>取消补充</button>}
+          </div> : <div className="grid gap-2">
             <PlatformEntry cardId={card.cardId} targets={merchant.reviewTargets} reviewed
               text={state.editableText} disabled={state.busy || saving || !state.editableText.trim()} />
             {!merchant.reviewTargets.length && <button type="button" className="primary-button w-full"
@@ -773,7 +770,7 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
             {replaceEditedVersion && <p role="status" className="text-sm text-stone-600">换一版会替换你刚改的文字。</p>}
             <div className="flex flex-wrap gap-2">
               <button type="button" className="secondary-button min-w-0 flex-1 px-2 text-sm"
-                onClick={handleRegenerate} disabled={state.busy || generationRound >= 3}>
+                onClick={handleRegenerate} disabled={state.busy || generationRound >= 3 || !state.editableText.trim()}>
                 <RefreshCw aria-hidden="true" className="size-4" />
                 {state.busy ? "正在重写…" : replaceEditedVersion ? "生成并替换" : "换一版"}
               </button>
@@ -788,7 +785,7 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
               onClick={handleConfirm} disabled={state.busy || !state.editableText.trim()}>
               {saving ? "正在发送…" : "仅发送给商家"}
             </button>
-          </div>
+          </div>}
           <div className="flex items-start justify-between gap-3 border-t border-slate-100 pt-2">
             <details className="min-w-0 text-sm text-stone-600">
               <summary className="cursor-pointer py-3 font-semibold">查看素材</summary>
@@ -797,6 +794,7 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
                 {selectedItem && <p>{selectedItem.name}</p>}
                 {!!state.selectedTagIds.length && <p>{state.selectedTagIds.map(id =>
                   availableTags.find(option => option.tagId === id)?.label).filter(Boolean).join("、")}</p>}
+                {state.appliedDetails.map(detail => <p key={detail}>{detail}</p>)}
                 {customerNote && <p className="whitespace-pre-wrap">{state.customerNote}</p>}
               </div>
             </details>
