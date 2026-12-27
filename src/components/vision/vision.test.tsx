@@ -221,7 +221,7 @@ it("更换取消或校验失败保留原图，成功替换和移除均保留顾�
   expect(fetch).not.toHaveBeenCalled();
 });
 
-it("仅照片可直接成稿，确认感受只修改草稿，删图清除候选与先前结果", async () => {
+it("仅照片可直接成稿，补充感受后请求合成，删图清除候选与先前结果", async () => {
   mockCanvas();
   addPhoto();
   expect(fetch).not.toHaveBeenCalled();
@@ -250,10 +250,25 @@ it("仅照片可直接成稿，确认感受只修改草稿，删图清除候选�
   expect(payload).not.toHaveProperty("customerNote");
   expect(payload).not.toHaveProperty("experienceDetails");
   click("有点难");
-  expect(editor).toHaveValue("我拍了一只彩绘盘。有点难。");
+  expect(editor).toHaveValue("我拍了一只彩绘盘。");
+  expect(fetch).toHaveBeenCalledOnce();
+  click("取消补充");
+  expect(screen.getByRole("button", { name: "有点难" })).toHaveAttribute("aria-pressed", "false");
+  click("有点难");
+  vi.mocked(fetch).mockImplementationOnce(async (_url, init) => Response.json({
+    requestId: JSON.parse(String((init?.body as FormData).get("request"))).requestId,
+    kind: "review_draft", text: "这次拍的彩绘盘，做起来有点难。",
+    sourceItemId: null, sourceTagIds: [], style: "natural", fallback: false,
+  }));
+  click("融入评价（1）");
+  await waitFor(() => expect(editor).toHaveValue("这次拍的彩绘盘，做起来有点难。"));
+  const merge = vi.mocked(fetch).mock.calls[1][1]?.body as FormData;
+  expect(JSON.parse(String(merge.get("request"))).payload).toMatchObject({
+    previousDraft: "我拍了一只彩绘盘。", experienceDetails: ["有点难"], variation: 1,
+  });
   expect(screen.queryByRole("button", { name: "上手很快" })).toBeNull();
   expect(screen.getByRole("button", { name: "复制评价" })).toBeEnabled();
-  expect(fetch).toHaveBeenCalledOnce();
+  expect(fetch).toHaveBeenCalledTimes(2);
   click("修改素材");
   expect(screen.getByLabelText("补充感受")).toHaveValue("");
   click("移除图片");

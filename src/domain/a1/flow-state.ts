@@ -41,7 +41,10 @@ export interface A1FlowState {
   /** 暂时预览生成中文字。通过完整响应校验后才允许使用。 */
   preview: string;
   /** 素材不够时模型建议的可选体验，未经点选不送入下次请求。 */
-  suggestionSet: ReviewSuggestions | null;
+  suggestionSet: Pick<ReviewSuggestions, "suggestions"> | null;
+  /** 勾选只修改素材，成功成稿后再记录本版采用了哪些感受。 */
+  selectedDetails: string[];
+  appliedDetails: string[];
   /** 当前步骤是否正在执行外部请求。 */
   busy: boolean;
   /** 可恢复的操作提示。 */
@@ -87,6 +90,8 @@ export type A1FlowAction =
       type: "SUGGEST_EXPERIENCE";
       suggestionSet: ReviewSuggestions;
     }
+  | { type: "TOGGLE_DETAIL"; value: string }
+  | { type: "UNDO_DETAIL_CHANGES" }
   | {
       /** 开始调用草稿生成接口。 */
       type: "GENERATE_START";
@@ -138,6 +143,8 @@ export function createInitialA1FlowState(): A1FlowState {
     editableText: "",
     preview: "",
     suggestionSet: null,
+    selectedDetails: [],
+    appliedDetails: [],
     busy: false,
     notice: null,
     error: null,
@@ -152,10 +159,18 @@ function clearDraftState(state: A1FlowState): A1FlowState {
     editableText: "",
     preview: "",
     suggestionSet: null,
+    selectedDetails: [],
+    appliedDetails: [],
     busy: false,
     notice: null,
     error: null,
   };
+}
+
+/** 取消再选回同一组素材时，可以继续核对之前手改过的草稿。 */
+export function canReopenDraft({ draft, appliedDetails, selectedDetails }: A1FlowState): boolean {
+  return Boolean(draft) && selectedDetails.length === appliedDetails.length &&
+    selectedDetails.every(value => appliedDetails.includes(value));
 }
 
 /** 根据用户操作计算下一份 A1 页面状态。 */
@@ -199,6 +214,9 @@ export function reduceA1Flow(
     case "EDIT_NOTE":
       return {
         ...clearDraftState(state),
+        // 原话与点选可以一起使用。换图、项目、评分或话题则重新取得候选。
+        suggestionSet: state.suggestionSet,
+        selectedDetails: state.selectedDetails,
         customerNote: truncateGraphemes(action.text, NOTE_MAX_LENGTH),
         error: null,
       };
@@ -209,7 +227,17 @@ export function reduceA1Flow(
     case "PREVIEW_DRAFT":
       return state.busy ? { ...state, preview: action.text } : state;
     case "SUGGEST_EXPERIENCE":
-      return { ...state, busy: false, preview: "", suggestionSet: action.suggestionSet };
+      return { ...state, busy: false, preview: "", suggestionSet: action.suggestionSet, selectedDetails: [] };
+    case "TOGGLE_DETAIL": {
+      const { selectedDetails, suggestionSet } = state;
+      if (state.busy || !suggestionSet?.suggestions.includes(action.value)) return state;
+      const next = selectedDetails.includes(action.value)
+        ? selectedDetails.filter(value => value !== action.value)
+        : [...selectedDetails, action.value];
+      return { ...state, selectedDetails: next, error: null };
+    }
+    case "UNDO_DETAIL_CHANGES":
+      return { ...state, selectedDetails: state.appliedDetails, error: null };
     case "GENERATE_START":
       return {
         ...state,
@@ -225,7 +253,10 @@ export function reduceA1Flow(
         draft: action.draft,
         editableText: action.draft.text,
         preview: "",
-        suggestionSet: null,
+        suggestionSet: !state.selectedDetails.length && action.draft.suggestions?.length
+          ? { suggestions: action.draft.suggestions }
+          : state.suggestionSet,
+        appliedDetails: state.selectedDetails,
         busy: false,
         notice: null,
         error: null,
@@ -259,7 +290,7 @@ export function reduceA1Flow(
     case "BACK_TO_DETAILS":
       return { ...state, screen: A1_SCREEN.DETAILS, notice: null, error: null };
     case "OPEN_DRAFT":
-      return state.draft ? { ...state, screen: A1_SCREEN.DRAFT, notice: null, error: null } : state;
+      return canReopenDraft(state) ? { ...state, screen: A1_SCREEN.DRAFT, notice: null, error: null } : state;
     case "BACK_TO_RATING":
       return { ...state, screen: A1_SCREEN.RATING, notice: null, error: null };
     case "RESET":

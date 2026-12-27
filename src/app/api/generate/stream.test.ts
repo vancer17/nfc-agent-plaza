@@ -120,6 +120,19 @@ it("只有中性话题时使用文字模型，去重并滤掉链接，不把候�
   expect(JSON.parse(String(init?.body))).toMatchObject({ stream: true, model: "qwen-plus" });
 });
 
+it("已选感受后拒绝空正文或重复追问，允许重试并只交付最终稿", async () => {
+  const experienceDetails = ["老师讲得细", "等得有点久"];
+  const suggestions = ["很耐心", "没耐心"];
+  const data = input({ experienceDetails });
+  modelStream(JSON.stringify({ text: "", suggestions }));
+  expect(await events(await request(data))).toMatchObject([{ type: "error", code: "invalid_draft", status: 502 }]);
+  const text = "虽然等得有点久，但老师讲得挺细的。";
+  modelStream(JSON.stringify({ text, suggestions }));
+  const result = await events(await request(data));
+  expect(result.at(-1).draft).toMatchObject({ kind: "review_draft", text });
+  expect(result.at(-1).draft).not.toHaveProperty("suggestions");
+});
+
 it("上游返回不完整的正文时，以错误结束，不交付半截草稿", async () => {
   modelStream('{"text":"等了半天');
   const result = await events(await request(input({ customerNote: "等太久" })));

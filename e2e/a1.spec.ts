@@ -308,7 +308,7 @@ test("关键页面视觉基线" /** 核对落地页、初始表单、填写完�
   await expect(page).toHaveScreenshot("a1-draft.png", { fullPage: true });
 });
 
-test("仅凭照片一次出稿，补充感受后换稿，移除照片后只使用原文", async ({ page, card }) => {
+test("仅凭照片一次出稿，手动编辑后融入感受，移除照片后只使用原文", async ({ page, card }) => {
   const generateRequests = trackGenerateRequests(page);
   const visionRequests: Request[] = [];
   await page.route("**/api/vision/" + card, route => {
@@ -337,8 +337,9 @@ test("仅凭照片一次出稿，补充感受后换稿，移除照片后只使�
   expect(generateRequests.read()).toBe(0);
 
   const draft = "牛肉面里有几片牛肉，旁边还配了碟小菜。";
-  const detail = "口味偏咸";
-  await mockNextDraft(page, draft, { stream: true, suggestions: [detail, "咸淡刚好"] });
+  const detail = "牛肉面的味道对我来说有点咸，吃到后面就更明显了。";
+  const alternative = "牛肉面咸淡刚好，配着小菜吃我觉得挺合适的。";
+  await mockNextDraft(page, draft, { stream: true, suggestions: [detail, alternative] });
   const first = page.waitForRequest("**/api/generate");
   await generate.click();
   const materials = { cardId: card, itemId: null, tagIds: [], selectionKey: expect.any(String), score: 1 };
@@ -349,9 +350,27 @@ test("仅凭照片一次出稿，补充感受后换稿，移除照片后只使�
   expect((await readDraftRequest(request)).payload).toEqual({ ...materials, variation: 1 });
   await expect(editor).toHaveValue(draft);
   const supplement = page.getByRole("region", { name: "补充真实感受" });
+  const edited = "这碗牛肉面还配了碟小菜。";
+  await editor.fill(edited);
   await supplement.getByRole("button", { name: detail }).click();
-  await expect(supplement.getByRole("button", { name: "咸淡刚好" })).toHaveCount(0);
-  const supplemented = draft + detail + "。";
+  await expect(supplement.getByRole("button", { name: alternative })).toHaveAttribute("aria-pressed", "false");
+  await expect(editor).toHaveValue(edited);
+  expect(generateRequests.read()).toBe(1);
+
+  const merge = page.getByRole("button", { name: "融入评价（1）" });
+  await holdDraftStream(page, "这碗面");
+  await merge.click();
+  await expect(editor).toHaveValue("这碗面");
+  await page.getByRole("button", { name: "取消生成" }).click();
+  await expect(editor).toHaveValue(edited);
+  await expect(supplement.getByRole("button", { name: detail })).toHaveAttribute("aria-pressed", "true");
+  const supplemented = "这碗牛肉面配了碟小菜，面吃着有点咸，越吃越觉得咸。";
+  await mockNextDraft(page, supplemented, { stream: true });
+  const merging = page.waitForRequest("**/api/generate");
+  await merge.click();
+  expect((await readDraftRequest(await merging)).payload).toEqual({
+    ...materials, variation: 1, previousDraft: edited, experienceDetails: [detail],
+  });
   await expect(editor).toHaveValue(supplemented);
   await expect(page.getByRole("button", { name: "复制并打开大众点评" })).toBeEnabled();
   await page.getByRole("button", { name: "修改素材" }).click();
@@ -359,16 +378,15 @@ test("仅凭照片一次出稿，补充感受后换稿，移除照片后只使�
   await expect(photo.getByRole("img")).toBeVisible();
   await page.getByRole("button", { name: "查看评价草稿" }).click();
   await expect(editor).toHaveValue(supplemented);
-  expect(generateRequests.read()).toBe(1);
+  expect(generateRequests.read()).toBe(2);
 
   const rewritten = "这碗牛肉面对我来说咸了点。";
   await mockNextDraft(page, rewritten);
-  await page.getByRole("button", { name: "换一版" }).click();
   const rewrite = page.waitForRequest("**/api/generate");
-  await page.getByRole("button", { name: "生成并替换" }).click();
-  expect((await readDraftRequest(await rewrite)).payload).toMatchObject({
-    ...materials, variation: 2, previousDraft: supplemented, experienceDetails: [detail],
-  });
+  await page.getByRole("button", { name: "换一版" }).click();
+  const rewritePayload = (await readDraftRequest(await rewrite)).payload;
+  expect(rewritePayload).toMatchObject({ ...materials, variation: 2, previousDraft: supplemented });
+  expect(rewritePayload).not.toHaveProperty("experienceDetails");
   await expect(editor).toHaveValue(rewritten);
   await page.getByRole("button", { name: "修改素材" }).click();
   const text = "有点咸，等位也久。";
@@ -376,10 +394,12 @@ test("仅凭照片一次出稿，补充感受后换稿，移除照片后只使�
   const withText = "牛肉面有点咸，等位也久。";
   await mockNextDraft(page, withText);
   const updated = page.waitForRequest("**/api/generate");
-  await generate.click();
+  await page.getByRole("button", { name: "生成评价（1）" }).click();
   const imageAndText = await updated;
   expect(imageAndText.headers()["content-type"]).toContain("multipart/form-data");
-  expect((await readDraftRequest(imageAndText)).payload).toEqual({ ...materials, variation: 1, customerNote: text });
+  expect((await readDraftRequest(imageAndText)).payload).toEqual({
+    ...materials, variation: 1, customerNote: text, experienceDetails: [detail],
+  });
   await expect(editor).toHaveValue(withText);
   await page.getByRole("button", { name: "修改素材" }).click();
   await photo.getByRole("button", { name: "移除图片" }).click();
@@ -396,13 +416,23 @@ test("仅凭照片一次出稿，补充感受后换稿，移除照片后只使�
     contentKind: "original", score: 1, text, itemId: null, tagIds: [],
   });
   await expect(page.getByRole("heading", { name: "反馈已送达" })).toBeVisible();
-  expect(generateRequests.read()).toBe(4);
+  expect(generateRequests.read()).toBe(5);
   expect(visionRequests).toHaveLength(0);
   generateRequests.stop();
 });
 
-test("星级与素材同屏，点选感受即成稿，换一版才再次调用模型", async ({ page, card }) => {
+/** 只有话题时返回待确认的感受。 */
+async function suggestNext(page: Page, suggestions: string[]): Promise<void> {
+  await page.route("**/api/generate", async route => {
+    const { requestId } = await readDraftRequest(route.request());
+    const draft = { kind: "review_suggestions", requestId, suggestions };
+    await route.fulfill({ contentType: "application/x-ndjson", body: JSON.stringify({ type: "result", draft }) + "\n" });
+  }, { times: 1 });
+}
+
+test("窄屏完整展示多段感受，点选和取消不发请求，确认后合成再换稿", async ({ page, card }) => {
   const requests = trackGenerateRequests(page);
+  await page.setViewportSize({ width: 320, height: 640 });
   await page.goto(`/t/${card}/experience`);
   const generate = page.getByRole("button", { name: "AI 帮我写评价" });
   const note = page.getByRole("textbox", { name: "补充感受" });
@@ -417,32 +447,109 @@ test("星级与素材同屏，点选感受即成稿，换一版才再次调用�
     await expect(generate).toBeEnabled();
   }
   expect(requests.read()).toBe(0);
-  const detail = "面条有嚼劲";
-  const unused = "面条太软";
-  await page.route("**/api/generate", async route => {
-    const { requestId } = route.request().postDataJSON();
-    const draft = { kind: "review_suggestions", requestId, suggestions: [detail, unused] };
-    await route.fulfill({ contentType: "application/x-ndjson", body: JSON.stringify({ type: "result", draft }) + "\n" });
-  }, { times: 1 });
+  const choices = [
+    "我就喜欢吃有点嚼劲的面，这碗面的软硬刚好合我口味。慢慢吃到最后几口，面条也没泡软，还是挺筋道的。",
+    "面条太软了，我还是喜欢稍微有点嚼劲的。",
+    "汤喝起来有点咸，要是能再清淡一点就更合我的口味了。",
+    "这碗面的汤有点淡，我更喜欢味道浓一点的。",
+  ];
+  expect(countGraphemes(choices[0])).toBeGreaterThan(40);
+  await suggestNext(page, choices);
+  const first = page.waitForRequest("**/api/generate");
   await generate.click();
   const supplement = page.getByRole("region", { name: "补充真实感受" });
-  await expect(supplement.getByRole("button", { name: unused })).toBeVisible();
+  const [chewy, soft, salty, mild] = choices.map(name => supplement.getByRole("button", { name, exact: true }));
+  await expect(supplement).toContainText("哪些符合你的感受？");
   await expect(note).toHaveValue("");
-  await expect(page.getByRole("textbox", { name: "可编辑评价草稿" })).toHaveCount(0);
-  expect(requests.read()).toBe(1);
   const editor = page.getByRole("textbox", { name: "可编辑评价草稿" });
-  await supplement.getByRole("button", { name: detail }).click();
-  await expect(editor).toHaveValue(detail);
+  await chewy.click();
+  await expect(chewy).toHaveAttribute("aria-pressed", "true");
+  await expect(chewy).toHaveText(choices[0]);
+  await expect.poll(() => supplement.evaluate(section => {
+    const fits = (element: HTMLElement) =>
+      element.scrollWidth <= element.clientWidth && element.scrollHeight <= element.clientHeight;
+    return document.documentElement.scrollWidth <= window.innerWidth &&
+      [...section.querySelectorAll<HTMLElement>("button, button span:not([aria-hidden])")].every(fits);
+  })).toBe(true);
+  await expect(editor).toHaveCount(0);
+  await mild.click();
+  await expect(mild).toHaveAttribute("aria-pressed", "true");
+  await salty.click();
+  await expect(mild).toHaveAttribute("aria-pressed", "true");
+  await mild.click();
+  await expect(mild).toHaveAttribute("aria-pressed", "false");
+  await expect(soft).toHaveAttribute("aria-pressed", "false");
+  await expect(chewy).toHaveAttribute("aria-pressed", "true");
+  await salty.click();
+  await expect(salty).toHaveAttribute("aria-pressed", "false");
+  await expect(page.getByRole("button", { name: "生成评价（1）" })).toBeEnabled();
+  await salty.click();
+  await expect(editor).toHaveCount(0);
+  await expect(note).toHaveValue("");
   expect(requests.read()).toBe(1);
-  const text = "这碗牛肉面的面条挺有嚼劲。";
+  const text = "面条的软硬正合我意，吃到最后都挺筋道的，就是汤能再淡一点就好了。";
   await mockNextDraft(page, text, { stream: true });
-  const next = page.waitForRequest("**/api/generate");
-  await page.getByRole("button", { name: "换一版" }).click();
-  const payload = (await next).postDataJSON().payload;
-  expect(payload).toMatchObject({ score: 5, itemId: "beef_noodle", variation: 2, experienceDetails: [detail], previousDraft: detail });
-  expect(JSON.stringify(payload)).not.toContain(unused);
+  const confirm = page.waitForRequest("**/api/generate");
+  await page.getByRole("button", { name: "生成评价（2）" }).click();
+  const { requestId, payload } = await readDraftRequest(await confirm);
+  const materials = { score: 5, itemId: "beef_noodle" };
+  expect(requestId).not.toBe((await readDraftRequest(await first)).requestId);
+  expect(payload).toMatchObject({ ...materials, variation: 1, experienceDetails: [choices[0], choices[2]] });
+  expect(payload).not.toHaveProperty("previousDraft");
+  expect(JSON.stringify(payload)).not.toContain(choices[1]);
+  expect(JSON.stringify(payload)).not.toContain(choices[3]);
   await expect(editor).toHaveValue(text);
   expect(requests.read()).toBe(2);
+  await page.getByRole("button", { name: "修改素材" }).click();
+  await expect(chewy).toHaveAttribute("aria-pressed", "true");
+  await expect(salty).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: "查看评价草稿" }).click();
+  await expect(editor).toHaveValue(text);
+  expect(requests.read()).toBe(2);
+  const rewritten = "汤对我来说咸了些，面条倒是正合我口味，最后几口吃着也挺有嚼劲。";
+  await mockNextDraft(page, rewritten, { stream: true });
+  const next = page.waitForRequest("**/api/generate");
+  await page.getByRole("button", { name: "换一版" }).click();
+  const rewritePayload = (await readDraftRequest(await next)).payload;
+  expect(rewritePayload).toMatchObject({ ...materials, variation: 2, previousDraft: text });
+  expect(rewritePayload).not.toHaveProperty("experienceDetails");
+  await expect(editor).toHaveValue(rewritten);
+  expect(requests.read()).toBe(3);
+  requests.stop();
+});
+
+test("旧版短句可同时勾选四项，失败保留勾选，改选一项仍通过模型成稿", async ({ page, card }) => {
+  const requests = trackGenerateRequests(page);
+  await page.goto(`/t/${card}/experience`);
+  await page.getByRole("button", { name: "4 星" }).click();
+  await page.getByRole("button", { name: /红烧牛肉面/ }).click();
+  const choices = ["环境有点拥挤", "菜品味道正宗", "上菜挺快", "分量足"];
+  await suggestNext(page, choices);
+  await page.getByRole("button", { name: "AI 帮我写评价" }).click();
+  const supplement = page.getByRole("region", { name: "补充真实感受" });
+  const options = choices.map(name => supplement.getByRole("button", { name, exact: true }));
+  for (const option of options) await option.click();
+  expect(requests.read()).toBe(1);
+  await page.route("**/api/generate", route => route.fulfill({
+    status: 504, json: { code: "model_timeout", error: "超时" },
+  }), { times: 1 });
+  const failure = page.waitForRequest("**/api/generate");
+  await page.getByRole("button", { name: "生成评价（4）" }).click();
+  expect((await readDraftRequest(await failure)).payload.experienceDetails).toEqual(choices);
+  await expect(page.getByRole("main").getByRole("alert")).toBeVisible();
+  for (const option of options) await expect(option).toHaveAttribute("aria-pressed", "true");
+  for (const option of options.slice(1)) await option.click();
+  const editor = page.getByRole("textbox", { name: "可编辑评价草稿" });
+  await expect(editor).toHaveCount(0);
+  const text = "店里感觉有点挤。";
+  await mockNextDraft(page, text);
+  const retry = page.waitForRequest("**/api/generate");
+  await page.getByRole("button", { name: "生成评价（1）" }).click();
+  expect((await readDraftRequest(await retry)).payload).toMatchObject({
+    score: 4, variation: 1, experienceDetails: [choices[0]],
+  });
+  await expect(editor).toHaveValue(text);
+  expect(requests.read()).toBe(3);
   requests.stop();
 });
 

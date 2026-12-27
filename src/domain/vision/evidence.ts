@@ -3,7 +3,6 @@ import { z } from "zod";
 
 export const photoObservationsSchema = z.array(z.string().trim().min(1).max(120)).max(6);
 export const experienceOptionSchema = z.string().trim().min(1).max(40);
-export const experienceDetailsSchema = z.array(experienceOptionSchema).max(2);
 
 /** 只忽略全半角、大小写和空白差异，避免把名称相近的不同规格当成同一项目。 */
 export function visionKey(value: string): string {

@@ -8,9 +8,9 @@ import { generateText, NoObjectGeneratedError, NoOutputGeneratedError, Output, s
 import { z } from "zod";
 import type { A1ServerConfig } from "@/config/server-env";
 import { buildDraftMessages, type DraftPromptEvidence } from "@/domain/a1/prompt";
-import { ReviewDraftModelOutputSchema, type ReviewGenerationResult } from "@/domain/a1/schema";
+import { MAX_REVIEW_PARAGRAPHS, reviewParagraphSchema, ReviewDraftModelOutputSchema, type ReviewGenerationResult } from "@/domain/a1/schema";
 import { DRAFT_MAX_LENGTH, countGraphemes } from "@/domain/a1/draft-text";
-import { containsContact, experienceOptionSchema, visionKey } from "@/domain/vision/evidence";
+import { containsContact, visionKey } from "@/domain/vision/evidence";
 import { validateReviewDraft } from "@/domain/a1/validation";
 
 export interface DraftGenerationInput extends DraftPromptEvidence {
@@ -23,15 +23,15 @@ const generationOutput = ReviewDraftModelOutputSchema.extend({
   sourceTagIds: ReviewDraftModelOutputSchema.shape.sourceTagIds.default([]),
   sourceItemId: ReviewDraftModelOutputSchema.shape.sourceItemId.default(null),
   usedCustomerNote: z.boolean().default(false),
-  suggestions: z.array(z.string()).optional().describe("围绕顾客关注的话题，给出好坏不同的感受选项。最多四项，一项一个感受，不编数字和情节"),
+  suggestions: z.array(z.string()).optional().describe("供顾客多选的完整评价段落"),
 });
 
 function distinctSuggestions(values: string[] = []): string[] {
   const choices = new Map<string, string>();
   for (const value of values) {
-    const parsed = experienceOptionSchema.safeParse(value);
+    const parsed = reviewParagraphSchema.safeParse(value);
     if (parsed.success && !containsContact(parsed.data)) choices.set(visionKey(parsed.data), parsed.data);
-    if (choices.size === 4) break;
+    if (choices.size === MAX_REVIEW_PARAGRAPHS) break;
   }
   return choices.size < 2 ? [] : [...choices.values()];
 }
@@ -106,8 +106,10 @@ export async function generateA1Draft(
       output = (await generateText(options)).output;
     }
     abortSignal.throwIfAborted();
-    const suggestions = distinctSuggestions(output.suggestions);
-    if (!output.text.trim() && suggestions.length && !input.previousDraft && !input.experienceDetails?.length) {
+    // 顾客确认感受后只交付正文，避免重复追问。
+    const suggestions = input.previousDraft || input.experienceDetails?.length || input.variation > 1
+      ? [] : distinctSuggestions(output.suggestions);
+    if (!output.text.trim() && suggestions.length) {
       return { kind: "review_suggestions", requestId: input.requestId, suggestions };
     }
     if (containsContact(output.text)) throw new A1GenerationError("invalid_draft");
@@ -118,7 +120,7 @@ export async function generateA1Draft(
       customerNote: input.customerNote,
     });
     if (!checked.ok) throw new A1GenerationError("invalid_draft");
-    if (input.variation > 1 && checked.value.text === input.previousDraft?.trim()) {
+    if (input.previousDraft && checked.value.text === input.previousDraft.trim()) {
       throw new A1GenerationError("unchanged_draft");
     }
     console.info(`[A1] requestId=${input.requestId} source=live durationMs=${Date.now() - startedAt}`);
