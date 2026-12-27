@@ -1,15 +1,14 @@
 /** 匿名顾客的有限期会话。只保存随机凭据摘要，不建立顾客账户。 */
 import { createHash, randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { getServerRuntimeConfig } from "@/config/runtime";
 import { RequestError } from "@/server/request";
 
 export const ANONYMOUS_SESSION_TTL_SECONDS = 24 * 60 * 60;
 
 /** 会话恢复窗口以服务端时钟为准；配置最多保留七天。 */
 export function anonymousSessionTtlSeconds(): number {
-  const hours = Number(process.env.ANONYMOUS_SESSION_TTL_HOURS ?? 24);
-  return Number.isFinite(hours) && hours >= 1 && hours <= 168
-    ? Math.floor(hours * 3600) : ANONYMOUS_SESSION_TTL_SECONDS;
+  return getServerRuntimeConfig().identity.anonymousSessionTtlHours * 3600;
 }
 
 interface SessionOptions {

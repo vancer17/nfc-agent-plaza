@@ -17,13 +17,32 @@ const draftCard = NfcCardSchema.extend({
 });
 
 export const SHOP_CATEGORIES: Record<MerchantCategory, string> = {
-  restaurant: "餐饮", ktv: "KTV", hotel: "酒店", internet_cafe: "网吧",
+  restaurant: "餐饮", ktv: "KTV", hotel: "酒店", internet_cafe: "网吧", other: "其他/综合",
 };
 
 /** 顾客入口在门店内的位置类型，供配置和访问统计共用。 */
 export const POINT_TYPE_LABELS: Record<NfcCard["pointType"], string> = {
-  entrance: "门店入口", table: "桌台", front_desk: "前台", private_room: "包间", waiting_area: "等候区", online: "线上门店",
+  entrance: "门店入口", front_desk: "前台", area: "具体区域", other: "其他",
+  table: "具体位置", private_room: "具体区域", waiting_area: "等候区域", online: "线上门店",
 };
+
+/** 新门店可选择的通用点位类型；旧餐位、包间和等候区在读取时归入具体区域。 */
+export const POINT_TYPE_OPTIONS = [
+  { value: "entrance", label: "门店入口" },
+  { value: "front_desk", label: "前台" },
+  { value: "area", label: "具体区域" },
+  { value: "other", label: "其他" },
+] as const satisfies ReadonlyArray<{ value: NfcCard["pointType"]; label: string }>;
+
+/** 归一旧版行业点位类型，只影响新界面展示和新保存，不改写未编辑的历史记录。 */
+export function normalizedPointType(type: NfcCard["pointType"]): NfcCard["pointType"] {
+  return type === "table" || type === "private_room" || type === "waiting_area" ? "area" : type;
+}
+
+/** 返回点位的通用展示名称；具体桌号或房间名继续由 pointLabel 表达。 */
+export function pointTypeLabel(type: NfcCard["pointType"]): string {
+  return POINT_TYPE_LABELS[normalizedPointType(type)];
+}
 
 export const registerShopSchema = z.object({
   name: shortName, category: MerchantCategorySchema,
@@ -31,7 +50,7 @@ export const registerShopSchema = z.object({
 
 /** 一个可选事实拥有具体展示文案、所属评价维度和适用对象。 */
 export const shopFactSchema = z.object({
-  id: key, dimension: z.string().trim().min(1).max(40), label: TagOptionSchema.shape.label,
+  id: key, dimension: z.string().trim().max(40), label: TagOptionSchema.shape.label,
   itemId: key.nullable(), enabled: z.boolean(),
 }).strict();
 
@@ -47,7 +66,7 @@ export type CoverView = z.infer<typeof coverViewSchema>;
 
 export const shopPhotoSchema = z.object({
   id: key, itemId: key.nullable(),
-  category: z.enum(["exterior", "interior", "kitchen", "other", "item"]),
+  category: z.enum(["exterior", "interior", "facility", "kitchen", "other", "item"]),
   caption: z.string().trim().max(160),
   takenOn: z.union([z.iso.date(), z.literal("")]),
   uploadedAt: z.iso.datetime(), visible: z.boolean(), cover: z.boolean(),
@@ -61,6 +80,20 @@ export const shopPhotoSchema = z.object({
 export const shopAppSchema = z.enum(["a1", "a2", "a3"]);
 export type ShopApp = z.infer<typeof shopAppSchema>;
 
+/** 门店可选的入会偏好单选题；省略时使用通用默认问题。 */
+export const memberPreferenceSchema = z.object({
+  question: z.string().trim().min(1).max(80),
+  options: z.array(z.object({
+    id: key,
+    label: shortName,
+  }).strict()).min(2).max(6),
+}).strict().refine(
+  ({ options }) => new Set(options.map((option) => option.id)).size === options.length &&
+    new Set(options.map((option) => option.label)).size === options.length,
+  "会员偏好选项标识和文案不能重复。",
+);
+export type MemberPreference = z.infer<typeof memberPreferenceSchema>;
+
 /** 点位路径、工作台入口与分享名称由门店设置和公开页面共用。 */
 export const SHOP_APPLICATIONS = {
   a1: { id: "a1", name: "到店评价", path: "/experience", workspace: "/agents/experience-assistant" },
@@ -73,11 +106,12 @@ export const shopConfigSchema = z.object({
     id: key, name: shortName, address: z.string().trim().max(200),
     mapPin: shopMapPinSchema.nullable().optional(),
     description: z.string().trim().max(600), businessHours: z.string().trim().max(100),
-    reviewTargets: MerchantSchema.shape.reviewTargets.max(2),
+    reviewTargets: MerchantSchema.shape.reviewTargets.max(8),
   }),
   status: z.enum(["draft", "active", "paused"]),
   enabledApps: z.array(shopAppSchema).max(shopAppSchema.options.length).refine(apps => new Set(apps).size === apps.length, "开通应用不能重复。"),
-  a2SamplePack: z.literal("noodle").nullable(),
+  a2SamplePack: z.string().trim().regex(/^[a-z0-9_-]{1,40}$/u).nullable(),
+  memberPreference: memberPreferenceSchema.nullable().optional(),
   version: z.number().int().positive(),
   items: z.array(CatalogItemSchema.extend({ id: key, name: shortName, description: z.string().trim().max(600) })).max(300),
   cards: z.array(draftCard).max(200),
@@ -99,7 +133,7 @@ export function hasOpenShopApp(shop: Pick<ShopConfig, "status" | "enabledApps">)
   return shop.status === "active" && shop.enabledApps.length > 0;
 }
 
-/** 选择对象后，同一 ID 或同一展示文案优先采用对象专属配置。 */
+/** 选择评价项目后，同一 ID 或同一展示文案优先采用项目专属配置。 */
 export function shopTagOptions(shop: Pick<ShopConfig, "facts">, itemId: string | null): TagOption[] {
   const enabled = shop.facts.filter((fact) => fact.enabled);
   const specific = itemId === null ? [] : enabled.filter((fact) => fact.itemId === itemId);

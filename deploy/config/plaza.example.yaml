@@ -1,0 +1,57 @@
+# Agent Plaza 非敏感运行策略。部署时复制到 /etc/nfc-agent-plaza/config/plaza.yaml。
+# 密钥与 Token 不写入本文件，放在 /etc/nfc-agent-plaza/secrets/web.env。
+storage:
+  # 以下路径为容器内固定挂载点；仅本地非容器开发时可按需覆盖。
+  shopDataDir: /var/lib/plaza/shop-data
+  a2DataDir: /var/lib/plaza/a2-data
+  a2CutoutRuntime: /opt/a2-cutout
+  a2OccHome: /opt/openchatcut-a2
+
+ai:
+  # A1 到店评价模型。API Key 由私密 env 文件提供。
+  a1:
+    baseUrl: https://dashscope.aliyuncs.com/compatible-mode/v1
+    model: qwen-plus
+  # A2 剪辑意图；省略时沿用 A1。
+  a2Edit: {}
+  # B1 经营诊断；省略时沿用 A1。
+  b1: {}
+  # B1 现场照片视觉模型。
+  b1Vision:
+    model: qwen3-vl-plus
+  # B2 评价回复。
+  b2:
+    model: qwen-plus
+
+b1:
+  # 默认经 b1 profile 的 SSH 本地转发访问远端 Host。
+  hostUrl: http://127.0.0.1:18766
+  # 可选 ReMe 记忆服务端口。
+  remePort: 2379
+
+maps:
+  # 未配置国内地图密钥时是否允许 Photon 备用搜索。
+  osmFallback: true
+  # 公开 OSRM 仅用于明确授权的低频演示。
+  osmDemoRouting: false
+
+monitor:
+  # 生成后的私有监控清单在运行目录中的固定位置。
+  privateConfigPath: /var/lib/plaza/runtime/data/monitor/config.json
+  gateway:
+    # 门户协商媒体网关的本机地址与端口，禁止与站点 YAML 重复声明。
+    host: 127.0.0.1
+    signalingPort: 18889
+    rtspPort: 18554
+    mediaPort: 18189
+    # 现场单机部署只允许本机浏览器读取预览。
+    webrtcLoopback: true
+  vision:
+    # 视觉服务只在本机发布短暂框选快照。
+    snapshotPort: 18555
+
+security:
+  # 顾客匿名素材和会员会话的有效期，允许 1 至 168 小时。
+  anonymousSessionTtlHours: 24
+  # 反向代理部署时填写公开站点来源，例如 https://stores.example.com。
+  customerPublicOrigin: ""

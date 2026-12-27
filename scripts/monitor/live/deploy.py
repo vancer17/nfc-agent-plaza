@@ -46,7 +46,12 @@ def provision(home: Path, inputs: dict[str, Route], shop: str, fps: int) -> None
             address = f"rtsp://{user}:{password}@127.0.0.1:29554/{name}"
             if action == "read":
                 sources.append(
-                    {"id": name, "shopId": shop, "label": name[:32], "main": address}
+                    {
+                        "id": name,
+                        "shopId": shop,
+                        "label": f"摄像头 {len(sources) + 1:02d}",
+                        "main": address,
+                    }
                 )
             else:
                 encoder[name] = {

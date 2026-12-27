@@ -55,9 +55,9 @@ function restore(key:string):PendingFile[]{
 }
 
 /** 完成上传前，文件原件与服务器幂等标识归属于当前草稿。卸载只断开传输。 */
-export function useComposerUploads(storageKey:string,base:string,onReady:(ref:FileRef,order:number)=>void) {
+export function useComposerUploads(storageKey:string,base:string|null,onReady:(ref:FileRef,order:number)=>void) {
   const key=storageKey+":uploads";
-  const [pending,setPending]=useState(()=>restore(key));
+  const [pending,setPending]=useState(()=>base?restore(key):[]);
   const jobs=useRef(pending);
   const running=useRef(new Map<string,AbortController>());
   const replace=useCallback((next:PendingFile[])=>{
@@ -70,6 +70,7 @@ export function useComposerUploads(storageKey:string,base:string,onReady:(ref:Fi
     return ()=>{for(const controller of active.values())controller.abort();active.clear();};
   },[]);
   useEffect(()=>{
+    if(!base)return;
     const active=running.current;
     for(const job of jobs.current){
       if(active.size>=2)break;
@@ -98,6 +99,7 @@ export function useComposerUploads(storageKey:string,base:string,onReady:(ref:Fi
   },[pending,base,onReady,replace]);
 
   function enqueue(files:File[],location:SpaceLocation,selectedCount:number,lastSelected:number){
+    if(!base)return "请切换到单店后添加文件。";
     let room=workspaceAttachmentLimit-selectedCount-jobs.current.length;
     let order=Math.max(Date.now(),lastSelected+1,...jobs.current.map(job=>(job.order??0)+1));
     const added:PendingFile[]=[],errors:string[]=[];

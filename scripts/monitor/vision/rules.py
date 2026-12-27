@@ -1,14 +1,12 @@
-"""单镜过线和区域停留。只使用实测足点，断流、遮挡时不跨越缺口推断过门或计时。"""
+"""门线穿越只使用连续的可信实测，短时续显和区域计时均不参与方向判定。"""
 
 from dataclasses import dataclass, field
 
-from .contracts import Door, Event, Point, Polygon, Track
-from .geometry import contains, crossing, position, side
+from .contracts import Door, Event, Point, Track
+from .geometry import contains, crossing, side
 
 _TIME_EPS = 1e-6  # 源时间转为浮点秒后的防抖容差。
-_MARGIN = 0.005  # 画面归一化的区域边缘缓冲。
 _CONFIRM = 0.1  # 确认侧别至少两次实测，且相隔至少一百毫秒。
-_MEMORY = 1.0  # 缺失超过一秒后，未闭合的区域访问直接截断。
 
 
 @dataclass(slots=True)
@@ -76,138 +74,31 @@ class _Passage:
         return events
 
 
-@dataclass(slots=True)
-class _Visit:
-    """一个区域的一次停留，处于区内且 entered 为空说明首次可见时已在区内。"""
+class Gate:
+    """只保留前一帧连续可见的过线轨迹。"""
 
-    stable: _Stable = field(default_factory=_Stable)
-    entered: float | None = None
-    missing_seconds: float = 0.0
-
-    def cut(self, key: str, last: float) -> list[Event]:
-        """截断未闭合的区内片段，两个端点都缺失时只计一次。"""
-        if self.stable.current == 1:
-            return [Event(key, "cut", last)]
-        return []
-
-    def observe(
-        self, key: str, here: int, last: float, at: float, confirm: float, resumed: bool
-    ) -> list[Event]:
-        """分开处理恢复、进入和离开，起止时间用首次可信观测所在时刻。"""
-        events: list[Event] = []
-        if resumed:
-            self.stable.pending = 0
-            if here == self.stable.current == 1:
-                # 只保留会话对应关系；未观测区间不计入完成停留时长。
-                self.missing_seconds += at - last
-            elif not here or here != self.stable.current:
-                # 遮挡跨越边界时无法得知进出时刻，禁止补出一次完整的停留。
-                events.extend(self.cut(key, last))
-                self.stable, self.entered, self.missing_seconds = _Stable(), None, 0.0
-
-        before = self.stable.current
-        if self.stable.change(here, at, confirm) and before:
-            event_at = self.stable.since
-            if here == 1:
-                self.entered = event_at
-                self.missing_seconds = 0.0
-                events.append(Event(key, "enter", event_at))
-            elif self.entered is None:
-                events.append(Event(key, "cut", event_at))
-            else:
-                events.append(
-                    Event(
-                        key,
-                        "dwell",
-                        event_at,
-                        max(0.0, event_at - self.entered - self.missing_seconds),
-                    )
-                )
-                self.entered = None
-                self.missing_seconds = 0.0
-        return events
-
-
-@dataclass(slots=True)
-class _Person:
-    """单次跟踪段的门线位置和待完成访问，只在允许的短遮挡时间内保留。"""
-
-    last: float
-    gate: _Passage = field(default_factory=_Passage)
-    visits: dict[str, _Visit] = field(default_factory=dict)
-    missing: bool = False
-
-    def interrupt(self) -> list[Event]:
-        """丢失时清掉过门状态，已越过门线但没有对侧确认的片段单列。"""
-        events = (
-            []
-            if self.gate.crossed is None
-            else [Event("door", "uncertain", self.gate.crossed)]
-        )
-        self.gate = _Passage()
-        self.missing = True
-        return events
-
-    def truncate(self) -> list[Event]:
-        """截断全部未闭合的停留，不用最后可见时间冒充离开时刻。"""
-        return [
-            event
-            for key, visit in self.visits.items()
-            for event in visit.cut(key, self.last)
-        ]
-
-
-class Rules:
-    """从同一组强观测推导门线方向、每个区域的当前人数及停留。"""
-
-    def __init__(self, door: Door | None, zones: dict[str, Polygon]) -> None:
-        """绑定一版已校验的机位标定，规则变更时重新创建实例。"""
+    def __init__(self, door: Door | None) -> None:
         self.door = door
-        self.zones = zones
-        self._people: dict[int, _Person] = {}
+        self._people: dict[int, _Passage] = {}
+        self._last = 0.0
 
-    def update(
-        self, at: float, visible: list[Track], *, gap: bool
-    ) -> tuple[dict[str, int], list[Event]]:
-        """更新本帧足点；采样中断或弱观测时保留短期区域会话，停止计算穿线。"""
+    def update(self, at: float, visible: list[Track], *, gap: bool) -> list[Event]:
+        if not self.door:
+            return []
+        events = []
         seen = {t.local_id for t in visible}
-        if len(visible) != len(seen):
+        if len(seen) != len(visible):
             raise ValueError("同帧出现重复轨迹")
-        counts = dict.fromkeys(self.zones, 0)
-        events: list[Event] = []
-        for key, person in list(self._people.items()):
-            if (gap or key not in seen) and not person.missing:
-                events.extend(person.interrupt())
-            if person.missing and at - person.last > _MEMORY + _TIME_EPS:
-                events.extend(person.truncate())
+        for key, gate in list(self._people.items()):
+            if gap or key not in seen:
+                if gate.crossed is not None:
+                    events.append(Event("door", "uncertain", gate.crossed))
                 del self._people[key]
-
         for track in visible:
-            if track.local_id not in self._people:
-                self._people[track.local_id] = _Person(at)
-            person = self._people[track.local_id]
-            foot = track.foot
-            if self.door:
-                events.extend(
-                    person.gate.observe(self.door, foot, person.last, at, _CONFIRM)
-                )
-            for key, polygon in self.zones.items():
-                if key not in person.visits:
-                    person.visits[key] = _Visit()
-                visit = person.visits[key]
-                here = position(polygon, foot, _MARGIN)
-                events.extend(
-                    visit.observe(key, here, person.last, at, _CONFIRM, person.missing)
-                )
-                counts[key] += int((here or visit.stable.current) == 1)
-            person.last, person.missing = at, False
-        return counts, events
+            gate = self._people.setdefault(track.local_id, _Passage())
+            events.extend(gate.observe(self.door, track.foot, self._last, at, _CONFIRM))
+        self._last = at
+        return events
 
     def close(self) -> list[Event]:
-        """断流或修订改变时截断所有尚未完成的事件并丢弃临时编号。"""
-        events = []
-        for person in self._people.values():
-            events.extend(person.interrupt())
-            events.extend(person.truncate())
-        self._people.clear()
-        return events
+        return self.update(self._last, [], gap=True)

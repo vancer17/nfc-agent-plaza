@@ -28,6 +28,7 @@ import {
   type ChangeEvent,
 } from "react";
 import { reviewSelectionKey, shopTagOptions, type ShopConfig } from "@/domain/shops";
+import { catalogItemTypeLabel } from "@/domain/catalog-items";
 import { ShopPhotoGallery } from "@/components/shops/store-gallery";
 import { noteTaskScreen, recordTapOnce, restartVisit, sendVisit, startRating } from "@/lib/store-visit";
 import { countGraphemes, DRAFT_MAX_LENGTH, NOTE_MAX_LENGTH } from "@/domain/a1/draft-text";
@@ -152,7 +153,7 @@ function RatingChoice({
   );
 }
 
-/** 评价对象选择按钮。 */
+/** 评价项目选择按钮。 */
 function ItemChoice({ item, selected, onSelect }: ItemChoiceProps) {
   /** 将项目按钮点击转换为选择事件。 */
   function handleClick(): void {
@@ -277,7 +278,6 @@ function FlowHeader({ card, merchant, screen, homeHref, customer }: FlowHeaderPr
 
 /** 随顾客刚选的体验或项目提示一件可回忆的小事。 */
 function customerNotePrompt(
-  category: Merchant["category"],
   item: CatalogItem | null,
   tagLabel?: string,
 ): string {
@@ -287,11 +287,8 @@ function customerNotePrompt(
     }
     return `你选了「${tagLabel}」，是哪个细节让你这么觉得？`;
   }
-  if (item?.type === "dish") return `${item.name}吃起来怎么样？最记得哪一点？`;
-  if (item) return `说起「${item.name}」，你最记得哪个细节？`;
-  return category === "restaurant"
-    ? "这顿饭你最记得哪道菜，或者哪件小事？"
-    : "这次到店，哪件事让你印象最深？";
+  if (item) return `关于${catalogItemTypeLabel(item)}「${item.name}」，你最记得哪个细节？`;
+  return "这次到店，哪件事让你印象最深？";
 }
 
 /** A1 顾客端完整体验流程。 */
@@ -311,7 +308,7 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
   const requestController = useRef<AbortController | null>(null);
   const selectedItem =
     items.find(
-      /** 读取顾客当前选择的具体评价对象。 */
+      /** 读取顾客当前选择的具体评价项目。 */
       (item) => item.id === state.itemId,
     ) ?? null;
   const availableTags = shopTagOptions(shop, state.itemId);
@@ -343,7 +340,7 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
     setGenerationRound(1);
   }
 
-  /** 选择或取消评价对象并清空旧标签。 */
+  /** 选择或取消评价项目并清空旧评价项。 */
   function handleSelectItem(itemId: string): void {
     const nextItemId = state.itemId === itemId ? null : itemId;
     dispatch({ type: "SELECT_ITEM", itemId: nextItemId });
@@ -612,18 +609,18 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
       ) : null}
 
       {state.screen === A1_SCREEN.DETAILS ? (
-        <fieldset disabled={state.busy} className="min-w-0 space-y-4 fade-up" aria-label="选择评价事实">
+        <fieldset disabled={state.busy} className="min-w-0 space-y-4 fade-up" aria-label="选择评价项目与评价项">
           {items.length > 0 && <div className="surface-card p-6 sm:p-8">
-            <p className="eyebrow">第 2 步 · 选择事实</p>
+            <p className="eyebrow">第 2 步 · 补充评价</p>
             <Heading className="mt-2 text-3xl font-black tracking-[-0.04em] text-stone-950">
               你想评价哪一项？
             </Heading>
             <p className="mt-3 text-sm leading-6 text-stone-600">
-              可以选一个评价对象，再勾选符合实际的标签。
+              可以选一个评价项目，再勾选符合实际的描述。
             </p>
             <div className="mt-6 grid gap-3">
               {items.map(
-                /** 渲染一个可供顾客确认的评价对象。 */
+                /** 渲染一个可供顾客确认的评价项目。 */
                 (item) => (
                   <div key={item.id} className="space-y-1">
                   <ItemChoice
@@ -679,7 +676,7 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
                 rows={3}
                 value={state.customerNote}
                 onChange={(event) => dispatch({ type: "EDIT_NOTE", text: event.target.value })}
-                placeholder={customerNotePrompt(merchant.category, selectedItem, lastTagLabel)}
+                placeholder={customerNotePrompt(selectedItem, lastTagLabel)}
               />
             </div>
             <div className="mt-7 grid gap-2">

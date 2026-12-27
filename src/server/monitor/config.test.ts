@@ -1,3 +1,4 @@
+// @vitest-environment node
 /** 监控配置接口集成测试。使用临时门店库、私有机位列表和真实监控会话，不连接外部设备。 */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,8 +15,8 @@ const owner = "monitor-owner";
 const site = "http://site.test";
 const accessKey = "a".repeat(48);
 const layout: MonitorLayoutInput = { version: 0, layout: 2, order: ["area", "one"] };
-const door = { id: "one", name: "入口", group: "前场", sourceId: "door", enabled: true };
-const area = { id: "area", name: "店内", group: "默认分组", sourceId: "area", enabled: true };
+const door = { id: "one", name: "摄像头 01", group: "默认分组", sourceId: "door", enabled: true };
+const area = { id: "area", name: "摄像头 02", group: "默认分组", sourceId: "area", enabled: true };
 let directory: string;
 let shopId: string;
 let otherId: string;
@@ -70,8 +71,8 @@ it("读写接口都限制会话、请求来源与门店归属，只向客户端�
   expect(first.headers.get("Cache-Control")).toBe("private, no-store");
   const payload = await first.json();
   expect(payload.sources).toEqual(expect.arrayContaining([
-    { id: "door", label: "入口", hasSub: true },
-    { id: "area", label: "店内", hasSub: false },
+    { id: "door", label: "摄像头 01", hasSub: true },
+    { id: "area", label: "摄像头 02", hasSub: false },
   ]));
   expect(payload.sources).toHaveLength(2);
   expect(JSON.stringify(payload)).not.toContain(accessKey);

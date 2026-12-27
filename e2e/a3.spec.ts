@@ -29,10 +29,12 @@ test("仅开放碰入会：两题开卡、异点回访修改、两端核对首�
   const guest = await customer.newPage();
   try {
     await page.goto("/merchant/stores/" + shop.merchant.id);
-    await page.getByRole("button", { name: "应用与入口" }).click();
     await page.getByRole("checkbox", { name: "碰入会", exact: true }).check();
-    await page.getByText("预览入会问答", { exact: true }).click();
-    await expect(page.getByText("电脑配置", { exact: true })).toBeVisible();
+    await page.getByText("入会偏好问题设置", { exact: true }).click();
+    await page.getByLabel("偏好问题").fill("来上网时，你最看重什么？");
+    for (const [index, label] of ["电脑配置", "网络稳定", "座位舒适", "上机价格"].entries()) {
+      await page.getByLabel("偏好选项 " + (index + 1)).fill(label);
+    }
     await page.getByRole("button", { name: "发布门店" }).click();
     const share = page.getByLabel("分享入口").first();
     await expect(share.locator("option")).toHaveText(["门店首页", "碰入会"]);

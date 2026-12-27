@@ -1,5 +1,6 @@
 /** 共用内容 API 的请求边界：经营内容使用稳定范围，顾客只保留匿名临时会话。 */
 import { RequestError as A2Error } from "@/server/request";
+import { getServerRuntimeConfig } from "@/config/runtime";
 import { resolveMerchantContext } from "@/server/merchant-context";
 import { resolveAnonymousSession } from "@/server/anonymous-session";
 import { contentAssetUrls, type ContentScope } from "@/domain/a2/content-scope";
@@ -18,7 +19,7 @@ export function requestedContentScope(request: Request): ContentScope {
 export function identity(request: Request, create = false): { owner: string; cookie?: string } {
   if (requestedContentScope(request) === "merchant") {
     const merchant = resolveMerchantContext(request);
-    return { owner: merchant.mode === "demo" ? process.env.DEMO_CONTENT_OWNER?.trim() || merchant.owner : merchant.owner };
+    return { owner: merchant.mode === "demo" ? getServerRuntimeConfig().identity.demoContentOwner || merchant.owner : merchant.owner };
   }
   return withLibrary(db => resolveAnonymousSession(db, request, {
     cookieName: "a2_device", path: "/api/a2", create,

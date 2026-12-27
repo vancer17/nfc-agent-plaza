@@ -6,6 +6,7 @@
 import { randomUUID } from "node:crypto";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import type { ShopConfig } from "../src/domain/shops";
+import { reviewReady } from "../test/fixtures/review";
 
 const directoryPath = "/agents/experience-assistant";
 
@@ -23,7 +24,7 @@ async function registerStore(page: Page, title: string, active = true): Promise<
 
 /** 保存店铺配置后使用服务端分配的入口短码和新版本。 */
 async function saveStore(page: Page, shop: ShopConfig): Promise<ShopConfig> {
-  const response = await page.request.put("/api/merchant/shops/" + shop.merchant.id, { data: shop });
+  const response = await page.request.put("/api/merchant/shops/" + shop.merchant.id, { data: reviewReady(shop) });
   expect(response.ok()).toBe(true);
   return (await response.json()).shop;
 }
@@ -408,7 +409,7 @@ test("草稿按当前表单预览，仅开出片时仍能浏览已发布项目",
 test("工作台两组导航覆盖十一个入口，高亮随切换、刷新和后退更新",
   /** 预置门店，验证诊断页补齐会话地址后，进入回复页仍能沿用同一经营范围。 */
   async ({ page }): Promise<void> => {
-  await registerStore(page, "工作台导航");
+  const registered = await registerStore(page, "工作台导航");
   await page.goto("/");
   await page.getByRole("link", { name: "工作台", exact: true }).click();
   await expect(page).toHaveURL("/merchant");
@@ -436,9 +437,13 @@ test("工作台两组导航覆盖十一个入口，高亮随切换、刷新和�
     await expect(link).toHaveAttribute("href", destination);
     await link.click();
     if (label === "经营诊断") {
-      const selector = page.getByRole("combobox", { name: "分析门店" });
-      diagnosisShop = await selector.inputValue();
-      expect(diagnosisShop).not.toBe("");
+      diagnosisShop = registered.merchant.id;
+      const scope = page.getByRole("combobox", { name: "门店范围" });
+      await expect(scope).toBeVisible();
+      await expect(scope.locator('option[value=""]')).toHaveText("所有门店");
+      if (await scope.inputValue() !== diagnosisShop) await scope.selectOption(diagnosisShop);
+      await expect(page.getByRole("combobox", { name: "统计周期" })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "区域经营", exact: true })).toHaveCount(0);
       await expect(page).toHaveURL(
         /** 诊断页初始化时替换地址，避免只命中替换前的瞬时路径。 */
         (url: URL): boolean => url.pathname === route && url.searchParams.get("shop") === diagnosisShop &&
@@ -464,10 +469,66 @@ test("经营总览进入监控和顾客反馈保留同一门店，未配置网�
   const nav = page.getByRole("navigation", { name: "工作台导航" });
   await nav.getByRole("link", { name: "门店监控" }).click();
   await expect(page).toHaveURL("/merchant/monitor" + suffix);
-  await expect(page.getByRole("main").getByRole("alert")).toContainText("monitor:setup");
+  await expect(page.getByRole("main").getByRole("alert")).toContainText("请联系管理员检查监控接入");
   await expect(page.locator("video")).toHaveCount(0);
   await nav.getByRole("link", { name: "顾客反馈" }).click();
   await expect(page).toHaveURL("/merchant/reviews" + suffix);
+});
+
+test("监控解锁后仍在工作台内，分屏、全屏和设备树只改变监控区域", async ({ page }) => {
+  const shop = await registerStore(page, "监控布局体验店");
+  const id = shop.merchant.id;
+  const choices = ["入口", "店内"].map((name, i) => ({
+    id: "camera" + i, sourceId: "source" + i, name, enabled: true, group: "",
+  }));
+  // 机位有固定槽位但没有媒体来源，布局回归不依赖网关和摄像头。
+  await page.route("/api/merchant/shops/" + id + "/monitor", route => route.fulfill({ json: {
+    config: { version: 1, layout: 2, cameras: choices, order: choices.map(c => c.id) },
+    tree: { version: 0, groups: [], devices: choices.map(({ id, name }) => ({ id, name, groupId: null, hidden: false })) },
+    sources: [],
+  } }));
+  await page.goto("/merchant/monitor?shop=" + id);
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  const nav = page.getByRole("navigation", { name: "工作台导航" });
+  const wall = page.getByRole("region", { name: "实时监控" });
+  const tree = page.getByRole("complementary", { name: "设备树" });
+  await expect(wall).toBeVisible();
+  await expect(tree).toBeVisible();
+  await expect(button("锁定监控")).toHaveCount(0);
+  await expect(button("热力图")).toHaveCount(0);
+  await expect(page.locator("h1")).toHaveText("门店监控");
+  await expect(page).toHaveURL(url => url.searchParams.get("shop") === id);
+  await expect(page.getByRole("link", { name: "返回 AI 超市首页" })).toBeVisible();
+  await expect(nav.locator('[aria-current="page"]')).toHaveText("门店监控");
+  const initial = await wall.boundingBox();
+  for (const layout of ["单路", "双路", "四宫格", "1 大 5 小", "九宫格"]) {
+    await button(layout).click();
+    await expect(button(layout)).toHaveAttribute("aria-pressed", "true");
+    expect(await wall.boundingBox()).toEqual(initial);
+  }
+  await button("全屏").click();
+  await expect(tree).toBeHidden();
+  await button("退出全屏").click();
+  await expect(tree).toBeVisible();
+  await expect.poll(() => wall.boundingBox()).toEqual(initial);
+
+  // 1024px 桌面仍有工作台导航，实际业务区已需要抽屉。
+  await page.setViewportSize({ width: 1024, height: 720 });
+  await expect(nav).toBeVisible();
+  await expect(tree).toBeHidden();
+  await button("机位列表").click();
+  await button("02 店内").click();
+  await expect(tree).toBeHidden();
+  await expect(button("选择店内画面")).toHaveAttribute("aria-pressed", "true");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await button("更多操作").click();
+  await expect(button("锁定监控")).toHaveCount(0);
+  await expect(button("客流详情")).toHaveCount(0);
+  await button("还原布局").click();
+  await button("打开工作台导航").click();
+  await nav.getByRole("link", { name: "顾客反馈" }).click();
+  await expect(page).toHaveURL("/merchant/reviews?shop=" + id);
+  await expect(wall).toHaveCount(0);
 });
 
 test("手机仅有一套工作台菜单，切换、收起和当前项均可用", async ({ page }) => {
@@ -548,7 +609,7 @@ test("未登记门店的工作台与应用均为空", async ({ page }) => {
 test("经营诊断资料空间保存门店原件，刷新后仍可检索和查看", async ({ page }) => {
   const shop = await registerStore(page, "周末预约体验店", false);
   await page.goto("/agents/operation-diagnosis?shop=" + shop.merchant.id);
-  await expect(page.getByRole("combobox", { name: "分析门店" })).toHaveValue(shop.merchant.id);
+  await expect(page).toHaveURL(url => url.searchParams.get("shop") === shop.merchant.id);
   await page.getByRole("button", { name: "资料空间", exact: true }).click();
   const panel = page.getByRole("dialog", { name: "资料空间" });
   await panel.getByRole("button", { name: "当前门店", exact: true }).click();
@@ -858,7 +919,7 @@ test("工作台出片和入会的店名与返回按钮都回到原来筛选的�
     await expect(brand).toHaveAttribute("href", overview);
     if (name === "碰入会") {
       await page.getByRole("button", { name: "今天第一次来", exact: true }).click();
-      await page.getByRole("button", { name: "菜品口味", exact: true }).click();
+      await page.getByRole("button", { name: "品质", exact: true }).click();
       await page.getByRole("button", { name: "确认加入", exact: true }).click();
       await expect(page.getByRole("link", { name: "返回门店列表" })).toHaveAttribute("href", "/agents/tap-member?shop=" + original.merchant.id);
     }

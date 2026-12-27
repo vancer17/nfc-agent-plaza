@@ -1,4 +1,5 @@
 /** 经营诊断的公开数据契约。统计区间统一为北京时间的左闭右开区间。 */
+import type { TrafficEvidence } from "./traffic";
 import type { A1Funnel } from "../a1/task";
 
 export type B1Period = "week" | "lastWeek";
@@ -31,6 +32,7 @@ export interface B1Evidence {
   facts: B1Fact[];
   coverage: string[];
   funnel?: A1Funnel;
+  traffic?: TrafficEvidence;
 }
 
 const WEEK = 7 * 86400_000;

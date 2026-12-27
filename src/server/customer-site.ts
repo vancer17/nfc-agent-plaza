@@ -1,11 +1,12 @@
 /** 顾客链接、二维码及页面元数据共用同一个公开站点地址。 */
 import type { Metadata } from "next";
 import { headers } from "next/headers";
+import { getServerRuntimeConfig } from "@/config/runtime";
 import type { ShopConfig } from "@/domain/shops";
 
 /** 配置优先；未配置时使用实际请求地址，兼容局域网与反向代理。 */
 export function customerOrigin(request: Request): string {
-  const configured = process.env.CUSTOMER_PUBLIC_ORIGIN?.trim();
+  const configured = getServerRuntimeConfig().identity.customerPublicOrigin.trim();
   if (configured) {
     const url = new URL(configured);
     if (!["http:", "https:"].includes(url.protocol) || url.username || url.password ||

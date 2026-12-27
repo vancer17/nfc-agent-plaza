@@ -1,0 +1,16 @@
+# 镜像构建只接收仓库源码，配置、密钥和本机运行数据必须由 Compose 在运行时挂载。
+.git
+.next
+node_modules
+.venv
+.shop-data
+.a2-data
+.env
+.env.*
+!.env.example
+deploy/.env
+test-results
+playwright-report
+blob-report
+*.sqlite*
+*.log

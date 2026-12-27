@@ -22,7 +22,7 @@ function reportUrl(shopId:string,sessionId:string,turnId:string,answer:string) {
   return "/api/merchant/shops/"+encodeURIComponent(shopId)+"/diagnosis/chat/report?"+params;
 }
 
-export function AnswerWithReport({enableReport,...props}:ComponentProps<typeof Answer>&{enableReport:boolean}){
+export function AnswerWithReport({enableReport,...props}:ComponentProps<typeof Answer>&{enableReport:boolean;shopId:string}){
   const base=enableReport && props.sessionId && props.turnId?reportUrl(props.shopId,props.sessionId,props.turnId,props.text):"";
   const [data,setData]=useState<{url:string;report:Report|null;failed?:boolean}>();
   const [retry,setRetry]=useState(0);
@@ -37,7 +37,7 @@ export function AnswerWithReport({enableReport,...props}:ComponentProps<typeof A
     return ()=>controller.abort();
   },[base,retry]);
   const current=data?.url===base?data:undefined;
-  return <><Answer {...props} reportPaths={base&&!current?undefined:current?.report?.paths??[]}/>
+  return <><Answer {...props}/>
     {current?.failed&&<button type="button" className={styles.retry} onClick={()=>setRetry(n=>n+1)}>重新读取本轮报告</button>}
     {current?.report&&<ReportCard report={current.report} base={base}/>}</>;
 }

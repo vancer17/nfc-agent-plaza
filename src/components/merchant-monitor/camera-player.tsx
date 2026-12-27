@@ -5,7 +5,7 @@ import { CameraOff, RotateCw } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { MonitorCamera } from "@/domain/monitor";
 import type { AnalysisFeed, Layers } from "./analysis-feed";
-import { AnalysisOverlay } from "./analysis-overlay";
+import { AnalysisOverlay, type ReportHeat } from "./analysis-overlay";
 import styles from "./camera-player.module.css";
 
 /** 已通过本店机位配置筛选的预览目标。 */
@@ -14,8 +14,10 @@ interface PlayerProps {
   camera: MonitorCamera;
   quality: "main" | "sub";
   onLocked: () => void;
-  analysis?: { feed: AnalysisFeed; layers: Layers };
+  analysis?: { wallId?: string; feed: AnalysisFeed; layers: Layers; onDetails?: () => void; onHeatState?: ReportHeat };
 }
+
+const unsupported = "当前浏览器暂不支持视频播放";
 
 /** 等待本机候选地址收集完毕，一次性发送完整 SDP，无需客户端访问网关信令端口。 */
 function gather(peer: RTCPeerConnection, signal: AbortSignal): Promise<void> {
@@ -53,7 +55,7 @@ export function CameraPlayer({ shopId, camera, quality, onLocked, analysis }: Pl
     async function connect(player: HTMLVideoElement): Promise<void> {
       if (stopped) return;
       if (typeof RTCPeerConnection === "undefined") {
-        setState("浏览器不支持 WebRTC");
+        setState(unsupported);
         return;
       }
       setState("连接中");
@@ -118,7 +120,7 @@ export function CameraPlayer({ shopId, camera, quality, onLocked, analysis }: Pl
         if (signal.aborted) return;
         if (response.status === 401) { close(); onLocked(); return; }
         if (!response.ok) {
-          fail(response.status === 503 ? "网关不可用" : response.status === 404 ? "机位不可用" : "视频离线");
+          fail(response.status === 503 ? "视频服务暂不可用" : response.status === 404 ? "机位不可用" : "视频离线");
           return;
         }
         const { sdp } = await response.json() as { sdp: string };
@@ -134,12 +136,13 @@ export function CameraPlayer({ shopId, camera, quality, onLocked, analysis }: Pl
 
   const live = state === "直播";
   return <>
-    <video className={styles.video} ref={video} aria-label={camera.name + "实时画面"} muted autoPlay playsInline />
-    {live && analysis && <AnalysisOverlay {...analysis} video={video} id={id} sourceId={sourceId} quality={quality} />}
-    {live ? <span className={styles.live}>直播 · {quality === "sub" ? "子码流" : "主码流"}</span>
+    <video className={styles.video} ref={video} aria-label={camera.name + "实时画面"} data-plain={!analysis || undefined}
+      muted autoPlay playsInline />
+    {live && analysis && <AnalysisOverlay {...analysis} video={video} name={camera.name} id={analysis.wallId ?? id} sourceId={sourceId} quality={quality} />}
+    {live ? <span className={styles.live}>直播</span>
       : <div className={styles.state} role="status">
         {state === "连接中" ? <span className={styles.wait}>{offlineSince ? "正在重连" : "正在连接"}</span>
-          : state === "浏览器不支持 WebRTC" ? <span>{state}</span>
+          : state === unsupported ? <span>{state}</span>
           : <><CameraOff size={20} aria-hidden /><span>{state}</span>
             <small>{offlineSince} 起离线，自动重试中</small>
             <button type="button" onClick={() => setRetry(n => n + 1)}><RotateCw size={13} />重试</button></>}

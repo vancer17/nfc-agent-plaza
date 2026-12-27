@@ -23,7 +23,7 @@ LOCAL = "plaza-live-rtsp-loopback"
 
 
 def network(
-    bind: str | None, readers: list[str] | None = None
+    bind: str | None, readers: list[str] | None = None, port: int = PORT
 ) -> tuple[str, list[str]]:
     """默认允许绑定地址的直连私网。显式指定读者时只允许缩小该范围。"""
     devices = json.loads(
@@ -56,7 +56,9 @@ def network(
         for net in allowed
     ):
         raise ValueError("只允许直连的私网范围")
-    return f"{address}:{PORT}", [str(net) for net in allowed]
+    if not 1024 <= port <= 65535:
+        raise ValueError("RTSP 端口无效")
+    return f"{address}:{port}", [str(net) for net in allowed]
 
 
 def sources(home: Path, cameras: list[str]) -> dict[str, str]:
@@ -91,10 +93,14 @@ def sources(home: Path, cameras: list[str]) -> dict[str, str]:
 
 
 def configuration(
-    home: Path, cameras: list[str], bind: str | None, readers: list[str] | None
+    home: Path,
+    cameras: list[str],
+    bind: str | None,
+    readers: list[str] | None,
+    port: int = PORT,
 ) -> dict:
     """只开匿名只读的 RTSP/TCP 出口。每个媒体路径在首位读者到达时才订阅本机。"""
-    listen, ips = network(bind, readers)
+    listen, ips = network(bind, readers, port)
     streams = sources(home, cameras)
     return {
         "rtspAddress": listen,

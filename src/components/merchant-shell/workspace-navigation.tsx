@@ -9,14 +9,18 @@ import { readSource, workspace as studio, workspaceLocation } from "@/components
 import { A1_EXPERIENCE_HREF } from "@/domain/agent-catalog";
 import { SHOP_APPLICATIONS } from "@/domain/shops";
 import { MERCHANT_ROUTES, WORKSPACE_GROUPS, workspaceAppHref, workspaceOverviewHref } from "./navigation-items";
+import { scopeCookie } from "@/domain/shop-scope";
 
-const scopedRoutes = new Set<string>([
+const aggregateRoutes = new Set<string>([
   MERCHANT_ROUTES.OVERVIEW, MERCHANT_ROUTES.MONITOR, MERCHANT_ROUTES.REVIEWS, MERCHANT_ROUTES.TOUCHPOINTS,
-  "/agents/operation-diagnosis", "/agents/review-reply",
+  "/agents/operation-diagnosis",
+]);
+const scopedRoutes = new Set<string>([
+  ...aggregateRoutes, "/agents/review-reply",
   ...Object.values(SHOP_APPLICATIONS).map(app => app.workspace),
 ]);
 type NavigationProps = { onSelect?: () => void; overviewOnly?: boolean };
-type LinksProps = NavigationProps & { pathname: string; shop?: string };
+type LinksProps = NavigationProps & { pathname: string; shop?: string; all?: boolean };
 
 function isStudio(pathname: string) {
   return pathname === studio || pathname.startsWith(studio + "/");
@@ -39,7 +43,8 @@ export function WorkspaceNavigation(props: NavigationProps) {
 function DashboardNavigation({ pathname, ...props }: LinksProps) {
   const query = useSearchParams();
   const single = (key: string) => query.getAll(key).length === 1 ? query.get(key) || undefined : undefined;
-  let shop = single("shop");
+  const all = aggregateRoutes.has(pathname) && single("scope") === "all" && !query.has("shop");
+  let shop = query.has("scope") && aggregateRoutes.has(pathname) ? undefined : single("shop");
   if (pathname === A1_EXPERIENCE_HREF && single("from") !== "workspace") shop = undefined;
   if (isStudio(pathname)) {
     const source = readSource({
@@ -48,13 +53,20 @@ function DashboardNavigation({ pathname, ...props }: LinksProps) {
     });
     shop = workspaceLocation(source).returnShop;
   }
-  return <NavigationLinks pathname={pathname} shop={shop} {...props} />;
+  return <NavigationLinks pathname={pathname} shop={shop} all={all} {...props} />;
 }
 
 /** 导航高亮依据业务地址，门店范围仅用于有对应筛选器的页面。 */
-function NavigationLinks({ pathname, shop: candidate, onSelect, overviewOnly }: LinksProps) {
+function NavigationLinks({ pathname, shop: candidate, all, onSelect, overviewOnly }: LinksProps) {
   const shop = candidate && /^[a-zA-Z0-9_-]{1,90}$/.test(candidate) ? candidate : undefined;
+  useEffect(() => {
+    if (onSelect || overviewOnly || (!shop && !all)) return;
+    const value = shop ? "shop-" + encodeURIComponent(shop) : "all";
+    try { document.cookie = scopeCookie + "=" + value + "; Path=/; SameSite=Lax"; }
+    catch { /* 禁用 Cookie 时仍使用显式地址。 */ }
+  }, [shop, all, onSelect, overviewOnly]);
   function scopedHref(href: string) {
+    if (all && aggregateRoutes.has(href)) return { pathname: href, query: { scope: "all" } };
     if (href === MERCHANT_ROUTES.OVERVIEW) return workspaceOverviewHref(shop);
     if (href === A1_EXPERIENCE_HREF) return workspaceAppHref("a1", shop);
     return shop && scopedRoutes.has(href) ? { pathname: href, query: { shop } } : href;

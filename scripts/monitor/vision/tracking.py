@@ -1,4 +1,4 @@
-"""每个机位持有一个单镜跟踪器，时间由解码器提供，临时编号不写入数据库。"""
+"""单镜跟踪器，时间由解码器提供，临时编号不写入数据库。"""
 
 from math import isfinite
 
@@ -8,13 +8,13 @@ from .contracts import HEIGHT, HIGH, LOW, WIDTH, Box, Track
 class Tracker:
     """使用强候选建轨，弱候选仅帮助短遮挡后的轨迹关联。"""
 
-    def __init__(self, fps: int) -> None:
-        """按实际分析频率初始化 ByteTrack，丢失容忍按 30 FPS 参考时钟设置为 0.6 秒。"""
+    def __init__(self, fps: int, *, lost_track_buffer: int = 18) -> None:
+        """按实际分析频率初始化 ByteTrack，丢失容忍按 30 FPS 参考时钟设置，默认 0.6 秒。"""
         from trackers import ByteTrackTracker
 
         self._tracker = ByteTrackTracker(
             frame_rate=fps,
-            lost_track_buffer=18,
+            lost_track_buffer=lost_track_buffer,
             track_activation_threshold=HIGH,
             high_conf_det_threshold=HIGH,
             minimum_consecutive_frames=2,

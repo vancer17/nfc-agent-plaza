@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { B2GenerationResult, B2Task } from "@/domain/b2/schema";
 import { readActivity, recordVisit } from "@/server/shops/activity";
 import { createShop, saveShop, withShopDb } from "@/server/shops/store";
+import { reviewReady } from "../../../test/fixtures/review";
 import {
   B2_RUN_LEASE_MS, beginB2Run, createB2Task, failB2Run, finishB2Run,
   getB2GenerationContext, getB2Preferences, getB2Task, getB2Workspace, patchB2Task, saveB2Preferences,
@@ -25,7 +26,7 @@ afterEach(() => {
 
 function shop(owner = "owner", name = "青禾小馆") {
   const initial = createShop(owner, { name, category: "restaurant" });
-  return saveShop(owner, initial.merchant.id, { ...initial, status: "active", enabledApps: ["a1"] });
+  return saveShop(owner, initial.merchant.id, reviewReady({ ...initial, status: "active", enabledApps: ["a1"] }));
 }
 
 function feedbackTask() {

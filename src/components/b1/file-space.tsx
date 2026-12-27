@@ -2,7 +2,7 @@
 "use client";
 
 import {useEffect,useRef,useState} from "react";
-import {ArrowLeft,Check,ChevronRight,Download,FileChartColumn,FileSpreadsheet,FileText,FolderOpen,ImageIcon,NotebookPen,Paperclip,Search,Upload} from "lucide-react";
+import {ArrowLeft,Check,ChevronRight,Database,Download,FileChartColumn,FileSpreadsheet,FileText,FolderOpen,ImageIcon,NotebookPen,Paperclip,Search,Upload} from "lucide-react";
 import type {WorkspaceItem} from "@/domain/b1/workspace";
 import {FieldEvidenceList} from "./field-evidence";
 import {acceptedFiles,uploadWorkspaceFile} from "./workspace-upload";
@@ -141,7 +141,7 @@ function NoteEditor({endpoint,request,noteId,onDone,onBack}:{endpoint:string;req
       {busy?"正在整理笔记…":note?"保存更正":"保存到本店"}</button>
   </section>;
 }
-export function FileSpace({endpoint,request,onClose,attach}:{endpoint:string;request:SpaceRequest;onClose:()=>void;attach?:Choice}){
+export function FileSpace({endpoint,request,onClose,attach,onOpenEvidence}:{endpoint:string;request:SpaceRequest;onClose:()=>void;attach?:Choice;onOpenEvidence?:()=>void}){
   const picking=request.mode==="pick",sources=request.mode==="sources";
   const [scope,setScope]=useState<Scope>("all"),[category,setCategory]=useState<Category|"all">("all");
   const [query,setQuery]=useState(""),[items,setItems]=useState<WorkspaceItem[]>([]),[sourceIds,setSourceIds]=useState<string[]>([]);
@@ -289,7 +289,8 @@ export function FileSpace({endpoint,request,onClose,attach}:{endpoint:string;req
       <button type="button" key={value} aria-pressed={scope===value} onClick={()=>{if(scope!==value){setScope(value);setLoading(true);setError("");setNotice("");}}}>{label}</button>)}</div>
     <label className={styles.search}><Search size={16}/><input type="search" aria-label="搜索资料空间" value={query} onChange={e=>setQuery(e.target.value)} placeholder="搜索资料空间"/></label>
     <div className={styles.buttons}><button type="button" disabled={!!busy} className={styles.upload} onClick={()=>input.current?.click()}><Upload size={16}/>上传文件</button>
-      {!picking&&<button type="button" className={styles.secondary} onClick={()=>setNoteEdit(null)}><NotebookPen size={15}/>新建笔记</button>}</div>
+      {!picking&&<button type="button" className={styles.secondary} onClick={()=>setNoteEdit(null)}><NotebookPen size={15}/>新建笔记</button>}
+      {onOpenEvidence&&<button type="button" disabled={!!busy} className={styles.secondary} onClick={onOpenEvidence}><Database size={15}/>经营依据</button>}</div>
     <input type="file" hidden multiple ref={input} accept={acceptedFiles} aria-label="选择上传的资料文件" onChange={e=>{const files=Array.from(e.target.files||[]);e.target.value="";void upload(files);}}/>
     <div className={styles.filters} aria-label="文件用途">{(["all","upload","note","result","process"] as const).map(k=>
       <button key={k} type="button" aria-pressed={category===k} onClick={()=>{setCategory(k);setNotice("");}}>{k==="all"?"全部":labels[k]}</button>)}</div>

@@ -7,11 +7,13 @@ from pathlib import Path
 from re import fullmatch
 from time import time
 
-from .contracts import HIGH, Box, Door, Event, Point, Polygon, Track
+from .contracts import Box, Door, Event, Point, Polygon
 from .geometry import validate_door, validate_polygon
 from .heat import HeatGrid
-from .rules import Rules
-from .store import Store, day_start
+from .occupancy import LocalScale, Locator, Observation, measure
+from .rules import Gate
+from .stability import Preview, PreviewBox
+from .store import Store, buckets, day_start
 from .tracking import Tracker
 
 
@@ -85,6 +87,7 @@ class Engine:
         shop_id: str,
         *,
         offline: bool = False,
+        locator: Locator | None = None,
     ) -> None:
         """绑定已启用的机位修订。只有显式离线回放保留匿名事件时间用于核查。"""
         fps, quality, revision = (
@@ -104,24 +107,41 @@ class Engine:
             raise ValueError("机位未启用或分析参数无效")
         camera, source = _key(rule.get("cameraId")), _key(rule.get("sourceId"))
         zones = _zones(rule.get("zones", []))
-        self._rules = Rules(_door(rule.get("door")), zones)
+        door = _door(rule.get("door"))
+        self._gate = Gate(door)
+        self._preview = Preview(fps, door, zones)
         self._heat = HeatGrid()
         self._tracker = Tracker(fps)
         self._rate = self._target = fps
         self._offline = offline
+        self._replay_start: float | None = None
         self._events: list[Event] = []
         self._last: float | None = None
-        self._tracks: list[Track] = []
+        self._tracks: list[PreviewBox] = []
         self._current = 0
         self._counts = dict.fromkeys(zones, 0)
         self._closed = False
-        self._store = Store(db_path, shop_id, camera, source, revision, quality)
-        self._day = day_start(time())
+        self._areas = zones
+        self._locator = locator if locator is not None else LocalScale()
+        now = time()
+        self._store = Store(
+            db_path,
+            shop_id,
+            camera,
+            source,
+            revision,
+            quality,
+            areas=tuple(zones),
+            entrance=door is not None,
+            at=now,
+        )
+        self._day = day_start(now)
         self._totals = self._store.totals(self._day)
 
-    def _record(self, at: float, events: list[Event]) -> None:
+    def _record(self, at: float, events: list[Event], *, flush: bool = False) -> None:
         """先原子入账，再推进本机位当日汇总。延迟确认的事件仍归到发生日。"""
-        self._store.record(events)
+        if not self._store.record(events, at=at, closing=self._closed, flush=flush):
+            return
         if self._offline:
             self._events.extend(events)
         day = day_start(at)
@@ -129,11 +149,11 @@ class Engine:
             self._day = day
             self._totals = self._store.totals(day)
             return
-        for event in events:
-            if day_start(event.at) == day:
-                key = (event.key, event.kind)
+        for start, area, kind, duration in buckets(events):
+            if day_start(start) == day:
+                key = (area, kind)
                 count, seconds = self._totals.get(key, (0, 0.0))
-                self._totals[key] = count + 1, seconds + event.seconds
+                self._totals[key] = count + 1, seconds + duration
 
     def observe(
         self, at: float, boxes: list[Box], *, reduced: bool = False
@@ -151,34 +171,58 @@ class Engine:
         )
         self._rate = rate
         tracks = self._tracker.update(at, boxes)
-        visible = [track for track in tracks if track.score >= HIGH]
-        counts, events = self._rules.update(at, visible, gap=gap)
+        visible = [track for track in tracks if track.counted]
+        events = self._gate.update(at, visible, gap=gap)
         self._heat.update(at, visible, gap=gap)
-        self._record(at, events)
-        self._current, self._counts = len(visible), counts
+        # 区域和预览共享会话。门线和热力继续仅接受原跟踪器的强实测。
+        self._tracks, self._counts = self._preview.update(
+            at, boxes, gap=gap, events=events
+        )
+        # 只复用去重后的可见位置，去除会话编号。区域经营指标独立于进出事件。
+        observations = [
+            Observation(b.track.xyxy, b.state != "held")
+            for b in self._tracks
+            if b.counted
+        ]
+        locations = self._locator.locate(at, observations, gap=gap)
+        sample = measure(self._areas, locations)
+        flush = self._store.business.observe(at, sample, gap=gap)
+        self._record(at, events, flush=flush)
+        self._current = sum(box.counted for box in self._tracks)
+        if self._offline and self._replay_start is None:
+            self._replay_start = at
         self._last = at
-        self._tracks = sorted(tracks, key=lambda track: track.score, reverse=True)[:200]
         return self.snapshot()
 
     def snapshot(self) -> dict[str, object]:
         """生成工作台快照。当前观测与当日访问分开，只有完成访问才计入停留总秒数。"""
         zones = []
         for key, current in self._counts.items():
-            visits, seconds = self._totals.get((key, "dwell"), (0, 0.0))
-            zones.append(
-                {
-                    "key": key,
-                    "current": current,
-                    "entries": self._totals.get((key, "enter"), (0, 0.0))[0],
-                    "visits": visits,
-                    "dwellSeconds": seconds,
+            visits, seconds = self._totals.get((key, "roi2.dwell"), (0, 0.0))
+            zone = {
+                "key": key,
+                "current": current,
+                "scheme": 2,
+                "entries": self._totals.get((key, "roi2.enter"), (0, 0.0))[0],
+                "visits": visits,
+                "dwellSeconds": seconds,
+                "estimatedSeconds": min(
+                    seconds, self._totals.get((key, "roi2.estimated"), (0, 0.0))[1]
+                ),
+                "active": self._preview.visits.active[key],
+                "occupancy": self._store.business.zone(key, since=self._replay_start),
+            }
+            old_entries = self._totals.get((key, "enter"), (0, 0.0))[0]
+            old_visits, old_seconds = self._totals.get((key, "dwell"), (0, 0.0))
+            if old_entries or old_visits:
+                zone["legacy"] = {
+                    "entries": old_entries,
+                    "visits": old_visits,
+                    "dwellSeconds": old_seconds,
                 }
-            )
+            zones.append(zone)
         result: dict[str, object] = {
-            "boxes": [
-                {"trackId": t.local_id, "xyxy": list(t.xyxy), "score": t.score}
-                for t in self._tracks
-            ],
+            "boxes": [box.as_dict() for box in self._tracks[:200]],
             "summary": {
                 "current": self._current,
                 "entries": self._totals.get(("door", "in"), (0, 0.0))[0],
@@ -186,9 +230,15 @@ class Engine:
                 "zones": zones,
             },
             "heat": self._heat.snapshot(),
+            "dayHeat": self._store.business.heat(),
         }
         if self._offline:
-            result["events"] = [asdict(event) for event in self._events]
+            result["events"] = []
+            for event in self._events:
+                row = asdict(event)
+                if not event.estimated:
+                    del row["estimated"]
+                result["events"].append(row)
         return result
 
     def close(self) -> None:
@@ -198,7 +248,11 @@ class Engine:
         self._closed = True
         try:
             if self._last is not None:
-                self._record(self._last, self._rules.close())
+                self._record(
+                    self._last, self._gate.close() + self._preview.visits.close()
+                )
         finally:
             self._tracks.clear()
+            self._current = 0
+            self._counts = dict.fromkeys(self._counts, 0)
             self._store.close()

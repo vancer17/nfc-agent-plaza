@@ -113,9 +113,11 @@ def _shop_plans(
         yield (shop, camera), Plan(shop, rule, path, credentials(key, path, address))
 
 
-def load(root: Path) -> tuple[str, dict[CameraKey, Plan]]:
-    """读取边缘清单与已保存的分析规则。未访问过视频墙的门店也可独立运行。"""
-    with (root / "monitor/config.json").open("rb") as fp:
+def load(
+    root: Path, config_path: Path | None = None
+) -> tuple[str, dict[CameraKey, Plan]]:
+    """读取边缘清单与已保存的分析规则；运行配置可由 Compose 独立挂载。"""
+    with (config_path or root / "monitor/config.json").open("rb") as fp:
         stat = os.fstat(fp.fileno())
         if stat.st_size > 1024 * 1024 or os.name != "nt" and stat.st_mode & 0o077:
             raise PermissionError("私有监控配置无效")
@@ -346,8 +348,9 @@ class Channel:
 class Runtime:
     """共享单个推理请求。定期重读授权，按源覆盖旧帧，轮转时给入口少量优先权。"""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, config_path: Path | None = None) -> None:
         self.root = root
+        self.config_path = config_path
         self.wake = threading.Event()
         self.active: tuple[str, dict[CameraKey, Channel]] = ("", {})
         self.failed = False
@@ -372,7 +375,7 @@ class Runtime:
     def reload(self) -> None:
         """配置失效时停止接入并清除旧观测。"""
         try:
-            token, plans = load(self.root)
+            token, plans = load(self.root, self.config_path)
             self.failed = False
         except (
             OSError,
@@ -540,6 +543,8 @@ def main() -> None:
     """入口只依赖本机配置与模型。启动占用唯一端口，避免多份进程重复入账。"""
     root = Path(os.getenv("SHOP_DATA_DIR") or ".shop-data").resolve()
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--settings", type=Path)
     parser.add_argument("--models", type=Path, default=root / "monitor/models")
     parser.add_argument("--model", choices=("nano", "tiny"), default="tiny")
     parser.add_argument("--threads", type=int, choices=range(1, 9), default=2)
@@ -548,6 +553,12 @@ def main() -> None:
     )
     parser.add_argument("--prepare", action="store_true", help="校验并试载模型后退出")
     args = parser.parse_args()
+    snapshot_port = 18555
+    if args.settings:
+        settings = json.loads(args.settings.read_bytes())
+        snapshot_port = settings.get("snapshotPort", snapshot_port)
+        if type(snapshot_port) is not int or not 1024 <= snapshot_port <= 65535:
+            raise ValueError("分析快照端口无效")
     lower_priority()
     os.umask(0o077)
     path = ensure_model(args.model, args.models, args.download)
@@ -557,11 +568,11 @@ def main() -> None:
     if args.prepare:
         _LOG.info("模型校验与载入成功")
         return
-    runtime = Runtime(root)
+    runtime = Runtime(root, args.config)
     stopped = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stopped.set())
-    with SnapshotServer(("127.0.0.1", 18555), handler(runtime)) as server:
+    with SnapshotServer(("127.0.0.1", snapshot_port), handler(runtime)) as server:
         http = threading.Thread(target=server.serve_forever, daemon=True)
         http.start()
         _LOG.info("本机分析服务已启动，等待启用的机位")
@@ -579,7 +590,7 @@ if __name__ == "__main__":
         main()
     except (OSError, ValueError, ImportError, RuntimeError, sqlite3.Error) as error:
         _LOG.error(
-            "分析服务启动或运行失败，请检查模型、私有目录与本机 18555 端口 reason=%s",
+            "分析服务启动或运行失败，请检查模型、私有配置与本机快照端口 reason=%s",
             type(error).__name__,
         )
         raise SystemExit(1) from None

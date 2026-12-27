@@ -3,11 +3,11 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, renameSync, rmSync } from "node:fs";
 import { mkdtemp, rm, stat } from "node:fs/promises";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import type { A2Asset } from "@/domain/a2/model";
+import { getServerRuntimeConfig } from "@/config/runtime";
 import { probe } from "@/server/media/processing";
 import { getA2ShopPhotoPath } from "@/server/shops/a2-photos";
 import { A2Error } from "./http";
@@ -46,7 +46,7 @@ function view(row: Row): CutoutJob {
 }
 
 function localRuntime(subject: Input["subject"]) {
-  const root = resolve(/*turbopackIgnore: true*/ process.env.A2_CUTOUT_RUNTIME || join(homedir(), ".local/share/a2-cutout"));
+  const root = getServerRuntimeConfig().storage.a2CutoutRuntime;
   const files = subject === "people"
     ? ["bin/cf-vision", ...["portrait","square","landscape"].map(v => "models/modnet-" + v + ".onnx")]
     : ["bin/cf-segment", "models/birefnet-lite.onnx"];

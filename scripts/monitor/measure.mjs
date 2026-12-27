@@ -3,8 +3,22 @@ import { parseArgs } from "node:util";
 import { chromium } from "playwright-core";
 import { readPrivateConfig } from "../../src/server/monitor/config.ts";
 
-/** 在应用脚本运行前记录连接。计数器只存在于本次隔离的浏览器里。 */
-function instrument() {
+/** 在应用脚本运行前记录连接。@param {boolean} hidden 只在验收窗口中排除检测框。 */
+function instrument(hidden) {
+  if (hidden) {
+    window.EventSource = class extends EventSource {
+      /** @param {string|URL} url 客流订阅地址。@param {EventSourceInit} [options] 连接选项。 */
+      constructor(url, options) {
+        super(url, options);
+        if (!new URL(this.url).pathname.endsWith("/monitor/analytics/stream")) return;
+        this.addEventListener("message", /** 保留原始帧时间、区域、人数和热力。 */ event => {
+          const snapshot = JSON.parse(event.data);
+          for (const item of snapshot.items) item.boxes = [];
+          Object.defineProperty(event, "data", { value: JSON.stringify(snapshot) });
+        });
+      }
+    };
+  }
   /** @type {RTCPeerConnection[]} 本次页面创建的连接。 */
   const peers = [];
   window.RTCPeerConnection = new Proxy(RTCPeerConnection, {
@@ -80,13 +94,12 @@ async function run() {
     const auth = await page.request.post(session, { data: { accessKey }, maxRedirects: 0 });
     if (!auth.ok()) throw new Error("解锁失败，请检查工作台端口及私有配置");
     try {
-      await page.addInitScript(instrument);
+      await page.addInitScript(instrument, !!values.hidden);
       await page.goto("/merchant/monitor?shop=" + values.shop, { waitUntil: "domcontentloaded" });
       await page.waitForFunction(/** 所有可见视频均已解码。 */ () => {
         const players = Array.from(document.querySelectorAll("video"));
         return players.length > 0 && players.every(/** 画面已可用。 */ v => v.videoWidth > 0 && !v.paused);
       });
-      if (values.hidden) await page.getByRole("button", { name: "检测框", exact: true, pressed: true }).click();
       await page.evaluate("window.watchWall()");
       await page.waitForTimeout(3000);
       /** @type {Stats} 预热后的基线。 */

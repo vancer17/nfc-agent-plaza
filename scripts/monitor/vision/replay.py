@@ -80,10 +80,41 @@ def samples(
             raise ValueError("空素材")
 
 
+class Continuity:
+    """只在离线回放中统计连续性。每路只保留前两次显示集合，不输出轨迹编号。"""
+
+    def __init__(self) -> None:
+        """人数变化包含真实进出，单帧中断要求同轨前后都在场。"""
+        self._previous: int | None = None
+        self._last: set[int] = set()
+        self._missing: set[int] = set()
+        self.totals = {"changes": 0, "singleFrameGaps": 0, "weak": 0, "held": 0}
+
+    def observe(self, frame: dict) -> None:
+        """对齐实时计数的筛选方式，画面超过展示上限时不推算中断。"""
+        count = frame["summary"]["current"]
+        if self._previous is not None and self._previous != count:
+            self.totals["changes"] += 1
+        self._previous = count
+        ids = set()
+        for box in frame["boxes"]:
+            if box["counted"]:
+                ids.add(box["trackId"])
+                if state := box.get("state"):
+                    self.totals[state] += 1
+        if len(ids) != count:
+            self._last.clear()
+            self._missing.clear()
+            return
+        self.totals["singleFrameGaps"] += len(ids & self._missing)
+        self._missing, self._last = self._last - ids, ids
+
+
 def replay(detector: Detector, clips: list[tuple[Path, dict]]) -> dict:
     """交错处理多路素材，测量完整计算成本，不按墙钟等待也不主动丢分析帧。"""
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         streams, engines, stats = [], [], []
+        continuity = [Continuity() for _ in clips]
         for i, (path, rule) in enumerate(clips):
             engine = Engine(rule, Path(tmp) / "replay.sqlite", "test", offline=True)
             stack.callback(engine.close)
@@ -106,13 +137,15 @@ def replay(detector: Detector, clips: list[tuple[Path, dict]]) -> dict:
             before = time.perf_counter()
             result = engines[i].observe(at, detector.detect(frame))
             costs.append((time.perf_counter() - before) * 1000)
+            continuity[i].observe(result)
             stats[i]["analyzed"] += 1
             stats[i]["peak"] = max(stats[i]["peak"], result["summary"]["current"])
-        for stat, engine in zip(stats, engines):
+        for stat, engine, metrics in zip(stats, engines, continuity, strict=True):
             engine.close()
             snapshot = engine.snapshot()
             heat = snapshot["heat"]
             stat.update(
+                continuity=metrics.totals,
                 summary=snapshot["summary"],
                 validSeconds=round(heat["validSeconds"], 3),
                 heatPersonSeconds=round(sum(heat["dwell"]), 3),

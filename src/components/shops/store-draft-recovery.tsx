@@ -14,10 +14,9 @@ function summary(shop: ShopConfig) {
     营业时间: merchant.businessHours,
     门店简介: merchant.description,
     开通应用: shop.enabledApps.map(app => SHOP_APPLICATIONS[app].name).join("、"),
-    出片样片: shop.a2SamplePack ? "面馆插画" : "",
     评价平台: merchant.reviewTargets.map(t => t.displayName + " " + t.webUrl).join("\n"),
     点位: cards.map(c => POINT_TYPE_LABELS[c.pointType] + " · " + c.pointLabel).join("\n"),
-    评价对象: items.map(i => i.name + " " + i.description).join("\n"),
+    评价项目: items.map(i => i.name + " " + i.description).join("\n"),
     评价选项: facts.map(f => [f.dimension, f.label, f.enabled ? "开启" : "关闭"].join(" · ")).join("\n"),
     照片: photos.map((p, i) => [p.caption || "照片 " + (i + 1), p.cover ? "封面" : "", p.visible ? "公开" : "私有"].filter(Boolean).join(" · ")).join("\n"),
   };

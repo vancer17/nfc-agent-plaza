@@ -1,5 +1,7 @@
 /** 单店经营事实及其明细。诊断和看板共用同一分组、时间窗与首次答案口径。 */
 import "server-only";
+import { trafficEvidence } from "./traffic";
+import { shopDataRoot, withShopDb } from "@/server/shops/store";
 import { createHash } from "node:crypto";
 import { diagnosisWindows, type B1Evidence, type B1Fact, type B1Period, type B1Window } from "@/domain/b1/evidence";
 import type { ShopConfig } from "@/domain/shops";
@@ -48,14 +50,14 @@ function collect(shop: ShopConfig, window: B1Window): Map<string, Group> {
     target.value += count;
   }
 
-  const visitsTotal = group("visits", "visits", "门店点位入口访问", "次", "查看入口访问");
+  const visitsTotal = group("visits", "visits", "点位访问次数", "次", "查看点位访问");
   for (const visit of visits) {
     const row: EvidenceRow = { source: "visits", record: visit };
     const label = points.get(visit.cardId) ?? visit.pointLabel;
     contribute(visitsTotal, row, visit.count);
-    contribute(group("visit-point." + visit.cardId, "visits", label + "入口访问", "次", "核对点位访问", "visits"), row, visit.count);
+    contribute(group("visit-point." + visit.cardId, "visits", label + "访问次数", "次", "核对点位访问", "visits"), row, visit.count);
     const hour = String(visit.hour).padStart(2, "0");
-    contribute(group("visit-hour." + hour, "time", hour + " 时至 " + hour + " 时 59 分的入口访问", "次", "查看时段分布", "visits"), row, visit.count);
+    contribute(group("visit-hour." + hour, "time", hour + " 时至 " + hour + " 时 59 分的点位访问次数", "次", "查看时段分布", "visits"), row, visit.count);
   }
 
   const low = group("internal", "feedback", "低分内部反馈", "条", "查看内部反馈");
@@ -126,13 +128,21 @@ function makeSnapshot(shop: ShopConfig, period: B1Period, asOf: Date) {
   const evidence: B1Evidence = { shopId: shop.merchant.id, period, asOf: asOf.toISOString(), current, previous, facts,
     funnel: { since: funnelNow.since, idleMinutes: IDLE_MINUTES, current: funnelNow.summary, previous: funnelBefore.summary,
       href: "/merchant/touchpoints?" + params.toString() },
-    coverage: ["A1 到店评价独立统计。A4 互动任务尚未接入，暂无 A4 完成率或步骤记录。"] };
+    coverage: [] };
   return { evidence, now, before };
 }
 
 /** 调用方先验证经营者归属。对外只返回聚合事实，原文与会员答案不会传入模型。 */
 export function readB1Evidence(shop: ShopConfig, period: B1Period = "week", asOf = new Date()): B1Evidence {
-  return makeSnapshot(shop, period, asOf).evidence;
+  const {evidence} = makeSnapshot(shop, period, asOf);
+  const traffic = withShopDb(db => trafficEvidence(db,shopDataRoot(),shop.merchant.id,evidence.current,evidence.previous));
+  if (traffic) {
+    evidence.traffic = traffic;
+    evidence.coverage.push(traffic.status === "ready"
+      ? "监控只统计当前标定，按已结束的五分钟区间汇总，缺测不算空场。门线人次与扫码或碰卡访问分开。"
+      : "监控汇总暂不可用，实际客流及区域占用未知。");
+  }
+  return evidence;
 }
 
 /** 与诊断完全相同的分组决定明细；记录种类对应现有经营看板。 */

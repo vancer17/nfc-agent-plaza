@@ -9,6 +9,13 @@ import type { ReviewEvidence } from './reviews';
 export type FieldEvidence = B1MapResult | FieldPhotoEvidence | ReviewEvidence;
 
 export type HistoryStatus = "running" | "waiting" | "done" | "interrupted" | "expired" | "legacy";
+export type ProgressKind = "tool" | "plan" | "stage";
+export interface ProgressEntry {
+  kind: ProgressKind;
+  text: string;
+  tool?: string;
+}
+export type ProgressItem = string | ProgressEntry;
 export interface HistoryItem {
   id: string;
   kind: "diagnosis" | "workbook";
@@ -31,9 +38,10 @@ export interface HistoryExchange {
   fieldEvidence?: FieldEvidence[];
   question: string;
   answer: string;
-  progress: string[];
+  progress: ProgressItem[];
   elapsedMs?: number;
   error?: string;
+  archiveWarning?: string;
   clarification?: {id?: string; questions: string[]; descriptions?: string[]; choices?: string[][]; multiSelect?: boolean[]; expiresAt?: string};
   responded?: boolean;
   turnId?: string;

@@ -4,8 +4,6 @@ import Image from "next/image";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { ArrowRight, Copy, ExternalLink, QrCode } from "lucide-react";
-import { merchantExperienceHref } from "@/components/agent-experience/merchant-experience";
-import type { ShopConfig } from "@/domain/shops";
 import { copyText } from "@/lib/clipboard";
 import styles from "./stores.module.css";
 
@@ -17,7 +15,6 @@ export function WorkspaceExperienceLink({ href }: { href: string }) {
     在工作台体验<ArrowRight size={16} aria-hidden="true" />
   </Link>;
 }
-
 /** 由服务端配置决定分享域名，避免后台在 localhost 打开时复制错误地址。 */
 export function CustomerShareActions({ endpoint, destination, qrLabel }: { endpoint: string; destination?: string; qrLabel: string }) {
   const [share, setShare] = useState<CustomerShare | null>(null);
@@ -61,19 +58,4 @@ export function CustomerShareActions({ endpoint, destination, qrLabel }: { endpo
     </> : error ? <p role="alert" className={styles.error}>{error} <button type="button" className={styles.textAction}
       onClick={() => { setError(""); setAttempt(value => value + 1); }}>重试</button></p> : <p role="status" className={styles.hint}>正在读取顾客链接…</p>}
   </div>;
-}
-
-export function StorefrontLinks({ shop, dirty = false }: { shop: ShopConfig; dirty?: boolean }) {
-  const active = shop.status === "active";
-  return <section className={styles.storefrontLinks} aria-labelledby="customer-home-title">
-    <div className={styles.experienceIntro}>
-      <h2 id="customer-home-title">顾客主页</h2>
-      <p>{active ? "体验和分享均使用已发布的资料，实际提交会留下记录。"
-        : shop.status === "paused" ? "门店已暂停，恢复后可体验和分享。" : "发布门店后即可体验和分享。"}
-        {dirty && "查看未保存的修改，请点「预览门店首页」。"}</p>
-      {active && <WorkspaceExperienceLink href={merchantExperienceHref(shop.merchant.id)} />}
-    </div>
-    {active && <CustomerShareActions key={shop.merchant.id + "/" + shop.version}
-      endpoint={"/api/stores/" + encodeURIComponent(shop.merchant.id) + "/share"} qrLabel="手机扫码" />}
-  </section>;
 }

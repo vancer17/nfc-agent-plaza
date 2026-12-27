@@ -45,7 +45,10 @@ export function openMapAccess(thread:HostThread, resume:boolean, message:string,
       .run(thread.id,hash(token),thread.lease,location ? JSON.stringify(location) : null,message,
         allowedFileIds===undefined?null:JSON.stringify([...new Set(allowedFileIds)]),Number(resume),Number(resume));
   });
-  return {"X-QwenPaw-Data-Mcp-Headers":JSON.stringify({[mapToolServer]:{"X-B1-Map-Access":token}})};
+  return {"X-QwenPaw-Data-Mcp-Headers":JSON.stringify({
+    [mapToolServer]:{"X-B1-Map-Access":token},
+    b1_store:{"X-B1-Store-Access":token},
+  })};
 }
 
 /** 追问仍属原运行。使用当前工作台租约核对归属后，读取它在上一段执行时承诺的资料范围。 */

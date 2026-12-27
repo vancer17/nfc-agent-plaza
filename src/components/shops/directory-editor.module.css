@@ -3,9 +3,9 @@
 .breadcrumb a:hover { color: var(--accent-deep); text-decoration: underline; }
 .breadcrumb svg { flex: none; }
 .breadcrumb span { overflow-wrap: anywhere; }
-.directory, .preview { min-width: 0; border: 1px solid var(--line); border-radius: .85rem; background: var(--surface); }
+.directory { min-width: 0; border: 1px solid var(--line); border-radius: .85rem; background: var(--surface); }
 .directory { overflow: hidden; }
-.directory h2, .preview h2, .dialogHead h2 { font-size: 1.12rem; font-weight: 700; letter-spacing: -.025em; }
+.directory h2, .dialogHead h2 { font-size: 1.12rem; font-weight: 700; letter-spacing: -.025em; }
 .directory h2 { padding: 1.15rem 1.25rem .85rem; }
 .directory h2 span { font-weight: 500; font-size: .85rem; color: var(--muted); }
 .filters { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; padding: 0 1.25rem 1rem; }
@@ -38,24 +38,18 @@
 .dialogFields { flex: 1; display: grid; align-content: start; gap: 1rem; min-width: 0; padding: 1.25rem; border: 0; }
 .dialogFoot { justify-content: flex-end; border-top: 1px solid var(--line); background: #fafbfe; }
 .dialogFoot button:disabled { opacity: .55; }
-.detailHeader { display: grid; gap: .4rem; margin-top: -.55rem; overflow-wrap: anywhere; }
+.detailHeader { display: grid; gap: .45rem; margin-top: -.55rem; overflow-wrap: anywhere; }
+.detailLine { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; }
+.detailLine > div:first-child { display: grid; gap: .4rem; min-width: 0; }
 .detailHeader p { color: var(--muted); font-size: .82rem; }
+.detailNote { padding: .55rem .75rem; border: 1px solid #dbe4f5; border-radius: .5rem; background: #f7faff; }
 .draftDiff { min-width: 0; font-size: .9rem; }
 .draftDiff details { border-top: 1px solid var(--line); }
 .draftDiff summary { padding: .75rem 0; cursor: pointer; font-weight: 600; }
 .draftDiff p { white-space: pre-wrap; overflow-wrap: anywhere; padding-bottom: .75rem; }
-.tabs { display: flex; overflow-x: auto; gap: clamp(.8rem,2.5vw,1.65rem); border-bottom: 1px solid var(--line); }
-.tabs button { border-bottom: 2px solid transparent; color: var(--muted); padding: .45rem .1rem .7rem; font-size: .9rem; white-space: nowrap; }
-.tabs button[aria-pressed=true] { color: var(--accent-deep); border-color: var(--accent); font-weight: 650; }
-.tabs button:hover:not(:disabled) { color: var(--accent-deep); }
-.tabs button:disabled { opacity: .55; }
-.infoGrid { display: grid; min-width: 0; grid-template-columns: minmax(0,1.65fr) minmax(14.25rem,1fr); gap: 1rem; align-items: start; }
-.preview { display: grid; align-content: start; gap: .9rem; padding: clamp(1rem,2.2vw,1.45rem); }
-.previewCard { border: 1px solid var(--line); border-radius: .65rem; overflow: hidden; }
-.previewCard > [data-cover-frame] { width: 100%; height: auto; aspect-ratio: 16 / 9; }
-.previewCard > div:last-child { display: grid; gap: .32rem; padding: .9rem; overflow-wrap: anywhere; }
-.previewCard small, .previewCard p, .previewNote { color: var(--muted); font-size: .78rem; }
-.previewCard strong { font-size: 1.02rem; font-weight: 700; }
+.flatSections { display: grid; min-width: 0; gap: 1rem; margin: 0; padding: 0; border: 0; }
+.sectionAnchor { min-width: 0; scroll-margin-top: 1rem; }
+.groupTitle { margin: .15rem 0 -.15rem; color: var(--ink); font-size: 1.12rem; font-weight: 700; letter-spacing: -.025em; }
 .saveLine { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .7rem; }
 .saveStatus { color: var(--muted); font-size: .8rem; }
 .saveStatus[data-dirty=true] { color: #85550b; }
@@ -74,8 +68,8 @@
   .table td[data-label] { grid-column: 1; color: var(--muted); font-size: .79rem; }
   .table td[data-label]::before { content: attr(data-label) "　"; }
   .table td:last-child { grid-column: 2; grid-row: 2 / span 2; }
-  .tabs { gap: .85rem; }
-  .tabs button { font-size: .84rem; }
+  .detailLine { align-items: stretch; flex-direction: column; }
+  .detailLine > .actions { justify-content: flex-start; }
 }
 
 .detailHeader > button { justify-self: start; }

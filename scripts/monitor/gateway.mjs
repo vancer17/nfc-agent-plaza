@@ -8,17 +8,22 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { gatewayAccess, mediaPath, readPrivateConfig } from "../../src/server/monitor/config.ts";
+import { getServerRuntimeConfig } from "../../src/config/runtime.ts";
 
 // 限制子进程环境，避免继承 MTX_* 覆盖本机的监听和读取范围。
 const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot };
 
 /** 只把实际启用的媒体路径交给网关。改名、换位和标定均不改变网关配置。 */
 async function configuration() {
-  const { accessKey, sources } = await readPrivateConfig();
-  const { address, user, password } = gatewayAccess(accessKey);
+  const monitor = getServerRuntimeConfig().monitor;
+  const { accessKey, sources } = await readPrivateConfig(monitor.privateConfigPath);
+  const { address, user, password } = gatewayAccess(
+    accessKey,
+    `${monitor.gatewayHost}:${monitor.gatewaySignalingPort}`,
+  );
   // 现场单机部署可限制 ICE 候选与媒体监听范围。普通门店仍允许网段内的授权浏览器直连。
-  const localOnly = process.env.MONITOR_WEBRTC_LOOPBACK === "1";
-  const media = localOnly ? "127.0.0.1:18189" : ":18189";
+  const localOnly = monitor.webrtcLoopback;
+  const media = localOnly ? `${monitor.gatewayHost}:${monitor.gatewayMediaPort}` : `:${monitor.gatewayMediaPort}`;
   /** @type {Record<string, {source:string, sourceOnDemand:boolean, rtspTransport:string, sourceOnDemandCloseAfter:string}>} 已登记的媒体路径。 */
   const paths = {};
   const readers = [];
@@ -39,7 +44,7 @@ async function configuration() {
     }
   }
   return JSON.stringify({
-    logLevel: "error", rtsp: true, rtspAddress: "127.0.0.1:18554", rtspTransports: ["tcp"],
+    logLevel: "error", rtsp: true, rtspAddress: `${monitor.gatewayHost}:${monitor.gatewayRtspPort}`, rtspTransports: ["tcp"],
     rtmp: false, srt: false, hls: false, moq: false, webrtc: true,
     webrtcAddress: address, webrtcAdditionalHosts: ["127.0.0.1"], webrtcIPsFromInterfaces: !localOnly,
     webrtcLocalUDPAddress: media, webrtcLocalTCPAddress: media, paths,

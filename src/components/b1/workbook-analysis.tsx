@@ -25,14 +25,13 @@ function submissionId() {
 
 export function WorkbookResult({ fileName, report }: {fileName: string; report: WorkbookReport}) {
   return <section aria-label="报表分析结果" className={styles.result}>
-    <h3>查询结果</h3>
+    <h3>分析结果</h3>
     {report.summary && <p className={styles.interpretation}>{report.summary}</p>}
-    <p>{fileName} · 读取 {report.inputRows} 行 · 仅使用这张表{report.partial ? " · 当前显示部分结果" : ""}</p>
+    <p>{fileName} · 共 {report.inputRows} 行{report.partial ? " · 当前显示部分结果" : ""}</p>
     {report.rows.length ? <div className={styles.scroll}><table>
       <thead><tr>{report.columns.map((col, i) => <th scope="col" key={i}>{col}</th>)}</tr></thead>
       <tbody>{report.rows.map((row, i) => <tr key={i}>{row.map((value, j) => <td key={j}>{value == null ? "—" : String(value)}</td>)}</tr>)}</tbody>
     </table></div> : <p>没有与问题匹配的记录。</p>}
-    {report.query && <details><summary>查看实际查询</summary><pre>{report.query}</pre></details>}
   </section>;
 }
 
@@ -71,15 +70,15 @@ export function WorkbookAnalysis({ shopId, period, asOf, onSaved }: Props) {
       if (!controller.signal.aborted) setBusy(false);
     }
   }
-  return <form onSubmit={analyze} className={styles.form} aria-label="仅分析这张表">
+  return <form onSubmit={analyze} className={styles.form} aria-label="分析报表">
     <label>经营汇总表<input type="file" accept=".csv,.xlsx" disabled={busy} required
       onChange={e => {setFile(e.target.files?.[0] ?? null); submission.current=""; setError("");}}/></label>
-    <small>支持 1 MB 以内的 UTF-8 CSV 或 Excel 首张工作表。查询只使用这张表。</small>
+    <small>支持 1 MB 以内的 UTF-8 CSV 或 Excel 文件。仅分析第一张工作表。</small>
     <label>想从这张表里了解什么？<textarea rows={3} required maxLength={500} disabled={busy} value={question}
       placeholder="例如，哪个收款渠道的退款金额最高？"
       onChange={e => {setQuestion(e.target.value); submission.current=""; setError("");}}/></label>
-    <small>发送后，文件名、问题和查询结果会作为一条独立记录保存到本店会话。原始工作表仅用于本次分析。</small>
+    <small>文件名、问题和分析结果会保存到本店会话。原始工作表仅用于本次分析。</small>
     {error && <p role="alert" className={styles.error}>{error}</p>}
-    <button className="b-button-primary" disabled={busy || !file || !question.trim()}>{busy ? "正在查询工作表…" : "开始报表分析"}</button>
+    <button className="b-button-primary" disabled={busy || !file || !question.trim()}>{busy ? "正在分析…" : "开始分析"}</button>
   </form>;
 }

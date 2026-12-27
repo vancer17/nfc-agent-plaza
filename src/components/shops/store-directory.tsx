@@ -113,7 +113,7 @@ export function StoreDirectory() {
       : !shops ? <p role="status">正在读取门店…</p>
       : shops.length === 0 ? <section className={styles.empty}>
         <span className={layout.emptyIcon}><Store aria-hidden="true" size={27} /></span>
-        <h2>尚未登记门店</h2><p>注册后，可为门店配置评价对象、照片和顾客入口。</p>{registerButton}
+        <h2>尚未登记门店</h2><p>注册后，可为门店配置评价项目、照片和顾客入口。</p>{registerButton}
       </section>
       : <section className={layout.directory} aria-labelledby="shop-directory-title">
         <h2 id="shop-directory-title">门店清单 <span>{shops.length}</span></h2>

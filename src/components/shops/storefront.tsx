@@ -24,7 +24,7 @@ export function Storefront({ shop, card, basePath, serviceHrefs, preview = false
   const { merchant } = shop;
   const actions = services.filter(({ app }) => preview ? shop.enabledApps.includes(app) : isShopAppOpen(shop, app));
   const isPublic = preview || shop.status === "active";
-  const items = isPublic ? shop.items.map(({ id, name, type }) => ({ id, name, type })) : [];
+  const items = isPublic ? shop.items.map(({ id, name, type, typeLabel }) => ({ id, name, type, typeLabel })) : [];
   const entryPath = basePath ?? (card?.cardId ? "/t/" + card.cardId : undefined);
   const pointLabel = card?.pointType === "online" ? "" : card?.pointLabel ?? "";
   const itemIds = new Set(items.map(item => item.id));
@@ -85,7 +85,7 @@ export function Storefront({ shop, card, basePath, serviceHrefs, preview = false
           </section>}
         />
         {sections.length > 1 && <StorefrontNav sections={sections} />}
-        {items.length > 0 && <StorefrontCatalog id={catalogId} shopId={merchant.id} category={merchant.category} items={items} photos={itemPhotos} preview={preview} />}
+        {items.length > 0 && <StorefrontCatalog id={catalogId} shopId={merchant.id} items={items} photos={itemPhotos} preview={preview} />}
         {hasDetails && <section className={styles.details} id={detailsId} aria-labelledby={detailsId + "-title"}>
           <h2 id={detailsId + "-title"}>门店信息</h2>
           {description.trim() && <p>{description}</p>}

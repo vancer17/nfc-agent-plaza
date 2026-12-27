@@ -1,4 +1,4 @@
-/** 门店和评价对象的图片编辑区。文件先私有暂存，表单保存后才会更新可见相册。 */
+/** 门店和评价项目的图片编辑区。文件先私有暂存，表单保存后才会更新可见相册。 */
 "use client";
 
 import { useEffect, useRef, useState } from "react";
@@ -7,7 +7,7 @@ import { ArrowDown, ArrowUp, ImagePlus, Trash2 } from "lucide-react";
 import { EditorDrawer } from "./editor-drawer";
 import { CoverEditor } from "./cover-editor";
 import { CoverFrame } from "./cover-frame";
-import { selectShopCover } from "./store-gallery";
+import { normalizedPhotoCategory, selectShopCover } from "./store-gallery";
 import styles from "./stores.module.css";
 import layout from "./catalog-album.module.css";
 
@@ -32,7 +32,7 @@ interface EditorProps {
 }
 
 const groups: Record<ShopPhoto["category"], string> = {
-  exterior: "门店外观", interior: "环境", kitchen: "后厨", other: "其他", item: "对象图片",
+  exterior: "门店外观", interior: "店内环境", facility: "工作区/设施", kitchen: "工作区/设施", other: "其他", item: "项目图片",
 };
 
 /** 维护单一归属下的照片顺序与公开范围，上传失败时仅重试失败的文件。 */
@@ -47,7 +47,7 @@ export function ShopPhotoEditor({ shopId, itemId, photos, onChange, disabled, ha
   const [editingId, setEditingId] = useState<string | null>(null);
   const selection = photos.filter((photo) => photo.itemId === itemId);
   const visible = selection.map((photo, index) => ({ photo, position: index + 1 }))
-    .filter(({ photo }) => category === "all" || photo.category === category);
+    .filter(({ photo }) => category === "all" || normalizedPhotoCategory(photo.category) === category);
   const index = selection.findIndex((photo) => photo.id === editingId);
   const active = selection[index];
   const firstPublicId = selection.find((photo) => photo.visible)?.id;
@@ -55,8 +55,8 @@ export function ShopPhotoEditor({ shopId, itemId, photos, onChange, disabled, ha
   const automatic = active?.cover ? selectShopCover(selection.map(photo => ({ ...photo, cover: false }))) : undefined;
   const photoLabel = (photo: ShopPhoto) => `第 ${selection.findIndex(entry => entry.id === photo.id) + 1} 张${photo.caption ? "「" + photo.caption + "」" : ""}`;
   const locked = Boolean(disabled || progress);
-  const target = itemId === null ? "门店" : "对象";
-  const name = itemId === null ? "门店相册" : "对象照片";
+  const target = itemId === null ? "门店" : "项目";
+  const name = itemId === null ? "门店相册" : "项目照片";
   const source = `/api/merchant/shops/${encodeURIComponent(shopId)}/photos/`;
 
   async function add(incoming: File[]) {
@@ -71,7 +71,7 @@ export function ShopPhotoEditor({ shopId, itemId, photos, onChange, disabled, ha
         setProgress(`上传中 ${position + 1}/${incoming.length}`);
         try {
           const photo = await uploadShopPhoto(shopId, file);
-          added.push({ ...photo, itemId, category: itemId ? "item" : category === "all" ? "exterior" : category });
+          added.push({ ...photo, itemId, category: itemId ? "item" : category === "all" ? "exterior" : normalizedPhotoCategory(category) });
         } catch (cause) { failed.push({ file, message: cause instanceof Error ? cause.message : "上传失败" }); }
       }
       if (added.length) onChange([...latest.current, ...added]);
@@ -118,20 +118,20 @@ export function ShopPhotoEditor({ shopId, itemId, photos, onChange, disabled, ha
     </div>}
     {!itemId && selection.length > 0 && <div className={layout.toolbar}>
       <select className={layout.select} aria-label="按照片分类筛选" value={category} disabled={locked} onChange={(event) => setCategory(event.target.value as typeof category)}>
-        <option value="all">全部分类</option>{(["exterior", "interior", "kitchen", "other"] as const).map((group) => <option key={group} value={group}>{groups[group]}</option>)}
+        <option value="all">全部分类</option>{(["exterior", "interior", "facility", "other"] as const).map((group) => <option key={group} value={group}>{groups[group]}</option>)}
       </select>
     </div>}
     {visible.length ? <div className={layout.gallery}>{visible.map(({ photo, position }) => (
       <button className={layout.tile} key={photo.id} disabled={locked} type="button" aria-label={`编辑第 ${position} 张${target}照片`} onClick={() => setEditingId(photo.id)}>
         <span className={layout.photoThumb} style={photo === cover ? { aspectRatio: "16 / 9" } : undefined}>
           {photo === cover ? <CoverFrame loading="lazy" src={source + photo.id + "?size=thumb"}
-            view={photo.coverView} alt={photo.caption || groups[photo.category]} /> :
+            view={photo.coverView} alt={photo.caption || groups[normalizedPhotoCategory(photo.category)]} /> :
             /* eslint-disable-next-line @next/next/no-img-element -- 私有缩略图需要携带经营者凭证。 */
-            <img loading="lazy" alt={photo.caption || groups[photo.category]} src={source + photo.id + "?size=thumb"} />}
+            <img loading="lazy" alt={photo.caption || groups[normalizedPhotoCategory(photo.category)]} src={source + photo.id + "?size=thumb"} />}
           {photo === cover && <span className={layout.coverBadge}>{photo.cover ? "当前封面" : "当前封面 · 自动"}</span>}
           {itemId && photo.id === firstPublicId && <span className={layout.coverBadge}>主图</span>}
         </span>
-        <span className={layout.caption}><strong>{photo.caption || `${groups[photo.category]} · ${position}`}</strong>
+        <span className={layout.caption}><strong>{photo.caption || `${groups[normalizedPhotoCategory(photo.category)]} · ${position}`}</strong>
           <span className={layout.visibility} data-public={photo.visible}>{photo.visible ? "对顾客展示" : photo.a2Enabled ? "仅用于出片" : "仅后台可见"}</span></span>
       </button>
     ))}</div> : <div className={layout.empty}>
@@ -144,12 +144,12 @@ export function ShopPhotoEditor({ shopId, itemId, photos, onChange, disabled, ha
         onChange(photos.filter((photo) => photo.id !== active.id));
       }}><Trash2 size={15} />移除照片</button>}>
       {/* eslint-disable-next-line @next/next/no-img-element -- 原图通过当前经营者的受权请求读取。 */}
-      <img className={layout.fullPhoto} src={source + active.id} alt={active.caption || groups[active.category]} />
+      <img className={layout.fullPhoto} src={source + active.id} alt={active.caption || groups[normalizedPhotoCategory(active.category)]} />
       <div className={layout.formBlock}>
         <label className={styles.field}>照片说明<input value={active.caption} maxLength={160} placeholder="选填" onChange={(event) => change(active.id, { caption: event.target.value })} /></label>
         <div className={styles.grid}>
-          {!itemId && <label className={styles.field}>照片分类<select value={active.category} onChange={(event) => change(active.id, { category: event.target.value as ShopPhoto["category"] })}>
-            {(["exterior", "interior", "kitchen", "other"] as const).map((group) => <option key={group} value={group}>{groups[group]}</option>)}
+          {!itemId && <label className={styles.field}>照片分类<select value={normalizedPhotoCategory(active.category)} onChange={(event) => change(active.id, { category: event.target.value as ShopPhoto["category"] })}>
+            {(["exterior", "interior", "facility", "other"] as const).map((group) => <option key={group} value={group}>{groups[group]}</option>)}
           </select></label>}
           <label className={styles.field}>拍摄日期<input type="date" value={active.takenOn} onChange={(event) => change(active.id, { takenOn: event.target.value })} /></label>
         </div>
@@ -161,7 +161,7 @@ export function ShopPhotoEditor({ shopId, itemId, photos, onChange, disabled, ha
           onChange={(event) => change(active.id, { a2Enabled: event.target.checked })} />允许顾客用于碰卡出片</label>
         {active.a2Enabled && <label className={styles.field}>出片用途<select value={active.a2Role || "reference"}
           onChange={(event) => change(active.id, { a2Role: event.target.value as ShopPhoto["a2Role"] })}>
-          <option value="reference">拍摄参考（菜品或环境）</option><option value="logo">片尾品牌标识（原图叠加）</option>
+          <option value="reference">拍摄参考（项目或环境）</option><option value="logo">片尾品牌标识（原图叠加）</option>
         </select></label>}
         {!itemId && <label className={layout.check}><input type="checkbox" checked={active.cover} onChange={(event) => change(active.id,
           event.target.checked ? { cover: true, visible: true } : { cover: false })} />设为封面并对顾客展示</label>}

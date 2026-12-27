@@ -40,7 +40,7 @@ export async function POST(request: Request): Promise<Response> {
   }
   const merchant = shop.merchant;
   const item = shop.items.find(i=>i.id===input.payload.itemId);
-  if (input.payload.itemId && !item) return errorResponse("评价对象不属于当前门店。",422);
+  if (input.payload.itemId && !item) return errorResponse("评价项目不属于当前门店。",422);
   const allowedOptions = shopTagOptions(shop, item?.id ?? null);
   const byTagId = new Map(allowedOptions.map((option) => [option.tagId, option]));
   const selectedTags: { id: string; label: string }[] = [];

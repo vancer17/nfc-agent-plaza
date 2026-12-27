@@ -76,35 +76,32 @@ test("同一门店分别开通评价和出片，独立顾客确认评论并保�
     expect((await guest.request.get(coverUrl)).status()).toBe(404);
     await customer.goto("/agents/experience-assistant");
     await expect(customer.getByText(name, { exact: true })).toHaveCount(0);
-    await page.getByRole("button", { name: "门店相册", exact: true }).click();
     await page.getByLabel("上传门店照片").setInputFiles([picture("后厨"), picture("后厨留档")]);
     await page.getByRole("button", { name: "编辑第 2 张门店照片" }).click();
     const kitchen = page.getByRole("dialog", { name: "第 2 张门店照片" });
     const privateKitchen = page.getByRole("dialog", { name: "第 3 张门店照片" });
     await kitchen.getByLabel("照片说明").fill("明档操作台");
-    await kitchen.getByLabel("照片分类").selectOption("kitchen");
+    await kitchen.getByLabel("照片分类").selectOption("facility");
     await kitchen.getByLabel("可见范围").selectOption("public");
     await kitchen.getByRole("button", { name: "完成", exact: true }).click();
     await page.getByRole("button", { name: "编辑第 3 张门店照片" }).click();
     await privateKitchen.getByLabel("照片说明").fill("后台留档");
-    await privateKitchen.getByLabel("照片分类").selectOption("kitchen");
+    await privateKitchen.getByLabel("照片分类").selectOption("facility");
     await expect(privateKitchen.getByLabel("可见范围")).toHaveValue("private");
     await privateKitchen.getByRole("button", { name: "完成", exact: true }).click();
 
-    await page.getByRole("button", { name: "评价对象", exact: true }).click();
-    await page.getByRole("button", { name: "添加评价对象" }).click();
-    await page.getByLabel("对象名称", { exact: true }).fill("葱油拌面");
-    await page.getByRole("button", { name: "添加事实选项" }).click();
-    await page.getByLabel("维度名称").fill("面条口感");
-    await page.getByLabel("顾客可选描述").fill("面条有嚼劲");
-    await page.getByLabel("上传对象照片").setInputFiles(picture("葱油面"));
-    await page.getByRole("button", { name: "编辑第 1 张对象照片" }).click();
-    const itemPhoto = page.getByRole("dialog", { name: "第 1 张对象照片" });
+    await page.getByRole("button", { name: "添加评价项目" }).click();
+    await page.getByLabel("项目名称", { exact: true }).fill("葱油拌面");
+    await page.getByRole("button", { name: "添加评价项", exact: true }).click();
+    await page.getByLabel("统计维度（选填）").fill("面条口感");
+    await page.getByLabel("顾客可勾选描述").fill("面条有嚼劲");
+    await page.getByLabel("上传项目照片").setInputFiles(picture("葱油面"));
+    await page.getByRole("button", { name: "编辑第 1 张项目照片" }).click();
+    const itemPhoto = page.getByRole("dialog", { name: "第 1 张项目照片" });
     await itemPhoto.getByLabel("照片说明").fill("本店葱油拌面");
     await itemPhoto.getByLabel("可见范围").selectOption("public");
     await itemPhoto.getByRole("button", { name: "完成", exact: true }).click();
     await page.getByRole("button", { name: "完成", exact: true }).click();
-    await page.getByRole("button", { name: "应用与入口" }).click();
     const a1 = page.getByRole("checkbox", { name: "到店评价", exact: true });
     const a2 = page.getByRole("checkbox", { name: "碰卡出片", exact: true });
     await a1.check();
@@ -179,7 +176,6 @@ test("同一门店分别开通评价和出片，独立顾客确认评论并保�
     await expect(feedback.getByRole("dialog", { name: "反馈详情" })).toContainText(finalText);
 
     await a2.check();
-    await expect(page.getByLabel("出片样片")).toHaveValue("");
     await page.getByRole("button", { name: "保存修改" }).click();
     await expect(share.locator("option")).toHaveText(["门店首页", "到店评价", "碰卡出片"]);
     await share.selectOption("a2");
@@ -246,8 +242,11 @@ test("手机共享门店清单正确显示筛选无结果，返回后保留门�
   const selected = await create(name);
   const other = await create(prefix + "-门店二");
   const items = [
-    { id: crypto.randomUUID(), merchantId: selected.merchant.id, type: "room", name: "临窗包厢", description: "" },
-    { id: crypto.randomUUID(), merchantId: selected.merchant.id, type: "dish", name: "临窗套餐", description: "" },
+    { id: crypto.randomUUID(), merchantId: selected.merchant.id, type: "space", name: "临窗包厢", description: "" },
+    { id: crypto.randomUUID(), merchantId: selected.merchant.id, type: "product", name: "临窗套餐", description: "" },
+    ...Array.from({ length: 5 }, (_, index) => ({
+      id: crypto.randomUUID(), merchantId: selected.merchant.id, type: "service", name: "其他服务" + (index + 1), description: "",
+    })),
   ];
   expect((await page.request.put("/api/merchant/shops/" + selected.merchant.id, { data: { ...selected, items } })).ok()).toBe(true);
   expect((await page.request.put("/api/merchant/shops/" + other.merchant.id, { data: { ...other, status: "paused" } })).ok()).toBe(true);
@@ -260,9 +259,8 @@ test("手机共享门店清单正确显示筛选无结果，返回后保留门�
   await expect(page.getByRole("rowheader", { name: other.merchant.name })).toHaveCount(0);
   await page.getByRole("link", { name: "管理" + name }).click();
   await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "评价对象", exact: true }).click();
-  await page.getByRole("textbox", { name: "搜索对象名称" }).fill("临窗");
-  await page.getByRole("combobox", { name: "按对象类型筛选" }).selectOption("room");
+  await page.getByRole("textbox", { name: "搜索评价项目" }).fill("临窗");
+  await page.getByRole("combobox", { name: "按项目类型筛选" }).selectOption("space");
   const manageRoom = page.getByRole("button", { name: "管理临窗包厢" });
   await manageRoom.click();
   const drawer = page.getByRole("dialog", { name: "临窗包厢" });
@@ -270,8 +268,8 @@ test("手机共享门店清单正确显示筛选无结果，返回后保留门�
   await expect.poll(() => drawer.evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
   await page.keyboard.press("Escape");
   await expect(manageRoom).toBeFocused();
-  await expect(page.getByRole("textbox", { name: "搜索对象名称" })).toHaveValue("临窗");
-  await expect(page.getByRole("combobox", { name: "按对象类型筛选" })).toHaveValue("room");
+  await expect(page.getByRole("textbox", { name: "搜索评价项目" })).toHaveValue("临窗");
+  await expect(page.getByRole("combobox", { name: "按项目类型筛选" })).toHaveValue("space");
   await expect(page.getByRole("rowheader", { name: "临窗套餐" })).toHaveCount(0);
 
   await page.getByRole("navigation", { name: "当前位置" }).getByRole("link", { name: "门店管理" }).click();

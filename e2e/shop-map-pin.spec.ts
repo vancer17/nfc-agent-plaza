@@ -21,7 +21,12 @@ async function openPicker(page: Page, {
   const saved = await page.request.put(path, { data: { ...shop, merchant: { ...shop.merchant, address: registeredAddress } } });
   expect(saved.ok()).toBe(true);
   await page.route("**" + path + "/map-config", route => route.fulfill({ json: { baiduBrowserAk: null } }));
-  const queries: { mode: string; city?: string; query?: string }[] = [];
+  const queries: {
+    mode: string;
+    city?: string;
+    query?: string;
+    point?: { lat: number; lng: number };
+  }[] = [];
   await page.route("https://tile.openstreetmap.org/**", (route) => route.fulfill({ status: 200, contentType: "image/png",
     body: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j558AAAAASUVORK5CYII=", "base64") }));
   await page.route("**" + path + "/map-pin", async (route) => {
@@ -30,6 +35,12 @@ async function openPicker(page: Page, {
     queries.push(body);
     if (body.district === "朝阳区" && !body.city) {
       await route.fulfill({ json: { candidates: [], region: null, needsCity: true } });
+      return;
+    }
+    if (body.mode === "reverse") {
+      await route.fulfill({
+        json: { area: { province: "浙江省", city: "杭州市", district: "萧山区" } },
+      });
       return;
     }
     if (body.mode === "area") {
@@ -47,7 +58,14 @@ async function openPicker(page: Page, {
       return;
     }
     const candidates = body.query === "湘江春" ? [venue] : body.query === "御湖城" ? [landmark] : [];
-    await route.fulfill({ json: { candidates } });
+    await route.fulfill({
+      json: {
+        candidates,
+        ...(body.query === "未收录门店" && candidates.length === 0
+          ? { provider: "osm", coverageLimited: true }
+          : {}),
+      },
+    });
   });
   await page.goto("/merchant/stores/" + shop.merchant.id);
   await page.getByRole("button", { name: "在地图上标注" }).click();
@@ -74,6 +92,7 @@ test("标注门店入口：异地用户在登记城市选择候选，修改查�
   await expect(confirm).toBeDisabled();
   await input.press("Enter");
   await expect(dialog.getByText(/未找到|没有找到/).first()).toBeVisible();
+  await expect(dialog.getByText(/备用地图收录有限/)).toBeVisible();
   await expect(confirm).toBeDisabled();
   expect((await read()).merchant.mapPin).toBeFalsy();
 
@@ -127,6 +146,63 @@ test("标注门店入口：拒绝定位后仍可用地标手动标记，地标�
   expect(pin.lat).toBeCloseTo(landmark.pin.lat, 2);
   expect(pin.lng).toBeCloseTo(landmark.pin.lng, 2);
   expect(pin).not.toMatchObject({ lat: landmark.pin.lat, lng: landmark.pin.lng });
+});
+
+test("标注门店入口：地址缺城市时用设备坐标反查，并直接用于门店搜索", async ({ page }) => {
+  await page.context().grantPermissions(["geolocation"]);
+  await page.context().setGeolocation({ latitude: 30.142, longitude: 120.265, accuracy: 80 });
+  const { dialog, input, queries } = await openPicker(page, {
+    registeredAddress: "蜀山街道御湖城农业局右（邮政银行边上）",
+  });
+  const city = dialog.getByRole("button", { name: "切换搜索城市" });
+  await expect(city).toContainText("杭州市");
+  await expect(city).toContainText("萧山区");
+  expect(queries.some((query) => query.mode === "reverse" && query.point?.lat === 30.142)).toBe(true);
+  await input.fill("湘江春");
+  await expect(dialog.getByRole("option", { name: /湘江春（蜀山店）/ })).toBeVisible();
+});
+
+test("标注门店入口：晚到的定位反查不会覆盖经营者手动选择的城市", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "geolocation", {
+      configurable: true,
+      value: {
+        getCurrentPosition: (ok: (position: Partial<GeolocationPosition>) => void) => {
+          window.addEventListener("deliver-test-position", () => ok({
+            coords: { latitude: 30.142, longitude: 120.265, accuracy: 80 } as GeolocationCoordinates,
+            timestamp: Date.now(),
+          }), { once: true });
+        },
+      },
+    });
+  });
+  const { dialog } = await openPicker(page, { registeredAddress: "" });
+  const arrived = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route("**/map-pin", async (route) => {
+    const body = route.request().postDataJSON();
+    if (body?.mode === "reverse") {
+      arrived.resolve();
+      await release.promise;
+      await route.fulfill({
+        json: { area: { province: "浙江省", city: "杭州市", district: "萧山区" } },
+      }).catch(() => undefined);
+      return;
+    }
+    await route.fallback();
+  });
+  await page.evaluate(() => window.dispatchEvent(new Event("deliver-test-position")));
+  await arrived.promise;
+  const city = dialog.getByRole("button", { name: "切换搜索城市" });
+  await city.click();
+  const area = dialog.getByRole("textbox", { name: "城市或区县" });
+  await area.fill("苏州市");
+  await area.press("Enter");
+  await expect(city).toContainText("苏州市");
+  release.resolve();
+  await page.waitForTimeout(200);
+  await expect(city).toContainText("苏州市");
+  await expect(city).not.toContainText("杭州市");
 });
 
 test("标注门店入口：晚到的旧联想不覆盖新候选，服务异常与零匹配分开展示", async ({ page }) => {

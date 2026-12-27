@@ -9,8 +9,13 @@ import { useStorefrontDialog } from "./storefront-dialog";
 import styles from "./photos.module.css";
 
 export const photoCategoryLabels: Record<ShopPhoto["category"], string> = {
-  exterior: "门店外观", interior: "环境", kitchen: "后厨", other: "其他", item: "项目照片",
+  exterior: "门店外观", interior: "店内环境", facility: "工作区/设施", kitchen: "工作区/设施", other: "其他", item: "项目照片",
 };
+
+/** 旧版后厨照片按中性工作区展示，不改写未编辑的持久化分类。 */
+export function normalizedPhotoCategory(category: ShopPhoto["category"]): Exclude<ShopPhoto["category"], "kitchen"> {
+  return category === "kitchen" ? "facility" : category;
+}
 
 export function shopPhotoUrl(shopId: string, photoId: string, thumb = false, preview = false): string {
   const shop = encodeURIComponent(shopId);
@@ -53,8 +58,8 @@ export function StorefrontAlbum({ shopId, photos, preview, onDismiss }: AlbumPro
   const [filter, setFilter] = useState<ShopPhoto["category"] | "all">("all");
   const [selected, setSelected] = useState<string | null>(null);
   const album = photos.filter(photo => photo.visible && photo.itemId === null);
-  const categories = [...new Set(album.map(photo => photo.category))];
-  const filtered = filter === "all" ? album : album.filter(photo => photo.category === filter);
+  const categories = [...new Set(album.map(photo => normalizedPhotoCategory(photo.category)))];
+  const filtered = filter === "all" ? album : album.filter(photo => normalizedPhotoCategory(photo.category) === normalizedPhotoCategory(filter));
 
   return <dialog {...dialogProps} className={styles.albumDialog} aria-label="门店相册">
     <div className={styles.albumHead}>
@@ -64,7 +69,7 @@ export function StorefrontAlbum({ shopId, photos, preview, onDismiss }: AlbumPro
     <div className={styles.albumBody}>
       <div className={styles.categories} role="group" aria-label="照片分类">
         <button type="button" aria-pressed={filter === "all"} onClick={() => setFilter("all")}>全部</button>
-        {categories.map(category => <button type="button" key={category} aria-pressed={filter === category}
+        {categories.map(category => <button type="button" key={category} aria-pressed={filter !== "all" && normalizedPhotoCategory(filter) === category}
           onClick={() => setFilter(category)}>{photoCategoryLabels[category]}</button>)}
       </div>
       <div className={styles.albumGrid}>
@@ -167,8 +172,8 @@ export function ShopPhotoGallery({ shopId, itemId, photos }: GalleryProps) {
   return <div className={styles.gallery}>
     {itemId === null ? <details className={styles.album}>
       <summary><Images size={17} aria-hidden="true"/>门店实景 <small>{list.length} 张</small></summary>
-      {(["exterior", "interior", "kitchen", "other"] as const).map((cat) => {
-        const part = list.filter((photo) => photo.category === cat);
+      {(["exterior", "interior", "facility", "other"] as const).map((cat) => {
+        const part = list.filter((photo) => normalizedPhotoCategory(photo.category) === cat);
         return part.length ? <section key={cat}><h3>{photoCategoryLabels[cat]}</h3><div className={styles.tiles}>{part.map(tile)}</div></section> : null;
       })}
     </details> : tile(list[0], 0)}

@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 import type { ShopConfig } from "../src/domain/shops";
 import type { B2Task, B2Workspace } from "../src/domain/b2/schema";
+import { reviewReady } from "../test/fixtures/review";
 
 /** 使用实际门店接口为当前经营者准备可提交内部反馈的门店。 */
 async function createShop(request: APIRequestContext): Promise<ShopConfig> {
@@ -15,7 +16,7 @@ async function createShop(request: APIRequestContext): Promise<ShopConfig> {
   expect(created.status()).toBe(201);
   const { shop }: { shop: ShopConfig } = await created.json();
   const saved = await request.put("/api/merchant/shops/" + shop.merchant.id, {
-    data: { ...shop, status: "active", enabledApps: ["a1"] },
+    data: reviewReady({ ...shop, status: "active", enabledApps: ["a1"] }),
   });
   expect(saved.status()).toBe(200);
   return (await saved.json()).shop;

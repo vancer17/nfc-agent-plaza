@@ -3,17 +3,24 @@ import "server-only";
 import { createHmac } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
-import { monitorIdSchema } from "@/domain/monitor";
+import { mixedMonitorIdSchema, monitorIdSchema, splitWallKey } from "@/domain/monitor";
 import {
-  analysisItemSchema, type AnalysisConfig, type AnalysisSnapshot, type AnalysisItem,
+  analysisBoxSchema, analysisItemSchema, type AnalysisConfig, type AnalysisSnapshot, type AnalysisItem,
 } from "@/domain/monitor-analytics";
 import { sameShopOrigin, ShopError, shopIdentity } from "@/server/shops/http";
+import type { PrivateMonitorConfig } from "./config";
 import { requireMonitorAccess } from "./access";
+import { todayIndicators } from "./observation";
+import { countedBoxes } from "./counted-boxes";
 import { readAnalysisConfig } from "./repository";
 
 const wallLimit = 9;
 /** 先限制整墙响应大小，逐路核对时再解析观测，避免一条坏数据抹掉整墙结果。 */
 const workerEnvelope = z.strictObject({ items: z.unknown().array().max(wallLimit) });
+/** 只有内部快照携带续轨框和计数标志。对外沿用原有事件格式，兼容已打开的监控台。 */
+const workerItem = analysisItemSchema.extend({
+  boxes: analysisBoxSchema.extend({ counted: z.boolean().optional() }).array().max(200),
+});
 
 /** 每个请求独立保存当前墙的授权规则和凭据；只有 config 可发给浏览器。 */
 interface Scope {
@@ -22,19 +29,24 @@ interface Scope {
 }
 
 /** 限制为最多九个机位，禁止任意源和额外转发参数。 */
-function requestedCameras(request: Request): Set<string> {
+function requestedCameras(request: Request, mixed: boolean) {
+  const schema = mixed ? mixedMonitorIdSchema : monitorIdSchema;
   const query = new URL(request.url).searchParams;
   const ids = query.get("cameraIds")?.split(",") ?? [];
-  if (query.size !== 1 || !ids.length || ids.length > wallLimit || new Set(ids).size !== ids.length ||
-      ids.some(/** 机位名必须符合监控台的公开格式。 */ id => !monitorIdSchema.safeParse(id).success)) {
+  const states = query.get("states") === "1";
+  const visits = query.get("visits") === "1";
+  const occupancy = query.get("occupancy") === "1";
+  const indicators = query.get("indicators") === "1";
+  if (query.size !== 1 + Number(indicators) + Number(states) + Number(visits) + Number(occupancy) ||
+      !ids.length || ids.length > wallLimit || new Set(ids).size !== ids.length ||
+      ids.some(/** 机位名必须符合监控台的公开格式。 */ id => !schema.safeParse(id).success)) {
     throw new ShopError(422, "请指定当前画面内的机位。");
   }
-  return new Set(ids);
+  return { ids: new Set(ids), states, visits, occupancy, indicators };
 }
 
 /** 重新核验会话、门店归属、机位、码流及其地址指纹，避免连接期间换源仍收到旧框。 */
-async function scope(request: Request, shopId: string, ids: Set<string>): Promise<Scope> {
-  const auth = await requireMonitorAccess(request);
+function scope(request: Request, shopId: string, ids: Set<string>, auth: PrivateMonitorConfig): Scope {
   const config = readAnalysisConfig(shopIdentity(request).owner, shopId, auth);
   const cameras = config.cameras.filter(/** 仅订阅本墙所需机位。 */ c => ids.has(c.cameraId) && c.enabled);
   return {
@@ -44,8 +56,9 @@ async function scope(request: Request, shopId: string, ids: Set<string>): Promis
 }
 
 /** 即使上游省略或谎报 Content-Length 也限制实际字节，避免大结果占用监控台进程。 */
-async function decodeResponse(response: Response): Promise<unknown[]> {
-  const limit = 1024 * 1024;
+async function decodeResponse(response: Response, config: AnalysisConfig): Promise<unknown[]> {
+  // 旧额度外只为本墙已授权的统计区预留明细，每区至多 200 条、每条 128 字节。
+  const limit = 1024 * 1024 + config.cameras.reduce((bytes, c) => bytes + c.zones.length * 200 * 128, 0);
   if (!response.ok || !response.headers.get("content-type")?.startsWith("application/json") ||
       Number(response.headers.get("content-length")) > limit || !response.body) {
     await response.body?.cancel();
@@ -80,20 +93,20 @@ async function readWorker(shopId: string, current: Scope, signal: AbortSignal): 
       headers: { Authorization: "Bearer " + current.token }, redirect: "error", cache: "no-store",
       signal: AbortSignal.any([signal, AbortSignal.timeout(750)]),
     });
-    return await decodeResponse(response);
+    return await decodeResponse(response, current.config);
   } catch {
     return [];
   }
 }
 
 /** 对照请求完成后的权限，剔除换绑前、重复或不属于该机位的快照。 */
-function checkedSnapshot(raw: unknown[], config: AnalysisConfig, start: number): AnalysisSnapshot {
+function checkedSnapshot(raw: unknown[], config: AnalysisConfig, start: number, options: ReturnType<typeof requestedCameras>): AnalysisSnapshot {
   const items: AnalysisItem[] = [];
   for (const rule of config.cameras) {
     const matches = raw.filter(/** 重复项中即使只有一条合规，该机位仍然有歧义。 */ it =>
       typeof it === "object" && it !== null && "cameraId" in it && it.cameraId === rule.cameraId);
     if (matches.length !== 1) continue;
-    const parsed = analysisItemSchema.safeParse(matches[0]);
+    const parsed = workerItem.safeParse(matches[0]);
     if (!parsed.success) continue;
     const item = parsed.data;
     if (item.sourceId !== rule.sourceId || item.revision !== rule.revision || item.quality !== rule.quality) continue;
@@ -101,59 +114,140 @@ function checkedSnapshot(raw: unknown[], config: AnalysisConfig, start: number):
       !rule.zones.some(/** 统计区域需在当前修订中存在。 */ configured => configured.key === zone.key))) continue;
     const ageMs = Math.min(Number.MAX_SAFE_INTEGER, item.ageMs + Math.ceil(performance.now() - start));
     const status = item.status === "ok" && ageMs >= 1000 ? "stale" : item.status;
-    items.push({ ...item, ageMs, status, boxes: status === "ok" ? item.boxes : [] });
+    const boxes = status === "ok" ? countedBoxes(item.boxes, item.summary?.current, options.states) : [];
+    if (!boxes) continue;
+    const occupancy = options.occupancy && status === "ok";
+    if (!occupancy) delete item.dayHeat;
+    if (item.summary) {
+      delete item.summary.doorStatus;
+      delete item.summary.interrupted;
+      // 旧页面严格校验字段。区域经营指标与旧逐人明细独立协商，过期时撤下动态数据。
+      if (!occupancy) for (const zone of item.summary.zones) delete zone.occupancy;
+      if (options.visits && status === "ok") {
+        // 同一人可以在重叠区域中各出现一次，但必须在本次可呈现的计数集合内。
+        const visible = new Set(boxes.map(box => box.trackId));
+        if (item.summary.zones.some(zone =>
+          "active" in zone && zone.active.some(visit => !visible.has(visit.trackId)))) continue;
+      } else {
+        item.summary.zones = item.summary.zones.map(({ key, current, entries, visits, dwellSeconds, occupancy }) =>
+          ({ key, current, entries, visits, dwellSeconds, occupancy }));
+      }
+    }
+    items.push({ ...item, ageMs, status, boxes });
   }
   return { items };
 }
 
-/** 订阅及按需查询共用同一条门店访问与快照过滤路径。 */
-export async function analysisResponse(request: Request, shopId: string, stream: boolean): Promise<Response> {
-  sameShopOrigin(request);
-  const ids = requestedCameras(request);
-  let current = await scope(request, shopId, ids);
+type WorkerRead = { shopId: string; start: number; raw: unknown[] };
 
-  /** 发送前复核版本与权限，计算保守帧龄。 */
-  async function latest(signal: AbortSignal): Promise<AnalysisSnapshot> {
-    const start = performance.now();
-    const snapshot = await readWorker(shopId, current, signal);
-    signal.throwIfAborted();
-    current = await scope(request, shopId, ids);
-    signal.throwIfAborted();
-    return checkedSnapshot(snapshot, current.config, start);
+/** 每店独立计算版本、帧龄与重试间隔。慢机位所在门店只占用自己的一个在途请求。 */
+function channel(request: Request, shopId: string, ids: Set<string>, initial: PrivateMonitorConfig,
+  options: ReturnType<typeof requestedCameras>, mixed: boolean) {
+  function load(auth: PrivateMonitorConfig) {
+    try { return scope(request, shopId, ids, auth); }
+    catch (error) {
+      // 仅隔离已核权门店的存量标定格式错误。会话、门店归属和系统错误仍按原路径拒绝。
+      if (mixed && (error instanceof SyntaxError || error instanceof z.ZodError)) return undefined;
+      throw error;
+    }
   }
+  let current = load(initial);
+  const decorate = options.indicators ? todayIndicators(shopId) : undefined;
+  const encode = (payload: AnalysisConfig | AnalysisSnapshot) => JSON.stringify(mixed ? { shopId, payload } : payload);
+  const handshake = () => current ? "event: config\ndata: " + encode(current.config) + "\n\n"
+    : "event: unavailable\ndata: " + JSON.stringify({ shopId }) + "\n\n";
+  let config = handshake(), previous = "", wait = 0;
+  return {
+    handshake: config,
+    async read(signal: AbortSignal): Promise<WorkerRead> {
+      if (wait) await delay(wait, undefined, { signal });
+      const start = performance.now();
+      const raw = current ? await readWorker(shopId, current, signal) : [];
+      return { shopId, start, raw };
+    },
+    async check(result: WorkerRead, signal: AbortSignal) {
+      signal.throwIfAborted();
+      current = load(await requireMonitorAccess(request));
+      signal.throwIfAborted();
+      if (!current) { wait = 1000; return { items: [] }; }
+      const snapshot = checkedSnapshot(result.raw, current.config, result.start, options);
+      decorate?.(current.config, snapshot);
+      wait = snapshot.items.length ? 90 : 1000;
+      return snapshot;
+    },
+    message(snapshot: AnalysisSnapshot) {
+      let message = "";
+      const version = handshake();
+      if (config !== version) {
+        config = version;
+        previous = "";
+        message = config;
+      }
+      if (!current) return message;
+      const key = JSON.stringify(snapshot.items.map(
+        /** 只有帧龄自然增长时不重发整幅热度和框。 */
+        item => [item.cameraId, item.streamEpoch, item.seq, item.status, item.heat?.validSeconds, item.dayHeat?.validSeconds],
+      ));
+      if (key !== previous) {
+        previous = key;
+        message += "data: " + encode(snapshot) + "\n\n";
+      }
+      return message;
+    },
+  };
+}
 
-  if (!stream) return Response.json(await latest(request.signal));
+/** 单店沿用原事件协议，混合墙用门店标识包裹每次推送。每店沿用单店鉴权与过滤。 */
+export async function analysisResponse(request: Request, shopId: string | undefined, stream: boolean): Promise<Response> {
+  sameShopOrigin(request);
+  const mixed = shopId === undefined;
+  const options = requestedCameras(request, mixed);
+  const initial = await requireMonitorAccess(request);
+  const groups = new Map<string, Set<string>>();
+  if (shopId !== undefined) groups.set(shopId, options.ids);
+  else {
+    for (const key of options.ids) {
+      const { shopId: shop, id } = splitWallKey(key);
+      if (!initial.sources.some(source => source.shopId === shop && source.cameraId === id && source.enabled)) {
+        throw new ShopError(404, "找不到可查看的机位。");
+      }
+      const group = groups.get(shop) ?? new Set<string>();
+      groups.set(shop, group.add(id));
+    }
+  }
+  // 开始访问检测进程之前完成所有门店的归属验证。
+  const channels = new Map([...groups].map(([shop, ids]) => [shop, channel(request, shop, ids, initial, options, mixed)]));
+  if (!stream && shopId !== undefined) {
+    const single = channels.get(shopId)!;
+    return Response.json(await single.check(await single.read(request.signal), request.signal));
+  }
   const stop = new AbortController();
   const signal = AbortSignal.any([request.signal, stop.signal]);
   const encoder = new TextEncoder();
-  let config = JSON.stringify(current.config), previous = "", wait = 0, lastWrite = Date.now();
+  const pending = new Map<string, Promise<WorkerRead>>();
+  let lastWrite = Date.now();
 
   const body = new ReadableStream<Uint8Array>({
-    /** 配置先于任何检测结果到达；不等待分析服务。 */
     start(controller): void {
-      controller.enqueue(encoder.encode("event: config\ndata: " + config + "\n\n"));
+      controller.enqueue(encoder.encode([...channels.values()].map(store => store.handshake).join("")));
     },
-    /** 每墙最多一个在途请求。下游背压暂停拉取，恢复后只读新快照。 */
+    /** 背压时各店最多保留一份结果，写出前复核权限、修订和帧龄。 */
     async pull(controller): Promise<void> {
       try {
-        while (!signal.aborted) {
-          if (wait) await delay(wait, undefined, { signal });
-          const snapshot = await latest(signal);
-          wait = snapshot.items.length ? 90 : 1000;
-          let message = "";
-          const version = JSON.stringify(current.config);
-          if (config !== version) {
-            config = version;
-            previous = "";
-            message = "event: config\ndata: " + config + "\n\n";
+        while (!signal.aborted && channels.size) {
+          for (const [shop, store] of channels) {
+            if (!pending.has(shop)) pending.set(shop, store.read(signal));
           }
-          const key = JSON.stringify(snapshot.items.map(
-            /** 只有帧龄自然增长时不重发整幅热度和框。 */
-            item => [item.cameraId, item.streamEpoch, item.seq, item.status, item.heat?.validSeconds],
-          ));
-          if (key !== previous) {
-            previous = key;
-            message += "data: " + JSON.stringify(snapshot) + "\n\n";
+          const result = await Promise.race(pending.values());
+          pending.delete(result.shopId);
+          const store = channels.get(result.shopId)!;
+          let message: string;
+          try {
+            message = store.message(await store.check(result, signal));
+          } catch (error) {
+            if (signal.aborted || !mixed || !(error instanceof ShopError) || error.status !== 404) throw error;
+            channels.delete(result.shopId);
+            message = "event: unavailable\ndata: " + JSON.stringify({ shopId: result.shopId }) + "\n\n";
           }
           if (!message && Date.now() - lastWrite < 5000) continue;
           lastWrite = Date.now();
@@ -165,9 +259,11 @@ export async function analysisResponse(request: Request, shopId: string, stream:
           controller.enqueue(encoder.encode("event: revoked\ndata: {}\n\n"));
         }
       }
-      if (!stop.signal.aborted) controller.close();
+      if (!stop.signal.aborted) {
+        stop.abort();
+        controller.close();
+      }
     },
-    /** 浏览器取消订阅时同时取消本机读取与退避。 */
     cancel(): void { stop.abort(); },
   }, { highWaterMark: 0 });
   return new Response(body, { headers: { "Content-Type": "text/event-stream; charset=utf-8", "X-Accel-Buffering": "no" } });

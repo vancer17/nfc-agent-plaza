@@ -84,6 +84,19 @@ def validate_door(door: Door) -> None:
         raise ValueError("门内与门外确认区应明确分处门线两侧")
 
 
+def near_segment(a: Point, b: Point, p: Point, margin: float) -> bool:
+    """足点是否靠近已校验的有限非零线段，越过端点后按到端点的距离算。"""
+    x, y = p
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    ratio = min(
+        1.0, max(0.0, ((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy))
+    )
+    return (x - a[0] - ratio * dx) ** 2 + (y - a[1] - ratio * dy) ** 2 <= margin**2
+
+
+ZONE_MARGIN = 0.005  # 归一化坐标下的区域边缘缓冲。
+
+
 def position(polygon: Polygon, p: Point, margin: float = 0.0) -> int:
     """奇偶射线判断凹凸区域，距有限边不足缓冲宽度时返回零供滞回判定。"""
     x, y = p
@@ -91,11 +104,7 @@ def position(polygon: Polygon, p: Point, margin: float = 0.0) -> int:
     a = polygon[-1]
     for b in polygon:
         if margin:
-            dx, dy = b[0] - a[0], b[1] - a[1]
-            ratio = min(
-                1.0, max(0.0, ((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy))
-            )
-            if (x - a[0] - ratio * dx) ** 2 + (y - a[1] - ratio * dy) ** 2 <= margin**2:
+            if near_segment(a, b, p, margin):
                 return 0
         elif side(a, b, p) == 0 and _between(a, b, p):
             return 0

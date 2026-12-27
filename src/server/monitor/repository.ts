@@ -6,6 +6,7 @@ import { defaultLayout, monitorLayoutSchema, type MonitorConfig, type MonitorLay
 import { analysisConfigSchema, type AnalysisConfig, type AnalysisRule } from "@/domain/monitor-analytics";
 import { ShopError } from "@/server/shops/http";
 import { withShopDb } from "@/server/shops/store";
+import { cameraNames, displayRules, savedTree, saveZoneNames } from "./display";
 import type { PrivateMonitorConfig } from "./config";
 
 /** 本机解锁记录供多个工作进程共同核验，表内不保存 Cookie 签名或访问码。 */
@@ -35,8 +36,8 @@ export function activeMonitorSession(id: string): boolean {
     !!db.prepare("SELECT 1 FROM monitor_sessions WHERE id=? AND expires>?").get(id, Date.now()));
 }
 
-/** 仅从旧记录读取布局字段。迁移后的机位身份及名称均由边缘清单提供。 */
-function currentConfig(db: DatabaseSync, owner: string, shopId: string, auth: PrivateMonitorConfig): MonitorConfig {
+/** 仅从旧记录读取布局字段。清单提供机位身份，设备树提供显示名。 */
+export function currentConfig(db: DatabaseSync, owner: string, shopId: string, auth: PrivateMonitorConfig): MonitorConfig {
   db.exec(`CREATE TABLE IF NOT EXISTS monitor_configs (
     shop TEXT NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
     owner TEXT NOT NULL,
@@ -48,9 +49,10 @@ function currentConfig(db: DatabaseSync, owner: string, shopId: string, auth: Pr
     WHERE s.id = ? AND s.owner = ?`).get(shopId, owner);
   if (!row) throw new ShopError(404, "找不到可管理的门店。");
   const saved = row.payload === null ? null : monitorLayoutSchema.strip().parse(JSON.parse(String(row.payload)));
-  const cameras = auth.sources.filter(/** 只展示本店源。 */ s => s.shopId === shopId)
-    .map(/** 只投影可公开的机位字段。 */ s => ({
-      id: s.cameraId, sourceId: s.id, name: s.label, group: s.group, enabled: s.enabled,
+  const sources = auth.sources.filter(s => s.shopId === shopId);
+  const names = cameraNames(db, owner, shopId, sources.map(s => s.cameraId), savedTree(db, owner, shopId), true);
+  const cameras = sources.map(/** 只投影可公开的机位字段。 */ s => ({
+      id: s.cameraId, sourceId: s.id, name: names.get(s.cameraId)!.name, group: "默认分组", enabled: s.enabled,
     }));
   // 保留存量机位顺序，撤下失效来源，新机位按边缘清单的顺序追加。
   const additions = new Set(cameras.map(/** 以统计使用的稳定编号对齐。 */ c => c.id));
@@ -69,7 +71,7 @@ export function readMonitorConfig(owner: string, shopId: string, auth: PrivateMo
 }
 
 /** 在同一写事务中校验版本并保存，避免覆盖其他窗口刚提交的改动。 */
-function monitorWrite<T>(run: (db: DatabaseSync) => T): T {
+export function monitorWrite<T>(run: (db: DatabaseSync) => T): T {
   return withShopDb(/** 成功才提交全部变动。 */ db => {
     db.exec("BEGIN IMMEDIATE");
     try {
@@ -154,8 +156,10 @@ function activeConfig(stored: StoredAnalysis, shopId: string, auth: PrivateMonit
 
 /** 读取当前经营者在本店可用的分析规则。 */
 export function readAnalysisConfig(owner: string, shopId: string, auth: PrivateMonitorConfig): AnalysisConfig {
-  return withShopDb(/** 刷新清单与标定的有效关联。 */ db =>
-    activeConfig(storedAnalysis(db, owner, shopId), shopId, auth));
+  return withShopDb(db => {
+    const current = activeConfig(storedAnalysis(db, owner, shopId), shopId, auth);
+    return { ...current, cameras: displayRules(db, owner, shopId, current.cameras) };
+  });
 }
 
 /** 全量保存本店标定，规则变更才分配本店单调递增的修订，未修改的机位保留跟踪上下文。 */
@@ -174,7 +178,12 @@ export function saveAnalysisConfig(owner: string, shopId: string, auth: PrivateM
       const prior = current.cameras.find(/** 旧修订由服务端保存，不能由客户端指定。 */ old => old.cameraId === rule.cameraId);
       if (rule.revision !== (prior?.revision ?? 0)) throw new ShopError(409, "机位规则或来源已更新，请重新标定。");
       bindings.set(rule.cameraId, hash);
-      return JSON.stringify(prior) === JSON.stringify(rule) ? rule : { ...rule, revision: version };
+      // 名称只影响展示，沿用原始规则让视觉进程保持订阅及统计上下文。
+      if (prior) {
+        const zones = rule.zones.map((z, i) => ({ ...z, label: prior.zones[i]?.label }));
+        if (JSON.stringify(prior) === JSON.stringify({ ...rule, zones })) return prior;
+      }
+      return { ...rule, revision: version };
     });
     const retained = stored.config.cameras.filter(/** 保留清单中暂时停用的机位，避免其他机位保存时误删标定。 */ rule => {
       const hash = stored.bindings.get(rule.cameraId);
@@ -183,7 +192,10 @@ export function saveAnalysisConfig(owner: string, shopId: string, auth: PrivateM
       bindings.set(rule.cameraId, hash);
       return true;
     });
+    cameraNames(db, owner, shopId, auth.sources.filter(s => s.shopId === shopId).map(s => s.cameraId),
+      savedTree(db, owner, shopId), true);
+    saveZoneNames(db, owner, shopId, cameras, input.cameras);
     writeAnalysis(db, owner, shopId, { config: { version, cameras: [...cameras, ...retained] }, bindings });
-    return { version, cameras };
+    return { version, cameras: displayRules(db, owner, shopId, cameras) };
   });
 }

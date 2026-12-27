@@ -2,6 +2,7 @@
 import { createHmac } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DELETE as logout, POST as unlock } from "@/app/api/merchant/monitor-session/route";
@@ -171,6 +172,55 @@ it("仅向固定地址请求本店已启用的机位，拒绝旧修订、旧来�
   expect(await (await call("snapshot?cameraIds=cam1")).json()).toMatchObject({ items: [{ status: "stale", boxes: [] }] });
 });
 
+it("新旧分析服务均只向浏览器发送参与计数的框，弱观测、空场与缺测分开处理", async () => {
+  await save();
+  const fetcher = vi.fn<typeof fetch>();
+  vi.stubGlobal("fetch", fetcher);
+  const strong = item.boxes[0], weak = { ...strong, trackId: 81, score: .3 };
+  const marked = [{ ...weak, counted: false }, { ...strong, counted: true }];
+  async function check(boxes: unknown[], current: number | null) {
+    const summary = current === null ? undefined : { ...item.summary, current };
+    fetcher.mockResolvedValueOnce(Response.json({ items: [{ ...item, boxes, summary }] }));
+    return (await (await call("snapshot?cameraIds=cam1")).json()).items;
+  }
+  for (const input of [marked, [weak, strong]]) {
+    const [result] = await check(input, 1);
+    expect(result.boxes).toEqual([strong]);
+    expect(result.summary).toEqual(item.summary);
+    expect((await check(input.slice(0, 1), 0))[0]).toMatchObject({ boxes: [], summary: { current: 0 } });
+    const [unknown] = await check(input, null);
+    expect(unknown.boxes).toEqual([]);
+    expect(unknown.summary).toBeUndefined();
+  }
+  expect(await check(marked, 2)).toEqual([]);
+  expect(await check([strong, strong], 2)).toEqual([]);
+  expect(await check([strong, marked[0]], 1)).toEqual([]);
+});
+
+it("只有显式订阅状态的客户端收到续显原因，遮挡保持计数优先于未入选的弱实测", async () => {
+  await save();
+  const fetcher = vi.fn<typeof fetch>();
+  vi.stubGlobal("fetch", fetcher);
+  const held = { ...item.boxes[0], score: 0 };
+  const weak = { ...held, trackId: 2, score: .38 };
+  const boxes = [
+    { ...held, state: "held", counted: true },
+    { ...weak, state: "weak", counted: true },
+    { ...weak, trackId: 3, score: .45, counted: false },
+  ];
+  const summary = { ...item.summary, current: 2 };
+  fetcher.mockImplementation(async () => Response.json({ items: [{ ...item, boxes, summary }] }));
+  const path = "snapshot?cameraIds=cam1";
+  expect((await (await call(path)).json()).items[0].boxes).toEqual([held, weak]);
+  expect((await (await call(path + "&states=1")).json()).items[0].boxes).toEqual([
+    { ...held, state: "held" }, { ...weak, state: "weak" },
+  ]);
+  expect((await call(path + "&states=1&states=1")).status).toBe(422);
+  expect((await call(path + "&states=0")).status).toBe(422);
+  Object.assign(boxes[2], { state: "held" });
+  expect((await (await call(path + "&states=1")).json()).items).toEqual([]);
+});
+
 it("坏机位和重复结果仅撤下各自的观测，非法或超量响应整体拒绝", async () => {
   await save({ version: 0, cameras: [rule, { ...rule, cameraId: "cam2", sourceId: "area" }] });
   const healthy = { ...item, cameraId: "cam2", sourceId: "area" };
@@ -279,4 +329,159 @@ it("关闭页面取消在途快照，不停止分析任务或重写规则", asyn
   expect(signal.aborted).toBe(true);
   expect((await pending).done).toBe(true);
   expect(await (await call()).json()).toEqual(saved);
+});
+
+it("按请求区分旧快照和逐人停留，兼容没有明细的引擎，过期时撤下逐人数据", async () => {
+  await save();
+  const before = item.summary!.zones[0];
+  const person = { trackId: 7, seconds: 4.2, estimatedSeconds: .33, partial: true };
+  const extended = { ...before, scheme: 2, estimatedSeconds: .5, active: [person],
+    legacy: { entries: 20, visits: 15, dwellSeconds: 340 } };
+  const fetcher = vi.fn<typeof fetch>();
+  vi.stubGlobal("fetch", fetcher);
+  async function read(zone: unknown, suffix: string, ageMs = 5) {
+    const summary = { ...item.summary, zones: [zone] };
+    fetcher.mockResolvedValueOnce(Response.json({ items: [{ ...item, ageMs, summary }] }));
+    return (await (await call("snapshot?cameraIds=cam1" + suffix)).json()).items;
+  }
+  for (const suffix of ["", "&states=1", "&visits=1", "&states=1&visits=1"]) {
+    expect((await read(before, suffix))[0].summary.zones).toEqual([before]);
+    expect((await read(extended, suffix))[0].summary.zones).toEqual([suffix.includes("visits") ? extended : before]);
+  }
+  const [stale] = await read(extended, "&visits=1", 1000);
+  expect(stale.status).toBe("stale");
+  expect(stale.summary.zones).toEqual([before]);
+  for (const suffix of ["&visits=0", "&visits=1&visits=1", "&states=2&visits=1"]) {
+    expect((await call("snapshot?cameraIds=cam1" + suffix)).status).toBe(422);
+  }
+  for (const bad of [
+    { scheme: 3 }, { current: 0 }, { active: [person, person] }, { estimatedSeconds: 4 },
+    { active: [{ ...person, trackId: 8 }] }, { active: [{ ...person, seconds: .2 }] },
+    { active: [{ ...person, partial: undefined }] }, { legacy: { ...extended.legacy, raw: "private" } },
+  ]) expect(await read({ ...extended, ...bad }, "&states=1&visits=1")).toEqual([]);
+
+  fetcher.mockResolvedValueOnce(Response.json({ items: [{ ...item, summary: { ...item.summary, zones: [extended] } }] }));
+  const reader = (await call("stream?cameraIds=cam1&states=1&visits=1")).body!.getReader();
+  try {
+    expect(await readFrame(reader)).toContain("event: config");
+    expect(await readFrame(reader)).toContain('"active":[{"trackId":7');
+  } finally { await reader.cancel(); }
+});
+
+it("单独协商区域占用指标和今日热力，老页面、缺测与旧引擎均无伪造指标", async () => {
+  await save();
+  const old = item.summary!.zones[0];
+  const visits = { ...old, scheme: 2, estimatedSeconds: 0, active: [
+    { trackId: 7, seconds: 3, estimatedSeconds: 0, partial: true },
+  ] };
+  const occupancy = { current: 0, uncertain: 1, p95: 2, personSeconds: 2, occupiedSeconds: 1,
+    emptySeconds: 8, validSeconds: 9, unknownSeconds: 1, elapsedSeconds: 1800 };
+  const dayHeat = { width: 34, height: 20, dwell: Array(680).fill(1), validSeconds: 120 };
+  const fetcher = vi.fn<typeof fetch>();
+  vi.stubGlobal("fetch", fetcher);
+  function worker(stats: unknown, heat = dayHeat, ageMs = 5) {
+    return { ...item, ageMs, dayHeat: heat, summary: { ...item.summary, zones: [{ ...visits, occupancy: stats }] } };
+  }
+  async function read(suffix: string, data: unknown = worker(occupancy)): Promise<AnalysisItem | undefined> {
+    fetcher.mockResolvedValueOnce(Response.json({ items: [data] }));
+    return (await (await call("snapshot?cameraIds=cam1" + suffix)).json()).items[0];
+  }
+  const daily = "&states=1&occupancy=1";
+  const result = await read(daily);
+  expect(result?.summary?.zones).toEqual([{ ...old, occupancy }]);
+  expect(result?.dayHeat).toEqual(dayHeat);
+  expect((await read(daily + "&visits=1"))?.summary?.zones).toEqual([{ ...visits, occupancy }]);
+  for (const suffix of ["", "&states=1", "&states=1&visits=1"]) {
+    const result = await read(suffix);
+    expect(result?.summary?.zones).toEqual([suffix.includes("visits") ? visits : old]);
+    expect(result).not.toHaveProperty("dayHeat");
+  }
+  const stale = await read(daily, worker(occupancy, dayHeat, 1000));
+  expect(stale?.summary?.zones).toEqual([old]);
+  expect(stale).not.toHaveProperty("dayHeat");
+  expect((await read(daily, item))?.summary?.zones).toEqual([old]);
+  for (const suffix of ["&occupancy=0", daily + "&occupancy=1"]) {
+    expect((await call("snapshot?cameraIds=cam1" + suffix)).status).toBe(422);
+  }
+  for (const bad of [{ uncertain: -1 }, { current: .5 }, { current: 1 }, { p95: null }, { validSeconds: 0 },
+    { elapsedSeconds: 7 }, { emptySeconds: 9 }, { personSeconds: -.1 }, { id: "private" }]) {
+    expect(await read(daily, worker({ ...occupancy, ...bad }))).toBeUndefined();
+  }
+  expect(await read(daily, worker(occupancy, { ...dayHeat, dwell: [1] }))).toBeUndefined();
+  fetcher.mockResolvedValueOnce(Response.json({ items: [worker(occupancy)] }));
+  const reader = (await call("stream?cameraIds=cam1" + daily)).body!.getReader();
+  try {
+    await readFrame(reader);
+    const event = await readFrame(reader);
+    expect(event).toContain('"dayHeat":');
+    expect(event).toContain('"occupancy":');
+    expect(event).not.toContain('"active":');
+  } finally { await reader.cancel(); }
+});
+
+it("改名保持原始分析规则和修订，旧窗口冲突，重画边界才切换修订", async () => {
+  const first = await save();
+  const rename = { ...first, cameras: first.cameras.map(c => ({
+    ...c, zones: c.zones.map(z => ({ ...z, label: "展示区" })),
+  })) };
+  const second = await save(rename);
+  expect(second).toEqual({ ...rename, version: 2 });
+  expect(await (await call()).json()).toEqual(second);
+  expect((await call("config", first)).status).toBe(409);
+  const raw = withShopDb(db => db.prepare("SELECT payload FROM monitor_analytics WHERE shop=?").get(shopId));
+  expect(JSON.parse(String(raw!.payload)).cameras).toEqual(first.cameras);
+  const reset = await save({ ...first, version: 2 });
+  expect(reset.cameras).toEqual(first.cameras);
+  const changed = structuredClone(rename);
+  changed.version = reset.version;
+  changed.cameras[0].zones[0].polygon[1][0] = .8;
+  const redrawn = await save(changed);
+  expect(redrawn.cameras[0].revision).toBe(4);
+  expect(redrawn.cameras[0].zones[0].label).toBe("展示区");
+  expect(await (await call()).json()).toEqual(redrawn);
+});
+
+it("当日进出提示只取同店同源同标定的记录，按需启用且不污染旧客户端", async () => {
+  const now = Date.parse("2026-06-15T16:20:00+08:00");
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  const db = new DatabaseSync(join(root, "monitor", "traffic.sqlite"));
+  try {
+    const login = await unlock(new Request(site + "/api/merchant/monitor-session", {
+      method: "POST", headers: { origin: site }, body: JSON.stringify({ accessKey: key }),
+    }));
+    cookie = login.headers.get("set-cookie")!.split(";")[0];
+    await save();
+    const cols = "shop TEXT, camera TEXT, source TEXT, quality TEXT, revision INTEGER, start INTEGER";
+    db.exec(`CREATE TABLE heat_5m (${cols},valid_seconds REAL);
+      CREATE TABLE entrance_flow_5m (${cols},uncertain INTEGER);`);
+    const add = db.prepare("INSERT INTO entrance_flow_5m VALUES (?, 'cam1', 'door', 'main', ?, ?, 7)");
+    const heat = db.prepare("INSERT INTO heat_5m VALUES (?, 'cam1', 'door', 'main', 1, ?, 300)");
+    const from = now/1000-900;
+    heat.run(shopId, from);
+    add.run(otherShop,1,from);
+    add.run(shopId,2,from);
+    add.run(shopId,1,from-86400);
+    let entries = 0;
+    const fetcher = vi.fn(async () => Response.json({items:[{...item,summary:{...item.summary,entries,exits:0}}]}));
+    vi.stubGlobal("fetch",fetcher);
+    const read = async (suffix = "&indicators=1") => {
+      const r = await call("snapshot?cameraIds=cam1&occupancy=1"+suffix);
+      expect(r.status).toBe(200);
+      return (await r.json()).items[0].summary;
+    };
+    expect(await read()).toMatchObject({doorStatus:"ok"});
+    add.run(shopId,1,from);
+    heat.run(shopId,from+600);
+    expect(await read()).toMatchObject({doorStatus:"unreliable",interrupted:true});
+    entries=1;
+    expect(await read()).toMatchObject({doorStatus:"partial"});
+    expect(await read("")).toEqual({...item.summary,entries,exits:0});
+    db.exec("DROP TABLE heat_5m");
+    expect(await read()).toMatchObject({current:1, doorStatus:"partial"});
+    entries=0;
+    expect(await read()).toMatchObject({current:1, doorStatus:"empty"});
+  } finally {
+    db.close();
+    clock.mockRestore();
+  }
 });

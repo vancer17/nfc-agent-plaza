@@ -60,7 +60,7 @@ export function FeedbackRecords({ feedbacks }: { feedbacks: FeedbackRow[] }) {
           <dl>
             <dt>门店</dt><dd>{selected.shopName}</dd>
             <dt>点位</dt><dd>{selected.pointLabel}</dd>
-            {selected.itemName && <><dt>评价对象</dt><dd>{selected.itemName}</dd></>}
+            {selected.itemName && <><dt>评价项目</dt><dd>{selected.itemName}</dd></>}
             {selected.facts.length > 0 && <><dt>所选事实</dt><dd><ul>
               {selected.facts.map(fact => <li key={fact.id}>{fact.dimension && <span>{fact.dimension} · </span>}{fact.label}</li>)}
             </ul></dd></>}

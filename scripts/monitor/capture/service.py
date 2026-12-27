@@ -215,10 +215,15 @@ class PacketProgress:
 
 
 def serve_channel(
-    name: str, root: Path, route: Route, pool: Inventory, stopped: threading.Event
+    name: str,
+    root: Path,
+    route: Route,
+    pool: Inventory,
+    stopped: threading.Event,
+    source_root: Path | None = None,
 ) -> None:
-    """独立的每路重连循环。媒体失败只替换该路网关，退避期间仍可随时退出。"""
-    path = root / (name + ".source.json")
+    """独立的每路重连循环；路由与可写设备来源目录分别挂载，媒体失败只替换该路网关。"""
+    path = (source_root or root) / (name + ".source.json")
     delay = 1
     connected_at = 0
     while not stopped.is_set():
@@ -316,6 +321,7 @@ def main() -> None:
     """仅从参数获取非敏感路径，运行时可使用 systemd 的控制组统一停止子进程。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--sources", type=Path)
     parser.add_argument("--gateway", type=Path, required=True)
     args = parser.parse_args()
     os.umask(0o077)
@@ -330,7 +336,7 @@ def main() -> None:
     threads = [
         threading.Thread(
             target=serve_channel,
-            args=(name, args.config, route, pool, stopped),
+            args=(name, args.config, route, pool, stopped, args.sources),
             name="capture-" + name,
             daemon=True,
         )

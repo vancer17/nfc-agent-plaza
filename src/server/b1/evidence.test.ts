@@ -10,6 +10,7 @@ import { memberAtPoint } from "@/server/a3/members";
 import { createShop, saveShop, withShopDb } from "@/server/shops/store";
 import { recordVisit } from "@/server/shops/activity";
 import { readB1Detail, readB1Evidence } from "./evidence";
+import { reviewReady } from "../../../test/fixtures/review";
 
 let directory: string;
 beforeEach(() => {
@@ -48,7 +49,7 @@ it("经营者和分析模型看到的北京时间正确区分完整日、截止�
 it("按反馈提交时间而非开卡时间取数，排除其他门店和截止时刻；明细、文本和数字均可核实", () => {
   function shop(name: string) {
     const saved = createShop(name, { name, category: "restaurant" });
-    return saveShop(name, saved.merchant.id, { ...saved, status: "active", enabledApps: ["a1", "a3"] });
+    return saveShop(name, saved.merchant.id, reviewReady({ ...saved, status: "active", enabledApps: ["a1", "a3"] }));
   }
   const own = shop("甲餐厅"), other = shop("乙餐厅");
   function feedback(card: string, opened: string, submitted: string, text: string) {
@@ -85,15 +86,15 @@ it("会员入会诊断按首次答案和首次点位归因，修改当前偏好�
   const url = "https://example.test/api/a3/cards/" + card;
   const cookie = memberAtPoint(card, new Request(url)).cookie!.split(";")[0];
   const request = () => new Request(url, { headers: { cookie } });
-  const answers = { ruleVersion: memberRules("restaurant").version, frequencyId: "weekly", preferenceId: "speed" };
+  const answers = { ruleVersion: memberRules().version, frequencyId: "weekly", preferenceId: "quality" };
   const first = memberAtPoint(card, request(), { kind: "join", answers }).body.member!;
   memberAtPoint(card, request(), { kind: "edit", revision: first.revision, answers: { ...answers, preferenceId: "value" } });
   withShopDb(db => db.prepare("UPDATE a3_members SET joined_at=? WHERE id=?").run(start, first.id));
   const facts = readB1Evidence(shop, "week", anchor).facts;
   expect(facts.find(f => f.id === "weekly")).toMatchObject({ value: 1 });
   const preferred = facts.find(f => f.id.startsWith("weekly-pref."))!;
-  expect(preferred.label).toContain("出餐速度");
-  expect(preferred.label).not.toContain("性价比");
+  expect(preferred.label).toContain("品质");
+  expect(preferred.label).not.toContain("价格");
   expect(preferred).toMatchObject({ value: 1, denominator: 1 });
   expect(readB1Detail(shop, "week", anchor, preferred.id, false)?.records.length).toBe(1);
 });

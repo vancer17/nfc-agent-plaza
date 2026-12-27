@@ -36,8 +36,8 @@ export const configSchema = z.object({
 export type PrivateMonitorConfig = z.infer<typeof configSchema>;
 
 /** 打开受限文件并检查权限，不将包含 RTSP 的底层解析错误带到日志或用户界面。 */
-export async function readPrivateConfig(): Promise<PrivateMonitorConfig> {
-  const path = resolve(/*turbopackIgnore: true*/ process.env.SHOP_DATA_DIR || ".shop-data", "monitor/config.json");
+export async function readPrivateConfig(configuredPath?: string): Promise<PrivateMonitorConfig> {
+  const path = configuredPath || resolve(/*turbopackIgnore: true*/ process.env.SHOP_DATA_DIR || ".shop-data", "monitor/config.json");
   const file = await open(path, "r");
   try {
     const stat = await file.stat();
@@ -51,9 +51,9 @@ export async function readPrivateConfig(): Promise<PrivateMonitorConfig> {
 }
 
 /** 网关只在回环地址接受播放协商，另用专属密码隔离同机其他进程。 */
-export function gatewayAccess(key: string) {
+export function gatewayAccess(key: string, address = "127.0.0.1:18889") {
   return {
-    address: "127.0.0.1:18889",
+    address,
     user: "plaza",
     password: createHmac("sha256", key).update("monitor/gateway").digest("hex"),
   };

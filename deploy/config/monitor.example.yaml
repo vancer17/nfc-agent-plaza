@@ -1,0 +1,56 @@
+# 监控站点权威拓扑。复制到 /etc/nfc-agent-plaza/monitor/site.yaml。
+# 内部 RTSP 地址、编码器端点、认证口令和 ONVIF UUID 均由该文件派生并持久化在运行目录。
+version: 1
+
+# 当前边缘实例登记的门店标识。
+shopId: replace-shop-id
+
+capture:
+  # 每个机位只需声明采流端口、路径、设备 MAC、帧率和展示信息。
+  channels:
+    door:
+      port: 28554
+      # 实际部署时使用随机生成的 64 位小写十六进制路径。
+      path: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      mac: "02:00:00:00:00:01"
+      fps: 20
+      label: 入口
+      group: 前场
+      cameraId: door
+      enabled: true
+    area:
+      port: 28555
+      path: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      mac: "02:00:00:00:00:02"
+      fps: 20
+      label: 店内
+      group: 卖场
+      cameraId: area
+      enabled: true
+
+relay:
+  # 回环中继；编码器、网关和分析都从这里分流。
+  address: 127.0.0.1
+  port: 29554
+
+lanRtsp:
+  enabled: true
+  # 填写边缘主机实际局域网 IPv4，不接受公网地址。
+  bind: 192.168.50.20
+  port: 8554
+  cameras: [door, area]
+  # 留空时允许绑定地址的直连私网；建议按实际录像机地址缩小。
+  readers:
+    - 192.168.50.0/24
+
+onvif:
+  enabled: true
+  # ONVIF 返回的 XAddr 主机地址，应与上面的局域网地址一致。
+  host: 192.168.50.20
+  devices:
+    door:
+      port: 18081
+      name: Agent Plaza Door
+    area:
+      port: 18082
+      name: Agent Plaza Area

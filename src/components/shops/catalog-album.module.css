@@ -16,6 +16,12 @@
 .panelHead p, .empty small, .chipList small, .message, .count { color: var(--muted); font-size: .81rem; font-weight: 400; }
 .panelHead p { margin-top: .35rem; line-height: 1.6; }
 .panelHead > button { flex-shrink: 0; }
+.generalGroup { margin: 0 1.35rem 1rem; padding: .85rem 1rem; border: 1px solid #dbe4f5; border-radius: .65rem; background: #f8faff; }
+.generalHead { display: flex; align-items: flex-start; justify-content: space-between; gap: .8rem; }
+.generalHead > div { display: grid; gap: .2rem; min-width: 0; }
+.generalHead strong { color: var(--ink); font-size: .9rem; }
+.generalHead small, .generalHead + .chipList small { color: var(--muted); font-size: .78rem; }
+.generalGroup .chipList { margin: .7rem 0 0; }
 .toolbar, .chipList, .message, .alert { margin: 0 1.35rem 1rem; }
 .toolbar, .chipList { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; }
 .search, .select {
@@ -99,6 +105,8 @@
 .objectAlbum h2 { font-size: .98rem; }
 @media (max-width: 720px) {
   .panelHead { padding: 1rem; }
+  .generalGroup { margin-inline: 1rem; }
+  .generalHead { align-items: stretch; flex-direction: column; }
   .toolbar, .chipList, .message, .alert { margin-inline: 1rem; }
   .table, .table tbody { display: block; }
   .table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }

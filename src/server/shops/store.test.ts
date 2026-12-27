@@ -1,4 +1,4 @@
-/** 经营者归属、历史卡号、配置版本、发布边界与自定义事实的回归验证。 */
+/** 经营者归属、配置升级、发布边界与自定义事实的回归验证。 */
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +7,7 @@ import { shopTagOptions, type ShopConfig } from "@/domain/shops";
 import { GET as list, POST as register } from "@/app/api/merchant/shops/route";
 import { GET as detail, PUT as update } from "@/app/api/merchant/shops/[id]/route";
 import { createShop, getShop, getShopByCard, listOwnedShops, listPublicShops, saveShop, withShopDb } from "./store";
+import { genericReviewFact, reviewReady } from "../../../test/fixtures/review";
 
 let dir: string;
 beforeEach(() => {
@@ -27,14 +28,13 @@ it("空库只建立业务表，顾客目录和经营者目录都为空，重开�
   expect(withShopDb(db => db.prepare("SELECT count(*) AS n FROM shops").get()?.n)).toBe(0);
 });
 
-it("旧库按门店、卡号与归属定向下线样例，保留卡号、历史和真实门店的开通状态", () => {
+it("旧结构升级补齐应用配置，保留门店归属、实体卡号和访问记录", () => {
   const template = createShop("one", { name: "实有门店", category: "restaurant" });
-  const fixtures: [string, string, string | null, ShopConfig["status"]][] = [
-    ["merchant_noodle", "N8D2A1", null, "active"],
-    ["merchant_ktv", "K5V7B2", "one", "active"],    // 相同标识但已归属，不是无主样例。
-    ["merchant_hotel", "OTHER1", null, "active"],     // 只有门店标识匹配。
-    ["other_hotel", "H9T3L4", null, "active"],       // 只有旧卡号匹配。
-    ["actual_paused", "PAUSED", "two", "paused"],
+  const fixtures: [string, string, string | null, ShopConfig["status"], ShopConfig["enabledApps"]][] = [
+    ["owned_active", "ACTIVE", "one", "active", ["a1"]],
+    ["owned_paused", "PAUSED", "two", "paused", ["a1"]],
+    ["unowned_active", "PUBLIC", null, "active", []],
+    ["owned_draft", "DRAFT1", "one", "draft", []],
   ];
   withShopDb(db => {
     for (const [id, code, owner, status] of fixtures) {
@@ -45,23 +45,21 @@ it("旧库按门店、卡号与归属定向下线样例，保留卡号、历史�
     }
     db.exec(`UPDATE shops SET config=json_remove(config,'$.enabledApps','$.a2SamplePack');
       CREATE TABLE store_visits (id TEXT PRIMARY KEY, shop TEXT, card TEXT, point TEXT, opened TEXT);
-      INSERT INTO store_visits VALUES('prior','merchant_noodle','N8D2A1','前台','2026-01-01');
+      INSERT INTO store_visits VALUES('prior','owned_active','ACTIVE','前台','2026-01-01');
       PRAGMA user_version=0;`);
   });
-  expect(listPublicShops("a1").map(shop => shop.merchant.id)).toEqual(["merchant_ktv"]);
+  expect(listPublicShops("a1").map(shop => shop.merchant.id)).toEqual(["owned_active"]);
   expect(listPublicShops("a2")).toEqual([]);
-  const old = getShop("merchant_noodle");
-  expect(old).toMatchObject({ status: "paused", enabledApps: [], a2SamplePack: null });
-  expect(getShopByCard("N8D2A1")).toBeNull();
-  expect(getShop("merchant_ktv")).toMatchObject({ status: "active", enabledApps: ["a1"] });
-  expect(getShop("actual_paused")).toMatchObject({ status: "paused", enabledApps: ["a1"] });
+  for (const [id, , , , enabledApps] of fixtures) {
+    expect(getShop(id)).toMatchObject({ enabledApps, a2SamplePack: null });
+  }
+  expect(getShopByCard("ACTIVE")?.merchant.id).toBe("owned_active");
+  expect(getShopByCard("PUBLIC")).toBeNull();
   expect(getShop(template.merchant.id)).toMatchObject({ status: "draft", enabledApps: [] });
-  for (const id of ["merchant_hotel", "other_hotel"]) expect(getShop(id)?.status).toBe("active");
   withShopDb(db => {
-    expect(db.prepare("SELECT shop_id FROM shop_points WHERE card='N8D2A1'").get()?.shop_id).toBe("merchant_noodle");
-    expect(db.prepare("SELECT card FROM store_visits WHERE id='prior'").get()?.card).toBe("N8D2A1");
+    expect(db.prepare("SELECT shop_id FROM shop_points WHERE card='ACTIVE'").get()?.shop_id).toBe("owned_active");
+    expect(db.prepare("SELECT card FROM store_visits WHERE id='prior'").get()?.card).toBe("ACTIVE");
   });
-  expect(getShop("merchant_noodle")).toEqual(old);
 });
 
 it("A2 可独立开放且不依赖评价事实，两个应用可分别关闭，暂停后均不公开", () => {
@@ -71,9 +69,9 @@ it("A2 可独立开放且不依赖评价事实，两个应用可分别关闭，�
   const video = saveShop("owner", id, { ...draft, status: "active", enabledApps: ["a2"], facts: [] });
   expect(listPublicShops()).toEqual([]);
   expect(listPublicShops("a2").map(shop => shop.merchant.id)).toEqual([id]);
-  expect(() => saveShop("owner", id, { ...video, enabledApps: ["a1", "a2"] })).toThrow(/通用事实/);
+  expect(() => saveShop("owner", id, { ...video, enabledApps: ["a1", "a2"] })).toThrow(/至少启用一个评价项/);
   expect(() => saveShop("owner", id, { ...video, cards: [] })).toThrow(/入口/);
-  const both = saveShop("owner", id, { ...video, enabledApps: ["a1", "a2"], facts: draft.facts });
+  const both = saveShop("owner", id, { ...video, enabledApps: ["a1", "a2"], facts: [genericReviewFact()] });
   expect(listPublicShops("a1")).toHaveLength(1);
   const review = saveShop("owner", id, { ...both, enabledApps: ["a1"] });
   expect(listPublicShops("a2")).toEqual([]);
@@ -82,12 +80,14 @@ it("A2 可独立开放且不依赖评价事实，两个应用可分别关闭，�
   expect(listPublicShops("a1")).toEqual([]);
 });
 
-it("新店按行业登记，顾客只见已启用配置；点位变更不会把旧码分配给其他新入口", () => {
+it("新店不自动注入行业评价项，顾客只见经营者的显式配置；点位变更不会把旧码分配给其他新入口", () => {
   const shop = createShop("owner", { name: "蓝鲸网咖", category: "internet_cafe" });
   const { id } = shop.merchant;
+  expect(shop.facts).toEqual([]);
+  expect(shop.items).toEqual([]);
   expect(shop.cards[0].cardId).toMatch(/^[A-Z0-9]{6}$/u);
   expect(listPublicShops().some((other) => other.merchant.id === id)).toBe(false);
-  const active = saveShop("owner", id, { ...shop, status: "active", enabledApps: ["a1"] });
+  const active = saveShop("owner", id, reviewReady({ ...shop, status: "active", enabledApps: ["a1"] }));
   expect(listPublicShops().find((other) => other.merchant.id === id)?.facts.every((fact) => fact.enabled)).toBe(true);
   expect(getShopByCard(shop.cards[0].cardId)?.merchant.reviewTargets).toEqual([]);
   const before = shop.cards[0];
@@ -102,11 +102,11 @@ it("新店按行业登记，顾客只见已启用配置；点位变更不会把�
 it("配置保存失败或版本冲突不会影响已发布版本", () => {
   const created = createShop("owner", { name: "青禾面馆", category: "restaurant" });
   const id = created.merchant.id;
-  const active = saveShop("owner", id, { ...created, status: "active", enabledApps: ["a1"] });
+  const active = saveShop("owner", id, reviewReady({ ...created, status: "active", enabledApps: ["a1"] }));
   expect(() => saveShop("owner", id, { ...created, status: "paused" })).toThrow(/重新载入/);
   expect(() => saveShop("owner", id, { ...active, cards: [{ ...active.cards[0], cardId: "N8D2A1" }] })).toThrow(/不匹配/);
   expect(() => saveShop("wrong", id, active)).toThrow(/找不到/);
-  expect(() => saveShop("owner", id, { ...active, facts: [] })).toThrow(/通用事实/);
+  expect(() => saveShop("owner", id, { ...active, facts: [] })).toThrow(/至少启用一个评价项/);
   expect(() => saveShop("owner", id, { ...active, facts: [{ ...active.facts[0], itemId: "other" }] })).toThrow(/不存在/);
   expect(getShopByCard(active.cards[0].cardId)).toEqual(active);
 });
@@ -146,7 +146,7 @@ it("管理 API 跨浏览器共享 Demo 数据，范围外门店与跨站写入�
   const outside = createShop("outside-demo", { name: "范围外门店", category: "hotel" });
   expect((await detail(publicCookie, { params: Promise.resolve({ id: outside.merchant.id }) })).status).toBe(404);
   const updateWith = (origin: string) => update(new Request(url, {
-    method: "PUT", headers: { cookie, origin }, body: JSON.stringify({ ...shop, status: "active", enabledApps: ["a1"] }),
+    method: "PUT", headers: { cookie, origin }, body: JSON.stringify(reviewReady({ ...shop, status: "active", enabledApps: ["a1"] })),
   }), context);
   expect((await updateWith("https://elsewhere.test")).status).toBe(403);
   expect((await updateWith("http://site.test")).status).toBe(200);

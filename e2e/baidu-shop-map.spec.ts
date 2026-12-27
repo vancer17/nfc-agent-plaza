@@ -2,6 +2,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { resolveShopLocation } from "../src/domain/b1/shop-location";
 import type { ShopConfig } from "../src/domain/shops";
+import { reviewReady } from "../test/fixtures/review";
 
 test.use({ trace: "off", screenshot: "off", video: "off" });
 const title = "湘江春精致湘菜";
@@ -227,7 +228,7 @@ test("顾客首页按需显示百度地图，展开、收起及变更屏宽后�
   expect(upload.status()).toBe(201);
   const { photo } = await upload.json();
   const published = await page.request.put(fixture.api, { data: {
-    ...draft, status: "active", enabledApps: ["a1"], photos: [{ ...photo, visible: true, cover: true }],
+    ...reviewReady({ ...draft, status: "active", enabledApps: ["a1"] }), photos: [{ ...photo, visible: true, cover: true }],
     merchant: { ...draft.merchant, mapPin: { lat: 30.23, lng: 120.15, crs: "gcj02", source: "baidu", label: "实测入口" } },
   } });
   expect(published.status()).toBe(200);

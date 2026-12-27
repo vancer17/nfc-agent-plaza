@@ -1,5 +1,5 @@
 /** 碰入会的两轮单选题、版本化标签映射和顾客可见的会员卡。 */
-import type { MerchantCategory } from "@/domain/a1/schema";
+import type { MemberPreference } from "@/domain/shops";
 
 export interface MemberOption {
   id: string;
@@ -49,26 +49,35 @@ const frequency: MemberQuestion = {
   ],
 };
 
+/** 未配置门店自定义问题时使用的通用偏好题。 */
+export const DEFAULT_MEMBER_PREFERENCE: MemberPreference = {
+  question: "你最看重哪一方面？",
+  options: [
+    { id: "quality", label: "品质" },
+    { id: "service", label: "服务" },
+    { id: "environment", label: "环境" },
+    { id: "value", label: "价格" },
+  ],
+};
+
 function preference(question: string, pairs: ReadonlyArray<[string, string]>): MemberQuestion {
   return { question, options: pairs.map(([id, label]) => ({ id, label, tag: "看重" + label })) };
 }
 
-const preferences: Record<MerchantCategory, MemberQuestion> = {
-  restaurant: preference("来这家店，你最看重什么？", [
-    ["taste", "菜品口味"], ["speed", "出餐速度"], ["environment", "用餐环境"], ["value", "性价比"],
-  ]),
-  ktv: preference("来唱歌时，你最看重什么？", [
-    ["sound", "音响效果"], ["songs", "曲库"], ["room", "包厢环境"], ["price", "价格"],
-  ]),
-  hotel: preference("住这家酒店，你最看重什么？", [
-    ["quiet", "房间安静"], ["bedding", "床品舒适"], ["clean", "卫生清洁"], ["checkin", "入住便利"],
-  ]),
-  internet_cafe: preference("来上网时，你最看重什么？", [
-    ["hardware", "电脑配置"], ["network", "网络稳定"], ["seat", "座位舒适"], ["price", "上机价格"],
-  ]),
-};
+/** 生成与问题、选项文案绑定的版本号；配置变化后旧页面会要求重新确认。 */
+function preferenceVersion(question: string, options: ReadonlyArray<{ label: string }>): string {
+  const value = JSON.stringify([question, options.map((option) => option.label)]);
+  let hash = 2166136261;
+  for (const char of value) hash = Math.imul(hash ^ char.codePointAt(0)!, 16777619);
+  return "preference-" + (hash >>> 0).toString(36);
+}
 
-/** 题目或映射变化时提升版本，拒绝按新规则解释旧表单。 */
-export function memberRules(category: MerchantCategory): MemberRules {
-  return { version: category + "-v1", frequency, preference: preferences[category] };
+/** 门店未配置时使用通用偏好题，配置后按问题和选项生成稳定版本。 */
+export function memberRules(configured?: MemberPreference | null): MemberRules {
+  const selected = configured ?? DEFAULT_MEMBER_PREFERENCE;
+  return {
+    version: preferenceVersion(selected.question, selected.options),
+    frequency,
+    preference: preference(selected.question, selected.options.map((option) => [option.id, option.label])),
+  };
 }

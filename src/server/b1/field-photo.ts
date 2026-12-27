@@ -1,13 +1,15 @@
+import { shopDatasourceId } from "./host-datasource";
 /** 经营会话现场照片：校验归属、归一化、通过视觉插件取证，随会话删除。 */
 import "server-only";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { FIELD_PHOTO_LIMIT, type FieldPhotoEvidence } from "@/domain/b1/field-photo";
+import { getServerRuntimeConfig } from "@/config/runtime";
 import { detectMedia, encodePhoto, probe, requireVisual, withMediaSlot } from "@/server/media/processing";
 import { ShopError } from "@/server/shops/http";
 import { withShopDb } from "@/server/shops/store";
@@ -31,8 +33,8 @@ function photoSchema(db: DatabaseSync) {
 }
 
 function assertScope(db: DatabaseSync, scope: FieldPhotoScope) {
-  const source = process.env.B1_HOST_DATASOURCE_ID;
-  if (!source || process.env.B1_HOST_SHOP_ID !== scope.shop ||
+  const source = shopDatasourceId(scope.shop);
+  if (!source ||
       !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='b1_host_sessions'").get() ||
       !db.prepare(`SELECT 1 FROM b1_host_sessions s JOIN shops h ON h.id=s.shop AND h.owner=s.owner
         WHERE s.id=? AND s.shop=? AND s.owner=? AND s.datasource=?`).get(scope.sessionId, scope.shop, scope.owner, source)) {
@@ -59,15 +61,15 @@ async function normalize(file: File, dir: string) {
 }
 
 async function observe(image: string, question: string, signal: AbortSignal) {
-  const configuredBase = process.env.A1_LLM_BASE_URL || "https://dashscope.aliyuncs.com/compatible-mode/v1";
-  const base = process.env.B1_VISION_BASE_URL || configuredBase;
-  const key = process.env.B1_VISION_API_KEY || (base === configuredBase ? process.env.ALIBABA_API_KEY : undefined);
+  const runtime = getServerRuntimeConfig();
+  const base = runtime.ai.b1Vision.baseUrl;
+  const key = runtime.ai.b1Vision.apiKey;
   if (!key) return unavailable("照片已收录，当前未配置视觉服务，尚未识别画面。");
   if (!reserveB1Generation()) return unavailable("照片已收录，今天的图像识别额度已用完。");
-  const python = process.env.B1_VISION_PYTHON || join(homedir(), ".local/share/nfc-b1-vision/venv/bin/python");
+  const python = runtime.storage.b1VisionPython;
   const args = ["-I", join(process.cwd(), "scripts/b1-field-photo/read_photo.py"), image];
   const env: NodeJS.ProcessEnv = {NODE_ENV: process.env.NODE_ENV, PATH: process.env.PATH, LANG: "C.UTF-8", B1_VISION_API_KEY: key,
-    B1_VISION_BASE_URL: base, B1_VISION_MODEL: process.env.B1_VISION_MODEL || "qwen3-vl-plus",
+    B1_VISION_BASE_URL: base, B1_VISION_MODEL: runtime.ai.b1Vision.model,
     QWEN_MM_CHAT_TIMEOUT: "30"};
   for (const name of ["HTTPS_PROXY","HTTP_PROXY","ALL_PROXY","NO_PROXY","https_proxy","http_proxy","all_proxy","no_proxy","SSL_CERT_FILE","REQUESTS_CA_BUNDLE"]) {
     if (process.env[name]) env[name] = process.env[name];

@@ -1,6 +1,6 @@
 /** 门店单镜客流标定。只有用户打开时才获取配置和本地静帧，保存不触发播放协商。 */
 import { useEffect, useId, useRef, useState, type MouseEvent } from "react";
-import { ArrowLeftRight, Plus, RefreshCw, Save, Trash2, Undo2, X } from "lucide-react";
+import { ArrowLeftRight, Pencil, Plus, RefreshCw, Save, Trash2, Undo2, X } from "lucide-react";
 import type { MonitorCamera } from "@/domain/monitor";
 import {
   analysisConfigSchema, analysisDoorSchema, analysisPolygonSchema,
@@ -19,6 +19,7 @@ interface EditorProps {
   video: HTMLVideoElement | null;
   quality: AnalysisRule["quality"];
   hasSub: boolean;
+  onMatchPreview?: (quality: AnalysisRule["quality"]) => void;
   onClose: (saved?: AnalysisConfig) => void;
 }
 
@@ -26,7 +27,7 @@ interface EditorProps {
 type Tool = "line" | "inside" | "outside" | "zone";
 
 /** 标定操作在当前对话框内暂存，首次创建按正在观看的码流取图。 */
-export function AnalysisEditor({ shopId, camera, video, quality, hasSub, onClose }: EditorProps) {
+export function AnalysisEditor({ shopId, camera, video, quality, hasSub, onMatchPreview, onClose }: EditorProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   const still = useRef<HTMLCanvasElement>(null);
   const lines = useRef<HTMLCanvasElement>(null);
@@ -35,8 +36,11 @@ export function AnalysisEditor({ shopId, camera, video, quality, hasSub, onClose
   const [base, setBase] = useState<AnalysisConfig>();
   const [rule, setRule] = useState<AnalysisRule>();
   const [tool, setTool] = useState<Tool>();
+  const [redraw, setRedraw] = useState<string>();
   const [points, setPoints] = useState<AnalysisPoint[]>([]);
   const [aspect, setAspect] = useState(0);
+  const [initialQuality] = useState(quality);
+  const [adjusting, setAdjusting] = useState(false);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const path = analyticsPath(shopId) + "/config";
@@ -44,6 +48,15 @@ export function AnalysisEditor({ shopId, camera, video, quality, hasSub, onClose
   const same = quality === rule?.quality;
   const door = rule?.door;
   const canDraw = same && !!aspect && !tool;
+  const original = base?.cameras.find(c => c.cameraId === id);
+  // 设备展示名和区域名称不改变统计。保存前按服务端的标定修订语义提示重新累计。
+  const recount = rule && original && (rule.enabled !== original.enabled ||
+    JSON.stringify(rule.door) !== JSON.stringify(original.door) || rule.zones.length !== original.zones.length ||
+    rule.zones.some((z, i) => z.key !== original.zones[i].key ||
+      JSON.stringify(z.polygon) !== JSON.stringify(original.zones[i].polygon)));
+  const changed = !!rule && (original ? recount || rule.zones.some((z, i) => z.label !== original.zones[i].label)
+    : rule.enabled || !!door || !!rule.zones.length);
+  const redrawing = redraw && rule?.zones.find(zone => zone.key === redraw)?.label;
 
   useEffect(/** 打开时锁定编辑基础版本，跨店、锁屏、关闭时中止进行中的读写。 */ () => {
     const element = dialog.current!;
@@ -62,7 +75,7 @@ export function AnalysisEditor({ shopId, camera, video, quality, hasSub, onClose
         if (controller.signal.aborted) return;
         setBase(config);
         setRule(config.cameras.find(/** 换源后须重新绑定。 */ c => c.cameraId === id && c.sourceId === sourceId) ?? {
-          cameraId: id, sourceId, quality, revision: 0, enabled: false, fps: 5, zones: [],
+          cameraId: id, sourceId, quality: initialQuality, revision: 0, enabled: false, fps: 5, zones: [],
         });
       } catch {
         if (!controller.signal.aborted) setError("暂时无法读取客流设置，请关闭后重试。");
@@ -73,7 +86,7 @@ export function AnalysisEditor({ shopId, camera, video, quality, hasSub, onClose
       controller.abort();
       element.close();
     };
-  }, [path, id, sourceId, quality]);
+  }, [path, id, sourceId, initialQuality]);
 
   /** 冻结当前播放器原始画幅，在本机内存中使用，用户可按需更新。 */
   function capture(target: HTMLCanvasElement, source: HTMLVideoElement | null): void {
@@ -86,7 +99,7 @@ export function AnalysisEditor({ shopId, camera, video, quality, hasSub, onClose
       setAspect(target.width / target.height);
     } catch {
       setAspect(0);
-      setError("暂时没有可用的静帧，请等画面恢复后再试。");
+      setError("暂时没有可用画面，请稍后重试。");
     }
   }
 
@@ -104,7 +117,8 @@ export function AnalysisEditor({ shopId, camera, video, quality, hasSub, onClose
         setAspect(0);
       } else freeze();
     }
-    freeze();
+    // 手动切回客流画面时只等待新视频的首帧，避免抓到切换前的图像。
+    if (initialQuality === quality) freeze();
     video?.addEventListener("loadeddata", freeze);
     document.addEventListener("visibilitychange", visibility);
     return /** 释放静帧和媒体事件。 */ () => {
@@ -112,7 +126,7 @@ export function AnalysisEditor({ shopId, camera, video, quality, hasSub, onClose
       video?.removeEventListener("loadeddata", freeze);
       document.removeEventListener("visibilitychange", visibility);
     };
-  }, [same, video]);
+  }, [same, video, initialQuality, quality]);
 
   useEffect(/** 画布与无黑边静帧同尺寸，窗口变化和撤销点位都重画。 */ () => {
     const target = lines.current;
@@ -121,7 +135,7 @@ export function AnalysisEditor({ shopId, camera, video, quality, hasSub, onClose
     function draw(): void {
       if (!target?.clientWidth || !target.clientHeight || !rule) return;
       resizeLayer(target, target.clientWidth, target.clientHeight);
-      paintRules(target, rule, undefined, points);
+      paintRules(target, rule, "editor", points);
     }
     const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(draw);
     observer?.observe(target);
@@ -130,7 +144,8 @@ export function AnalysisEditor({ shopId, camera, video, quality, hasSub, onClose
   }, [aspect, same, rule, points]);
 
   /** 进入或结束一个绘图动作，只改临时点位，取消时保留原标定。 */
-  function begin(next?: Tool): void {
+  function begin(next?: Tool, zoneKey?: string): void {
+    setRedraw(zoneKey);
     setPoints([]);
     setTool(next);
     setError("");
@@ -144,7 +159,7 @@ export function AnalysisEditor({ shopId, camera, video, quality, hasSub, onClose
     setError("");
     if (tool === "line" && points.length) {
       const generated = analysisDoorSchema.safeParse(doorFromLine([points[0], point], aspect));
-      if (!generated.success) return setError("门线过短或贴近画面边界，请重新选择终点。");
+      if (!generated.success) return setError("出入口过短或贴近画面边缘，请重选终点。");
       setRule({ ...rule, door: generated.data });
       begin();
     } else if (points.length < 64) setPoints([...points, point]);
@@ -155,12 +170,18 @@ export function AnalysisEditor({ shopId, camera, video, quality, hasSub, onClose
   function finish(): void {
     if (!rule || !tool || tool === "line") return;
     if (!analysisPolygonSchema.safeParse(points).success) return setError("边界不能交叉、折返或重叠，请撤销后修改。");
-    if (tool === "zone") {
-      const zone = { key: createAnonymousId(), label: "区域 " + (rule.zones.length + 1), polygon: points };
+    if (tool === "zone" && redraw) {
+      setRule({ ...rule, zones: rule.zones.map(zone => zone.key === redraw ? { ...zone, polygon: points } : zone) });
+    } else if (tool === "zone") {
+      // 按本机位已用名称选取空号，删除、改名不会重排保留的区域。
+      const names = new Set(rule.zones.map(zone => zone.label.normalize("NFKC").replace(/\s+/g, "")));
+      let number = 1;
+      while (names.has("区域" + number)) number++;
+      const zone = { key: createAnonymousId(), label: "区域 " + number, polygon: points };
       setRule({ ...rule, zones: [...rule.zones, zone] });
     } else {
       const updated = analysisDoorSchema.safeParse({ ...door, [tool]: points });
-      if (!updated.success) return setError("请在门线对应的一侧绘制确认区。");
+      if (!updated.success) return setError("请在出入口对应的一侧绘制范围。");
       setRule({ ...rule, door: updated.data });
     }
     begin();
@@ -170,9 +191,13 @@ export function AnalysisEditor({ shopId, camera, video, quality, hasSub, onClose
   async function save(): Promise<void> {
     const signal = session.current?.signal;
     if (!signal || !base || !rule || saving || tool) return;
-    const cameras = base.cameras.filter(/** 原样保留其他机位。 */ c => c.cameraId !== id);
-    const checked = analysisConfigSchema.safeParse({ version: base.version, cameras: [...cameras, rule] });
-    if (!checked.success) return setError("请检查区域名称、边界和门线，名称为 1 至 40 个字符。");
+    // 修改已有标定时保持各机位在经营依据中的顺序。
+    const cameras = base.cameras.slice();
+    const index = cameras.findIndex(c => c.cameraId === id);
+    if (index < 0) cameras.push(rule);
+    else cameras[index] = rule;
+    const checked = analysisConfigSchema.safeParse({ version: base.version, cameras });
+    if (!checked.success) return setError("请检查出入口、区域边界和名称，名称为 1 至 40 个字符。");
     setSaving(true);
     setError("");
     try {
@@ -208,68 +233,56 @@ export function AnalysisEditor({ shopId, camera, video, quality, hasSub, onClose
       <div className={styles.options}>
         <label><input type="checkbox" checked={rule.enabled}
           onChange={/** 只更改本机位的边缘任务。 */ e => setRule({ ...rule, enabled: e.target.checked })} />启用客流分析</label>
-        <label>检测码流<select value={rule.quality} disabled={!hasSub || !!tool || !!door || !!rule.zones.length}
-          onChange={/** 禁止跨裁切复用已有的标定。 */ e => {
-            setAspect(0);
-            setRule({ ...rule, quality: e.target.value === "sub" ? "sub" : "main" });
-          }}>
-          <option value="main">主码流</option>{hasSub && <option value="sub">子码流</option>}
-        </select></label>
-        <label>检测频率<select value={rule.fps}
-          onChange={/** 不改变预览帧率。 */ e => {
-            const fps = Number(e.target.value);
-            if (fps === 3 || fps === 5 || fps === 10) setRule({ ...rule, fps });
-          }}>
-          {[3, 5, 10].map(/** 每秒采样帧数。 */ fps => <option value={fps} key={fps}>{fps} 帧/秒</option>)}
-        </select></label>
+        {same && !tool && <button type="button" disabled={!aspect}
+          onClick={() => { if (still.current) capture(still.current, video); }}>
+          <RefreshCw size={14} />刷新画面</button>}
       </div>
       <div className={styles.frame}>
         <div className={styles.picture} hidden={!same || !aspect}>
           <canvas ref={still} />
           <canvas ref={lines} aria-label="标定画面" onClick={addPoint} data-editing={!!tool} />
         </div>
-        {!same ? <p>请先关闭设置，将预览切到{rule.quality === "main" ? "主" : "子"}码流后再绘制。</p>
-          : !aspect && <p>等待直播画面，可先设置分析参数。</p>}
+        {!same ? <div className={styles.mismatch}>
+          {hasSub && onMatchPreview ? <>
+            <p>绘制时需要使用原来的分析画面。</p>
+            <button type="button" onClick={() => onMatchPreview(rule.quality)}>切换到分析画面</button>
+          </> : <p>分析画面暂不可用，请检查摄像头。</p>}
+        </div> : !aspect && <p>正在等待直播画面…</p>}
       </div>
-      <div className={styles.tools}>
-        {tool ? <>
-          <p>{tool === "line" ? "点击门线的" + (points.length ? "终点" : "起点") :
-            "沿" + (tool === "zone" ? "区域" : tool === "inside" ? "门内" : "门外") +
-              "边界依次点选，至少 3 点。已选 " + points.length + " 点"}</p>
-          <button type="button" disabled={!points.length}
-            onClick={/** 只撤回当前未完成多边形的末点。 */ () => { setError(""); setPoints(points.slice(0, -1)); }}>
-            <Undo2 size={14} />撤销点</button>
-          <button type="button" onClick={/** 丢弃临时点。 */ () => begin()}>取消绘制</button>
-          {tool !== "line" && <button type="button" className={styles.primary} disabled={points.length < 3}
-            onClick={finish}>完成绘制</button>}
-        </> : <>
-          <p>按行人落脚位置标定，更新静帧不影响直播。</p>
-          <button type="button" disabled={!same}
-            onClick={/** 重新从当前媒体取图。 */ () => { if (still.current) capture(still.current, video); }}>
-            <RefreshCw size={14} />更新静帧</button>
-        </>}
-      </div>
+      {tool && <div className={styles.tools}>
+        <p role="status">{tool === "line" ? "点击出入口的" + (points.length ? "终点" : "起点") :
+          "沿" + (redrawing || (tool === "zone" ? "区域" : tool === "inside" ? "门内" : "门外")) +
+            "边界依次点选，至少 3 点。已选 " + points.length + " 点"}</p>
+        <button type="button" disabled={!points.length}
+          onClick={/** 只撤回当前未完成多边形的末点。 */ () => { setError(""); setPoints(points.slice(0, -1)); }}>
+          <Undo2 size={14} />撤销点</button>
+        <button type="button" onClick={/** 丢弃临时点。 */ () => begin()}>取消绘制</button>
+        {tool !== "line" && <button type="button" className={styles.primary} disabled={points.length < 3}
+          onClick={finish}>完成绘制</button>}
+      </div>}
       <div className={styles.tools}>
         <strong>出入口</strong>
         <button type="button" disabled={!canDraw}
-          onClick={/** 以两点定义双向门线。 */ () => begin("line")}>{door ? "重画门线" : "画门线"}</button>
+          onClick={() => begin("line")}>{door ? "重新绘制" : "设置出入口"}</button>
         {door && <>
-          <button type="button" disabled={!canDraw} onClick={/** 交换进出方向。 */ () =>
+          <button type="button" disabled={!canDraw} onClick={() =>
             setRule({ ...rule, door: { ...door, inside: door.outside, outside: door.inside } })}>
-            <ArrowLeftRight size={14} />对调内外</button>
-          <button type="button" disabled={!canDraw}
-            onClick={/** 按真实地面轮廓重画门内确认区。 */ () => begin("inside")}>画门内</button>
-          <button type="button" disabled={!canDraw}
-            onClick={/** 按真实地面轮廓重画门外确认区。 */ () => begin("outside")}>画门外</button>
+            <ArrowLeftRight size={14} />反转方向</button>
+          <button type="button" disabled={!canDraw} aria-expanded={adjusting}
+            onClick={() => setAdjusting(!adjusting)}>调整范围</button>
           <button type="button" disabled={!!tool}
-            onClick={/** 移除本机位的进出统计。 */ () => setRule({ ...rule, door: undefined })}>移除门线</button>
+            onClick={() => { setRule({ ...rule, door: undefined }); setAdjusting(false); }}>移除出入口</button>
         </>}
       </div>
-      <p>{door ? "从门外穿过门线到门内记为进店，反向记为出店。" : "点击门线两端自动生成门内、门外确认区。"}</p>
+      {door && adjusting && <div className={styles.tools}>
+        <p>分别绘制进店前和进店后经过的地面范围。</p>
+        <button type="button" disabled={!canDraw} onClick={() => begin("outside")}>绘制门外</button>
+        <button type="button" disabled={!canDraw} onClick={() => begin("inside")}>绘制门内</button>
+      </div>}
       <div className={styles.tools}>
-        <strong>统计区域 · {rule.zones.length}/16</strong>
-        <button type="button" disabled={!canDraw || rule.zones.length >= 16}
-          onClick={/** 区域名称可在完成后编辑。 */ () => begin("zone")}><Plus size={14} />画区域</button>
+        <strong>统计区域</strong>
+        {rule.zones.length < 16 ? <button type="button" disabled={!canDraw}
+          onClick={() => begin("zone")}><Plus size={14} />添加区域</button> : <p>已达到 16 个区域上限</p>}
       </div>
       {!!rule.zones.length && <div className={styles.zones}>
         {rule.zones.map(/** 区域名称与标定点以稳定的统计键关联。 */ (zone, i) => <div key={zone.key}>
@@ -277,20 +290,21 @@ export function AnalysisEditor({ shopId, camera, video, quality, hasSub, onClose
             onChange={/** 改名不修改几何。 */ e => setRule({ ...rule,
               zones: rule.zones.map(/** 只更新当前行。 */ z => z === zone ? { ...z, label: e.target.value } : z),
             })} />
-          <button type="button" aria-label={"删除" + zone.label} disabled={!!tool}
+          <button type="button" aria-label={"重画" + zone.label} title="重新绘制区域" disabled={!canDraw}
+            onClick={() => begin("zone", zone.key)}><Pencil size={15} /></button>
+          <button type="button" aria-label={"删除" + zone.label} title="删除区域" disabled={!!tool}
             onClick={/** 移除本次草稿中的指定区域。 */ () => setRule({ ...rule,
               zones: rule.zones.filter(/** 保留其余统计键。 */ z => z !== zone),
             })}><Trash2 size={15} /></button>
         </div>)}
       </div>}
-      {hasSub && (door || !!rule.zones.length) && <p>不同码流的画幅可能不同，切换检测码流前需先移除门线和区域。</p>}
     </fieldset> : !error && <p className={styles.loading}>正在读取客流设置…</p>}
     {error && <p className={styles.error} role="alert">{error}</p>}
     <footer>
-      <span>{rule && !rule.enabled ? "分析未启用，保存后不会运行。" :
-        rule?.revision ? "修改规则后，当前机位重新累计统计。" : "关闭预览后，已启用的分析仍会运行。"}</span>
+      {recount || (tool && original) ? <span>修改后将重新累计，历史记录保留。</span> :
+        rule && !rule.enabled && changed && <span>客流分析未开启。</span>}
       <button type="button" disabled={saving} onClick={close}>取消</button>
-      <button type="button" className={styles.primary} disabled={saving || !rule || !!tool} onClick={save}>
+      <button type="button" className={styles.primary} disabled={saving || !changed || !!tool} onClick={save}>
         <Save size={15} />{saving ? "保存中" : "保存设置"}</button>
     </footer>
   </dialog>;

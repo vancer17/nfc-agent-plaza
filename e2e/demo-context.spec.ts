@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, type APIRequestContext } from "@playwright/test";
 import type { ShopConfig } from "../src/domain/shops";
+import { reviewReady } from "../test/fixtures/review";
 
 async function shopFixture(request: APIRequestContext): Promise<ShopConfig> {
   const created = await request.post("/api/merchant/shops", {
@@ -17,7 +18,7 @@ async function shopFixture(request: APIRequestContext): Promise<ShopConfig> {
   expect(created.status()).toBe(201);
   const draft: ShopConfig = (await created.json()).shop;
   const saved = await request.put("/api/merchant/shops/" + draft.merchant.id, {
-    data: { ...draft, status: "active", enabledApps: ["a1", "a2", "a3"], a2SamplePack: "noodle" },
+    data: reviewReady({ ...draft, status: "active", enabledApps: ["a1", "a2", "a3"], a2SamplePack: "noodle" }),
   });
   expect(saved.status()).toBe(200);
   return (await saved.json()).shop;

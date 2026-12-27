@@ -11,6 +11,7 @@ import { GET as detail, PATCH as patch } from "@/app/api/b2/tasks/[id]/route";
 import { POST as send } from "@/app/api/b2/tasks/[id]/messages/route";
 import { PUT as preferences } from "@/app/api/b2/preferences/route";
 import { recordVisit } from "@/server/shops/activity";
+import { reviewReady } from "../../../test/fixtures/review";
 
 import { createShop, saveShop } from "@/server/shops/store";
 import { RequestError } from "@/server/request";
@@ -47,7 +48,7 @@ beforeEach(async () => {
   vi.stubEnv("SHOP_DATA_DIR", directory);
   generate.mockReset();
   const initial = createShop(owner, { name: "小城饭馆", category: "restaurant" });
-  const shop = saveShop(owner, initial.merchant.id, { ...initial, status: "active", enabledApps: ["a1"] });
+  const shop = saveShop(owner, initial.merchant.id, reviewReady({ ...initial, status: "active", enabledApps: ["a1"] }));
   shopId = shop.merchant.id;
   const feedbackId = randomUUID();
   recordVisit(shop.cards[0].cardId, feedbackId, { text: "菜味道不错，但等了四十分钟。", score: 2, itemId: null, tagIds: [] });

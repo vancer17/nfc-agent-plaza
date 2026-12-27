@@ -2,13 +2,35 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { MonitorCamera, MonitorLayout } from "@/domain/monitor";
+import type { ReportHeat } from "./analysis-overlay";
 import { MonitorWall } from "./monitor-wall";
+
+vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
 
 vi.mock("./camera-player", () => ({
   /** 将浏览器播放会话替换为可断言的传参，测试不连接实际摄像头。 */
-  CameraPlayer: ({ camera, quality }: { camera: MonitorCamera; quality: string }) =>
-    <span data-testid="channel">{camera.id}/{quality}</span>,
+  CameraPlayer: ({ shopId, camera, quality, analysis }: {
+    shopId: string; camera: MonitorCamera; quality: string; analysis: { wallId?: string; onHeatState: ReportHeat };
+  }) => <>
+    <span data-testid="channel" data-shop={shopId} data-source={camera.sourceId} data-wall={analysis.wallId}>{camera.id}/{quality}</span>
+    <button onClick={() => analysis.onHeatState(analysis.wallId ?? camera.id, "available")}>开启分析{camera.id}</button>
+    <button onClick={() => analysis.onHeatState(analysis.wallId ?? camera.id, "visible")}>显示热力{camera.id}</button>
+    <button onClick={() => analysis.onHeatState(analysis.wallId ?? camera.id)}>关闭分析{camera.id}</button>
+  </>,
 }));
+
+vi.mock("./analysis-editor", () => ({
+  AnalysisEditor: ({ quality, onClose }: { quality: string; onClose: () => void }) =>
+    <button onClick={() => onClose()}>关闭{quality}标定</button>,
+}));
+
+/** 平铺边缘清单中的启用机位，不使用测试分组。 */
+function flat(cameras: MonitorCamera[]) {
+  return {
+    version: 0, groups: [],
+    devices: cameras.filter(c => c.enabled).map(({ id, name }, i) => ({ id, name, groupId: null, hidden: false, number: i + 1 })),
+  };
+}
 
 /** 八路机位中保留一路已禁用，首路同时具备主码流和子码流。 */
 function setup(layout: MonitorLayout) {
@@ -18,7 +40,8 @@ function setup(layout: MonitorLayout) {
   }));
   const config = { version: 3, layout, cameras, order: cameras.map(camera => camera.id) };
   const sources = cameras.map(camera => ({ id: camera.sourceId, label: camera.name, hasSub: camera.id === "0" }));
-  return { config, sources, shopId: "shop", onSave: vi.fn().mockResolvedValue(true), onLocked: vi.fn() };
+  return { config, sources, shops: [{ id: "shop", name: "门店" }], tree: flat(cameras),
+    onSaveTree: vi.fn(), shopId: "shop", onSave: vi.fn().mockResolvedValue(true), onLocked: vi.fn() };
 }
 
 /** 通过按钮可访问名称操作，兼容移动和桌面控件。 */
@@ -32,6 +55,101 @@ function channels() {
 }
 
 describe("单店视频墙", () => {
+  it("单路按可见机位铺满，全部隐藏仍可恢复，未改动原分屏", () => {
+    const props = setup(4);
+    const hidden = props.tree.devices.map(device => ({ ...device, hidden: true }));
+    const view = render(<MonitorWall {...props} tree={{ ...props.tree, devices: hidden }} />);
+    expect(screen.getByText("所有机位均已隐藏")).toBeVisible();
+    expect(screen.getByRole("button", { name: "设备管理" })).toBeVisible();
+    view.rerender(<MonitorWall {...props} tree={{ ...props.tree, devices: [props.tree.devices[0], ...hidden.slice(1)] }} />);
+    expect(channels()).toEqual(["0/main"]);
+    expect(screen.getByRole("button", { name: "全屏" })).toBeVisible();
+    expect(screen.queryByRole("group", { name: "分屏布局" })).not.toBeInTheDocument();
+    click("更多操作");
+    expect(screen.queryByText("客流详情")).not.toBeInTheDocument();
+    expect(screen.queryByText(/本机不录像/)).not.toBeInTheDocument();
+    expect(screen.queryByText("锁定监控")).not.toBeInTheDocument();
+    view.rerender(<MonitorWall {...props} />);
+    expect(screen.getByRole("button", { name: "四宫格" })).toHaveAttribute("aria-pressed", "true");
+    expect(props.onSave).not.toHaveBeenCalled();
+  });
+
+  it("树、底栏、菜单只显示一次默认机位编号", () => {
+    const props = setup(2);
+    props.tree.devices[0] = { ...props.tree.devices[0], name: "摄像头 08", number: 8 };
+    render(<MonitorWall {...props} />);
+    click("更多操作");
+    expect(screen.getAllByTitle("摄像头 08")).toHaveLength(2);
+    expect(screen.getByRole("button", { name: "摄像头 08" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByText(/\d+\s+摄像头 08/)).not.toBeInTheDocument();
+  });
+
+  it("选择机位跨页定位，缩小到单路仍保留焦点，切换热力及设备树不更换播放器", () => {
+    const props = setup(2);
+    render(<MonitorWall {...props} />);
+    click("选择机位2画面");
+    expect(screen.getByRole("button", { name: "02 机位2" })).toHaveAttribute("aria-pressed", "true");
+    const player = screen.getByText("2/main");
+    expect(screen.queryByRole("button", { name: "热力图" })).not.toBeInTheDocument();
+    click("开启分析2");
+    click("热力图");
+    click("近期经过");
+    click("今日停留");
+    expect(screen.getByRole("button", { name: "今日停留" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByText(/今日停留\s*低/)).not.toBeInTheDocument();
+    click("显示热力2");
+    expect(screen.getByText(/今日停留\s*低/)).toBeVisible();
+    click("关闭分析2");
+    expect(screen.queryByRole("button", { name: "热力图" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/今日停留\s*低/)).not.toBeInTheDocument();
+    click("收起设备树");
+    click("展开设备树");
+    expect(screen.getByText("2/main")).toBe(player);
+    expect(screen.queryByRole("button", { name: "检测框" })).not.toBeInTheDocument();
+    click("单路");
+    expect(channels()).toEqual(["2/main"]);
+    click("07 机位7");
+    expect(channels()).toEqual(["7/main"]);
+    click("1 大 5 小");
+    expect(channels()).toEqual(["0/sub", "7/main"]);
+    expect(screen.getByRole("button", { name: "07 机位7" })).toHaveAttribute("data-visible", "true");
+    expect(props.onSave).not.toHaveBeenCalled();
+    expect(props.onSaveTree).not.toHaveBeenCalled();
+  });
+
+  it("树重新排序和改名不换画格，隐藏机位保留布局中的位置", async () => {
+    const props = setup(2);
+    const view = render(<MonitorWall {...props} />);
+    const player = screen.getByText("0/sub");
+    const [first, second, ...rest] = props.tree.devices;
+    const tree = { version: 1, groups: [], devices: [second, { ...first, name: "大门" }, ...rest] };
+    view.rerender(<MonitorWall {...props} tree={tree} />);
+    expect(screen.getByText("0/sub")).toBe(player);
+    expect(screen.getByRole("button", { name: "01 大门" })).toHaveAttribute("aria-pressed", "true");
+    view.rerender(<MonitorWall {...props} tree={{ ...tree, version: 2,
+      devices: [{ ...second, hidden: true }, first, ...rest] }} />);
+    expect(channels()).toEqual(["0/sub", "3/main"]);
+    click("四宫格");
+    click("保存布局");
+    expect(props.onSave).toHaveBeenCalledWith({ version: 3, layout: 4, order: props.config.order });
+    await waitFor(() => expect(screen.queryByRole("button", { name: "保存布局" })).not.toBeInTheDocument());
+  });
+
+  it("标定时远端切换分屏仍保持原码流，来源撤回时关闭标定", () => {
+    const props = setup(2);
+    const view = render(<MonitorWall {...props} />);
+    click("更多操作");
+    click("客流设置");
+    view.rerender(<MonitorWall {...props} config={{ ...props.config, layout: 1, version: 4 }} />);
+    expect(channels()).toEqual(["0/sub"]);
+    click("关闭sub标定");
+    expect(channels()).toEqual(["0/main"]);
+    click("更多操作");
+    click("客流设置");
+    view.rerender(<MonitorWall {...props} sources={props.sources.slice(1)} />);
+    expect(screen.queryByText("关闭main标定")).not.toBeInTheDocument();
+  });
+
   it("手机横滑巡看相邻机位，垂直滚动不换页", () => {
     render(<MonitorWall {...setup(1)} />);
     for (const clientY of [220, 105]) {
@@ -46,19 +164,19 @@ describe("单店视频墙", () => {
     const props = setup(2);
     const view = render(<MonitorWall {...props} />);
     click("四宫格");
-    click("换位");
-    click("选择机位0换位");
+    click("更多操作");
+    click("交换画面");
     click("选择机位2换位");
     const cameras = props.config.cameras.slice(0, 3);
     cameras.push({ ...cameras[0], id: "8", sourceId: "new", name: "新机位" });
     const config = { ...props.config, cameras, order: ["0", "1", "2", "8"] };
     const sources = [...props.sources.slice(0, 3), { id: "new", label: "新机位", hasSub: false }];
-    view.rerender(<MonitorWall {...props} config={config} sources={sources} />);
+    view.rerender(<MonitorWall {...props} config={config} tree={flat(cameras)} sources={sources} />);
     expect(channels()).toEqual(["2/main", "0/sub", "8/main"]);
     expect(screen.queryByRole("button", { name: "管理机位" })).not.toBeInTheDocument();
     click("保存布局");
     expect(props.onSave).toHaveBeenCalledWith({ version: 3, layout: 4, order: ["2", "1", "0", "8"] });
-    await waitFor(/** 保存后清空草稿。 */ () => expect(screen.getByRole("button", { name: "保存布局" })).toBeDisabled());
+    await waitFor(/** 保存后清空草稿。 */ () => expect(screen.queryByRole("button", { name: "保存布局" })).not.toBeInTheDocument());
   });
 
   it("固定主画面翻页，临时放大切主码流并恢复原分页", () => {
@@ -66,19 +184,19 @@ describe("单店视频墙", () => {
     expect(channels()).toEqual(["0/sub", "2/main", "3/main", "4/main", "5/main", "6/main"]);
     click("下一页");
     expect(channels()).toEqual(["0/sub", "7/main"]);
-    fireEvent.doubleClick(screen.getByText("0/sub"));
+    fireEvent.doubleClick(screen.getByRole("button", { name: "选择机位0画面" }));
     expect(channels()).toEqual(["0/main"]);
     click("返回分屏");
     expect(channels()).toEqual(["0/sub", "7/main"]);
-    expect(screen.getByRole("button", { name: "保存布局" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "保存布局" })).not.toBeInTheDocument();
   });
 
   it("跨页换位只改目标通道，保留停用机位，版本冲突后允许还原", async () => {
     const props = setup(2);
     props.onSave.mockRejectedValueOnce(new Error("请重新载入配置"));
     render(<MonitorWall {...props} />);
-    click("换位");
-    click("选择机位0换位");
+    click("更多操作");
+    click("交换画面");
     click("下一页");
     click("下一页");
     click("选择机位6换位");
@@ -96,12 +214,54 @@ describe("单店视频墙", () => {
   it("机位失去来源时保留槽位且不发起该路播放，全部停用则等待接入", () => {
     const props = setup(2);
     const view = render(<MonitorWall {...props} sources={props.sources.slice(1)} />);
-    expect(screen.getByText("等待视频源接入")).toBeInTheDocument();
+    expect(screen.getByText("等待摄像头接入")).toBeInTheDocument();
     expect(channels()).toEqual(["2/main"]);
     const cameras = props.config.cameras.map(camera => ({ ...camera, enabled: false }));
-    view.rerender(<MonitorWall {...props} config={{ ...props.config, cameras, version: 4 }} />);
+    view.rerender(<MonitorWall {...props} tree={flat(cameras)} config={{ ...props.config, cameras, version: 4 }} />);
     expect(channels()).toEqual([]);
-    expect(screen.getByRole("heading", { name: "等待视频源接入" })).toBeVisible();
-    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "等待摄像头接入" })).toBeVisible();
+    expect(screen.queryByRole("group", { name: "分屏布局" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "全屏" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "更多操作" })).not.toBeInTheDocument();
   });
+});
+
+it("跨店同名机位定位、混排和分页只挂载当前九路，单店操作回到真实的门店和机位", () => {
+  const shops = [{ id: "a", name: "一店" }, { id: "b", name: "二店" }];
+  const cameras = Array.from({ length: 5 }, (_, index) => shops.map(shop => ({
+    id: shop.id + ":cam" + index, sourceId: shop.id + ":src" + index, name: "设备" + index, group: "", enabled: true,
+  }))).flat();
+  const order = cameras.map(camera => camera.id);
+  const tree = {
+    version: 0, groups: shops.map(shop => ({ ...shop, parentId: null })),
+    devices: cameras.map((camera, index) => ({ id: camera.id, name: camera.name, number: Math.floor(index / 2) + 1,
+      hidden: false, groupId: camera.id.split(":")[0] })),
+  };
+  const sources = cameras.map(c => ({ id: c.sourceId, label: c.name, hasSub: false }));
+  const onSave = vi.fn().mockResolvedValueOnce(true);
+  render(<MonitorWall shops={shops} tree={tree} config={{ version: 0, layout: 9, order, cameras }} sources={sources}
+    onSave={onSave} onSaveTree={vi.fn()} onLocked={vi.fn()} />);
+  const players = () => screen.getAllByTestId("channel").map(el => [el.dataset.shop, el.dataset.source, el.dataset.wall]);
+  expect(players()).toHaveLength(9);
+  expect(players().slice(0, 2)).toEqual([["a", "src0", "a:cam0"], ["b", "src0", "b:cam0"]]);
+  expect(screen.getByRole("link", { name: "一店设备管理" })).toHaveAttribute("href", "/merchant/monitor?shop=a&edit=tree");
+  click("选择二店 · 设备0画面");
+  click("更多操作");
+  expect(screen.getByRole("link", { name: "前往门店设置客流" })).toHaveAttribute(
+    "href", "/merchant/monitor?shop=b&camera=cam0&edit=analytics");
+  click("交换画面");
+  click("选择一店 · 设备0换位");
+  expect(players().slice(0, 2)).toEqual([["b", "src0", "b:cam0"], ["a", "src0", "a:cam0"]]);
+  fireEvent.change(screen.getByLabelText("搜索门店或机位"), { target: { value: "二店" } });
+  click("05 设备4");
+  expect(players()).toEqual([["b", "src4", "b:cam4"]]);
+  click("保存布局");
+  expect(onSave).toHaveBeenCalledWith({ version: 0, layout: 9, order: ["b:cam0", "a:cam0", ...order.slice(2)] });
+});
+
+it("跨店客流设置跳转只打开单店目标机位，不会误用首页第一台", async () => {
+  render(<MonitorWall {...setup(2)} initialCamera="6" initialEdit="analytics" />);
+  expect(channels()).toEqual(["5/main", "6/main"]);
+  expect(screen.getByRole("button", { name: "选择机位6画面" })).toHaveAttribute("aria-pressed", "true");
+  expect(await screen.findByRole("button", { name: "关闭main标定" })).toBeVisible();
 });

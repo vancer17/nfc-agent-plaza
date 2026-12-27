@@ -36,6 +36,21 @@ export const monitorLayoutSchema = z.strictObject({
   ),
 });
 
+/** 跨店键只用于混合墙。单店 ID 不包含冒号，传给播放和分析服务时恢复原值。 */
+export const mixedMonitorIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,90}:[a-zA-Z0-9_-]{1,64}$/);
+export const mixedMonitorLayoutSchema = monitorLayoutSchema.extend({
+  order: z.array(mixedMonitorIdSchema).max(512).refine(ids => new Set(ids).size === ids.length),
+});
+
+export function wallKey(shopId: string, id: string): string {
+  return shopId + ":" + id;
+}
+
+export function splitWallKey(key: string) {
+  const [shopId, id] = key.split(":");
+  return { shopId, id };
+}
+
 /** 单店可编辑的分屏、顺序和并发版本。 */
 export type MonitorLayoutInput = z.infer<typeof monitorLayoutSchema>;
 /** 合并本机视频源和门店布局后交给监控台的快照。 */

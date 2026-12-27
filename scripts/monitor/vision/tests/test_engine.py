@@ -10,8 +10,9 @@ from scripts.monitor.vision.contracts import HIGH, WIDTH, Box, Door, Polygon, Tr
 from scripts.monitor.vision.engine import Engine
 from scripts.monitor.vision.geometry import validate_door, validate_polygon
 from scripts.monitor.vision.heat import HeatGrid
-from scripts.monitor.vision.rules import Rules
+from scripts.monitor.vision.rules import Gate
 from scripts.monitor.vision.store import day_start
+from scripts.monitor.vision.visits import Visits
 
 # 门内同时作为统计区，门线只有中间 80% 可通行。
 _INSIDE: Polygon = ((0.51, 0.0), (1.0, 0.0), (1.0, 1.0), (0.51, 1.0))
@@ -73,47 +74,49 @@ class RuleTests(unittest.TestCase):
             ([0.4, 0.4, 0.6, 0.6], 0.9, False),
             ([0.4, 0.4, 0.6, 0.6], 0.7, True),
         ):
-            rules = Rules(_DOOR, {})
+            rules = Gate(_DOOR)
             for i, x in enumerate(path):
-                _, events = rules.update(i / 5, [_track(x, y)], gap=gap and i == 2)
+                events = rules.update(i / 5, [_track(x, y)], gap=gap and i == 2)
                 self.assertFalse(any(e.kind in ("in", "out") for e in events))
 
     def test_opposite_directions_and_exact_contact(self) -> None:
         """两人同时反向穿越，在线上停一帧也分别记录一次真实触线时刻。"""
-        rules = Rules(_DOOR, {})
+        rules = Gate(_DOOR)
         events = []
         for i, x in enumerate([0.4, 0.4, 0.5, 0.6, 0.6, 0.6]):
-            _, emitted = rules.update(
-                i / 5, [_track(x), _track(1 - x, key=2)], gap=False
-            )
+            emitted = rules.update(i / 5, [_track(x), _track(1 - x, key=2)], gap=False)
             events.extend(emitted)
         self.assertEqual([(e.kind, e.at) for e in events], [("in", 0.4), ("out", 0.4)])
 
-    def test_dwell_excludes_hidden_seconds(self) -> None:
-        """短遮挡后回到同侧可延续同次访问，不能将遮挡的秒数计入停留。"""
-        rules = Rules(None, {"hall": _INSIDE})
+    def test_dwell_separates_estimated_seconds(self) -> None:
+        """短时同区缺口仅在强观测恢复后补入同次访问，估计时长单列。"""
+        rules = Visits({"hall": _INSIDE})
         events = []
-        for i, x in enumerate([0.3, 0.3, 0.6, 0.6, None, None, 0.6, 0.6, 0.3, 0.3]):
+        for i, x in enumerate([0.3, 0.3, 0.55, 0.6, None, None, 0.6, 0.6, 0.44, 0.35]):
             _, emitted = rules.update(i / 5, [_track(x)] if x else [], gap=False)
             events.extend(emitted)
         self.assertEqual([e.kind for e in events], ["enter", "dwell"])
-        self.assertAlmostEqual(events[-1].seconds, 0.6)
+        self.assertAlmostEqual(events[-1].seconds, 1.2)
+        self.assertAlmostEqual(events[-1].estimated, 0.6)
 
     def test_interrupted_or_partial_visit_is_not_complete(self) -> None:
         """首次已在区内、遮挡时离开、超时和关闭时仍在场的片段只能标记截断。"""
         for path in (
             [0.6, 0.6, 0.3, 0.3],
-            [0.3, 0.3, 0.6, 0.6, None, 0.3, 0.3],
-            [0.3, 0.3, 0.6, 0.6, *([None] * 7), 0.3, 0.3],
-            [0.3, 0.3, 0.6, 0.6],
+            [0.3, 0.3, 0.55, 0.6, None, 0.3, 0.3],
+            [0.3, 0.3, 0.55, 0.6, *([None] * 7), 0.3, 0.3],
+            [0.3, 0.3, 0.55, 0.6],
         ):
-            rules = Rules(None, {"hall": _INSIDE})
+            rules = Visits({"hall": _INSIDE})
             events = []
             for i, x in enumerate(path):
                 _, emitted = rules.update(i / 5, [_track(x)] if x else [], gap=False)
                 events.extend(emitted)
             events.extend(rules.close())
-            self.assertEqual([e.kind for e in events if e.kind != "enter"], ["cut"])
+            self.assertEqual(
+                [e.kind for e in events],
+                ["cut"] if path[0] == 0.6 else ["enter", "cut"],
+            )
 
     def test_heat_respects_time_and_gap(self) -> None:
         """人秒基于时间差；两人同格贡献两份时长，越过缺口不推断连续运动。"""
@@ -218,14 +221,18 @@ class EngineTests(unittest.TestCase):
         self.assertAlmostEqual(tail["heat"]["validSeconds"], 0.9)
 
     def test_observation_quality_and_source_clock(self) -> None:
-        """弱候选可以续轨，但不能进入人数统计；异常时钟不产生补帧。"""
+        """可信的弱观测可以续显，历史仍按缺测处理；异常时钟不产生补帧。"""
         engine = self.engine(offline=True)
         for i in range(4):
             view = engine.observe(i / 5, [_box(0.6)])
         self.assertEqual(view["summary"]["current"], 1)
+        self.assertTrue(view["boxes"][0]["counted"])
+        self.assertTrue(Track(1, (0, 0, 1, 1), HIGH).counted)
         weak = engine.observe(0.8, [_box(0.6, HIGH - 0.1)])
         self.assertEqual(weak["boxes"][0]["trackId"], view["boxes"][0]["trackId"])
-        self.assertEqual(weak["summary"]["current"], 0)
+        self.assertTrue(weak["boxes"][0]["counted"])
+        self.assertEqual(weak["boxes"][0]["state"], "weak")
+        self.assertEqual(weak["summary"]["current"], 1)
         for timestamp in (0.8, 0.1, float("nan")):
             with self.assertRaises(ValueError):
                 engine.observe(timestamp, [])

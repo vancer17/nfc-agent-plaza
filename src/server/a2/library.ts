@@ -2,12 +2,13 @@ import { currentA2Entry, historicalStoreCards, recordA2Entry } from "./entry-sco
 /** A2 顾客资料持久层：私有素材、作品与可复用个人母版。 */
 import { randomUUID } from "node:crypto";
 import { mkdirSync, rmSync } from "node:fs";
-import { resolve, join } from "node:path";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { isShopAppOpen } from "@/domain/shops";
 import { getShopByCard } from "@/server/shops/store";
 import { getA2Assets } from "@/config/a2-samples";
+import { getServerRuntimeConfig } from "@/config/runtime";
 import type { A2Asset, A2Record } from "@/domain/a2/model";
 import { A2Error } from "./http";
 
@@ -37,7 +38,7 @@ export interface RecordRow {
 
 /** 私有根目录位于站点 public 以外，测试与部署可显式指定。 */
 export function dataRoot(): string {
-  const root = resolve(/*turbopackIgnore: true*/ process.env.A2_DATA_DIR || ".a2-data");
+  const root = getServerRuntimeConfig().storage.a2DataDir;
   mkdirSync(join(root, "media"), { recursive: true, mode: 0o700 });
   return root;
 }

@@ -9,13 +9,13 @@ import {
   containsPosition,
   coordinatePair,
   domesticMapRequest,
-  firstMapResult,
   photonRegion,
   regionContainsFocus,
   resolveSearchRegion,
   sameArea,
   searchProviders,
 } from "./map-search-region";
+import { ShopError } from "./http";
 
 export const pinSearchSchema = z
   .object({
@@ -39,7 +39,12 @@ type Provider = ReturnType<typeof searchProviders>[number];
 type Kind = "place" | "landmark";
 type Candidate = MapPinCandidate & { kind: Kind; category: string; id?: string };
 type Suggestion = { name: string; address: string; category: string };
-type Results = { candidates: Candidate[]; suggestions: Suggestion[] };
+type Results = {
+  candidates: Candidate[];
+  suggestions: Suggestion[];
+  provider?: Provider["source"];
+  coverageLimited?: boolean;
+};
 const empty = (): Results => ({ candidates: [], suggestions: [] });
 const addressParts = (...parts: unknown[]) => [...new Set(parts.map(word).filter(Boolean))].join(" ");
 
@@ -266,6 +271,7 @@ async function photonCandidates(provider: Provider, input: Input, signal: AbortS
   return out;
 }
 
+/** 按当前配置依次查询地点服务，并在空结果时保留实际数据源及覆盖范围。 */
 export async function searchMapPin(input: Input, signal: AbortSignal) {
   if (input.mode === "region") {
     const region = await resolveSearchRegion(input.city, input.district, signal);
@@ -286,13 +292,32 @@ export async function searchMapPin(input: Input, signal: AbortSignal) {
     if (!region) return { ...empty(), needsCity: true };
     input = { ...input, city: region.city };
   }
-  return (
-    (await firstMapResult(providers, signal, async (provider) => {
+  let failed = !providers.length,
+    lastProvider: Provider["source"] | undefined;
+  for (const provider of providers) {
+    signal.throwIfAborted();
+    lastProvider = provider.source;
+    try {
       const result =
         provider.source === "osm"
           ? await photonCandidates(provider, input, signal)
           : await domesticCandidates(provider, input, signal);
-      return result.candidates.length || result.suggestions.length ? result : undefined;
-    })) ?? empty()
-  );
+      if (result.candidates.length || result.suggestions.length) {
+        return {
+          ...result,
+          provider: provider.source,
+          ...(provider.source === "osm" ? { coverageLimited: true } : {}),
+        };
+      }
+    } catch {
+      signal.throwIfAborted();
+      failed = true;
+    }
+  }
+  if (failed) throw new ShopError(503, "地点服务暂时不可用，请重试或在地图上标注实际入口。");
+  return {
+    ...empty(),
+    ...(lastProvider ? { provider: lastProvider } : {}),
+    ...(lastProvider === "osm" ? { coverageLimited: true } : {}),
+  };
 }

@@ -2,10 +2,8 @@
 .page { align-content: start; }
 .page :is(button, select, summary, label.file):not(:disabled) { cursor: pointer; }
 .page button:disabled { opacity: .52; cursor: wait; }
-.scope,.scope label,.actions,.heroMeta,.sectionHeading,.fileTools,.choices,.tableHead,.quick,.savedPlace,.location { display:flex; align-items:center; gap:.6rem; }
-.scope,.actions,.fileTools,.choices,.quick { flex-wrap:wrap; }
-.scope label { padding:.4rem .6rem; background:white; border:1px solid var(--line); border-radius:.45rem; color:#566276; }
-.scope select { min-width:0; max-width:14rem; color:var(--ink); border:0; background:transparent; font-size:.85rem; }
+.actions,.heroMeta,.sectionHeading,.fileTools,.choices,.tableHead,.quick,.savedPlace,.location { display:flex; align-items:center; gap:.6rem; }
+.actions,.fileTools,.choices,.quick { flex-wrap:wrap; }
 .srOnly { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; white-space:nowrap; clip-path:inset(50%); }
 .spotlight,.panel,.questionBox,.measured,.savedPlace,.empty { background:white; border:1px solid var(--line); border-radius:.85rem; min-width:0; }
 .spotlight { border-color:#d6e1f2; background:linear-gradient(108deg,#f0f5ff 0%,#fafcff 65%,white 100%); overflow:hidden; }
@@ -94,8 +92,6 @@
 .empty h2 { font-size:1.05rem; font-weight:650; }
 .empty p { margin:.4rem 0 1rem; }
 @media(max-width:639px) {
-  .scope { width:100%; }
-  .scope select { max-width:52vw; }
   .heroMeta { padding:1rem 1rem 0; }
   .heroContent,.cutoff,.questionBox,.tableHead,.sheetHeader,.sheetBody { padding-left:1rem; padding-right:1rem; }
   .cutoff span { width:100%; }
@@ -155,9 +151,6 @@
   .page { gap:.5rem; padding:.55rem .5rem max(.5rem,env(safe-area-inset-bottom)); }
   .page > header { align-items:center; gap:.35rem .6rem; }
   .page > header h1 { font-size:1.22rem; }
-  .scope { width:auto; max-width:100%; gap:.35rem; }
-  .scope label { gap:.25rem; padding:.32rem .4rem; }
-  .scope select { max-width:34vw; font-size:.8rem; }
   .detailPane[data-wide=false],.detailPane[data-wide=false][data-report=true] { width:100vw; border:0; border-radius:0; }
   .detailHeading { padding:max(.6rem,env(safe-area-inset-top)) .65rem .6rem; }
   .detailBody { padding-bottom:max(1rem,env(safe-area-inset-bottom)); }

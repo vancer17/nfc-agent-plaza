@@ -7,10 +7,10 @@ AI 超市提供 Agent 广场、经营管理工作台、A1 到店评价、A2 碰�
 ## 从注册门店到收到第一条评论
 
 1. 从首页进入「工作台 → 经营管理 → 门店管理」，或直接打开 `/merchant/stores`。选择「注册门店」，填写名称、行业，可加封面，然后点击「登记并配置」。新登记门店处于草稿状态。
-2. 在「门店资料」填写地址、营业时间、简介，在「门店相册」上传门头、环境或后厨照片。在「评价对象」添加菜品、包厢、房型、网吧座位等评价对象，可为每个对象添加专属照片和事实选项。例如，为「临窗机位」新增「屏幕」维度，填写顾客可选的具体描述「下午屏幕有点反光」。可调整选项顺序和启用状态。
+2. 在「门店资料」填写地址、营业时间、简介，在「门店相册」上传门头、环境或后厨照片。在「评价项目」添加商品、服务、空间、组合项目、座位或自定义显示名称的项目，可为每个项目添加专属照片和评价项。新店默认不写入行业词条；需要时从「通用评价项」显式选择模板导入，再调整统计维度、顾客可勾选描述、顺序和启用状态。
 3. 在「应用与入口」选择「到店评价」并核对点位。系统已建好一个门店入口，也可增加前台、桌台等独立点位。点击「发布门店」后即可在「顾客分享」中选择「以顾客身份打开」、复制链接或显示二维码。「预览门店首页」只显示当前表单，服务按钮禁用。「在工作台体验」会记录访问和实际业务操作。每条入口有独立短码。门店暂停后，顾客入口和公开照片同步停止展示。
-4. 顾客可通过门店链接或二维码进入，经营者也可从「Agent 应用 → 到店评价」选择已启用门店。顾客可以查看商家公开的图片，评分后按流程填写。3–5 星可选一个评价对象、勾选 1–3 个实际观察到的事实，也可补充原话，再生成并编辑评论草稿。顾客确认并复制后，可自行前往门店配置的评价平台。1–2 星可直接发送内部反馈。
-5. 在任一设备打开同一 Demo 服务的经营工作台。「经营总览」展示入口访问、已确认草稿、内部反馈和评价维度。「顾客反馈」可查看反馈原文，「数据触点」可查各点位访问量。三个页面都可按自有门店筛选。浏览公开门店目录不会计作到店入口访问。
+4. 顾客可通过门店链接或二维码进入，经营者也可从「Agent 应用 → 到店评价」选择已启用门店。顾客可以查看商家公开的图片，评分后按流程填写。3–5 星可选一个评价项目、勾选 1–3 个符合实际的评价项，也可补充原话，再生成并编辑评论草稿。顾客确认并复制后，可自行前往门店配置的评价平台。1–2 星可直接发送内部反馈。
+5. 在任一设备打开同一 Demo 服务的经营工作台。「经营总览」展示点位访问次数、已确认草稿、内部反馈和评价维度。「顾客反馈」可查看反馈原文，「数据触点」可查各点位访问量。三个页面都可按自有门店筛选。浏览公开门店目录不会计作到店入口访问。
 
 ## 页面与数据
 
@@ -24,12 +24,14 @@ AI 超市提供 Agent 广场、经营管理工作台、A1 到店评价、A2 碰�
 | `/agents/tap-video`、`/agents/tap-member` | 碰卡出片、碰入会 |
 | `/agents/content-workspace` | 经营者的内容工作台 |
 | `/s/{storeId}` | 顾客门店主页，使用门店的线上入口 |
-| `/agents/operation-diagnosis` | 经营者选择自己的门店，诊断并回查证据 |
+| `/agents/operation-diagnosis` | 选择单店或所有门店，在会话中诊断经营表现并回查依据。参见[跨店数据源配置](docs/b1-multi-shop.md) |
 | `/agents/review-reply` | 根据评价起草自然回复，直接编辑、复制或按需调整 |
 | `/t/{cardId}` | 点位落地页，展示该店已开通的顾客服务 |
 | `/t/{cardId}/experience` | 该点位的到店评价入口 |
 | `/merchant`、`/merchant/reviews`、`/merchant/touchpoints` | 经营总览、顾客反馈、数据触点 |
-| `/merchant/monitor` | [门店监控](docs/merchant-monitor.md)，自动接入边缘视频源并分屏展示。监控台保留访问码，可启用[匿名客流分析](docs/monitor-vision.md)和[局域网免密视频分发](docs/monitor-live.md#局域网录像机共享) |
+| `/merchant/monitor` | [门店监控](docs/merchant-monitor.md)，查看单店或将多家门店的机位混合上墙。边缘视频源自动接入。支持[匿名客流分析](docs/monitor-vision.md)和[局域网免密视频分发](docs/monitor-live.md#局域网录像机共享) |
+
+经营诊断和门店监控共用「门店范围」。在地址中指定 `?shop=门店ID` 可直接进入单店，`?scope=all` 进入所有门店。未指定时，工作台会恢复浏览器记住的有效选择。没有有效偏好时，一家门店默认进入单店，多家门店默认显示所有门店。服务端每次都按当前经营者重新核对范围。
 
 门店照片支持 JPEG、PNG 和 WebP，单文件上限 25 MiB。每张照片可设置说明、拍摄日期、顺序和顾客可见性，公开的门店照片可设为封面。上传后随当前配置保存生效。照片供顾客辨认门店和项目，草稿的事实来源是顾客的勾选和原话。
 
@@ -82,11 +84,17 @@ npm run dev -- --hostname 127.0.0.1
 
 ## B1 经营诊断
 
-在任一设备的 Demo 经营工作台中打开「经营诊断」。左侧「本店会话」按最近活动显示这家门店的诊断和独立工作表查询，窄屏从会话标题前的「会话」按钮进入。第一次提交问题后才生成历史条目，地址中的 `sessionId` 可用于在相同 Demo 经营范围的其他设备重开。回看会话时恢复原来的统计周期、截止时间、店主消息、补数问题、结果与该轮报告。旧部署留下的会话从绑定的原生记录中找回可核实的内容，缺失部分在页面说明。
+在工作台打开「经营诊断」，从页首「门店范围」切换单店或所有门店。选择「所有门店」可在同一会话内比较各店表现。打开「经营依据」可逐店查看相同时间窗口的客流、点位访问和其他记录，核对缺测提示。未配置对应数据源时，仍可查阅经营依据。
 
-门店诊断使用上游 [QwenPaw-Data 2.0.0](https://github.com/agentscope-ai/QwenPaw-Data/releases/tag/v2.0.0) 的会话、计划、取数工具与分析技能。待补数时可以切换会话，再在原追问有效期内返回作答。生成中的会话若要切走，可明确停止当前分析。在「门店资料」可按最新数据另开诊断。门店统计窗口按北京时间确定，本周截至当前时刻与上周等长窗口比较，上个完整周与此前一周比较。
+会话按门店范围隔离。首次提交问题后才生成历史条目。携带 `sessionId` 的完整链接可在同一经营范围的其他设备重开。回看时恢复原来的统计周期、截止时间和已保存的消息。单店会话保留原有报告、补数和独立工作表查询。切回单店即可使用资料空间、报表和经营笔记。
 
-经营诊断按问题选择数据源。普通问题可直接提问；需要补充时，可回复自然语言、选择资料空间内的文件、上传新文件，或点「本次跳过」。门店位置和周边数据按问题读取。旧版补数接口继续保存已有口径，也接受明确标注名称和单位的自定义指标。
+单店可通过「资料空间 → 经营依据 → 门店客流」核对[监控采集的区域表现和门线客流](docs/monitor-vision.md#区域经营指标)。回答中的「查看门店客流」和已有客流链接也会打开辅助面板。宽屏下可对照会话查看，窄屏下关闭面板即可回到原对话。「分析报表」由独立的报表模型配置决定。
+
+各店按当前标定、已结束的五分钟时段汇总，点位访问次数单独统计碰卡、扫码或链接访问。分析库只导出本周和前两个自然周的匿名区域与门线汇总。两个监控表均含 `camera_name`，展示时优先使用该列和区域的 `zone_label`。旧单店分析文件在刷新时自动补列。P95 由本机人数分布计算。请同步更新 DataBridge 语义目录中的 `zone_occupancy_5m`、`entrance_flow_5m` 和相应 `metric_definitions`。
+
+门店诊断使用上游 [QwenPaw-Data 2.0.0](https://github.com/agentscope-ai/QwenPaw-Data/releases/tag/v2.0.0) 的会话、计划、取数工具与分析技能。待补数时可以切换会话，再在原追问有效期内返回作答。生成中的会话若要切走，可明确停止当前分析。点「新建诊断」以最新时间开始。需要分析特定时段时直接在问题中说明。门店统计窗口按北京时间确定，本周截至当前时刻与上周等长窗口比较，上个完整周与此前一周比较。
+
+单店诊断按问题选择经营依据。普通问题可直接提问。需要补充时，可回复自然语言、选择资料空间内的文件、上传新文件，或点「本次跳过」。门店位置和周边数据按问题读取。旧版补数接口继续保存已有口径，也接受明确标注名称和单位的自定义指标。
 
 有足够依据的完整诊断使用上游 `bi-report-generation` 生成图文报告。正文下的报告卡用同一份登记产物提供预览、PDF 和 Word，Excel 提供可核对的数值明细。简单事实问答和资料不足的有限答复直接显示正文。报告须同时核对经营者、门店、会话和生成轮次。PDF 和 Word 按需使用系统 Chromium（默认 `/usr/bin/chromium`，可用 `B1_REPORT_CHROMIUM` 指定）以及本机中文字体。
 
@@ -98,22 +106,13 @@ npm run dev -- --hostname 127.0.0.1
 
 试点记忆服务用 `bash scripts/b1-memory/install.sh` 安装固定版本的 ReMe。服务仅监听本机，默认端口 2379，默认与 `B1_HOST_SHOP_ID` 绑定同一门店。需要独立的笔记模型时配置 `B1_REME_LLM_MODEL`、`B1_REME_LLM_URL` 和 `B1_REME_LLM_KEY`。地图和资料检索工具的注册方式见下文「B1 门店周边和现场照片」。验收方法及样例见 `scripts/b1-field-tools/methods/validate-b1-analysis.md`。
 
-**部署与数据范围。** Next 服务用 `B1_HOST_URL` 和 `QWENPAW_DATA_API_TOKEN` 访问原生 Host，试点门店由 `B1_HOST_SHOP_ID` 明确绑定。`B1_HOST_DATA_FILE` 是该店专用的 SQLite 分析文件的绝对路径，`B1_HOST_DATASOURCE_ID` 是它在 DataBridge 中的真实注册 ID。每轮查询前从门店业务库用一个事务刷新聚合表；Host 只能获得这一数据源。经营者 Cookie、原始会员凭据、反馈正文和其他店铺数据不进入分析库。未开通门店仍可使用经营资料与独立报表功能。
+### 经营诊断部署与数据范围
 
-在新环境安装同版本上游 Host 和 DataBridge，配置模型与嵌入服务。先用本项目 Node 24 在仓库根目录生成专用分析文件，再在 DataBridge 将该 SQLite 文件注册为只读源。将 `metric_definitions` 的逐表描述与字段结构导入其语义目录，编织到知识图谱，将返回的数据源 ID 写入 Next 服务的私有环境。不要把整个 `shops.sqlite` 注册给 Host。以下示例需在运行目录另备 `tsx` 加载器，以解析 TypeScript 模块。请先在私有的 `.env.local` 中设置 `B1_HOST_DATA_FILE` 和 `B1_HOST_SHOP_ID`，若业务库不在默认位置还需指定 `SHOP_DATA_DIR`。
+Next 服务沿用 `B1_HOST_URL` 和 `QWENPAW_DATA_API_TOKEN` 访问 QwenPaw-Data。每轮分析前按当前范围刷新只读分析库。经营者 Cookie、原始会员凭据、反馈正文和范围外门店的数据不会写入分析库。已有单店的 `B1_HOST_SHOP_ID`、`B1_HOST_DATA_FILE`、`B1_HOST_DATASOURCE_ID` 及可选的 `B1_HOST_SNAPSHOT_SOCKET` 仍然有效。
 
-```bash
-node --env-file=.env.local --import tsx --input-type=module - <<'JS'
-import { isAbsolute, join } from "node:path";
-import { refreshShopSnapshot } from "./src/server/b1/host-snapshot.ts";
-const { SHOP_DATA_DIR, B1_HOST_DATA_FILE, B1_HOST_SHOP_ID } = process.env;
-if (!B1_HOST_SHOP_ID || !B1_HOST_DATA_FILE || !isAbsolute(B1_HOST_DATA_FILE)) {
-  throw new Error("请配置门店 ID 和专用分析文件的绝对路径。");
-}
-refreshShopSnapshot(join(SHOP_DATA_DIR || ".shop-data", "shops.sqlite"),
-  B1_HOST_DATA_FILE, B1_HOST_SHOP_ID);
-JS
-```
+请参考[多门店数据源部署步骤](docs/b1-multi-shop.md)，在工作台主机用 Node.js 24 生成单店或所有门店的专用分析文件。为每份文件在 DataBridge 注册独立的只读 SQLite 数据源，导入表结构和 `metric_definitions`，在工作台私有环境中填写 `B1_HOST_BINDINGS`。不要将整个 `shops.sqlite` 注册给 Host。经营者绑定会在门店增减后自动更新跨店数据源，固定成员绑定需要为新集合另行注册。两种方式均按当前门店集合隔离会话并保留旧记录。
+
+工作台与 DataBridge 分机部署时，按[异机快照同步说明](scripts/b1-host-policy/README.md#异机快照同步)为各范围配置私有 Unix 套接字。跨店接收命令按绑定方式追加 `--owner-group` 或 `--group`。工作台收到远端提交确认后才会发起分析。
 
 建议使用独立服务账号和私有环境文件托管 Host 与 DataBridge。Host 默认地址为 `http://127.0.0.1:8766`，DataBridge 只向受信任的 Host 和执行工作区开放。
 
@@ -172,26 +171,30 @@ npm run build
 
 - `src/domain/shops.ts` 定义门店、事实、照片和整份配置的校验规则。
 - `src/server/shops/` 负责门店归属、数据持久化、访问统计、反馈记录和照片处理。
-- `src/server/a1/review-writing/SKILL.md` 维护写作与换稿指引，`src/domain/a1/schema.ts` 定义草稿契约，`src/config/industry-facts.ts` 提供行业预设。
+- `src/server/a1/review-writing/SKILL.md` 维护写作与换稿指引，`src/domain/a1/schema.ts` 定义草稿契约，`src/config/review-templates.ts` 提供可显式导入的通用评价模板，`src/config/industry-facts.ts` 仅保留演示和历史样例词库。
 - `src/domain/agent-catalog.ts` 维护广场中的 Agent 信息、状态和入口。
 
 ### B1 门店周边和现场照片
 
 诊断会话可以直接询问周边竞品和步行路线，也可以从输入框添加调查范围或现场照片。查询地点须为门店或顾客提及的出入口。照片按本次问题提取可见文字和物体位置，与地图回执一起保存在所属门店的对话记录中。切换历史或恢复追问沿用该会话的依据。
 
-- 使用 QwenPaw-Data 原生 MCP 管理接口注册地图和资料检索工具。先在运行脚本的环境中导出 `B1_HOST_URL` 和 `QWENPAW_DATA_API_TOKEN`，再运行 `python3 scripts/b1-field-tools/register.py`。默认 MCP 地址为 `http://127.0.0.1:8781/api/b1/map-tools`。脚本不自动加载 `.env.local`。
-- 同目录的 `map-tools.Caddyfile` 默认仅监听回环地址，只转发地图 MCP 的 POST 请求到本机 3000 端口。用户级 systemd 示例 `nfc-b1-map-tools.service` 假定 Caddy 位于 `/usr/bin/caddy`、仓库位于 `$HOME/nfc-agent-plaza`，安装前请核对本地路径。
+- 使用 QwenPaw-Data 原生 MCP 管理接口注册地图、资料和经营数据工具。先在运行脚本的环境中导出 `B1_HOST_URL` 和 `QWENPAW_DATA_API_TOKEN`，再运行 `python3 scripts/b1-field-tools/register.py`。默认 MCP 地址为 `http://127.0.0.1:8781/api/b1/map-tools` 和 `http://127.0.0.1:8781/api/b1/store-tools`，分别对应 `b1_maps` 与 `b1_store`。脚本不自动加载 `.env.local`。
+- `b1_store` 提供门店概况、区域客流、周期对比、入口进出和经营记录查询，由模型根据问题自主选择，不要求固定工作流。同目录的 `map-tools.Caddyfile` 默认仅监听回环地址，转发两个 MCP 的 POST 请求到本机 3000 端口；可用 `B1_WEB_PORT` 调整上游端口。用户级 systemd 示例 `nfc-b1-map-tools.service` 假定 Caddy 位于 `/usr/bin/caddy`、仓库位于 `$HOME/nfc-agent-plaza`，安装前请核对本地路径。
 - 若执行工作区位于独立容器，需在本地 Caddy 配置副本中将站点地址与 `bind` 同步改为受控的网桥地址，限制为工作区可访问，并使用 `register.py --url` 指定 Host 与容器均可达的 MCP 完整地址。在工作区确认 `tools/list` 和实际地图回执。地图 Web 服务密钥只配置在 Next 服务端。
 - 在同一环境运行 `python3 scripts/b1-field-tools/register_methods.py` 安装或更新 B1 的口碑与引流分析方法。脚本会从专用 Host 回读启用状态和正文。上游版本、使用的章节和许可随 `scripts/b1-field-tools/methods` 保存。
-- 配置域名受限的百度浏览器 AK（`B1_BAIDU_MAP_AK`）后，门店选点使用百度地图与官方输入提示组件。服务端使用随应用发布的 `@vant/area-data` 识别城市与区县。登记地址只写了区名时可自动补全所属城市，存在同名区县时由经营者补充城市。候选地点显示区域与地址，纯文字提示可继续检索。入口经百度坐标转换服务转为 GCJ-02 保存。经营者重新打开时，门店预览和 B1 均使用同一条位置记录。浏览器 AK 须开通 JSAPI 和坐标转换，后台地点检索使用单独的服务授权。
+- 配置域名受限的百度浏览器 AK（`B1_BAIDU_MAP_AK`）后，门店选点使用百度地图与官方输入提示组件。服务端使用随应用发布的 `@vant/area-data` 识别城市与区县。登记地址只写了区名时可自动补全所属城市，未写城市时在设备定位成功后按坐标反查城市，存在同名区县时由经营者补充城市。候选地点显示区域与地址，纯文字提示可继续检索。入口经百度坐标转换服务转为 GCJ-02 保存。经营者重新打开时，门店预览和 B1 均使用同一条位置记录。浏览器 AK 须开通 JSAPI、地理编码、地点检索和坐标转换，后台地点检索使用单独的服务授权。
 - 店主可在「门店管理 → 门店资料 → 地图位置」标注入口。首次打开时搜索栏为空，地图尝试显示设备位置。门店登记的城市可独立于设备位置切换。输入店名、地址或附近地标后，从候选列表中选择，再点选或拖动至顾客实际进门的位置。调整已保存的入口时优先显示原图钉。移除标注后须保存门店资料才会生效。点击「确认门店入口」回到资料页，保存门店后，位置预览与 B1 诊断共用这个入口。经营诊断也支持为个别会话临时选点。查看某次地图调查的数据来源、半径和步行回执，可打开该轮的「查看本次现场依据」。
 - 从「添加资料 → 导入顾客评价」选择 CSV 或 XLSX，至少提供评价内容或逐条评分。可再提供评价 ID、门店、来源和日期。导入的数据限当前门店及会话，依据面板支持按引用核对原文。
-- 国内地图支持 `B1_AMAP_WEB_KEY` 和 `B1_TENCENT_MAP_KEY`。未配置密钥时可使用 OpenStreetMap 的 Photon 地点数据；收录范围以当次回执为准。部署自己的步行路网时配置 `B1_OSRM_FOOT_URL`。偶发内部演示可显式设置 `B1_OSM_DEMO_ROUTING=1` 使用公开步行路由。正式部署应选用适当授权的服务。
+- 国内地图支持 `B1_AMAP_WEB_KEY` 和 `B1_TENCENT_MAP_KEY`。未配置国内密钥时可使用 OpenStreetMap 的 Photon 地点数据，门店选点会按设备坐标反查城市，搜索空结果会注明备用地图收录有限；收录范围以当次回执为准。部署自己的步行路网时配置 `B1_OSRM_FOOT_URL`。偶发内部演示可显式设置 `B1_OSM_DEMO_ROUTING=1` 使用公开步行路由。正式部署应选用适当授权的服务。
 - 视觉取证安装方式见 `scripts/b1-field-photo/`。默认沿用已配置的百炼服务，可用 `B1_VISION_BASE_URL`、`B1_VISION_API_KEY`、`B1_VISION_MODEL` 指定视觉模型。桌面直接取景需要浏览器受信的 HTTPS 或 localhost，手机可使用系统相机或选择文件。
 
 ## 独立顾客门店主页
 
 门店专属地址为 `/s/{storeId}`，评价、出片、入会和剪辑页沿用该门店路径；既有 `/t/{cardId}` 继续保留实体点位归属。门店管理新增顾客主页打开、复制与扫码入口，未保存预览与正式体验分别处理。部署地址、线上来源与隔离验收见 [独立顾客主页说明](docs/customer-storefront.md)。
+
+## Docker Compose 部署
+
+生产部署支持使用预构建镜像和 Docker Compose 统一编排工作台、监控网关、采流、转码、视觉、局域网 RTSP、ONVIF 与可选 B1 隧道。部署参数、站点配置、密钥挂载和从现有 systemd 栈迁移的步骤见 [Docker Compose 部署说明](deploy/README.md)。
 
 ## 许可与依赖
 

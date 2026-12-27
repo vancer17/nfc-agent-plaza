@@ -1,3 +1,4 @@
+import { getServerRuntimeConfig } from "@/config/runtime";
 import { sameShopOrigin, shopEndpoint, shopIdentity } from "@/server/shops/http";
 import { requireOwnedShop } from "@/server/shops/store";
 
@@ -9,6 +10,6 @@ export function GET(request: Request, context: { params: Promise<{ id: string }>
   return shopEndpoint(async () => {
     sameShopOrigin(request);
     requireOwnedShop(shopIdentity(request).owner, (await context.params).id);
-    return Response.json({ baiduBrowserAk: process.env.B1_BAIDU_MAP_AK?.trim() || null });
+    return Response.json({ baiduBrowserAk: getServerRuntimeConfig().maps.baiduBrowserAk });
   });
 }

@@ -5,7 +5,7 @@ import {AnswerWithReport} from "./report-card";
 
 afterEach(()=>vi.unstubAllGlobals());
 
-it("报告只占一个独立文件卡，正文引用与同轮 CSV 仍可预览和下载", async()=>{
+it("报告作为独立交付卡呈现，正文文件链接保持原位", async()=>{
   const reportPath="reports/review.html", tablePath="data/issues.csv";
   const media={captured:true,gaps:[],links:[reportPath,tablePath].map((path,i)=>({
     path,item:{id:"item-"+i,title:i?"问题清单.csv":"装修分析.html",kind:"result",mime:i?"text/csv":"text/html",
@@ -26,7 +26,7 @@ it("报告只占一个独立文件卡，正文引用与同轮 CSV 仍可预览�
   const reportLink=await screen.findByRole("link",{name:"正式报告"});
   expect(reportLink).toHaveAttribute("href","/preview/0");
   expect(screen.queryByRole("link",{name:"下载 正式报告"})).toBeNull();
-  expect(screen.getByRole("link",{name:"下载 问题清单"})).toHaveAttribute("href","/download/1");
+  expect(screen.getByRole("link",{name:"问题清单"})).toHaveAttribute("href","/preview/1");
   fireEvent.click(within(card).getByRole("button",{name:"查看图文报告：装修分析.html"}));
   expect(preview).toHaveBeenCalledWith(expect.objectContaining({title:"装修分析",excel:true,url:expect.stringContaining("turnId=turn")}));
   fireEvent.click(within(card).getByRole("button",{name:"报告下载选项"}));

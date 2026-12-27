@@ -1,4 +1,4 @@
-/** 各点位的入口访问与累计开卡归因。已移除点位沿用统计记录里的名称。 */
+/** 点位访问次数与累计开卡归因。已移除点位沿用统计记录里的名称。 */
 import { POINT_TYPE_LABELS, type ShopConfig } from "@/domain/shops";
 import type { StoreVisit } from "@/server/shops/activity";
 import type { MemberRecord } from "@/server/a3/members";

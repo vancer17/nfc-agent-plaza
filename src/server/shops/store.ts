@@ -1,13 +1,13 @@
 /** 商家配置的 SQLite 存储；同一版门店资料驱动经营管理、顾客选店和评价生成。 */
 import { randomInt, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { GENERAL_REVIEW_OPTIONS, INDUSTRY_REVIEW_TAGS } from "@/config/industry-facts";
-import type { MerchantCategory, NfcCard } from "@/domain/a1/schema";
+import { getServerRuntimeConfig } from "@/config/runtime";
+import type { NfcCard } from "@/domain/a1/schema";
 import {
   isShopAppOpen, publicShop, registerShopSchema, SHOP_CATEGORIES, shopConfigSchema,
-  type ShopApp, type ShopConfig, type ShopFact,
+  type ShopApp, type ShopConfig,
 } from "@/domain/shops";
 import { ShopError } from "./http";
 import { validateShopPhotoFiles } from "./photo-files";
@@ -17,7 +17,7 @@ interface ConfigRow { config: string }
 
 /** 门店数据和图片与 A2 顾客个人素材分别持久保存。 */
 export function shopDataRoot(): string {
-  const root = resolve(/*turbopackIgnore: true*/ process.env.SHOP_DATA_DIR || ".shop-data");
+  const root = getServerRuntimeConfig().storage.shopDataDir;
   mkdirSync(root, { recursive: true, mode: 0o700 });
   return root;
 }
@@ -35,22 +35,7 @@ function transaction<T>(db: DatabaseSync, run: () => T): T {
   }
 }
 
-const dimensionNames: Readonly<Record<string, string>> = {
-  restaurant_wait_time: "等位", restaurant_noodle_texture: "口感", restaurant_broth_flavor: "汤底",
-  restaurant_food_freshness: "食材", restaurant_scallion_aroma: "香味", restaurant_portion: "分量",
-  restaurant_service: "服务", restaurant_environment: "环境", ktv_soundproofing: "隔音",
-  ktv_audio_quality: "音响", ktv_song_library: "曲库", ktv_song_ordering: "点歌",
-  ktv_cleanliness: "环境", ktv_service: "服务", ktv_price: "价格", hotel_checkin: "办理入住",
-  hotel_room_cleanliness: "清洁", hotel_bed_comfort: "床品", hotel_soundproofing: "隔音",
-  hotel_water_facility: "热水", hotel_breakfast: "早餐", hotel_service: "服务",
-};
-
-/** 旧版安装曾公开的内置卡号。签发新码时一并保留，避免已印二维码指向其他店铺。 */
-const oldSampleCards = new Map([
-  ["N8D2A1", "merchant_noodle"], ["K5V7B2", "merchant_ktv"], ["H9T3L4", "merchant_hotel"],
-]);
-
-/** 逐版升级门店关系表，已印制的实体卡号和历史访问保留不变。 */
+/** 初始化并升级门店关系表，补齐配置字段时保留门店归属、实体卡号和访问记录。 */
 function initializeShopSchema(db: DatabaseSync): void {
   if (Number(db.prepare("PRAGMA user_version").get()?.user_version) >= 2) return;
   db.exec("PRAGMA journal_mode=WAL");
@@ -61,10 +46,6 @@ function initializeShopSchema(db: DatabaseSync): void {
         CREATE INDEX IF NOT EXISTS shops_owner ON shops(owner);
         CREATE TABLE IF NOT EXISTS shop_points (card TEXT PRIMARY KEY, shop_id TEXT NOT NULL REFERENCES shops(id),
           point TEXT NOT NULL, UNIQUE(shop_id,point));`);
-      const archive = db.prepare(`UPDATE shops SET config=json_set(config, '$.status','paused', '$.enabledApps',json('[]'), '$.a2SamplePack',null,
-          '$.version', json_extract(config,'$.version')+1)
-        WHERE id=? AND owner IS NULL AND EXISTS(SELECT 1 FROM shop_points WHERE shop_id=shops.id AND card=?)`);
-      for (const [card, shopId] of oldSampleCards) archive.run(shopId, card);
       db.exec(`UPDATE shops SET config=json_set(config, '$.enabledApps',
         json(CASE WHEN owner IS NOT NULL AND json_extract(config,'$.status') IN ('active','paused') THEN '["a1"]' ELSE '[]' END),
         '$.a2SamplePack', null, '$.version', json_extract(config,'$.version')+1) WHERE json_type(config,'$.enabledApps') IS NULL;`);
@@ -157,7 +138,7 @@ function allocateCard(db: DatabaseSync, shopId: string, pointId: string): string
   const alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
   for (;;) {
     const code = Array.from({ length: 6 }, () => alphabet[randomInt(alphabet.length)]).join("");
-    if (!oldSampleCards.has(code) && !db.prepare("SELECT card FROM shop_points WHERE card=?").get(code)) {
+    if (!db.prepare("SELECT card FROM shop_points WHERE card=?").get(code)) {
       db.prepare("INSERT INTO shop_points(card,shop_id,point) VALUES(?,?,?)").run(code, shopId, pointId);
       return code;
     }
@@ -193,30 +174,14 @@ export function getShopStorefrontEntry(shopId: string): { shop: ShopConfig; card
   });
 }
 
-/** 现有行业事实用作新店初始选项，经营者可按需增删和调整。 */
-function initialFacts(category: MerchantCategory): ShopFact[] {
-  if (category === "internet_cafe") {
-    return [
-      { id: "cafe_seat_comfort", dimension: "座椅", label: "椅背支撑舒服", enabled: true },
-      { id: "cafe_seat_space", dimension: "座位", label: "座位空间宽敞", enabled: true },
-      { id: "cafe_screen_glare", dimension: "屏幕", label: "屏幕有些反光", enabled: false },
-      { id: "cafe_desk_depth", dimension: "桌面深度", label: "桌面有点挤", enabled: false },
-    ].map((fact) => ({ ...fact, itemId: null }));
-  }
-  return INDUSTRY_REVIEW_TAGS.filter((tag) => tag.category === category).map((tag) => ({
-    id: tag.id, dimension: dimensionNames[tag.id] ?? tag.canonicalLabel, label: tag.canonicalLabel,
-    enabled: GENERAL_REVIEW_OPTIONS.some((option) => option.tagId === tag.id), itemId: null,
-  }));
-}
-
-/** 注册门店时配好行业选项和一个通用入口，草稿尚未公开。 */
+/** 注册门店时只建立通用空配置和一个入口；行业模板由经营者显式导入。 */
 export function createShop(owner: string, input: unknown): ShopConfig {
   const { name, category } = registerShopSchema.parse(input);
   return withShopDb((db) => transaction(db, () => {
     const id = randomUUID();
     const shop: ShopConfig = {
       merchant: { id, name, category, categoryLabel: SHOP_CATEGORIES[category], address: "", description: "", businessHours: "", reviewTargets: [] },
-      status: "draft", enabledApps: [], a2SamplePack: null, version: 1, items: [], cards: [], facts: initialFacts(category), photos: [],
+      status: "draft", enabledApps: [], a2SamplePack: null, version: 1, items: [], cards: [], facts: [], photos: [],
     };
     const insert = db.prepare("INSERT INTO shops(id,owner,config) VALUES(?,?,?)");
     insert.run(id, owner, JSON.stringify(shop));
@@ -233,28 +198,30 @@ function unique(values: string[], message: string): void {
 
 function checkTargets(shop: ShopConfig): void {
   unique(shop.merchant.reviewTargets.map((t) => t.platform), "同一评价平台只能配置一次。");
+  unique(shop.merchant.reviewTargets.map((t) => t.id), "评价平台配置标识不能重复。");
   for (const target of shop.merchant.reviewTargets) {
     const url = new URL(target.webUrl);
-    const domain = target.platform === "dianping" ? "dianping.com" : "meituan.com";
-    if (url.protocol !== "https:" || (url.hostname !== domain && !url.hostname.endsWith("." + domain)) ||
-        url.username || url.password || (target.appUrl && target.appUrl !== (target.platform === "dianping" ? "dianping://" : "imeituan://"))) {
-      throw new ShopError(422, "请填写对应评价平台的 HTTPS 门店链接。");
+    if (url.protocol !== "https:" || url.username || url.password) {
+      throw new ShopError(422, "请填写不含登录凭据的 HTTPS 评价页面链接。");
+    }
+    if (target.appUrl && (!/^[a-z][a-z0-9+.-]*:[^\s]+$/iu.test(target.appUrl) || target.appUrl.length > 256)) {
+      throw new ShopError(422, "评价平台 App 跳转地址格式无效。");
     }
   }
 }
 
 function checkReferences(shop: ShopConfig): void {
   const itemIds = new Set(shop.items.map((item) => item.id));
-  unique(shop.items.map((item) => item.id), "评价对象标识重复。");
+  unique(shop.items.map((item) => item.id), "评价项目标识重复。");
   unique(shop.cards.map((card) => card.pointId), "入口点位标识重复。");
   unique(shop.facts.map((fact) => JSON.stringify([fact.itemId, fact.id])), "同一范围内的事实标识重复。");
   unique(shop.facts.map((fact) => JSON.stringify([fact.itemId, fact.label])), "同一范围内的事实文案重复。");
   unique(shop.photos.map((photo) => photo.id), "同一张照片只能放置一次。");
   if ([...shop.items, ...shop.cards].some((record) => record.merchantId !== shop.merchant.id)) {
-    throw new ShopError(422, "对象或点位不属于当前门店。");
+    throw new ShopError(422, "评价项目或点位不属于当前门店。");
   }
   if ([...shop.photos, ...shop.facts].some((record) => record.itemId !== null && !itemIds.has(record.itemId))) {
-    throw new ShopError(422, "图片或事实关联了不存在的评价对象。");
+    throw new ShopError(422, "图片或评价项关联了不存在的评价项目。");
   }
   if (shop.photos.filter((photo) => photo.cover).length > 1 || shop.photos.some((photo) =>
     (photo.cover && (!photo.visible || photo.itemId !== null)) || (photo.itemId !== null) !== (photo.category === "item"))) {
@@ -263,8 +230,8 @@ function checkReferences(shop: ShopConfig): void {
   if (shop.status === "active" && shop.enabledApps.length && !shop.cards.length) {
     throw new ShopError(422, "开通顾客应用前，请至少保留一个入口。");
   }
-  if (isShopAppOpen(shop, "a1") && !shop.facts.some(fact => fact.enabled && fact.itemId === null)) {
-    throw new ShopError(422, "启用到店评价前，请启用一个门店通用事实。");
+  if (isShopAppOpen(shop, "a1") && !shop.facts.some(fact => fact.enabled)) {
+    throw new ShopError(422, "启用到店评价前，请至少启用一个评价项。");
   }
   checkTargets(shop);
 }

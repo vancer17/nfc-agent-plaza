@@ -19,7 +19,8 @@
 .steps { margin:.35rem 0 .5rem; color:#5d6f89; font-size:.78rem; }
 .steps summary { cursor:pointer; list-style:none; }
 .steps summary::-webkit-details-marker { display:none; }
-.steps[open] summary svg { transform:rotate(90deg); }
+.steps > summary svg:first-child { transition:transform .15s; }
+.steps[open] > summary svg:first-child { transform:rotate(90deg); }
 .steps ol { padding-left:1.6rem; list-style:decimal; margin:.5rem 0; }
 .steps li { margin:.2rem 0; overflow-wrap:anywhere; }
 .markdown { font-size:.91rem; line-height:1.72; color:#25364e; overflow-x:auto; overflow-wrap:anywhere; }
@@ -47,6 +48,7 @@
 .controls { justify-content:space-between; padding:.3rem .6rem .55rem .85rem; }
 .controls a { font-size:.77rem; }
 .send { display:grid; place-items:center; height:2rem; width:2rem; border-radius:.5rem; background:#3769b7; color:white; }
+.controls>.send:only-child { margin-left:auto; }
 .send:disabled { background:#d8e2ef; color:#687d99; opacity:1!important; cursor:default!important; }
 .clarify { padding:.8rem .85rem; }
 .clarify h3 { color:#365780; margin:0 0 .65rem; font-size:.87rem; }
@@ -60,9 +62,20 @@
 .clarify .checkChoice:has(input:checked) { color:#244b8c; background:#edf4ff; border-color:#8ba9cf; }
 
 .steps { border-left:2px solid #dce6f4; padding:.12rem 0 .12rem .65rem; }
-.steps[open] summary { color:#355786; }
+.steps[open] > summary { color:#355786; }
 .steps li { white-space:pre-line; line-height:1.58; }
 .steps p { margin:.5rem 0; }
+.progressTimeline { display:flex; flex-direction:column; gap:.35rem; margin:.45rem 0 .15rem; }
+.stageProgress,.planProgress { margin:.22rem 0 !important; white-space:pre-line; }
+.planProgress { color:#405d84; font-weight:520; }
+.stageProgress { color:#61748c; }
+.toolGroup { border:1px solid #e0e8f2; border-radius:.5rem; background:#f8fafc; }
+.toolGroup > summary { gap:.42rem; padding:.4rem .55rem; color:#516780; }
+.toolGroup > summary span { flex:1; min-width:0; }
+.toolGroup > summary svg:last-child { flex:none; transition:transform .15s; }
+.toolGroup[open] > summary svg:last-child { transform:rotate(90deg); }
+.toolGroup ol { margin:.25rem .55rem .5rem 1.7rem; padding-left:1rem; }
+.toolGroup li { color:#6b7d92; }
 .pending { color:#263b59; line-height:1.55; font-size:.94rem; }
 .pending strong { display:block; font-weight:620; }
 .pending p { margin:.38rem 0; }
@@ -101,7 +114,7 @@
 
 .markdown details { color:#58718c; font-size:.79rem; margin-top:.75rem; }
 .markdown details summary { cursor:pointer; }
-.steps .markdown { font-size:.83rem; color:#5e7289; margin:.4rem 0 .35rem .4rem; }
+.archiveWarning { font-size:.84rem; color:#865410; margin:.55rem 0; overflow-wrap:anywhere; }
 
 /* 本店历史与会话共享剩余宽度；历史收起时正文保持易读的行长。 */
 .chatFrame { display:flex; position:relative; min-width:0; min-height:0; height:100%; overflow:hidden; background:white; color:#20354e; }
@@ -131,10 +144,20 @@
 .historyDrawer::backdrop { background:rgb(23 39 66 / 28%); }
 .chatFrame .header { flex:none; gap:.75rem; min-height:3.55rem; padding:.55rem clamp(.65rem,2vw,1.3rem); background:white; }
 .chatTitle { min-width:0;flex:1; }
+.chatTitle span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .chatTitle strong { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .historyButton,.headerTool { flex:none; font-size:.79rem; color:#426187; padding:.4rem .48rem; border-radius:.4rem; }
 .chatFrame .transcript,.chatFrame .welcome { flex:1; min-height:0; max-height:none; overflow:auto; }
-.chatFrame .welcome { display:flex; flex-direction:column; justify-content:safe center; align-items:flex-start; }
+.inactive textarea { resize:none; background:#fafbfd; }
+.inactive textarea::placeholder { color:#607289; }
+.chatFrame .inactive button:disabled { cursor:default; }
+@container (max-width:34rem) {
+  .chatFrame .header { gap:.2rem; }
+  .headerTool { min-height:2.5rem; min-width:2.25rem; justify-content:center; }
+  .headerTool span { display:none; }
+}
+.chatFrame .welcome { display:flex; flex-direction:column; justify-content:safe center; align-items:center; text-align:center; }
+.welcome .prompts { justify-content:center; }
 .chatFrame .composer { flex-shrink:0; max-height:65%; overflow:auto; }
 .chatFrame .transcript { padding-bottom:1rem; }
 .chatFrame .actions { margin-left:auto; }

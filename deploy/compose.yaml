@@ -1,0 +1,360 @@
+# Agent Plaza 生产编排：只运行 CI 预构建镜像，不在现场编译；所有核心服务共享 Linux 主机网络。
+name: nfc-agent-plaza
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-monitor-service: &monitor-service
+  image: ${PLAZA_REGISTRY:?请设置 PLAZA_REGISTRY}/plaza-monitor:${PLAZA_IMAGE_TAG:?请设置 PLAZA_IMAGE_TAG}
+  network_mode: host
+  restart: unless-stopped
+  user: "${PLAZA_UID:-1000}:${PLAZA_GID:-1000}"
+  read_only: true
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,size=256m
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  logging: *default-logging
+  environment:
+    TZ: ${PLAZA_TZ:-Asia/Shanghai}
+    PLAZA_CONFIG_FILE: /etc/plaza/config/plaza.yaml
+    SHOP_DATA_DIR: /var/lib/plaza/shop-data
+    PLAZA_MONITOR_CONFIG: /var/lib/plaza/runtime/data/monitor/config.json
+
+services:
+  # 一次性校验站点配置、来源文件并生成所有媒体服务私有配置。
+  monitor-config:
+    <<: *monitor-service
+    restart: "no"
+    command:
+      - python
+      - -B
+      - -m
+      - scripts.monitor.site_config
+      - --site
+      - /etc/plaza/monitor/site.yaml
+      - --runtime
+      - /var/lib/plaza/runtime
+      - --config
+      - /etc/plaza/config/plaza.yaml
+      - --source-dir
+      - /run/secrets/monitor/capture
+    volumes:
+      - type: bind
+        source: ${PLAZA_CONFIG_ROOT:-/etc/nfc-agent-plaza}/config/plaza.yaml
+        target: /etc/plaza/config/plaza.yaml
+        read_only: true
+      - type: bind
+        source: ${PLAZA_CONFIG_ROOT:-/etc/nfc-agent-plaza}/monitor/site.yaml
+        target: /etc/plaza/monitor/site.yaml
+        read_only: true
+      - type: bind
+        source: ${PLAZA_SECRETS_ROOT:-/etc/nfc-agent-plaza/secrets}/monitor/capture
+        target: /run/secrets/monitor/capture
+        read_only: true
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime
+        target: /var/lib/plaza/runtime
+
+  # 工作台与当前进程内后台任务；密钥文件由入口在进程内加载，不进入 Compose 配置。
+  web:
+    image: ${PLAZA_REGISTRY:?请设置 PLAZA_REGISTRY}/plaza-web:${PLAZA_IMAGE_TAG:?请设置 PLAZA_IMAGE_TAG}
+    network_mode: host
+    restart: unless-stopped
+    user: "${PLAZA_UID:-1000}:${PLAZA_GID:-1000}"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=512m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging: *default-logging
+    environment:
+      TZ: ${PLAZA_TZ:-Asia/Shanghai}
+      PLAZA_CONFIG_FILE: /etc/plaza/config/plaza.yaml
+      PLAZA_SECRET_ENV_FILE: /run/secrets/plaza-web.env
+      SHOP_DATA_DIR: /var/lib/plaza/shop-data
+      PLAZA_MONITOR_CONFIG: /var/lib/plaza/runtime/data/monitor/config.json
+      A2_DATA_DIR: /var/lib/plaza/a2-data
+      A2_OCC_HOME: /opt/openchatcut-a2
+      A2_CUTOUT_RUNTIME: /opt/a2-cutout
+      A2_OCC_CHROMIUM: /usr/bin/chromium
+      B1_REPORT_CHROMIUM: /usr/bin/chromium
+      B1_VISION_PYTHON: /opt/b1-vision/bin/python
+    volumes:
+      - type: bind
+        source: ${PLAZA_CONFIG_ROOT:-/etc/nfc-agent-plaza}/config/plaza.yaml
+        target: /etc/plaza/config/plaza.yaml
+        read_only: true
+      - type: bind
+        source: ${PLAZA_SECRETS_ROOT:-/etc/nfc-agent-plaza/secrets}/web.env
+        target: /run/secrets/plaza-web.env
+        read_only: true
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/shop-data
+        target: /var/lib/plaza/shop-data
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/a2-data
+        target: /var/lib/plaza/a2-data
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/b1-data
+        target: /var/lib/plaza/b1-data
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime
+        target: /var/lib/plaza/runtime
+        read_only: true
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/cache/web
+        target: /app/.next/cache
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/a2-occ
+        target: /opt/openchatcut-a2
+        read_only: true
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/a2-cutout
+        target: /opt/a2-cutout
+        read_only: true
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/b1-run
+        target: /run/plaza-b1
+    depends_on:
+      monitor-config:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3189/", "-o", "/dev/null"]
+      interval: 15s
+      timeout: 4s
+      retries: 4
+      start_period: 20s
+
+  # 媒体中继只接受回环发布与读取，供编码器、网关和分析共享同一上游订阅。
+  monitor-relay:
+    <<: *monitor-service
+    command: ["/usr/local/bin/mediamtx", "/var/lib/plaza/runtime/relay.json"]
+    volumes:
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime
+        target: /var/lib/plaza/runtime
+        read_only: true
+    depends_on:
+      monitor-config:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-m", "scripts.monitor.healthcheck", "json-address", "--file", "/var/lib/plaza/runtime/relay.json", "--key", "rtspAddress"]
+      interval: 10s
+      timeout: 4s
+      retries: 4
+      start_period: 5s
+
+  # 设备来源文件可写，路由配置只读；邻居核验需要主机网络与原始套接字能力。
+  monitor-capture:
+    <<: *monitor-service
+    command:
+      - python
+      - -B
+      - -m
+      - scripts.monitor.capture.service
+      - --config
+      - /var/lib/plaza/runtime/capture
+      - --sources
+      - /run/secrets/monitor/capture
+      - --gateway
+      - /usr/local/bin/go2rtc
+    cap_add:
+      - NET_RAW
+    volumes:
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime
+        target: /var/lib/plaza/runtime
+        read_only: true
+      - type: bind
+        source: ${PLAZA_SECRETS_ROOT:-/etc/nfc-agent-plaza/secrets}/monitor/capture
+        target: /run/secrets/monitor/capture
+    depends_on:
+      monitor-config:
+        condition: service_completed_successfully
+
+  # 单容器监督所有编码通道；新增机位只改站点 YAML，不修改 Compose。
+  monitor-encoder:
+    <<: *monitor-service
+    command: ["python", "-B", "-m", "scripts.monitor.live.encoder_manager", "--config", "/var/lib/plaza/runtime/encoder.json"]
+    volumes:
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime
+        target: /var/lib/plaza/runtime
+        read_only: true
+    depends_on:
+      monitor-capture:
+        condition: service_started
+      monitor-relay:
+        condition: service_healthy
+
+  # Node 网关读取统一配置中的端口并热更新 MediaMTX 路径。
+  monitor-gateway:
+    <<: *monitor-service
+    command: ["node", "/app/scripts/monitor/gateway.mjs"]
+    volumes:
+      - type: bind
+        source: ${PLAZA_CONFIG_ROOT:-/etc/nfc-agent-plaza}/config/plaza.yaml
+        target: /etc/plaza/config/plaza.yaml
+        read_only: true
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime
+        target: /var/lib/plaza/runtime
+        read_only: true
+    depends_on:
+      monitor-config:
+        condition: service_completed_successfully
+      monitor-relay:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "scripts.monitor.healthcheck", "gateway", "--config", "/etc/plaza/config/plaza.yaml"]
+      interval: 10s
+      timeout: 4s
+      retries: 5
+      start_period: 8s
+
+  # 视觉服务读取私有清单、只写统计库；模型与服务配置均来自只读挂载。
+  monitor-vision:
+    <<: *monitor-service
+    command:
+      - python
+      - -B
+      - -m
+      - scripts.monitor.vision.service
+      - --models
+      - /var/lib/plaza/models/monitor
+      - --config
+      - /var/lib/plaza/runtime/data/monitor/config.json
+      - --settings
+      - /var/lib/plaza/runtime/vision.json
+    volumes:
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime
+        target: /var/lib/plaza/runtime
+        read_only: true
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/shop-data
+        target: /var/lib/plaza/shop-data
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/models
+        target: /var/lib/plaza/models
+        read_only: true
+    depends_on:
+      monitor-config:
+        condition: service_completed_successfully
+      monitor-gateway:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "scripts.monitor.healthcheck", "vision", "--settings", "/var/lib/plaza/runtime/vision.json"]
+      interval: 15s
+      timeout: 4s
+      retries: 4
+      start_period: 15s
+
+  # 局域网免密出口只绑定站点配置中的私网地址与端口。
+  monitor-lan-rtsp:
+    <<: *monitor-service
+    command: ["/usr/local/bin/mediamtx", "/var/lib/plaza/runtime/lan/mediamtx.json"]
+    volumes:
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime
+        target: /var/lib/plaza/runtime
+        read_only: true
+    depends_on:
+      monitor-config:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-m", "scripts.monitor.healthcheck", "json-address", "--file", "/var/lib/plaza/runtime/lan/mediamtx.json", "--key", "rtspAddress"]
+      interval: 10s
+      timeout: 4s
+      retries: 4
+      start_period: 5s
+
+  monitor-onvif:
+    <<: *monitor-service
+    command: ["python", "-B", "-s", "-m", "scripts.monitor.onvif.service", "--config", "/var/lib/plaza/runtime/onvif/devices.json"]
+    volumes:
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime
+        target: /var/lib/plaza/runtime
+        read_only: true
+    depends_on:
+      monitor-config:
+        condition: service_completed_successfully
+      monitor-lan-rtsp:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-m", "scripts.monitor.healthcheck", "onvif", "--devices", "/var/lib/plaza/runtime/onvif/devices.json"]
+      interval: 10s
+      timeout: 4s
+      retries: 4
+      start_period: 5s
+
+  # B1 外联隧道按现场需要启用；身份文件和主机指纹均为只读挂载。
+  b1-tunnel:
+    image: ${PLAZA_REGISTRY:?请设置 PLAZA_REGISTRY}/plaza-tunnel:${PLAZA_IMAGE_TAG:?请设置 PLAZA_IMAGE_TAG}
+    profiles: [b1]
+    network_mode: host
+    restart: unless-stopped
+    user: "${PLAZA_UID:-1000}:${PLAZA_GID:-1000}"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+      - /home/plaza:rw,noexec,nosuid,size=32m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging: *default-logging
+    command: ["ssh", "-F", "/etc/plaza/b1/ssh_config", "-NT", "b1-host"]
+    volumes:
+      - type: bind
+        source: ${PLAZA_CONFIG_ROOT:-/etc/nfc-agent-plaza}/b1/ssh_config
+        target: /etc/plaza/b1/ssh_config
+        read_only: true
+      - type: bind
+        source: ${PLAZA_SECRETS_ROOT:-/etc/nfc-agent-plaza/secrets}/b1/identity
+        target: /run/secrets/b1-tunnel-identity
+        read_only: true
+      - type: bind
+        source: ${PLAZA_SECRETS_ROOT:-/etc/nfc-agent-plaza/secrets}/b1/known_hosts
+        target: /run/secrets/b1-known-hosts
+        read_only: true
+
+  # 替代原 systemd socket：为每次 B1 快照同步建立一次 SSH，限定并发和 28 秒超时。
+  b1-snapshot:
+    <<: *monitor-service
+    profiles: [b1]
+    command: ["python", "-B", "/app/scripts/b1-host-policy/local_upload_proxy.py", "--config", "/etc/plaza/b1/snapshot.yaml"]
+    volumes:
+      - type: bind
+        source: ${PLAZA_CONFIG_ROOT:-/etc/nfc-agent-plaza}/b1/snapshot.yaml
+        target: /etc/plaza/b1/snapshot.yaml
+        read_only: true
+      - type: bind
+        source: ${PLAZA_SECRETS_ROOT:-/etc/nfc-agent-plaza/secrets}/b1/identity
+        target: /run/secrets/b1-tunnel-identity
+        read_only: true
+      - type: bind
+        source: ${PLAZA_SECRETS_ROOT:-/etc/nfc-agent-plaza/secrets}/b1/known_hosts
+        target: /run/secrets/b1-known-hosts
+        read_only: true
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/b1-run
+        target: /run/plaza-b1
+
+  # WSL 镜像网络无法访问自身局域网地址时，才启用此回环转发 profile。
+  monitor-rtsp-loopback:
+    <<: *monitor-service
+    profiles: [wsl]
+    command: ["python", "-B", "-m", "scripts.monitor.rtsp_proxy", "--listen", "127.0.0.1:8554"]
+    environment:
+      TZ: ${PLAZA_TZ:-Asia/Shanghai}
+      PLAZA_LAN_ADDRESS: ${PLAZA_LAN_ADDRESS:-}

@@ -9,7 +9,7 @@ import { countGraphemes, DRAFT_MAX_LENGTH, NOTE_MAX_LENGTH } from "./draft-text"
 
 /** 商户经营品类。 */
 export const MERCHANT_CATEGORY = {
-  /** 面食与正餐门店。 */
+  /** 餐饮门店。 */
   RESTAURANT: "restaurant",
   /** KTV 等娱乐门店。 */
   KTV: "ktv",
@@ -17,6 +17,8 @@ export const MERCHANT_CATEGORY = {
   HOTEL: "hotel",
   /** 提供上机、包间等服务的网吧。 */
   INTERNET_CAFE: "internet_cafe",
+  /** 不在现有垂直模板内或采用综合经营的门店。 */
+  OTHER: "other",
 } as const;
 
 /** 商户经营品类的 Zod 校验器。 */
@@ -37,6 +39,10 @@ export const POINT_TYPE = {
   PRIVATE_ROOM: "private_room",
   /** 等位区或公共等待区。 */
   WAITING_AREA: "waiting_area",
+  /** 门店内的通用区域或具体位置。 */
+  AREA: "area",
+  /** 其他自定义点位。 */
+  OTHER: "other",
   /** 系统维护的独立门店网页入口。 */
   ONLINE: "online",
 } as const;
@@ -55,12 +61,11 @@ export const REVIEW_PLATFORM = {
   MEITUAN: "meituan",
 } as const;
 
-/** 评价平台字面量联合类型。 */
-export type ReviewPlatform =
-  (typeof REVIEW_PLATFORM)[keyof typeof REVIEW_PLATFORM];
+/** 评价平台稳定标识；内置平台使用预设值，自定义平台使用商户生成的稳定标识。 */
+export type ReviewPlatform = string;
 
-/** 评价平台 Zod 校验器。 */
-export const ReviewPlatformSchema = z.enum(REVIEW_PLATFORM);
+/** 评价平台 Zod 校验器；新门店可使用内置预设或自定义平台。 */
+export const ReviewPlatformSchema = z.string().trim().regex(/^[a-zA-Z0-9_-]{1,40}$/u);
 
 /** 顾客反馈的业务状态。 */
 export const REVIEW_FEEDBACK_STATUS = {
@@ -130,7 +135,33 @@ export const MerchantSchema = z.object({
 /** 商户数据类型。 */
 export type Merchant = z.infer<typeof MerchantSchema>;
 
-/** 顾客可以选择的菜品、房型、包厢或服务项目。 */
+/** 评价项目类型；旧类型保留读取兼容，新界面只写入通用类型。 */
+export const CATALOG_ITEM_TYPE = {
+  /** 实物商品。 */
+  PRODUCT: "product",
+  /** 房间、场地等体验空间。 */
+  SPACE: "space",
+  /** 多项内容组成的组合项目。 */
+  PACKAGE: "package",
+  /** 人工或技术服务。 */
+  SERVICE: "service",
+  /** 座位、机位或具体点位。 */
+  SEAT: "seat",
+  /** 未分类或由商户自定义名称的项目。 */
+  CUSTOM: "custom",
+  /** 旧版餐饮项目标识，仅用于历史数据兼容。 */
+  LEGACY_DISH: "dish",
+  /** 旧版房间项目标识，仅用于历史数据兼容。 */
+  LEGACY_ROOM: "room",
+} as const;
+
+/** 评价项目类型校验器。 */
+export const CatalogItemTypeSchema = z.enum(CATALOG_ITEM_TYPE);
+
+/** 评价项目类型字面量联合类型。 */
+export type CatalogItemType = z.infer<typeof CatalogItemTypeSchema>;
+
+/** 顾客可以选择的商品、服务、空间或其他评价项目。 */
 export const CatalogItemSchema = z.object({
   /** 体验项目稳定标识。 */
   id: z.string().min(1),
@@ -140,8 +171,10 @@ export const CatalogItemSchema = z.object({
   name: z.string().min(1),
   /** 项目事实描述，仅用于离线标签生成。 */
   description: z.string(),
-  /** 项目类型。 */
-  type: z.enum(["dish", "room", "package", "service", "seat"]),
+  /** 通用项目类型；未提供时落入其他类型。 */
+  type: CatalogItemTypeSchema.default(CATALOG_ITEM_TYPE.CUSTOM),
+  /** 商户自定义的类型展示名称，不改变稳定类型。 */
+  typeLabel: z.string().trim().max(24).optional(),
 });
 
 /** 体验项目数据类型。 */

@@ -1,6 +1,6 @@
 /** 按已授权的原生会话回读旧版本缺少的商户视图；原始模型输入及内部动作不可直接返回。 */
 import { z } from "zod";
-import type { HistoryExchange,HistoryStatus } from "@/domain/b1/history";
+import type { HistoryExchange,HistoryStatus,ProgressEntry } from "@/domain/b1/history";
 import { hostRequest } from "./host-chat";
 import { HostChatProjection,hostEvents,type PendingClarification } from "./host-chat-events";
 import { historyTitle } from "./host-chat-store";
@@ -79,7 +79,11 @@ export async function readLegacyTurns(upstream:string,datasource:string,active:s
       const projection=new HostChatProjection(event=>{
         if (event.type==="done") turn.answer=event.text;
         if (event.type==="error") turn.error=event.text;
-        if (event.type==="progress" && turn.progress.at(-1)!==event.text) turn.progress.push(event.text);
+        if (event.type==="progress" && event.text) {
+          const entry:ProgressEntry={kind:event.kind??"stage",text:event.text,...(event.tool?{tool:event.tool}:{})};
+          const previous=turn.progress.at(-1), previousText=typeof previous==="string"?previous:previous?.text;
+          if (entry.kind==="tool" || previousText!==entry.text) turn.progress.push(entry);
+        }
       });
       for await (const event of hostEvents(response)) {
         const state=projection.accept(event);

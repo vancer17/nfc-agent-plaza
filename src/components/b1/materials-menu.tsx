@@ -70,7 +70,7 @@ export function MaterialsMenu({onMeasure,onUpload,onWorkbook,onCamera,onAlbum,on
           <button type="button" role="menuitem" onClick={()=>select(onUpload)}><Paperclip size={18}/><span>上传经营表<small>CSV / XLSX · 最大 1 MB · 仅读取首张工作表</small></span></button>
         </div>
         {onWorkbook&&<div role="group" aria-label="单独分析报表"><p aria-hidden>单独分析报表</p>
-          <button type="button" role="menuitem" onClick={()=>select(onWorkbook)}><FileSpreadsheet size={18}/><span>仅分析这张表<small>新建独立的单表分析会话</small></span></button>
+          <button type="button" role="menuitem" onClick={()=>select(onWorkbook)}><FileSpreadsheet size={18}/><span>分析报表<small>单独查看这张报表的结果</small></span></button>
         </div>}
       </div>
     </dialog>

@@ -1,0 +1,94 @@
+/* 顶层对话框不参与墙内分屏布局。旧浏览器和低矮横屏靠视口右上角显示。 */
+.dialog {
+  position: fixed;
+  inset: 10px 10px auto auto;
+  width: 396px;
+  max-width: calc(100vw - 20px);
+  max-height: calc(100dvh - 20px);
+  padding: 0;
+  margin: 0;
+  overflow: hidden;
+  color-scheme: dark;
+  background: #202833;
+  color: #e8eef5;
+  border: 1px solid #424e5f;
+  border-radius: 10px;
+  box-shadow: 0 12px 40px #050a145c;
+  font-size: 13px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+@supports (position-anchor: --monitor-wall) and (max-height: anchor-size(height)) {
+  @media (min-height: 480px) {
+    section:has(> .dialog) { anchor-name: --monitor-wall; }
+    .dialog {
+      position-anchor: --monitor-wall;
+      inset: calc(anchor(top) + 10px) calc(anchor(right) + 10px) auto auto;
+      max-width: calc(anchor-size(width) - 20px);
+      max-height: calc(anchor-size(height) - 20px);
+    }
+  }
+}
+.dialog[open] { display: flex; flex-direction: column; }
+.dialog::backdrop { background: #080c134d; }
+.dialog header, .dialog h4 { display: flex; align-items: center; gap: 8px; }
+.dialog header {
+  flex: none;
+  background: #1a222e;
+  border-bottom: 1px solid #ffffff16;
+  padding: 8px 8px 8px 16px;
+}
+.dialog h2 { flex: none; font-size: 15px; font-weight: 600; }
+.dialog header span {
+  flex: 1;
+  color: #b1bece;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dialog button {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  cursor: pointer;
+  color: #c2ccda;
+  border-radius: 5px;
+}
+.dialog button:hover { background: #ffffff0d; color: white; }
+.dialog :focus-visible { outline: 2px solid #89bfff; outline-offset: -2px; }
+.body {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: #4d5765 transparent;
+  padding: 0 16px;
+  overflow-wrap: anywhere;
+}
+.body dl { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 6px; }
+.body dt, .body p { color: #b1bece; font-size: 12px; }
+.body dd { font-size: 14px; font-weight: 550; margin-top: 3px; }
+.body section, .overview, .body > p { padding-block: 14px; }
+.body section { border-top: 1px solid #ffffff16; }
+.body h3 { min-width: 0; font-size: 14px; font-weight: 600; }
+.body h3 svg { flex: none; color: #79d4ff; }
+.overview dd { font-size: 17px; }
+.overview div:first-child dd { color: #60dac1; }
+.body section + p { padding-top: 0; }
+
+.zoneHeader, .current { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
+.zoneHeader { justify-content:space-between; margin-bottom:10px; }
+.current { color:#60dac1; font-weight:600; font-size:14px; }
+.uncertain, .body .partial { color:#f6c887; font-weight:400; font-size:12px; }
+.body .period { color:#b1bece; font-size:12px; background:#19222e; padding:7px 16px; margin-inline:-16px; }
+.body .occupancy { grid-auto-flow:row; grid-template-columns:minmax(0, 1.6fr) 1fr 1fr; }
+.occupancy dd { font-size:16px; }
+.occupancy > div:first-child dd { color:#88d3ff; }
+.overview + p, .body > p + p { padding-top:0; }
+@media (max-width:400px) {
+  .occupancy dd { font-size:14px; }
+  .overview dd { font-size:15px; }
+}
+.srOnly { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }

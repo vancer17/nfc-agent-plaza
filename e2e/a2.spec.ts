@@ -5,10 +5,11 @@ import { readFile } from "node:fs/promises";
 import type { A2GenerationJob } from "../src/domain/a2/generation";
 import type { A2Record, A2Asset } from "../src/domain/a2/model";
 import type { ShopConfig } from "../src/domain/shops";
+import { reviewReady } from "../test/fixtures/review";
 
 /** 经营者使用独立 API 会话，顾客浏览器只访问公开服务。 */
 async function saveStore(manager: APIRequestContext, shop: ShopConfig): Promise<ShopConfig> {
-  const response = await manager.put("/api/merchant/shops/" + shop.merchant.id, { data: shop });
+  const response = await manager.put("/api/merchant/shops/" + shop.merchant.id, { data: reviewReady(shop) });
   expect(response.ok(), await response.text()).toBe(true);
   return (await response.json()).shop;
 }

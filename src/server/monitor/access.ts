@@ -2,7 +2,7 @@
 import "server-only";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
-import type { MonitorSource } from "@/domain/monitor";
+import type { MonitorConfig, MonitorSource } from "@/domain/monitor";
 import { ShopError } from "@/server/shops/http";
 import { readPrivateConfig, type PrivateMonitorConfig } from "./config";
 import { activeMonitorSession, registerMonitorSession, revokeMonitorSession } from "./repository";
@@ -14,13 +14,14 @@ const lifetime = 8 * 60 * 60;
 export async function privateConfig(): Promise<PrivateMonitorConfig> {
   try { return await readPrivateConfig(); }
   catch {
-    throw new ShopError(503, "监控未配置或配置不可用，请在边缘设备执行 npm run monitor:setup 并检查配置权限。");
+    throw new ShopError(503, "监控服务暂不可用，请联系管理员检查监控接入。");
   }
 }
 
 /** 从已核验会话的同一份私有配置取出指定门店的源别名。 */
-export function listMonitorSources(shopId: string, { sources }: PrivateMonitorConfig): MonitorSource[] {
-  return sources.filter(s => s.shopId === shopId).map(({ id, label, sub }) => ({ id, label, hasSub: !!sub }));
+export function listMonitorSources(shopId: string, { sources }: PrivateMonitorConfig, config: MonitorConfig): MonitorSource[] {
+  const names = new Map(config.cameras.map(c => [c.sourceId, c.name]));
+  return sources.filter(s => s.shopId === shopId).map(({ id, sub }) => ({ id, label: names.get(id)!, hasSub: !!sub }));
 }
 
 /** 生成带有效期的监控会话签名，访问码轮换会使原会话失效。 */

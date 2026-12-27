@@ -1,28 +1,30 @@
-/** 工作台监控入口。由边缘服务提供本店可用机位，工作台只保存分屏与画面顺序。 */
+/** 门店会话与同步。设备树和分屏各自维护版本，媒体来源由边缘服务提供。 */
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { LockKeyhole, ShieldCheck, VideoOff } from "lucide-react";
+import { ShieldCheck, VideoOff } from "lucide-react";
+import type { MonitorTree } from "@/domain/monitor-tree";
 import type { MonitorConfig, MonitorLayoutInput, MonitorSource } from "@/domain/monitor";
+import { MonitorHeading } from "./monitor-header";
 import { MonitorWall } from "./monitor-wall";
 import styles from "./monitor-console.module.css";
 
-/** 单店监控接口只返回源别名和机位布局。 */
-type Snapshot = { config: MonitorConfig; sources: MonitorSource[] };
-/** 视频墙标记最近一次可见变更是否来自轮询。 */
-type Preview = Snapshot & { updated?: boolean };
+/** 设备树与分屏独立保存，共用同一份视频源清单。 */
+type Snapshot = { config: MonitorConfig; sources: MonitorSource[]; tree: MonitorTree; unavailableShops?: string[] };
 const sessionPath = "/api/merchant/monitor-session";
 
 /** 拒绝回退已保存的布局版本。同版本下仍检查边缘清单、机位名称及自动分屏变化。 */
-function applyPoll(current: Preview | null, next: Snapshot): Preview {
+function applyPoll(current: Snapshot | null, next: Snapshot): Snapshot {
   if (!current) return next;
-  if (current.config.version > next.config.version) return current;
-  const { version, layout, cameras, order } = current.config;
-  if (version === next.config.version && layout === next.config.layout &&
-      JSON.stringify(cameras) === JSON.stringify(next.config.cameras) &&
-      JSON.stringify(order) === JSON.stringify(next.config.order) &&
-      JSON.stringify(current.sources) === JSON.stringify(next.sources)) return current;
-  return { ...next, updated: true };
+  // 迟到的轮询不能回滚任意一次独立提交，清单同版本增删依然需要处理。
+  const oldLayout = next.config.version < current.config.version;
+  const oldTree = next.tree.version < current.tree.version;
+  if ((oldLayout && next.tree.version <= current.tree.version) ||
+      (oldTree && next.config.version <= current.config.version)) return current;
+  const wall = oldLayout ? current : next;
+  const tree = oldTree ? current.tree : next.tree;
+  const merged = { ...wall, tree };
+  return JSON.stringify(current) === JSON.stringify(merged) ? current : merged;
 }
 
 /** 只展示应用接口的业务错误，避免输出网关原始响应。 */
@@ -31,10 +33,15 @@ async function responseMessage(response: Response): Promise<string> {
   return typeof data?.error === "string" ? data.error : "监控服务暂不可用。";
 }
 
-/** 同一组件仅服务一个 shopId。网页离开或锁定后不保留播放器及访问码。 */
-export function MonitorConsole({ shopId }: { shopId: string }) {
-  const path = "/api/merchant/shops/" + encodeURIComponent(shopId) + "/monitor";
-  const [snapshot, setSnapshot] = useState<Preview | null>(null);
+/** 同一组件仅服务一个门店范围。网页离开或锁定后不保留播放器及访问码。 */
+export function MonitorConsole({ shopId, shops, initialCamera, initialEdit }: {
+  shopId?: string;
+  initialCamera?: string;
+  initialEdit?: "tree" | "analytics";
+  shops: { id: string; name: string }[];
+}) {
+  const path = shopId ? "/api/merchant/shops/" + encodeURIComponent(shopId) + "/monitor" : "/api/merchant/monitor";
+  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(true);
   const [locked, setLocked] = useState(false);
@@ -75,7 +82,7 @@ export function MonitorConsole({ shopId }: { shopId: string }) {
         setSnapshot(current => applyPoll(current, data));
       } catch (e) {
         if (controller.signal.aborted) return;
-        setMessage(e instanceof Error && e.name === "Error" ? e.message : "暂时无法读取本店监控，请检查连接。");
+        setMessage(e instanceof Error && e.name === "Error" ? e.message : "暂时无法读取监控，请检查连接。");
       } finally {
         if (!controller.signal.aborted) {
           setBusy(false);
@@ -109,18 +116,6 @@ export function MonitorConsole({ shopId }: { shopId: string }) {
     }
   }
 
-  /** 锁定时先释放浏览器连接，再使当前会话失效。 */
-  async function logout(): Promise<void> {
-    lock();
-    setBusy(true);
-    try {
-      const r = await fetch(sessionPath, { method: "DELETE", signal: AbortSignal.timeout(8000) });
-      if (!r.ok) throw new Error();
-    } catch {
-      setMessage("已停止本页预览，未能清除会话，请重试锁定或清除站点数据。");
-    } finally { setBusy(false); }
-  }
-
   /** 仅提交用户可编辑的布局字段。版本冲突时由视频墙保留草稿和错误提示。 */
   async function save({ version, layout, order }: MonitorLayoutInput): Promise<boolean> {
     const signal = session.current?.signal;
@@ -135,39 +130,58 @@ export function MonitorConsole({ shopId }: { shopId: string }) {
     const data: Snapshot = await r.json();
     if (signal.aborted) return false;
     setMessage("");
-    setSnapshot(current => current && current.config.version > data.config.version ? current : data);
+    setSnapshot(current => current && applyPoll(current, data));
     return true;
+  }
+
+  /** 只向本店提交展示偏好。锁定后即使服务端已处理完也不再恢复页面。 */
+  async function saveTree(tree: MonitorTree): Promise<void> {
+    if (!shopId) throw new Error("请选择单个门店管理设备。");
+    const signal = session.current?.signal;
+    if (!signal || signal.aborted) return;
+    let response: Response;
+    try {
+      response = await fetch(path + "/tree", {
+        method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(tree),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+      });
+    } catch { throw new Error("设备设置保存失败，请检查与门店服务的连接。"); }
+    if (signal.aborted || revoked(response.status)) return;
+    if (!response.ok) {
+      if (response.status === 409) setRefresh(n => n + 1);
+      throw new Error(await responseMessage(response));
+    }
+    const data: { tree: MonitorTree } = await response.json();
+    if (!signal.aborted) setSnapshot(current => current && current.tree.version <= data.tree.version
+      ? { ...current, tree: data.tree } : current);
   }
 
   const prompt = <section className={styles.prompt}>
     {locked ? <>
       <ShieldCheck size={34} aria-hidden />
       <h2>解锁门店监控</h2>
-      <p>请输入边缘设备的监控访问码，本次解锁有效期为 8 小时。</p>
+      <p>请输入监控访问码，解锁后 8 小时内有效。</p>
       <form onSubmit={unlock} className={styles.choices}>
         <input type="password" name="accessKey" autoComplete="off" aria-label="监控访问码" placeholder="监控访问码" required maxLength={128} />
         <button type="submit" className="b-button-primary" disabled={busy}>{busy ? "验证中" : "解锁"}</button>
       </form>
       {message && <p role="alert">{message}</p>}
-    </> : busy ? <p role="status">正在读取本店监控…</p> : <>
+    </> : busy ? <p role="status">正在读取监控…</p> : <>
       <VideoOff size={30} aria-hidden />
       <h2>暂时无法查看监控</h2>
       <p role="alert">{message}</p>
-      <p>门店 ID　<code>{shopId}</code></p>
       <button className="b-button-secondary" onClick={() => setRefresh(n => n + 1)}>重新连接</button>
     </>}
   </section>;
 
-  if (locked || !snapshot) return prompt;
-  return <div className={styles.console}>
-    {message && prompt}
-    <MonitorWall shopId={shopId} {...snapshot} paused={!!message} onSave={save} onLocked={lock} />
-    <div className={styles.bottom}>
-      <span role="status">{message ? "预览已暂停，30 秒后自动重试。"
-        : !snapshot.config.cameras.some(/** 暂时没有画面时告知自动刷新周期。 */ camera => camera.enabled)
-          ? "每 30 秒自动检查视频源"
-          : snapshot.updated ? "已同步本店画面与布局。" : "实时预览 · 本机不录像"}</span>
-      <button onClick={logout}><LockKeyhole size={14} aria-hidden />锁定监控</button>
-    </div>
-  </div>;
+  // 校验中断时保留布局草稿，卸载视频与结果订阅。所有状态沿用同一套门店标题。
+  return <>
+    {(!snapshot || message) && <>
+      <MonitorHeading shopId={shopId} shops={shops} />
+      {prompt}
+      {snapshot && <p role="status">预览已暂停，正在自动重试。</p>}
+    </>}
+    {snapshot && <MonitorWall shopId={shopId} shops={shops} {...snapshot} paused={!!message}
+      initialCamera={initialCamera} initialEdit={initialEdit} onSave={save} onSaveTree={saveTree} onLocked={lock} />}
+  </>;
 }

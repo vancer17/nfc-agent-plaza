@@ -1,0 +1,18 @@
+# B1 隧道客户端配置。复制到 /etc/nfc-agent-plaza/b1/ssh_config。
+Host b1-host
+  HostName 192.168.10.44
+  User codexcli
+  Port 22
+  IdentityFile /run/secrets/b1-tunnel-identity
+  UserKnownHostsFile /run/secrets/b1-known-hosts
+  IdentitiesOnly yes
+  StrictHostKeyChecking yes
+  ExitOnForwardFailure yes
+  BatchMode yes
+  ServerAliveInterval 12
+  ServerAliveCountMax 3
+  ConnectTimeout 6
+  # 将远端 B1 Host 映射到工作台回环端口。
+  LocalForward 127.0.0.1:18766 127.0.0.1:8766
+  # 将本机工作台映射到远端回环端口。
+  RemoteForward 127.0.0.1:18767 127.0.0.1:3189

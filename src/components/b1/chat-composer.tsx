@@ -34,19 +34,51 @@ function restore(key:string):StoredDraft{
 export function clearComposer(key:string){
   try{sessionStorage.removeItem(key);sessionStorage.removeItem(key+":file");}catch{/* 禁用存储仍能发送。 */}
 }
+/** 首次提问受理后草稿和附件随会话迁移，等到有正式答复才清理。 */
+export function bindComposer(from:string,to:string){
+  if(from===to)return;
+  try{
+    for(const suffix of ["",":file"]){
+      const value=sessionStorage.getItem(from+suffix);
+      if(value!==null)sessionStorage.setItem(to+suffix,value);
+    }
+    clearComposer(from);
+  }catch{/* 存储不可用时仍保留本轮提问。 */}
+}
+/** 推荐问题可直接提交。将问题保存为可修改的草稿，同时保留用户已编写的内容。 */
+export function rememberPrompt(key:string,text:string){
+  try{
+    const draft=restore(key);
+    if(!draft.text&&!draft.pin&&!draft.references.length)sessionStorage.setItem(key,JSON.stringify({...draft,text}));
+  }catch{/* 禁用标签页存储时仍可提问。 */}
+}
 interface ComposerProps {
   storageKey:string;question?:Clarification;hasThread:boolean;
-  address?:string;shopId:string;shopName:string;mapPin?:ShopMapPin;locationQuestion?:boolean;
+  address?:string;shopId?:string;shopName:string;mapPin?:ShopMapPin;locationQuestion?:boolean;
   getLocation:()=>SpaceLocation;onSend:(input:UserInput)=>Promise<boolean>;
 }
 const subscribeHydration=()=>()=>{};
+/** 未开通时只呈现输入区，不初始化上传、附件监听或草稿提交。 */
+export function InactiveComposer({allShops=false}:{allShops?:boolean}){
+  return <div className={styles.composer+" "+styles.inactive}>
+    <textarea disabled rows={2} aria-label="想分析的经营问题" placeholder={allShops?"暂未开通跨店诊断":"当前门店暂未开通智能诊断"}/>
+    <div className={styles.controls}>
+      {!allShops&&<button type="button" disabled className={spaceStyle.add}><Plus size={16} aria-hidden/>添加文件</button>}
+      <button type="button" disabled className={styles.send} aria-label="发送经营问题"><ArrowUp size={18} aria-hidden/></button>
+    </div>
+  </div>;
+}
 export function ReplyComposer(props:ComposerProps){
   // 草稿含当前标签页私有数据，首次服务端渲染与客户端水合共用空状态。
   const ready=useSyncExternalStore(subscribeHydration,()=>true,()=>false);
   return ready?<DraftComposer {...props}/>:null;
 }
 function DraftComposer({storageKey,question,hasThread,onSend,address="",shopId,shopName,mapPin,locationQuestion=false,getLocation}:ComposerProps){
-  const [draft,setDraft]=useState(()=>restore(storageKey));
+  const [draft,setDraft]=useState(()=>{
+    const saved=restore(storageKey);
+    // 跨店只允许提问和回答追问，不能从旧草稿引入单店文件或位置。
+    return shopId?saved:{...saved,pin:undefined,references:[]};
+  });
   const [error,setError]=useState(""),[picker,setPicker]=useState(false),[camera,setCamera]=useState(false);
   const capture=useRef<HTMLInputElement>(null),album=useRef<HTMLInputElement>(null),localFiles=useRef<HTMLInputElement>(null);
   const sending=useRef(false);
@@ -63,7 +95,7 @@ function DraftComposer({storageKey,question,hasThread,onSend,address="",shopId,s
       update({references:refs.sort((a,b)=>(a.order??0)-(b.order??0))});
     }
   },[update]);
-  const uploads=useComposerUploads(storageKey,"/api/merchant/shops/"+encodeURIComponent(shopId)+"/diagnosis/workspace",onUploaded);
+  const uploads=useComposerUploads(storageKey,shopId?"/api/merchant/shops/"+encodeURIComponent(shopId)+"/diagnosis/workspace":null,onUploaded);
   const pending=uploads.jobs;
   const setReferences=useCallback((items:FileRef[])=>{
     const unique=[...new Map(items.map(item=>[item.id,item])).values()];
@@ -124,38 +156,38 @@ function DraftComposer({storageKey,question,hasThread,onSend,address="",shopId,s
       location:draft.pin&&point?{label:draft.pin.label,latitude:point.lat,longitude:point.lng}:undefined});
   }
   return <form className={styles.composer} onSubmit={submit}><div className={styles.composerFields}>
-    <DraftAttachments files={draft.references} jobs={uploads.pending} shopId={shopId} getLocation={getLocation}
-      onRemove={id=>update({references:current.current.references.filter(file=>file.id!==id)})} onCancel={uploads.remove} onRetry={uploads.retry}/>
+    {shopId&&<DraftAttachments files={draft.references} jobs={uploads.pending} shopId={shopId} getLocation={getLocation}
+      onRemove={id=>update({references:current.current.references.filter(file=>file.id!==id)})} onCancel={uploads.remove} onRetry={uploads.retry}/>}
     {question?<div className={styles.clarify}><h3>你的答复</h3>
       {question.questions.map((item,i)=><fieldset key={i} className={styles.answerGroup} aria-label={item}>
         {question.questions.length>1&&<legend>第 {i+1} 题</legend>}
         {businessChoices(question.choices?.[i]).length>0&&<div className={styles.prompts}>{businessChoices(question.choices?.[i]).map((choice,j)=>question.multiSelect?.[i]?
           <label key={j} className={styles.checkChoice}><input type="checkbox" aria-label={choice} checked={!!selected?.[i].includes(choice)} onChange={()=>select(i,choice)}/>{choice}</label>:
           <button key={j} type="button" aria-pressed={!!selected?.[i].includes(choice)} onClick={()=>select(i,choice)}>{choice}</button>)}</div>}
-        <textarea aria-label={item} value={draft.answers[i]||""} rows={2} maxLength={1200} onPaste={e=>paste(e,i)}
-          onChange={e=>{const answers=[...draft.answers];answers[i]=e.target.value;update({answers});}} placeholder="填写你掌握的情况，或附上相关资料…"/>
+        <textarea aria-label={item} value={draft.answers[i]||""} rows={2} maxLength={1200} onPaste={shopId?e=>paste(e,i):undefined}
+          onChange={e=>{const answers=[...draft.answers];answers[i]=e.target.value;update({answers});}} placeholder={shopId?"填写你掌握的情况，或附上相关资料…":"填写你掌握的情况…"}/>
       </fieldset>)}
-      {locationQuestion&&<button type="button" className={tools.quickMeasure} onClick={()=>setPicker(true)}><MapPin size={14}/>在地图上标注门店入口</button>}
-    </div>:<textarea aria-label="想分析的经营问题" rows={2} maxLength={4000} onPaste={e=>paste(e)} value={draft.text}
-      placeholder={hasThread?"继续追问，或补充你观察到的情况…":"想了解门店的哪些经营变化？"}
+      {shopId&&locationQuestion&&<button type="button" className={tools.quickMeasure} onClick={()=>setPicker(true)}><MapPin size={14}/>在地图上标注门店入口</button>}
+    </div>:<textarea aria-label="想分析的经营问题" rows={2} maxLength={4000} onPaste={shopId?e=>paste(e):undefined} value={draft.text}
+      placeholder={hasThread?"继续追问，或补充你观察到的情况…":shopId?"想了解门店的哪些经营变化？":"想了解各家门店的哪些变化？"}
       onKeyDown={e=>{if(e.key==="Enter"&&!e.shiftKey&&!e.nativeEvent.isComposing){e.preventDefault();e.currentTarget.form?.requestSubmit();}}}
       onChange={e=>update({text:e.target.value})}/>}
-    {picker&&<MapPinPicker shopId={shopId} shopName={shopName} address={address} value={draft.pin??mapPin} valueLabel={draft.pin?"本次会话入口":"已保存入口"}
+    {shopId&&<>{picker&&<MapPinPicker shopId={shopId} shopName={shopName} address={address} value={draft.pin??mapPin} valueLabel={draft.pin?"本次会话入口":"已保存入口"}
       onSelect={pin=>{update({pin});setPicker(false);}} onClose={()=>setPicker(false)}/>}
     {draft.pin&&<div className={styles.fileInfo}><MapPin size={14}/><span>{draft.pin.label} · 本次会话</span><button type="button" aria-label="移除入口标注" onClick={()=>update({pin:undefined})}><X size={14}/></button></div>}
     <input hidden ref={localFiles} multiple type="file" accept={acceptedFiles} aria-label="选择本机资料文件" onChange={e=>{addFiles(Array.from(e.target.files||[]));e.target.value="";}}/>
     <input hidden ref={capture} type="file" capture="environment" accept={photoAccept} aria-label="拍摄门店照片文件" onChange={e=>{addFiles(Array.from(e.target.files||[]));e.target.value="";}}/>
     <input hidden ref={album} type="file" accept={photoAccept} aria-label="选择门店照片文件" onChange={e=>{addFiles(Array.from(e.target.files||[]));e.target.value="";}}/>
-    {camera&&<DesktopCamera onPhoto={file=>addFiles([file])} onChoose={()=>album.current?.click()} onClose={()=>setCamera(false)}/>}
+    {camera&&<DesktopCamera onPhoto={file=>addFiles([file])} onChoose={()=>album.current?.click()} onClose={()=>setCamera(false)}/>}</>}
     {error&&<p className={styles.error} role="alert">{error}</p>}
     </div><div className={styles.controls+" "+tools.footer}><div className={tools.toolsRow}>
-      {space&&<button type="button" className={spaceStyle.add} aria-haspopup="dialog" onClick={()=>{
+      {shopId?<>{space&&<button type="button" className={spaceStyle.add} aria-haspopup="dialog" onClick={()=>{
         const originalRefs=current.current.references;
         space.open({mode:"pick",...getLocation(),selected:originalRefs,
           onChoose:items=>setReferences([...items,...current.current.references.filter(item=>!originalRefs.some(ref=>ref.id===item.id))])});
       }}><Plus size={16}/>添加文件</button>}
       <button type="button" className={field.cameraTrigger} aria-label="从设备上传文件" title="从设备上传文件" onClick={()=>localFiles.current?.click()}><Upload size={17}/></button>
-      <button type="button" className={field.cameraTrigger} aria-label="拍摄门店现场" title="拍摄门店现场" onClick={openCamera}><Camera size={17}/></button>
+      <button type="button" className={field.cameraTrigger} aria-label="拍摄门店现场" title="拍摄门店现场" onClick={openCamera}><Camera size={17}/></button></>:<small className={styles.scope}>切换到单店后可添加文件</small>}
     </div><div className={styles.actions}>
       {question&&<button type="button" className={styles.skip} disabled={!!uploads.pending.length} onClick={()=>void send({skip:true,clarificationId:question.id,message:"本次跳过，按已有资料继续。"})}>本次跳过</button>}
       <button disabled={!canSubmit} className={question?styles.continue:styles.send} aria-label={question?"提交补充信息":"发送经营问题"}>{question?"提交并继续":<ArrowUp size={18} aria-hidden/>}</button>

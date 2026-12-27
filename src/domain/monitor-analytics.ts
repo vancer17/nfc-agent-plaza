@@ -1,5 +1,6 @@
 /** 监控台匿名客流契约。规则和检测框用原画面的归一化坐标，禁止携带视频源地址。 */
 import { z } from "zod";
+import { trafficStates } from "./traffic-display";
 import { MONITOR_LIMITS, monitorIdSchema } from "./monitor";
 
 const unit = z.number().min(0).max(1);
@@ -99,6 +100,8 @@ export type AnalysisConfig = z.infer<typeof analysisConfigSchema>;
 /** 单次已确认的匿名轨迹检测。 */
 export const analysisBoxSchema = z.strictObject({
   trackId: natural,
+  /** 弱实测续显和短时遮挡，正常实测框不带该字段。 */
+  state: z.enum(["weak", "held"]).optional(),
   xyxy: z.tuple([unit, unit, unit, unit]).refine(
     /** 退化框和倒置框使本次结果失效。 */
     ([x, y, u, v]) => x < u && y < v,
@@ -107,13 +110,43 @@ export const analysisBoxSchema = z.strictObject({
 });
 /** 仅当次跟踪段有效的检测框。 */
 export type AnalysisBox = z.infer<typeof analysisBoxSchema>;
-/** 机位计数和每区已完成访问的累计时长。 */
+const seconds = z.number().nonnegative();
+const dailySeconds = seconds.max(86400);
+/** 北京时间当日 0 点至观测时刻的区域汇总。定位未知和未采集的区间不进入人数或有人率的分母。 */
+export const zoneOccupancySchema = z.strictObject({
+  current: natural, uncertain: natural, p95: natural.nullable(),
+  personSeconds: seconds, occupiedSeconds: dailySeconds, emptySeconds: dailySeconds,
+  validSeconds: dailySeconds, unknownSeconds: dailySeconds, elapsedSeconds: dailySeconds,
+}).refine(zone =>
+  // 边缘服务分别保留毫秒，合并时间时为舍入误差留少量余地。
+  Math.abs(zone.occupiedSeconds + zone.emptySeconds - zone.validSeconds) <= .01 &&
+  zone.validSeconds + zone.unknownSeconds <= zone.elapsedSeconds + .01 &&
+  zone.occupiedSeconds <= zone.personSeconds + .01 &&
+  (zone.validSeconds > 0 ? zone.p95 !== null : zone.p95 === null && zone.personSeconds === 0));
+export type ZoneOccupancy = z.infer<typeof zoneOccupancySchema>;
+
+/** 历史统计口径。完成的停留总时长含可推定的短暂缺测。 */
+const visitTotals = z.strictObject({
+  entries: natural, visits: natural, dwellSeconds: seconds,
+});
+const zoneTotals = visitTotals.extend({ key: monitorIdSchema, current: natural, occupancy: zoneOccupancySchema.optional() });
+const activeVisit = z.strictObject({
+  trackId: natural, seconds, estimatedSeconds: seconds, partial: z.boolean(),
+}).refine(visit => visit.estimatedSeconds <= visit.seconds + 1e-6);
+const zoneVisits = zoneTotals.extend({
+  scheme: z.literal(2), estimatedSeconds: seconds, legacy: visitTotals.optional(),
+  active: activeVisit.array().max(200),
+}).refine(zone => zone.estimatedSeconds <= zone.dwellSeconds + 1e-6 &&
+  zone.active.length <= zone.current && new Set(zone.active.map(visit => visit.trackId)).size === zone.active.length);
+
+/** 重叠区域独立计数，每个区域内的确认和待确认人数之和不能超过同一观测的总人数。 */
 export const analysisSummarySchema = z.strictObject({
   current: natural, entries: natural, exits: natural,
-  zones: z.strictObject({
-    key: monitorIdSchema, current: natural, entries: natural, visits: natural, dwellSeconds: z.number().nonnegative(),
-  }).array().max(16),
-});
+  doorStatus: z.enum(trafficStates).optional(), interrupted: z.boolean().optional(),
+  zones: z.union([zoneVisits, zoneTotals]).array().max(16),
+}).refine(summary => new Set(summary.zones.map(zone => zone.key)).size === summary.zones.length &&
+  summary.zones.every(zone => (!("scheme" in zone) || zone.current <= summary.current) &&
+    (!zone.occupancy || zone.occupancy.current + zone.occupancy.uncertain <= summary.current)));
 /** 匿名统计汇总。 */
 export type AnalysisSummary = z.infer<typeof analysisSummarySchema>;
 /** 网格按从左至右、从上至下的顺序存放人秒和经过次数。 */
@@ -124,13 +157,16 @@ export const analysisHeatSchema = z.strictObject({
 });
 /** 机位热力。 */
 export type AnalysisHeat = z.infer<typeof analysisHeatSchema>;
+/** 当日累积网格只计人秒，不依赖轨迹入格次数。 */
+const dayHeatSchema = analysisHeatSchema.omit({ passages: true }).extend({ validSeconds: dailySeconds });
+export type DailyHeat = z.infer<typeof dayHeatSchema>;
 /** 快照携带采集代次及帧时钟，摘要与热力缺失时不能解释为零。 */
 export const analysisItemSchema = z.strictObject({
   ...binding, revision: z.int().positive(), streamEpoch: z.string().regex(/^[a-zA-Z0-9_.:-]{1,128}$/),
   seq: natural, rtpTimestamp: natural.max(0xffffffff), ageMs: natural,
   reduced: z.boolean().optional(),
   status: z.enum(["ok", "offline", "starting", "stale"]), boxes: analysisBoxSchema.array().max(200),
-  summary: analysisSummarySchema.optional(), heat: analysisHeatSchema.optional(),
+  summary: analysisSummarySchema.optional(), heat: analysisHeatSchema.optional(), dayHeat: dayHeatSchema.optional(),
 });
 /** 一路分析的最新观测。 */
 export type AnalysisItem = z.infer<typeof analysisItemSchema>;

@@ -43,6 +43,8 @@ export function MapPinPicker({
   const geocoder = useRef<GeoSearchBoxHandle>(null);
   const pointCheck = useRef<AbortController | null>(null);
   const areaRequest = useRef<AbortController | null>(null);
+  const reverseRequest = useRef<AbortController | null>(null);
+  const areaChosen = useRef(false);
   // 异步区域与设备位置回执只在初始视野或用户明确回到该位置时调整相机。
   const camera = useRef<"auto" | "device" | "region" | "user">(value ? "user" : "auto");
   const [scope, setScope] = useState(() => readScope(address, true));
@@ -105,6 +107,38 @@ export function MapPinPicker({
   }, [endpoint, scope]);
 
   useEffect(() => {
+    const at = device.position;
+    if (!at || scope.city || scope.district || areaChosen.current) return;
+    const { lat, lng } = at;
+    const abort = new AbortController();
+    reverseRequest.current = abort;
+    const timeout = setTimeout(() => abort.abort(), 6500);
+    /** 地址未写明城市时根据设备坐标补全搜索范围，用户手动选择后不再回填。 */
+    async function lookupArea() {
+      try {
+        const found = await shopRequest<{ area: Scope | null }>(endpoint, {
+          method: "POST",
+          signal: abort.signal,
+          body: JSON.stringify({ mode: "reverse", point: { lat, lng } }),
+        });
+        if (abort.signal.aborted || areaChosen.current) return;
+        if (found.area?.city || found.area?.district) setScope(found.area);
+      } catch {
+        // 设备反查失败时仍由经营者手动选择城市。
+      } finally {
+        clearTimeout(timeout);
+        if (reverseRequest.current === abort) reverseRequest.current = null;
+      }
+    }
+    void lookupArea();
+    return () => {
+      clearTimeout(timeout);
+      abort.abort();
+      if (reverseRequest.current === abort) reverseRequest.current = null;
+    };
+  }, [device.position, endpoint, scope.city, scope.district]);
+
+  useEffect(() => {
     if (!map) return;
     const at = device.position;
     if (at && (camera.current === "auto" || camera.current === "device")) {
@@ -127,6 +161,8 @@ export function MapPinPicker({
 
   function changeScope(text: string) {
     areaRequest.current?.abort();
+    reverseRequest.current?.abort();
+    areaChosen.current = true;
     geocoder.current?.clear();
     cancelDraft();
     setScopeNotice("");

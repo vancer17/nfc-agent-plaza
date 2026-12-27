@@ -70,7 +70,7 @@ test("高分链路生成、编辑、确认并回流商家" /** 验证顾客表�
   ).toBeVisible();
 
   const note = page.getByRole("textbox", { name: /补充一句/ });
-  await expect(note).toHaveAttribute("placeholder", /这顿饭/);
+  await expect(note).toHaveAttribute("placeholder", /这次到店/);
   await page.getByRole("button", { name: /红烧牛肉面/ }).click();
   await expect(note).toHaveAttribute("placeholder", /红烧牛肉面/);
   await page.getByRole("button", { name: "等位快" }).click();

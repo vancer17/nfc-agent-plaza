@@ -90,7 +90,7 @@ it("相册仅显示可见的门店照片，浏览器后退逐层恢复原分类�
   const album = dialog("门店相册");
   expect(within(album).getAllByRole("button", { name: /大图/ })).toHaveLength(3);
   expect(within(album).queryByRole("button", { name: "后厨" })).not.toBeInTheDocument();
-  click("环境");
+  click("店内环境");
   expect(within(album).getAllByRole("button", { name: /大图/ })).toHaveLength(2);
   click(/查看包间大图/);
   const viewer = dialog("商家照片");
@@ -100,7 +100,7 @@ it("相册仅显示可见的门店照片，浏览器后退逐层恢复原分类�
   history.back();
   await closed("商家照片");
   expect(button(/查看包间大图/)).toHaveFocus();
-  expect(button("环境")).toHaveAttribute("aria-pressed", "true");
+  expect(button("店内环境")).toHaveAttribute("aria-pressed", "true");
   history.back();
   await closed("门店相册");
   expect(button("相册 3")).toHaveFocus();
@@ -151,4 +151,19 @@ it("预览使用商家照片地址，关闭内层弹窗不退出预览", async (
   expect(onClose).not.toHaveBeenCalled();
   click("关闭预览");
   await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+});
+
+it("门店项目类型使用通用名称和商户自定义显示名，不按行业改写为菜品或包厢", () => {
+  const withItems = {
+    ...shop,
+    items: [
+      { id: "food", merchantId: shop.merchant.id, type: "product" as const, typeLabel: "餐品", name: "招牌面", description: "" },
+      { id: "space", merchantId: shop.merchant.id, type: "space" as const, name: "安静空间", description: "" },
+    ],
+  };
+  render(<Storefront shop={withItems} card={card} />);
+  expect(screen.getByText("餐品")).toBeInTheDocument();
+  expect(screen.getAllByText("空间").length).toBeGreaterThan(0);
+  expect(screen.queryByText("菜品")).not.toBeInTheDocument();
+  expect(screen.queryByText("包厢")).not.toBeInTheDocument();
 });

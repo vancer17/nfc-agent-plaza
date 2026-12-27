@@ -1,3 +1,4 @@
+import { shopDatasourceId } from "./host-datasource";
 /** 原生文件清单与门店归属。按当前会话取文件，报告还需核对产生它的原生轮次。 */
 import { basename, extname } from "node:path/posix";
 import { z } from "zod";
@@ -20,8 +21,8 @@ export function safeArtifactPath(path: string | null): path is string {
 export function ownedArtifactPrefix(owner: string, shop: string, sessionId: string | null): string {
   requireOwnedShop(owner, shop);
   if (!z.uuid().safeParse(sessionId).success) throw new ShopError(400, "分析会话链接格式无效。");
-  const datasource = process.env.B1_HOST_DATASOURCE_ID;
-  if (!datasource || process.env.B1_HOST_SHOP_ID !== shop) throw new ShopError(404, "找不到本店的分析文件。");
+  const datasource = shopDatasourceId(shop);
+  if (!datasource) throw new ShopError(404, "找不到本店的分析文件。");
   const session = withShopDb(db => {
     if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='b1_host_sessions'").get()) return;
     return db.prepare("SELECT upstream FROM b1_host_sessions WHERE id=? AND owner=? AND shop=? AND datasource=?")

@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ShopConfig } from "@/domain/shops";
 import { copyText } from "@/lib/clipboard";
 import { EntryEditor } from "./entry-editor";
-import { StorefrontLinks } from "./storefront-links";
 
 vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn().mockResolvedValue(true) }));
 afterEach(() => vi.unstubAllGlobals());
@@ -20,19 +19,18 @@ describe("管理页分开工作台体验与真实顾客分享", () => {
     const url = "https://customer.example/s/shop-one";
     const qrUrl = "/api/stores/shop-one/qr";
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ url, qrUrl })));
-    render(<StorefrontLinks shop={saved} dirty />);
-    const home = within(screen.getByRole("region", { name: "顾客主页" }));
+    render(<EntryEditor shop={saved} saved={saved} onChange={vi.fn()} />);
+    const home = within(screen.getByRole("group", { name: "点位入口 · 一号桌" }));
     const experience = home.getByRole("link", { name: "在工作台体验" });
-    expect(experience).toHaveAttribute("href", "/merchant/stores/shop-one/experience");
+    expect(experience).toHaveAttribute("href", "/merchant/stores/shop-one/experience/point/TABLE1");
     expect(experience).not.toHaveAttribute("target");
-    expect(home.getByText(/预览门店首页/)).toBeVisible();
-    const publicLink = await home.findByRole("link", { name: "以顾客身份打开 · 新窗口" });
+    const publicLink = await home.findByRole("link", { name: /以顾客身份打开门店首页/ });
     expect(publicLink).toHaveAttribute("target", "_blank");
     expect(publicLink).toHaveAttribute("href", url);
     fireEvent.click(home.getByRole("button", { name: "复制链接" }));
     expect(await home.findByRole("status")).toHaveTextContent("顾客链接已复制");
     expect(copyText).toHaveBeenCalledWith(url);
-    fireEvent.click(home.getByRole("button", { name: "手机扫码" }));
+    fireEvent.click(home.getByRole("button", { name: "显示二维码" }));
     expect(home.getByRole("img", { name: "顾客页面二维码" })).toHaveAttribute("src", qrUrl);
   });
 
@@ -61,15 +59,15 @@ describe("管理页分开工作台体验与真实顾客分享", () => {
 
   it("分享接口不可用时仍可从工作台打开已发布门店", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ error: "无法分享" }, { status: 503 })));
-    render(<StorefrontLinks shop={saved} />);
+    render(<EntryEditor shop={saved} saved={saved} onChange={vi.fn()} />);
     expect(await screen.findByRole("alert")).toHaveTextContent("无法分享");
-    expect(screen.getByRole("link")).toHaveAttribute("href", "/merchant/stores/shop-one/experience");
+    expect(screen.getByRole("link")).toHaveAttribute("href", "/merchant/stores/shop-one/experience/point/TABLE1");
   });
 
   it.each(["draft", "paused"] as const)("%s 门店保留编辑，不暴露工作台体验和公开地址", status => {
     const shop = { ...saved, status };
     vi.stubGlobal("fetch", vi.fn());
-    render(<><StorefrontLinks shop={shop} /><EntryEditor shop={shop} saved={shop} onChange={vi.fn()} /></>);
+    render(<EntryEditor shop={shop} saved={shop} onChange={vi.fn()} />);
     expect(screen.queryByRole("link")).toBeNull();
     expect(fetch).not.toHaveBeenCalled();
   });

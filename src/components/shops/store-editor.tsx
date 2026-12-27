@@ -5,11 +5,11 @@ import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, ChevronRight, Eye } from "lucide-react";
 import { isShopAppOpen, type ShopConfig } from "@/domain/shops";
+import { merchantExperienceHref } from "@/components/agent-experience/merchant-experience";
 import { EntryEditor } from "./entry-editor";
-import { StorefrontLinks } from "./storefront-links";
+import { WorkspaceExperienceLink } from "./storefront-links";
 import { EvaluationEditor } from "./evaluation-editor";
 import { ShopPhotoEditor } from "./photo-editor";
-import { ShopCover } from "./store-gallery";
 import { StoreMapField } from "./store-map-field";
 import { clearDraft, keepDraft, readDraft, type StoreDraft } from "./store-draft";
 import { StoreDraftRecovery } from "./store-draft-recovery";
@@ -19,17 +19,17 @@ import { CATEGORY_LABELS, errorText, SHOP_ENDPOINT, shopRequest, STATUS_LABELS, 
 import styles from "./stores.module.css";
 import layout from "./directory-editor.module.css";
 
-const TABS = { info: "门店资料", catalog: "评价对象", album: "门店相册", entries: "应用与入口" } as const;
-type Tab = keyof typeof TABS;
+type Section = "info" | "catalog" | "album" | "entries";
 
 /** 保存前定位常见缺项，便于经营者在对应分区完成输入。 */
-function incomplete(shop: ShopConfig): { tab: Tab; message: string } | null {
-  if (!shop.merchant.name.trim()) return { tab: "info", message: "请填写门店名称。" };
-  if (shop.items.some((item) => !item.name.trim())) return { tab: "catalog", message: "有评价对象尚未填写名称，请在对象列表中选择并补全。" };
-  if (shop.facts.some((fact) => !fact.dimension.trim() || !fact.label.trim())) return { tab: "catalog", message: "请补全事实选项中的维度名称和顾客可选描述。" };
-  if (shop.cards.some((card) => !card.pointLabel.trim())) return { tab: "entries", message: "请给每个顾客入口填写点位名称。" };
-  if (shop.merchant.reviewTargets.some((target) => !URL.canParse(target.webUrl) || new URL(target.webUrl).protocol !== "https:")) return { tab: "entries", message: "请输入以 https:// 开头的有效平台地址，或清空未使用的平台。" };
-  if (isShopAppOpen(shop, "a1") && !shop.facts.some((fact) => fact.itemId === null && fact.enabled)) return { tab: "catalog", message: "至少启用一个门店通用事实后即可开通到店评价。" };
+function incomplete(shop: ShopConfig): { section: Section; message: string } | null {
+  if (!shop.merchant.name.trim()) return { section: "info", message: "请填写门店名称。" };
+  if (shop.items.some((item) => !item.name.trim())) return { section: "catalog", message: "有评价项目尚未填写名称，请在项目列表中选择并补全。" };
+  if (shop.facts.some((fact) => !fact.label.trim())) return { section: "catalog", message: "请补全评价项中顾客可勾选的描述。" };
+  if (shop.cards.some((card) => !card.pointLabel.trim())) return { section: "entries", message: "请给每个顾客入口填写点位名称。" };
+  if (shop.merchant.reviewTargets.some((target) => !target.displayName.trim())) return { section: "entries", message: "请给自定义评价平台填写平台名称。" };
+  if (shop.merchant.reviewTargets.some((target) => !URL.canParse(target.webUrl) || new URL(target.webUrl).protocol !== "https:")) return { section: "entries", message: "请输入以 https:// 开头的有效平台地址，或清空未使用的平台。" };
+  if (isShopAppOpen(shop, "a1") && !shop.facts.some((fact) => fact.enabled)) return { section: "catalog", message: "请至少启用一个通用或项目专属评价项后再开通到店评价。" };
   return null;
 }
 
@@ -38,7 +38,6 @@ export function StoreEditor({ id, draftKey }: { id: string; draftKey: string }) 
   const [saved, setSaved] = useState<ShopConfig | null>(null);
   const [shop, setShop] = useState<ShopConfig | null>(null);
   const [recovery, setRecovery] = useState<StoreDraft | null>(null);
-  const [tab, setTab] = useState<Tab>("info");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
@@ -47,7 +46,20 @@ export function StoreEditor({ id, draftKey }: { id: string; draftKey: string }) 
   const [previewOpen, setPreviewOpen] = useState(false);
   const [directoryHref, setDirectoryHref] = useState("/merchant/stores");
   const saving = useRef(false);
+  const infoSection = useRef<HTMLElement>(null);
+  const catalogSection = useRef<HTMLDivElement>(null);
+  const albumSection = useRef<HTMLDivElement>(null);
+  const entriesSection = useRef<HTMLDivElement>(null);
   const dirty = !!shop && shop !== saved;
+
+  /** 平铺布局下定位到需要处理的区域，并把键盘焦点带到该区域首个控件。 */
+  function goToSection(section: Section, focus = true) {
+    const target = { info: infoSection.current, catalog: catalogSection.current, album: albumSection.current, entries: entriesSection.current }[section];
+    window.requestAnimationFrame(() => {
+      target?.scrollIntoView({ behavior: "smooth", block: "start" });
+      if (focus) target?.querySelector<HTMLElement>("input, textarea, select, button")?.focus({ preventScroll: true });
+    });
+  }
 
   useEffect(() => {
     const controller = new AbortController();
@@ -117,7 +129,7 @@ export function StoreEditor({ id, draftKey }: { id: string; draftKey: string }) 
     if (!shop || saving.current || uploading) return;
     const next = { ...shop, status };
     const invalid = incomplete(next);
-    if (invalid) { setTab(invalid.tab); setError(invalid.message); setNotice(""); return; }
+    if (invalid) { setError(invalid.message); setNotice(""); goToSection(invalid.section); return; }
     saving.current = true;
     setBusy(true);
     setError("");
@@ -128,8 +140,8 @@ export function StoreEditor({ id, draftKey }: { id: string; draftKey: string }) 
       setSaved(result);
       setShop(result);
       if (saved?.status !== "active" && status === "active") {
-        setTab("entries");
         setNotice("门店已发布，可以分享顾客入口。");
+        goToSection("entries", false);
       } else {
         setNotice(status === "paused" ? "门店已暂停，顾客入口已关闭。" : "门店配置已保存。");
       }
@@ -158,15 +170,22 @@ export function StoreEditor({ id, draftKey }: { id: string; draftKey: string }) 
         setNotice(recovery.uploading ? "已恢复表单，请重新选择未上传完成的照片。" : "已恢复上次未保存的修改。");
       }}
       onDiscard={() => { clearDraft(draftKey); setRecovery(null); }} /> : <>
-      <header className={layout.detailHeader}><div className={styles.titleRow}><h1>{saved.merchant.name}</h1><span className={styles.status} data-state={saved.status}>{STATUS_LABELS[saved.status]}</span></div>
-        <p>{CATEGORY_LABELS[saved.merchant.category]}<span aria-hidden="true"> · </span>{saved.cards.length} 个点位</p>
-        {tab !== "info" && previewButton}
+      <header className={layout.detailHeader}>
+        <div className={layout.detailLine}>
+          <div>
+            <div className={styles.titleRow}><h1>{saved.merchant.name}</h1><span className={styles.status} data-state={saved.status}>{STATUS_LABELS[saved.status]}</span></div>
+            <p>{CATEGORY_LABELS[saved.merchant.category]}<span aria-hidden="true"> · </span>{saved.cards.length} 个点位</p>
+          </div>
+          <div className={styles.actions}>
+            {saved.status === "active" && <WorkspaceExperienceLink href={merchantExperienceHref(saved.merchant.id)} />}
+            {previewButton}
+          </div>
+        </div>
+        {previewNote && <p className={layout.detailNote}>{previewNote}</p>}
       </header>
-      <StorefrontLinks shop={saved} dirty={dirty} />
-      <div className={layout.tabs} role="group" aria-label="门店配置栏目">{(Object.keys(TABS) as Tab[]).map((key) => <button key={key} type="button" disabled={busy || uploading} aria-pressed={tab === key} onClick={() => setTab(key)}>{TABS[key]}</button>)}</div>
-      <fieldset className={styles.content} disabled={busy}>
-        {tab === "info" && <div className={layout.infoGrid}><section className={styles.panel}>
-          <h2>基本资料</h2>
+      <fieldset className={layout.flatSections} disabled={busy}>
+        <section ref={infoSection} id="store-info" aria-labelledby="store-info-title" className={styles.panel}>
+          <h2 id="store-info-title">门店资料</h2>
           <div className={styles.grid}>
             <label className={styles.field}>门店名称<input maxLength={80} value={shop.merchant.name} onChange={(e) => change({ ...shop, merchant: { ...shop.merchant, name: e.target.value } })} /></label>
             <label className={styles.field}>所属行业<input value={CATEGORY_LABELS[shop.merchant.category]} readOnly /></label>
@@ -178,21 +197,18 @@ export function StoreEditor({ id, draftKey }: { id: string; draftKey: string }) 
           <StoreMapField merchant={shop.merchant} savedAddress={saved.merchant.address} savedPin={saved.merchant.mapPin}
             onChange={mapPin => change({ ...shop, merchant: { ...shop.merchant, mapPin } })}/>
           <label className={styles.field}>门店简介（选填）<textarea maxLength={500} rows={2} value={shop.merchant.description} onChange={(e) => change({ ...shop, merchant: { ...shop.merchant, description: e.target.value } })} /></label>
-        </section><aside className={layout.preview} aria-label="门店首页预览">
-          <h2>顾客视图预览</h2>
-          <article className={layout.previewCard}>
-            <ShopCover shopId={shop.merchant.id} photos={shop.photos}
-              alt={shop.merchant.name + "封面"} preview />
-            <div><small>{shop.merchant.categoryLabel}</small><strong>{shop.merchant.name.trim() || "尚未填写店名"}</strong>
-              {shop.merchant.address && <p>{shop.merchant.address}</p>}</div>
-          </article>
-          {previewButton}
-          <p className={layout.previewNote}>{previewNote}</p>
-        </aside></div>}
-        {tab === "album" && <ShopPhotoEditor shopId={id} itemId={null} photos={shop.photos} hasPin={Boolean(shop.merchant.mapPin)}
-          onChange={changePhotos} onUploadingChange={setUploading} />}
-        {tab === "catalog" && <EvaluationEditor shop={shop} uploading={uploading} onChange={change} onPhotosChange={changePhotos} onUploadingChange={setUploading} />}
-        {tab === "entries" && <EntryEditor shop={shop} saved={saved} onChange={change} />}
+        </section>
+        <div ref={catalogSection} id="store-catalog" className={layout.sectionAnchor}>
+          <EvaluationEditor shop={shop} uploading={uploading} onChange={change} onPhotosChange={changePhotos} onUploadingChange={setUploading} />
+        </div>
+        <div ref={albumSection} id="store-album" className={layout.sectionAnchor}>
+          <ShopPhotoEditor shopId={id} itemId={null} photos={shop.photos} hasPin={Boolean(shop.merchant.mapPin)}
+            onChange={changePhotos} onUploadingChange={setUploading} />
+        </div>
+        <div ref={entriesSection} id="store-entries" className={layout.sectionAnchor}>
+          <h2 className={layout.groupTitle}>应用与入口</h2>
+          <EntryEditor shop={shop} saved={saved} onChange={change} />
+        </div>
       </fieldset>
       {previewOpen && <StorefrontPreview shop={shop} statusNote={previewNote} onClose={() => setPreviewOpen(false)} />}
       <div className={styles.saveBar}>

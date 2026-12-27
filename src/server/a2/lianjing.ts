@@ -1,11 +1,8 @@
 /** 连镜营销工作室 HTTP 接入，支持文字创作和多图参考。 */
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { parseEnv } from "node:util";
 import { z } from "zod";
+import { getA2LianjingConfig } from "@/config/runtime";
 import { A2Error } from "./http";
 
 export type ReferenceRole = "subject" | "environment" | "storefront";
@@ -15,18 +12,13 @@ export type LianjingProjectRequest = ReturnType<LianjingClient["projectRequest"]
 
 /** 配置文件仅供服务器读取；项目环境变量优先于部署服务账户文件。 */
 export function lianjingConfig(): LianjingConfig {
-  let env: Record<string, string | undefined> = {};
   try {
-    env = parseEnv(readFileSync(/*turbopackIgnore: true*/ process.env.A2_LIANJING_ENV_FILE || join(homedir(), ".config/nfc-agent-plaza/lianjing.env"), "utf8"));
+    const config = getA2LianjingConfig();
+    if (config) return config;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new A2Error(503, "无法读取连镜服务端配置，请联系门店。");
   }
-  const value = (name: string) => process.env[name] || env[name] || "";
-  const base = value("A2_LIANJING_BASE_URL").replace(/\/+$/, "");
-  const username = value("A2_LIANJING_USERNAME");
-  const password = value("A2_LIANJING_PASSWORD");
-  if (!base || !username || !password) throw new A2Error(503, "门店的视频生成服务尚未配置，请联系经营者开通连镜。");
-  return { base, username, password, video: value("A2_LIANJING_VIDEO_MODEL") || "wan3.0-video", vision: value("A2_LIANJING_TEXT_MODEL") || "a2-vision" };
+  throw new A2Error(503, "门店的视频生成服务尚未配置，请联系经营者开通连镜。");
 }
 
 export class LianjingError extends Error {

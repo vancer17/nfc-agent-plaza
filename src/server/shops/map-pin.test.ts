@@ -1,3 +1,4 @@
+// @vitest-environment node
 /** 地图入口的保存、坐标系、诊断读取顺序与归属范围。测试数据使用临时数据库。 */
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -276,6 +277,86 @@ it("百度选点用随包区划确定城市，区县重名时等待经营者补�
     needsCity: true,
   });
   expect(network).not.toHaveBeenCalled();
+});
+
+it("设备坐标可反查国内地图行政区，转换 GCJ-02 并正确处理直辖市", async () => {
+  const shop = createShop(owner, { name: "设备反查测试", category: "restaurant" });
+  const ctx = { params: Promise.resolve({ id: shop.merchant.id }) };
+  vi.stubEnv("B1_AMAP_WEB_KEY", "reverse-test-key");
+  vi.stubEnv("B1_TENCENT_MAP_KEY", "");
+  vi.stubEnv("B1_OSM_FALLBACK", "0");
+  const provider = vi
+    .fn()
+    .mockResolvedValueOnce(
+      Response.json({
+        status: "1",
+        regeocode: { addressComponent: { province: "浙江省", city: "杭州市", district: "萧山区" } },
+      }),
+    )
+    .mockResolvedValueOnce(
+      Response.json({
+        status: "1",
+        regeocode: { addressComponent: { province: "上海市", city: [], district: "黄浦区" } },
+      }),
+    );
+  vi.stubGlobal("fetch", provider);
+  /** 提交设备 WGS84 坐标并返回入口接口的行政区结果。 */
+  const reverse = (point: { lat: number; lng: number }) =>
+    POST(
+      new Request(url, {
+        method: "POST",
+        headers: { cookie, origin: "http://site.test" },
+        body: JSON.stringify({ mode: "reverse", point }),
+      }),
+      ctx,
+    );
+
+  const wgs = { lat: 30.142, lng: 120.265 };
+  const hangzhou = await reverse(wgs);
+  expect(hangzhou.status).toBe(200);
+  expect(await hangzhou.json()).toEqual({
+    area: { city: "杭州市", district: "萧山区", province: "浙江省" },
+  });
+  const gcj = wgs84ToGcj02(wgs.lat, wgs.lng);
+  expect(provider.mock.calls[0][0].searchParams.get("location")).toBe(`${gcj.lng},${gcj.lat}`);
+
+  expect(await (await reverse({ lat: 31.2304, lng: 121.4737 })).json()).toEqual({
+    area: { city: "上海市", district: "黄浦区", province: "上海市" },
+  });
+});
+
+it("无国内地图密钥时设备反查使用 Photon，并忽略街道级伪区县", async () => {
+  const shop = createShop(owner, { name: "备用地图反查", category: "restaurant" });
+  const ctx = { params: Promise.resolve({ id: shop.merchant.id }) };
+  vi.stubEnv("B1_AMAP_WEB_KEY", "");
+  vi.stubEnv("B1_TENCENT_MAP_KEY", "");
+  vi.stubEnv("B1_OSM_FALLBACK", "1");
+  vi.stubEnv("B1_PHOTON_URL", "https://reverse.example.test");
+  const provider = vi.fn(async (input: URL) => {
+    expect(input.origin + input.pathname).toBe("https://reverse.example.test/reverse");
+    expect(input.searchParams.get("lat")).toBe("30.142");
+    expect(input.searchParams.get("lon")).toBe("120.265");
+    return Response.json({
+      features: [
+        {
+          properties: { state: "浙江省", city: "杭州市", district: "蜀山街道" },
+          geometry: { coordinates: [120.265, 30.142] },
+        },
+      ],
+    });
+  });
+  vi.stubGlobal("fetch", provider);
+  const response = await POST(
+    new Request(url, {
+      method: "POST",
+      headers: { cookie, origin: "http://site.test" },
+      body: JSON.stringify({ mode: "reverse", point: { lat: 30.142, lng: 120.265 } }),
+    }),
+    ctx,
+  );
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ area: { city: "杭州市", province: "浙江省" } });
+  expect(provider).toHaveBeenCalledTimes(1);
 });
 
 /** 独立顾客请求没有商家 cookie，也不提供用于绘图的坐标。 */

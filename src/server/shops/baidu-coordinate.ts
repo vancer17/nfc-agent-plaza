@@ -1,6 +1,7 @@
 /** 百度地图展示与门店入口共用官方 geoconv；搜索联想由浏览器地图 SDK 完成。 */
 import "server-only";
 import { z } from "zod";
+import { getServerRuntimeConfig } from "@/config/runtime";
 import { buildUrl, getJson, object, point } from "@/server/b1/maps/providers";
 import { ShopError } from "./http";
 
@@ -24,7 +25,7 @@ export async function convertBaiduCoordinate(
   input: z.infer<typeof baiduConversionSchema>,
   signal?: AbortSignal,
 ) {
-  const ak = process.env.B1_BAIDU_MAP_AK?.trim();
+  const ak = getServerRuntimeConfig().maps.baiduBrowserAk;
   if (!ak) throw new ShopError(503, "百度地图坐标服务尚未配置。");
 
   const url = buildUrl("https://api.map.baidu.com/geoconv/v2/", {

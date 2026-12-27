@@ -1,5 +1,6 @@
 /** 门店监控的 WHEP 协商入口。仅向固定的同机媒体网关发送本店启用通道的 SDP。 */
 import { z } from "zod";
+import { getServerRuntimeConfig } from "@/config/runtime";
 import { monitorIdSchema } from "@/domain/monitor";
 import { requireMonitorAccess } from "@/server/monitor/access";
 import { gatewayAccess, mediaPath } from "@/server/monitor/config";
@@ -27,7 +28,11 @@ export function POST(request: Request, context: { params: Promise<{ id: string }
     const source = config.sources.find(/** 绕过布局存储，直接从本店清单解析启用的机位。 */ s =>
       s.shopId === shopId && s.cameraId === cameraId && s.enabled);
     if (!source || !source[quality]) throw new ShopError(404, "机位已停用或没有可用码流。");
-    const { address, user, password } = gatewayAccess(config.accessKey);
+    const monitor = getServerRuntimeConfig().monitor;
+    const { address, user, password } = gatewayAccess(
+      config.accessKey,
+      `${monitor.gatewayHost}:${monitor.gatewaySignalingPort}`,
+    );
     const path = mediaPath(shopId, source.id, quality);
     try {
       const answer = await fetch("http://" + address + "/" + path + "/whep", {

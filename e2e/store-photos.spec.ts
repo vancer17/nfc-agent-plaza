@@ -37,7 +37,6 @@ test("门店照片按店铺、对象与公开范围展示，顾客可独立完�
   const guest = await customer.newPage();
   const url = (photoId: string) => `/api/shop-photos/${id}/${photoId}?size=thumb`;
   try {
-    await page.getByRole("button", { name: "门店相册", exact: true }).click();
     const facade = await upload(page, "上传门店照片", "facade.png");
     const first = page.getByRole("dialog", { name: "第 1 张门店照片" });
     await page.getByRole("button", { name: "编辑第 1 张门店照片" }).click();
@@ -47,22 +46,25 @@ test("门店照片按店铺、对象与公开范围展示，顾客可独立完�
     const kitchen = await upload(page, "上传门店照片", "kitchen.png");
     await page.getByRole("button", { name: "编辑第 2 张门店照片" }).click();
     const second = page.getByRole("dialog", { name: "第 2 张门店照片" });
-    await second.getByLabel("照片分类").selectOption("kitchen");
+    await second.getByLabel("照片分类").selectOption("facility");
     await second.getByLabel("照片说明").fill("内部厨房记录");
     await expect(second.getByLabel("可见范围")).toHaveValue("private");
     await second.getByRole("button", { name: "完成", exact: true }).click();
-    await page.getByRole("button", { name: "评价对象", exact: true }).click();
-    await page.getByRole("button", { name: "添加评价对象" }).click();
-    await page.getByLabel("对象名称", { exact: true }).fill("葱油拌面");
-    const dish = await upload(page, "上传对象照片", "noodles.png");
-    await page.getByRole("button", { name: "编辑第 1 张对象照片" }).click();
-    const itemPhoto = page.getByRole("dialog", { name: "第 1 张对象照片" });
+    await page.getByRole("button", { name: "添加评价项目" }).click();
+    await page.getByLabel("项目名称", { exact: true }).fill("葱油拌面");
+    const dish = await upload(page, "上传项目照片", "noodles.png");
+    await page.getByRole("button", { name: "编辑第 1 张项目照片" }).click();
+    const itemPhoto = page.getByRole("dialog", { name: "第 1 张项目照片" });
     await itemPhoto.getByLabel("照片说明").fill("门店菜品图");
     await itemPhoto.getByLabel("可见范围").selectOption("public");
     await itemPhoto.getByRole("button", { name: "完成", exact: true }).click();
     await page.getByRole("button", { name: "完成", exact: true }).click();
+    await page.getByRole("button", { name: "添加或导入通用评价项" }).click();
+    const common = page.getByRole("dialog", { name: "通用评价项" });
+    await common.getByRole("button", { name: "添加评价项", exact: true }).click();
+    await common.getByLabel("顾客可勾选描述").fill("服务友好");
+    await common.getByRole("button", { name: "完成", exact: true }).click();
     expect((await customer.request.get(url(facade.id))).status()).toBe(404);
-    await page.getByRole("button", { name: "应用与入口" }).click();
     await page.getByRole("checkbox", { name: "到店评价", exact: true }).check();
     const config = await save(page, "发布门店");
     expect((await customer.request.get(url(dish.id))).status()).toBe(200);
@@ -118,8 +120,6 @@ test("门店照片按店铺、对象与公开范围展示，顾客可独立完�
     await guest.getByRole("button", { name: "关闭大图" }).click();
     await expect(guest.getByText("内部厨房记录")).toHaveCount(0);
 
-    const coverTab = page.getByRole("button", { name: "门店相册", exact: true });
-    await coverTab.click();
     const temporary = await upload(page, "上传门店照片", "temporary.png");
     await page.getByRole("button", { name: "取消修改" }).click();
     expect((await customer.request.get(url(temporary.id))).status()).toBe(404);
@@ -153,9 +153,8 @@ test("门店照片按店铺、对象与公开范围展示，顾客可独立完�
     await guest.getByRole("button", { name: "确认这段表达" }).click();
     await expect(guest.getByRole("button", { name: "复制已确认文本" })).toBeVisible();
 
-    await page.getByRole("button", { name: "评价对象", exact: true }).click();
     await page.getByRole("button", { name: "管理葱油拌面" }).click();
-    await page.getByRole("button", { name: "编辑第 1 张对象照片" }).click();
+    await page.getByRole("button", { name: "编辑第 1 张项目照片" }).click();
     await page.getByRole("button", { name: "移除第 1 张照片" }).click();
     await page.getByRole("button", { name: "完成", exact: true }).click();
     await save(page, "保存修改");
@@ -196,7 +195,6 @@ test("注册封面和相册复用取景，取消不改图，应用保存后顾�
   expect(original.coverView).toMatchObject({ fit:"cover", zoom:3 });
   if (original.coverView?.fit === "cover") expect(original.coverView.x).toBeGreaterThan(.5);
   await expect(page.getByRole("heading",{ name, exact:true })).toBeVisible();
-  await page.getByRole("button", {name:"门店相册", exact:true}).click();
   await page.getByRole("button", {name:"编辑第 1 张门店照片"}).click();
   const drawer = page.getByRole("dialog", {name:"第 1 张门店照片"});
   await drawer.getByRole("button", {name:"调整封面取景"}).click();

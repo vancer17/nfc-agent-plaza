@@ -23,6 +23,11 @@ class Track:
     score: float
 
     @property
+    def counted(self) -> bool:
+        """弱观测可帮助续轨，只有达到业务门槛的实测参与历史统计。"""
+        return self.score >= HIGH
+
+    @property
     def foot(self) -> Point:
         """多边形判定与热力使用相同的归一化底边中心。"""
         return (self.xyxy[0] + self.xyxy[2]) / 2, self.xyxy[3]
@@ -45,3 +50,4 @@ class Event:
     kind: Literal["in", "out", "uncertain", "enter", "dwell", "cut"]
     at: float
     seconds: float = 0.0
+    estimated: float = 0.0  # 完整停留中由两端同区实测支持的缺测秒数。

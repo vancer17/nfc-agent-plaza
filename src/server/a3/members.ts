@@ -82,7 +82,7 @@ export function memberAtPoint(card: string, request: Request, change?: MemberCha
       const point = shop?.cards.find(entry => entry.cardId === code);
       if (!shop || !point) throw new RequestError(404, "找不到这个入会点位。");
       if (!isShopAppOpen(shop, "a3")) throw new RequestError(change ? 409 : 404, "门店暂未开放碰入会。");
-      const rules = memberRules(shop.merchant.category);
+      const rules = memberRules(shop.memberPreference);
       const { digest, cookie } = memberCredential(db, request, shop.merchant.id, !change);
       const query = db.prepare("SELECT " + columns + " FROM a3_members WHERE shop_id=? AND credential=?");
       let row = query.get(shop.merchant.id, digest);

@@ -235,6 +235,20 @@ it("Photon 使用行政区返回的真实范围，异地相似路名被丢弃，
   expect(calls.at(-1)?.searchParams.get("lon")).toBe("120.26");
 });
 
+it("备用 Photon 无匹配时返回数据源与覆盖限制，供前端区别于已确认无此门店", async () => {
+  vi.stubEnv("B1_OSM_FALLBACK", "1");
+  vi.stubEnv("B1_PHOTON_URL", "https://coverage.example.test");
+  const calls = mockMap(() => ({ features: [] }));
+  expect(await run({ query: "湘江春" })).toEqual({
+    candidates: [],
+    suggestions: [],
+    provider: "osm",
+    coverageLimited: true,
+  });
+  expect(calls).toHaveLength(1);
+  expect(calls[0].pathname).toBe("/api/");
+});
+
 it("上游拒绝访问与正常零结果分别呈现，已取消的请求不会重试", async () => {
   vi.stubEnv("B1_AMAP_WEB_KEY", "test");
   mockMap(() => ({ status: "0", info: "INVALID_USER_KEY" }));

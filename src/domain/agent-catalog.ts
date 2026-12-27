@@ -155,7 +155,7 @@ export const AGENT_CATALOG: AgentManifest[] = z
       name: "A1 到店评价",
       summary: "把 NFC 触点与顾客主动标签组织成可编辑表达",
       description:
-        "根据顾客选择的评价对象、事实和原话生成可编辑评论。低分只进入商家内部反馈，顾客确认后才能复制。",
+        "根据顾客选择的评价项目、评价项和原话生成可编辑评论。低分只进入商家内部反馈，顾客确认后才能复制。",
       category: AGENT_CATEGORY.EXPERIENCE,
       status: AGENT_STATUS.AVAILABLE,
       version: "v0.1",

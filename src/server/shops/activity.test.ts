@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { reviewSelectionKey } from "@/domain/shops";
+import { reviewReady } from "../../../test/fixtures/review";
 import { readActivity, recordVisit } from "./activity";
 import { createShop, saveShop } from "./store";
 
@@ -20,7 +21,11 @@ afterEach(() => {
 it("一次访问只计一次，重复确认幂等，历史反馈保留提交时的门店和事实名称", () => {
   const draft = createShop("owner", { name: "星光网咖", category: "internet_cafe" });
   const id = draft.merchant.id;
-  const shop = saveShop("owner", id, { ...draft, status: "active", enabledApps: ["a1"] });
+  const ready = reviewReady({ ...draft, status: "active", enabledApps: ["a1"] });
+  const shop = saveShop("owner", id, {
+    ...ready,
+    facts: [...ready.facts, { id: "fixture_environment", dimension: "环境", label: "环境整洁", itemId: null, enabled: true }],
+  });
   const card = shop.cards[0].cardId;
   const fact = shop.facts.find(entry => entry.enabled)!;
   const visit = randomUUID();
@@ -58,10 +63,10 @@ it("仅开放 A2 的扫码点位按访问计数，不能用该点位提交 A1 �
 
 it("移除点位后按原门店归集访问，名称取最后一次访问时的记录", () => {
   const draft = createShop("owner", { name: "上午餐馆", category: "restaurant" });
-  const shop = saveShop("owner", draft.merchant.id, {
+  const shop = saveShop("owner", draft.merchant.id, reviewReady({
     ...draft, status: "active", enabledApps: ["a1"],
     cards: draft.cards.map(card => ({ ...card, pointLabel: "Z桌" })),
-  });
+  }));
   const card = shop.cards[0];
   recordVisit(card.cardId, randomUUID());
   const renamed = saveShop("owner", shop.merchant.id, {

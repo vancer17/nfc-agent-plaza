@@ -47,14 +47,17 @@ async function bootstrap(card: string) {
   return { cookie: cookie.split(";")[0], rules: body.rules };
 }
 
-it("四行业各有两道单选题，每题四项且每个 ID 唯一，规则按行业版本化", () => {
-  for (const category of ["restaurant", "ktv", "hotel", "internet_cafe"] as const) {
-    const rules = memberRules(category);
-    expect(rules.version).toContain(category);
-    expect(rules.frequency.options.map(option => option.id)).toEqual(["first", "rare", "monthly", "weekly"]);
-    expect(rules.preference.options).toHaveLength(4);
-    expect(new Set(rules.preference.options.map(option => option.id)).size).toBe(4);
-  }
+it("未配置时使用通用偏好题，自定义问题和选项后生成新的规则版本", () => {
+  const rules = memberRules();
+  expect(rules.version).toMatch(/^preference-/);
+  expect(rules.frequency.options.map(option => option.id)).toEqual(["first", "rare", "monthly", "weekly"]);
+  expect(rules.preference.options.map(option => option.label)).toEqual(["品质", "服务", "环境", "价格"]);
+  const custom = memberRules({ question: "你最喜欢本店哪一点？", options: [
+    { id: "one", label: "产品" }, { id: "two", label: "人员" },
+  ] });
+  expect(custom.preference).toMatchObject({ question: "你最喜欢本店哪一点？" });
+  expect(custom.preference.options.map(option => option.id)).toEqual(["one", "two"]);
+  expect(custom.version).not.toBe(rules.version);
 });
 
 it("同浏览器跨点位只开一张卡；首次归因与当前偏好可分别复核，重试不会覆盖后续编辑", async () => {
@@ -62,13 +65,13 @@ it("同浏览器跨点位只开一张卡；首次归因与当前偏好可分别�
   const [first, second] = shop.cards.map(point => point.cardId);
   const { cookie, rules } = await bootstrap(first);
   expect(readMemberRecords([shop])).toEqual([]);
-  const chosen = { ruleVersion: rules.version, frequencyId: "weekly", preferenceId: "taste" };
+  const chosen = { ruleVersion: rules.version, frequencyId: "weekly", preferenceId: "quality" };
   const joins = await Promise.all([call(first, "POST", cookie, chosen), call(first, "POST", cookie, chosen)]);
   for (const response of joins) expect(response.status).toBe(200);
   const original = (await joins[0].json() as MemberResponse).member!;
   expect((await joins[1].json()).member.id).toBe(original.id);
   expect((await (await call(second.toLowerCase(), "GET", cookie)).json()).member.id).toBe(original.id);
-  const edit = { ...chosen, preferenceId: "speed", revision: original.revision };
+  const edit = { ...chosen, preferenceId: "service", revision: original.revision };
   const changed = await call(second, "PATCH", cookie, edit);
   expect(changed.status).toBe(200);
   const updated = (await changed.json() as MemberResponse).member!;
@@ -80,8 +83,8 @@ it("同浏览器跨点位只开一张卡；首次归因与当前偏好可分别�
   const records = readMemberRecords([shop]);
   expect(records).toHaveLength(1);
   expect(records[0]).toMatchObject({ shopId: shop.merchant.id, cardId: first, pointLabel: "临窗桌台",
-    first: { frequency: { id: "weekly" }, preference: { id: "taste", label: "菜品口味" } },
-    current: { preference: { id: "speed", label: "出餐速度" } } });
+    first: { frequency: { id: "weekly" }, preference: { id: "quality", label: "品质" } },
+    current: { preference: { id: "service", label: "服务" } } });
   const otherGuest = await bootstrap(second);
   expect((await call(second, "POST", otherGuest.cookie, chosen)).status).toBe(200);
   expect(readMemberRecords([shop])).toHaveLength(2);
@@ -95,13 +98,13 @@ it("同一浏览器跨店独立，拒绝越店选项、第三方请求和来自�
   const opened = await call(card, "GET", cookie);
   expect((await opened.json()).member).toBeNull();
   const guest = opened.headers.get("set-cookie")!.split(";")[0];
-  const input = { ruleVersion: memberRules("internet_cafe").version, frequencyId: "first", preferenceId: "hardware" };
+  const input = { ruleVersion: "old-version", frequencyId: "first", preferenceId: "quality" };
   expect((await call(card, "POST", cookie, input)).status).toBe(401);
-  expect((await call(card, "POST", guest, { ...input, ruleVersion: rules.version })).status).toBe(409);
-  expect((await call(card, "POST", guest, { ...input, preferenceId: "taste" })).status).toBe(422);
+  expect((await call(card, "POST", guest, input)).status).toBe(409);
+  expect((await call(card, "POST", guest, { ...input, ruleVersion: rules.version, preferenceId: "missing" })).status).toBe(422);
   expect((await call(card, "POST", guest, { ...input, tag: "外部标签" })).status).toBe(422);
   expect((await call(card, "POST", guest, input, "https://elsewhere.test")).status).toBe(403);
-  expect((await call(card, "POST", guest, input)).status).toBe(200);
+  expect((await call(card, "POST", guest, { ...input, ruleVersion: rules.version })).status).toBe(200);
   expect(readMemberRecords([a])).toEqual([]);
   expect(readMemberRecords([b])).toHaveLength(1);
 });
@@ -110,7 +113,7 @@ it("关闭 A3、暂停门店或移除点位后拒绝直达和写入，经营者�
   const shop = openShop();
   const [first, second] = shop.cards;
   const { cookie, rules } = await bootstrap(first.cardId);
-  const chosen = { ruleVersion: rules.version, frequencyId: "weekly", preferenceId: "taste" };
+  const chosen = { ruleVersion: rules.version, frequencyId: "weekly", preferenceId: "quality" };
   expect((await call(first.cardId, "POST", cookie, chosen)).status).toBe(200);
   const changed = saveShop("operator", shop.merchant.id, { ...shop, cards: [second] });
   expect((await call(first.cardId, "PATCH", cookie, { ...chosen, revision: 1 })).status).toBe(404);
@@ -130,7 +133,7 @@ it("临时凭证到期后不能修改旧记录，重新进入创建新会话，�
   const shop = openShop();
   const card = shop.cards[0].cardId;
   const { cookie, rules } = await bootstrap(card);
-  const chosen = { ruleVersion: rules.version, frequencyId: "weekly", preferenceId: "taste" };
+  const chosen = { ruleVersion: rules.version, frequencyId: "weekly", preferenceId: "quality" };
   const joined = await call(card, "POST", cookie, chosen);
   const original = (await joined.json() as MemberResponse).member!;
   clock.mockReturnValue(now + 3600 * 1000 + 1);
