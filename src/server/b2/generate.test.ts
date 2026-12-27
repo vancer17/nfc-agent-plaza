@@ -120,6 +120,44 @@ describe("B2 原生模型与工具调用", () => {
     expect(request.task.draft).toBe("商家正在编辑的正文");
   });
 
+  it("独立审校发现争议时保留人工核实标记", async () => {
+    provider.mockReturnValue(new MockLanguageModelV3({ doGenerate: [
+      finalResponse({ draft: answer.draft }),
+      toolResponse("submitReviewedDraft", { canDeliver: true, needsHuman: true, draft: answer.draft }),
+    ] }));
+    const result = await generateB2Reply(input(), config);
+    expect(result.analysis?.needsHuman).toBe(true);
+    expect(result.draft).toBe(answer.draft);
+  });
+
+  it("旧预演和星级异常的反馈都不能调用生成服务", async () => {
+    const request = input();
+    request.task.mode = "rehearsal";
+    await expect(generateB2Reply(request, config)).rejects.toThrow("内部反馈");
+    request.task.mode = "feedback";
+    request.task.review.score = 6;
+    await expect(generateB2Reply(request, config)).rejects.toThrow("内部反馈");
+    expect(provider).not.toHaveBeenCalled();
+  });
+
+  it("无评分平台原评可生成回复，三个模型入口均不泄露平台链接与店内反馈", async () => {
+    const model = new MockLanguageModelV3({ doGenerate: [
+      toolResponse("getReview"), toolResponse("findRelatedFeedback", { terms: [], limit: 5 }),
+      finalResponse(), reviewedResponse(),
+    ] });
+    provider.mockReturnValue(model);
+    const request = input();
+    request.relatedFeedback = [{ ...request.task.review, id: "other-internal", text: "仅店内可见的私密反馈" }];
+    request.task.review = { ...request.task.review, sourceKind: "platform_review", platform: "meituan",
+      sourceLabel: "美团", score: null, originalUrl: "https://example.invalid/secret", platformReviewId: "review-opaque" };
+    expect((await generateB2Reply(request, config)).draft).toBe(answer.draft);
+    const prompts = JSON.stringify(model.doGenerateCalls);
+    expect(prompts).toContain("美团");
+    expect(prompts).not.toContain("example.invalid/secret");
+    expect(prompts).not.toContain("review-opaque");
+    expect(prompts).not.toContain("仅店内可见的私密反馈");
+  });
+
   it("只有完整草稿即可交付，缺省说明和分析不阻挡首次回复", async () => {
     const model = new MockLanguageModelV3({ doGenerate: [
       finalResponse({ draft: answer.draft }),

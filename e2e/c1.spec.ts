@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "./fixtures";
 import type { ShopConfig } from "../src/domain/shops";
 
 test("顾客从两种入口恢复同一临时工程，暂停门店及其他匿名会话无法打开", async ({ request, page, browser }) => {

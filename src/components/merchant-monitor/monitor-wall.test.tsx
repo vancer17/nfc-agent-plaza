@@ -1,11 +1,17 @@
 /** 视频墙专注于可见机位、清晰度和布局提交。播放器边界只记录实际请求的机位。 */
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { MonitorCamera, MonitorLayout } from "@/domain/monitor";
 import type { ReportHeat } from "./analysis-overlay";
 import { MonitorWall } from "./monitor-wall";
 
-vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }) }));
+const draftKey = "monitor-layout:wall";
+afterEach(/** 各用例使用同一标签页，清除未提交的测试布局。 */ () => sessionStorage.removeItem(draftKey));
+
+const push = vi.hoisted(/** 记录切店目标，避免实际路由跳转。 */ () => vi.fn());
+vi.mock("next/navigation", /** 门店范围选择器使用的路由。 */ () => ({
+  useRouter: /** 以可观察的跳转替代浏览器导航。 */ () => ({ push }),
+}));
 
 vi.mock("./camera-player", () => ({
   /** 将浏览器播放会话替换为可断言的传参，测试不连接实际摄像头。 */
@@ -40,7 +46,7 @@ function setup(layout: MonitorLayout) {
   }));
   const config = { version: 3, layout, cameras, order: cameras.map(camera => camera.id) };
   const sources = cameras.map(camera => ({ id: camera.sourceId, label: camera.name, hasSub: camera.id === "0" }));
-  return { config, sources, shops: [{ id: "shop", name: "门店" }], tree: flat(cameras),
+  return { draftKey, config, sources, shops: [{ id: "shop", name: "门店" }], tree: flat(cameras),
     onSaveTree: vi.fn(), shopId: "shop", onSave: vi.fn().mockResolvedValue(true), onLocked: vi.fn() };
 }
 
@@ -61,6 +67,7 @@ describe("单店视频墙", () => {
     const view = render(<MonitorWall {...props} tree={{ ...props.tree, devices: hidden }} />);
     expect(screen.getByText("所有机位均已隐藏")).toBeVisible();
     expect(screen.getByRole("button", { name: "设备管理" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "管理隐藏机位" })).toHaveAttribute("aria-haspopup", "dialog");
     view.rerender(<MonitorWall {...props} tree={{ ...props.tree, devices: [props.tree.devices[0], ...hidden.slice(1)] }} />);
     expect(channels()).toEqual(["0/main"]);
     expect(screen.getByRole("button", { name: "全屏" })).toBeVisible();
@@ -73,6 +80,103 @@ describe("单店视频墙", () => {
     expect(screen.getByRole("button", { name: "四宫格" })).toHaveAttribute("aria-pressed", "true");
     expect(props.onSave).not.toHaveBeenCalled();
   });
+
+  it("修改后切店需确认，暂停期间仍有保护，恢复原布局后可直接切换", /** 取消不应切店或丢弃草稿。 */ () => {
+    const props = setup(2);
+    const view = render(<MonitorWall {...props} />);
+    push.mockClear();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    /** 从单店切到所有门店。 */
+    function switchScope(): void {
+      fireEvent.change(screen.getByLabelText("门店范围"), { target: { value: "" } });
+    }
+    try {
+      click("四宫格");
+      switchScope();
+      expect(push).not.toHaveBeenCalled();
+      expect(screen.getByLabelText("门店范围")).toHaveValue("shop");
+      expect(screen.getByRole("button", { name: "四宫格" })).toHaveAttribute("aria-pressed", "true");
+      expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(false);
+      view.rerender(<MonitorWall {...props} paused />);
+      switchScope();
+      expect(push).not.toHaveBeenCalled();
+      confirm.mockReturnValue(true);
+      switchScope();
+      expect(push).toHaveBeenCalledWith("/merchant/monitor?scope=all");
+      expect(sessionStorage.getItem(draftKey)).toBeNull();
+      view.rerender(<MonitorWall {...props} />);
+      expect(screen.getByRole("button", { name: "双路" })).toHaveAttribute("aria-pressed", "true");
+      click("四宫格");
+      click("还原布局");
+      expect(sessionStorage.getItem(draftKey)).toBeNull();
+      switchScope();
+      expect(confirm).toHaveBeenCalledTimes(3);
+      expect(push).toHaveBeenCalledTimes(2);
+      expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(true);
+      expect(props.onSave).not.toHaveBeenCalled();
+    } finally {
+      confirm.mockRestore();
+    }
+  });
+
+  it("重进监控恢复本范围的分屏和换位，保存后清除，其他范围独立", /** 模拟前进、后退及刷新导致的组件重建。 */ async () => {
+    const props = setup(2);
+    const first = render(<MonitorWall {...props} />);
+    click("四宫格");
+    click("更多操作");
+    click("交换画面");
+    click("选择机位2换位");
+    first.unmount();
+    const order = ["2", "1", "0", ...props.config.order.slice(3)];
+    expect(JSON.parse(sessionStorage.getItem(draftKey) ?? "null")).toEqual({ version: 3, layout: 4, order });
+    const other = render(<MonitorWall {...props} draftKey="monitor-layout:other" />);
+    expect(channels()).toEqual(["0/sub", "2/main"]);
+    other.unmount();
+    render(<MonitorWall {...props} />);
+    expect(channels()).toEqual(["2/main", "0/sub", "3/main", "4/main"]);
+    expect(screen.getByText("已恢复未保存的布局")).toBeVisible();
+    expect(props.onSave).not.toHaveBeenCalled();
+    click("保存布局");
+    await waitFor(/** 等待成功回执清理备份。 */ () => expect(sessionStorage.getItem(draftKey)).toBeNull());
+    expect(props.onSave).toHaveBeenCalledWith({ version: 3, layout: 4, order });
+  });
+
+  it("旧版只恢复未提交的修改，按新清单过滤过期机位，保存失败保留草稿", /** 旧版禁止自动写回。 */ async () => {
+    const props = setup(4);
+    props.onSave.mockRejectedValueOnce(new Error("布局已更新"));
+    const draft = { version: 1, order: ["2", "old", "0", "1"] };
+    sessionStorage.setItem(draftKey, JSON.stringify(draft));
+    render(<MonitorWall {...props} />);
+    expect(screen.getByText(/其他终端更新了布局/)).toBeVisible();
+    expect(channels()).toEqual(["2/main", "0/sub", "3/main", "4/main"]);
+    expect(props.onSave).not.toHaveBeenCalled();
+    click("保存布局");
+    expect(await screen.findByRole("alert")).toHaveTextContent("布局已更新");
+    expect(props.onSave).toHaveBeenCalledWith({ version: 3, layout: 4, order: ["2", "0", "1", ...props.config.order.slice(3)] });
+    expect(JSON.parse(sessionStorage.getItem(draftKey) ?? "null")).toEqual(draft);
+    click("还原布局");
+    expect(sessionStorage.getItem(draftKey)).toBeNull();
+  });
+
+  it("已被服务端保存的草稿不会在后续轮询时复活", /** 保存回执丢失后以重新读取的配置为准。 */ () => {
+    const props = setup(4);
+    sessionStorage.setItem(draftKey, JSON.stringify({ version: 2, layout: 4 }));
+    const view = render(<MonitorWall {...props} />);
+    expect(sessionStorage.getItem(draftKey)).toBeNull();
+    view.rerender(<MonitorWall {...props} config={{ ...props.config, version: 4, layout: 2 }} />);
+    expect(channels()).toEqual(["0/sub", "2/main"]);
+    expect(screen.queryByRole("button", { name: "保存布局" })).toBeNull();
+  });
+
+  it.each(["{", '{"version":5,"layout":4}', '{"version":1,"layout":4,"url":"test"}',
+    '{"version":3,"order":["2","2"]}', '{"version":3,"layout":9,"order":["other:camera"]}'])(
+    "损坏、未来版本或跨范围的备份不能改变监控墙 %s", /** 非法备份会在授权后清除。 */ value => {
+      sessionStorage.setItem(draftKey, value);
+      render(<MonitorWall {...setup(2)} />);
+      expect(channels()).toEqual(["0/sub", "2/main"]);
+      expect(screen.queryByRole("button", { name: "保存布局" })).toBeNull();
+      expect(sessionStorage.getItem(draftKey)).toBeNull();
+    });
 
   it("树、底栏、菜单只显示一次默认机位编号", () => {
     const props = setup(2);
@@ -217,12 +321,20 @@ describe("单店视频墙", () => {
     expect(screen.getByText("等待摄像头接入")).toBeInTheDocument();
     expect(channels()).toEqual(["2/main"]);
     const cameras = props.config.cameras.map(camera => ({ ...camera, enabled: false }));
-    view.rerender(<MonitorWall {...props} tree={flat(cameras)} config={{ ...props.config, cameras, version: 4 }} />);
+    const onConnections = vi.fn();
+    view.rerender(<MonitorWall {...props} tree={flat(cameras)} config={{ ...props.config, cameras, version: 4 }}
+      onConnections={onConnections} />);
     expect(channels()).toEqual([]);
     expect(screen.getByRole("heading", { name: "等待摄像头接入" })).toBeVisible();
     expect(screen.queryByRole("group", { name: "分屏布局" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "全屏" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "更多操作" })).not.toBeInTheDocument();
+    click("管理视频接入");
+    expect(onConnections).toHaveBeenCalledOnce();
+    view.rerender(<MonitorWall {...props} tree={flat([])} config={{ ...props.config, cameras: [], order: [], version: 4 }}
+      onConnections={onConnections} />);
+    click("添加设备");
+    expect(onConnections).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -239,7 +351,7 @@ it("跨店同名机位定位、混排和分页只挂载当前九路，单店操�
   };
   const sources = cameras.map(c => ({ id: c.sourceId, label: c.name, hasSub: false }));
   const onSave = vi.fn().mockResolvedValueOnce(true);
-  render(<MonitorWall shops={shops} tree={tree} config={{ version: 0, layout: 9, order, cameras }} sources={sources}
+  render(<MonitorWall draftKey={draftKey} shops={shops} tree={tree} config={{ version: 0, layout: 9, order, cameras }} sources={sources}
     onSave={onSave} onSaveTree={vi.fn()} onLocked={vi.fn()} />);
   const players = () => screen.getAllByTestId("channel").map(el => [el.dataset.shop, el.dataset.source, el.dataset.wall]);
   expect(players()).toHaveLength(9);

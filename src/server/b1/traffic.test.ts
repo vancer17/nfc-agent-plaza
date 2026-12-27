@@ -14,6 +14,8 @@ import { refreshShopSnapshot } from "./host-snapshot";
 import { groupScopeKey, refreshGroupSnapshot } from "./group-snapshot";
 import { readB1Evidence } from "./evidence";
 
+vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
+
 const now = new Date("2026-12-08T03:04:00Z");
 const current = Date.parse(diagnosisWindows("week",now).current.start)/1000;
 const prior = current-604800;

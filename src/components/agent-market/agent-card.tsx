@@ -18,10 +18,11 @@ import {
 export interface AgentCardProps {
   /** 当前 Agent 的权威元数据。 */
   agent: AgentManifest;
+  guest: boolean;
 }
 
 /** 展示单个 Agent 的用途和可用状态。 */
-export function AgentCard({ agent }: AgentCardProps) {
+export function AgentCard({ agent, guest }: AgentCardProps) {
   const Icon = AGENT_ICONS[agent.iconKey];
   const available = agent.status === AGENT_STATUS.AVAILABLE;
 
@@ -43,7 +44,7 @@ export function AgentCard({ agent }: AgentCardProps) {
       <div className="mt-auto flex items-center justify-between gap-3 pt-5">
         <span className="text-xs text-slate-500">{AGENT_CATEGORY_LABEL[agent.category]}</span>
         {available && agent.entryHref && (
-          <Link href={agent.id === "a1" ? workspaceAppHref("a1") : agent.entryHref} className="b-agent-card-action">
+          <Link href={!guest && agent.id === "a1" ? workspaceAppHref("a1") : agent.entryHref} className="b-agent-card-action">
             {agent.ctaLabel}
             <ArrowRight aria-hidden="true" className="size-4" />
           </Link>

@@ -112,7 +112,7 @@ def _rtp(
     sock: socket.socket, stream: BinaryIO, path: str, basic: str
 ) -> Iterator[tuple[RtpPacket, bytes]]:
     """仅向回环地址协商 interleaved TCP，控制响应和媒体交错到达时分别处理。"""
-    url = f"rtsp://127.0.0.1:18554/{path}"
+    url = f"rtsp://127.0.0.1:{sock.getpeername()[1]}/{path}"
     seq = 0
 
     def send(method: str, target: str, headers: str = "") -> None:

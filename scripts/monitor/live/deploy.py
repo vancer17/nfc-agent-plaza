@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def provision(home: Path, inputs: dict[str, Route], shop: str, fps: int) -> None:
-    """仅用于全新门店。按机位生成不同的读写口令，禁止覆盖已标定的地址或重置访问码。"""
+    """仅用于全新门店。按机位生成不同的读写口令，禁止覆盖已标定的地址或重置设备密钥。"""
     if not re.fullmatch("[A-Za-z0-9_-]{1,90}", shop) or not 1 <= fps <= 60:
         raise ValueError("门店或标称帧率无效")
     config = home / "data/monitor/config.json"

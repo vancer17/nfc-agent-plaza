@@ -51,7 +51,8 @@
 .target[aria-pressed=true] span { background:#194ec578; box-shadow:inset 0 0 0 2px #76acff; }
 .empty { flex-direction:column; gap:12px; }
 .empty h2 { color:#e8eef5; font-size:16px; }
-.empty button, .alert button, .toast button { cursor:pointer; padding:4px; }
+.empty button { cursor:pointer; }
+.alert button, .toast button { cursor:pointer; padding:4px; }
 .alert, .toast, .legend {
   position:absolute; z-index:2; color:#f2f7ff; background:#121a28ef;
   border-radius:5px; padding:7px 12px; font-size:13px; max-width:95%;

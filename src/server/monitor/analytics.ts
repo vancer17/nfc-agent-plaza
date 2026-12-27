@@ -3,12 +3,12 @@ import "server-only";
 import { createHmac } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
+import { getServerRuntimeConfig } from "@/config/runtime";
 import { mixedMonitorIdSchema, monitorIdSchema, splitWallKey } from "@/domain/monitor";
 import {
   analysisBoxSchema, analysisItemSchema, type AnalysisConfig, type AnalysisSnapshot, type AnalysisItem,
 } from "@/domain/monitor-analytics";
-import { sameShopOrigin, ShopError, shopIdentity } from "@/server/shops/http";
-import type { PrivateMonitorConfig } from "./config";
+import { sameShopOrigin, ShopError } from "@/server/shops/http";
 import { requireMonitorAccess } from "./access";
 import { todayIndicators } from "./observation";
 import { countedBoxes } from "./counted-boxes";
@@ -23,6 +23,8 @@ const workerItem = analysisItemSchema.extend({
 });
 
 /** 每个请求独立保存当前墙的授权规则和凭据；只有 config 可发给浏览器。 */
+type Access = Awaited<ReturnType<typeof requireMonitorAccess>>;
+
 interface Scope {
   config: AnalysisConfig;
   token: string;
@@ -46,8 +48,8 @@ function requestedCameras(request: Request, mixed: boolean) {
 }
 
 /** 重新核验会话、门店归属、机位、码流及其地址指纹，避免连接期间换源仍收到旧框。 */
-function scope(request: Request, shopId: string, ids: Set<string>, auth: PrivateMonitorConfig): Scope {
-  const config = readAnalysisConfig(shopIdentity(request).owner, shopId, auth);
+function scope(shopId: string, ids: Set<string>, { owner, auth }: Access): Scope {
+  const config = readAnalysisConfig(owner, shopId, auth);
   const cameras = config.cameras.filter(/** 仅订阅本墙所需机位。 */ c => ids.has(c.cameraId) && c.enabled);
   return {
     config: { version: config.version, cameras },
@@ -85,7 +87,7 @@ async function decodeResponse(response: Response, config: AnalysisConfig): Promi
 /** 结果读取失败仅清空检测图层。没有启用分析的机位时不访问边缘服务。 */
 async function readWorker(shopId: string, current: Scope, signal: AbortSignal): Promise<unknown[]> {
   if (!current.config.cameras.length) return [];
-  const path = new URL("http://127.0.0.1:18555/snapshot");
+  const path = new URL(`http://127.0.0.1:${getServerRuntimeConfig().monitor.visionSnapshotPort}/snapshot`);
   path.searchParams.set("shopId", shopId);
   path.searchParams.set("cameraIds", current.config.cameras.map(/** 只向服务传入内部机位标识。 */ c => c.cameraId).join(","));
   try {
@@ -141,10 +143,10 @@ function checkedSnapshot(raw: unknown[], config: AnalysisConfig, start: number, 
 type WorkerRead = { shopId: string; start: number; raw: unknown[] };
 
 /** 每店独立计算版本、帧龄与重试间隔。慢机位所在门店只占用自己的一个在途请求。 */
-function channel(request: Request, shopId: string, ids: Set<string>, initial: PrivateMonitorConfig,
+function channel(request: Request, shopId: string, ids: Set<string>, initial: Access,
   options: ReturnType<typeof requestedCameras>, mixed: boolean) {
-  function load(auth: PrivateMonitorConfig) {
-    try { return scope(request, shopId, ids, auth); }
+  function load(access: Access) {
+    try { return scope(shopId, ids, access); }
     catch (error) {
       // 仅隔离已核权门店的存量标定格式错误。会话、门店归属和系统错误仍按原路径拒绝。
       if (mixed && (error instanceof SyntaxError || error instanceof z.ZodError)) return undefined;
@@ -208,7 +210,7 @@ export async function analysisResponse(request: Request, shopId: string | undefi
   else {
     for (const key of options.ids) {
       const { shopId: shop, id } = splitWallKey(key);
-      if (!initial.sources.some(source => source.shopId === shop && source.cameraId === id && source.enabled)) {
+      if (!initial.auth.sources.some(source => source.shopId === shop && source.cameraId === id && source.enabled)) {
         throw new ShopError(404, "找不到可查看的机位。");
       }
       const group = groups.get(shop) ?? new Set<string>();
@@ -256,7 +258,7 @@ export async function analysisResponse(request: Request, shopId: string | undefi
         }
       } catch (error) {
         if (!signal.aborted && error instanceof ShopError && [401, 403, 404].includes(error.status)) {
-          controller.enqueue(encoder.encode("event: revoked\ndata: {}\n\n"));
+          controller.enqueue(encoder.encode(`event: revoked\ndata: ${JSON.stringify({ status: error.status })}\n\n`));
         }
       }
       if (!stop.signal.aborted) {

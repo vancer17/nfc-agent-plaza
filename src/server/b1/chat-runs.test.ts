@@ -11,6 +11,10 @@ import { createShop,withShopDb } from "@/server/shops/store";
 import { getWorkspaceItem,saveWorkspaceUpload } from "./workspace-store";
 import { historyDetail } from "./history";
 import { findRun } from "./chat-runs";
+import { guardChatEvents } from "./chat-events-http";
+import * as shopHttp from "@/server/shops/http";
+
+vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
 
 const cookie="7".repeat(64),owner=createHash("sha256").update(cookie).digest("hex");
 let dir:string,shop:string,posts:number,stops:number,body:string;
@@ -65,6 +69,22 @@ beforeEach(()=>{
   });
 });
 afterEach(()=>{vi.unstubAllGlobals();vi.unstubAllEnvs();rmSync(dir,{recursive:true,force:true});});
+
+it("设备退出后，既有诊断流不会继续向该设备发送结果", async () => {
+  const clock = vi.spyOn(Date, "now").mockReturnValue(5000);
+  const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+  const writer = writable.getWriter();
+  const response = guardChatEvents(req("/events"), new Response(readable));
+  const reader = response.body!.getReader();
+  const first = reader.read();
+  await writer.write(new Uint8Array([1]));
+  expect((await first).value).toEqual(new Uint8Array([1]));
+  clock.mockReturnValue(7000);
+  vi.spyOn(shopHttp, "shopIdentity").mockImplementation(() => { throw new shopHttp.ShopError(401, "已退出"); });
+  const next = reader.read();
+  await writer.write(new Uint8Array([2]));
+  expect((await next).done).toBe(true);
+});
 
 it("慢 Host 在 202 后启动；断开订阅继续执行，按序回放；重复提交和同措辞的下一轮可区分",async()=>{
   let release!:()=>void;

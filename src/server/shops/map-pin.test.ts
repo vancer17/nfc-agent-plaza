@@ -15,6 +15,8 @@ import { wgs84ToGcj02 } from "../../../third-party/site-selection/geo";
 import { createShop, getShop, saveShop } from "./store";
 import { createHash } from "node:crypto";
 
+vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
+
 const pin: ShopMapPin = { lat: 30.142, lng: 120.265, label: "测试店入口", crs: "gcj02", source: "amap" };
 const cookie = "shop_manager=" + "a".repeat(64);
 const owner = createHash("sha256").update("a".repeat(64)).digest("hex");

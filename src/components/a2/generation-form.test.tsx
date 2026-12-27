@@ -1,6 +1,8 @@
+/** 出片编辑交互，覆盖创作选择、失败恢复和就绪检查拒绝时的原稿。 */
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { GenerationForm, type GenerationInput } from "./generation-form";
+import { GenerationStudio } from "./generation-studio";
 
 vi.mock("./creative-templates-client", () => ({
   loadCreativeTemplates: async () => [
@@ -21,6 +23,30 @@ async function mount(retryJob?: { intent: string; referenceCount: number }) {
 }
 
 const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+
+it("连镜未就绪时保留创作方向和想法，重试复用请求编号", /** 真实工作台与生成表单交互。 */ async (): Promise<void> => {
+  const calls: string[] = [];
+  vi.stubGlobal("fetch", /** 列表可用，新建在服务端被拒绝。 */ async (_url:string, init:RequestInit): Promise<Response> => {
+    if (init.method !== "POST") return Response.json({jobs:[],merchantPhotos:[],logos:[]});
+    calls.push(String(init.body));
+    return Response.json({code:"generation_not_ready",error:"短片生成暂时不可用。"}, {status:503});
+  });
+  try {
+    render(<GenerationStudio surface="tap" merchantName="测试店" cardId="TEST01" merchantId="test"
+      ready assets={[]} works={new Set()} onUpload={vi.fn()} onFinish={vi.fn()} />);
+    const input = await screen.findByLabelText(/拍摄想法/);
+    click("生活随拍");
+    fireEvent.change(input,{target:{value:"清晨开店"}});
+    click("先看分镜");
+    expect(await screen.findByRole("alert")).toHaveTextContent("尚未创建任务");
+    expect(input).toHaveValue("清晨开店");
+    expect(screen.getByRole("button",{name:"生活随拍"})).toHaveAttribute("aria-pressed","true");
+    click("先看分镜");
+    expect(await screen.findByRole("alert")).toHaveTextContent("已保留你的创作内容");
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toBe(calls[0]);
+  } finally { vi.unstubAllGlobals(); }
+});
 
 it.each(["生活随拍", "美食特写", "门店推广"])("只选「%s」可直接出片，失败后重试不会变成 AI 自由发挥", async direction => {
   const intent = "创作风格：" + direction;

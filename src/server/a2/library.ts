@@ -1,4 +1,4 @@
-import { currentA2Entry, historicalStoreCards, recordA2Entry } from "./entry-scope";
+import { currentA2Entry, historicalStoreCards, recordA2Entry, requireContentCard } from "./entry-scope";
 /** A2 顾客资料持久层：私有素材、作品与可复用个人母版。 */
 import { randomUUID } from "node:crypto";
 import { mkdirSync, rmSync } from "node:fs";
@@ -135,11 +135,12 @@ export function insertAssetRow(db: DatabaseSync, owner: string, row: AssetRow): 
 }
 
 /** 校验镜头、素材归属和乐观版本，再保存作品或个人母版。 */
-export function saveRecord(owner: string, input: unknown): A2Record {
+export function saveRecord(owner: string, input: unknown, merchantOwner?: string): A2Record {
   const parsed = recordSchema.safeParse(input);
   if (!parsed.success) throw new A2Error(422, "请检查名称、平台和镜头参数。");
   const draft = parsed.data;
   draft.cardId = draft.cardId.toUpperCase();
+  requireContentCard(draft.cardId, merchantOwner);
   const published = publishedAssets(draft.cardId);
   if (new Set(draft.shots.map((s) => s.id)).size !== draft.shots.length || draft.shots.reduce((sum, s) => sum + s.durationFrames, 0) > MAX_FRAMES)
     throw new A2Error(422, "镜头标识须唯一且成片不可超过 60 秒。");

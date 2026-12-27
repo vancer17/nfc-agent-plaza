@@ -24,7 +24,7 @@
 .frame[data-editing] { touch-action: none; cursor: grab; }
 .frame[data-editing]:active { cursor: grabbing; }
 .frame[data-editing]:focus-visible { outline: 3px solid #88baff; outline-offset: -3px; }
-.frame[data-editing]::after {
+.frame[data-editing]:active::after {
   content: "";
   position: absolute;
   inset: 0;

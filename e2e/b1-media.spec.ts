@@ -1,5 +1,5 @@
 import {randomUUID} from "node:crypto";
-import {expect,test} from "@playwright/test";
+import {expect,test} from "./fixtures";
 
 test("历史原图使用缩略图和行内引用；回答中的图片与文件链接保持 Markdown 位置",async({page})=>{
   test.setTimeout(100_000);

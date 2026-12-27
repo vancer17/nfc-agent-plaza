@@ -26,6 +26,8 @@ interface FormProps {
   logos: GenerationLogo[];
   retryJob?: Pick<A2GenerationJob, "intent" | "referenceCount">;
   busy: boolean;
+  /** 本次建单失败时在提交操作旁显示原因，保留已有选择。 */
+  submitError?: string;
   onUpload: (files: File[]) => Promise<UploadResult>;
   onStart: (input: GenerationInput) => void;
 }
@@ -55,8 +57,13 @@ function PhotoOption({ photo, label, selected, disabled, onClick }: {
   </button>;
 }
 
-export function GenerationForm({ merchantId, merchantName, assets, photos, logos, retryJob, busy, onUpload, onStart }: FormProps) {
+/** 编辑创作内容并发出建单意图，未收到任务编号前由表单保留所有选择。 */
+export function GenerationForm({ merchantId, merchantName, assets, photos, logos, retryJob, busy, submitError, onUpload, onStart }: FormProps): React.JSX.Element {
   const picker = useRef<HTMLDialogElement>(null);
+  const submitPanel = useRef<HTMLDivElement>(null);
+  useEffect(/** 手机端错误提示展开后滚到提交区域，避免悬浮栏遮住素材和创作设置。 */ (): void => {
+    if (submitError) submitPanel.current?.scrollIntoView?.({block:"nearest"});
+  }, [submitError]);
   const [source, setSource] = useState<"private" | "store">("private");
   const [previewId, setPreviewId] = useState("");
   const [customer, setCustomer] = useState<string[]>([]);
@@ -273,7 +280,8 @@ export function GenerationForm({ merchantId, merchantName, assets, photos, logos
         <button key={photo.id} type="button" aria-label={"预览参考图：" + photo.name} aria-pressed={preview?.photo.id === photo.id} onClick={() => setPreviewId(photo.id)}>
           <Image unoptimized width={45} height={45} src={photo.url} alt=""/></button>)}</div>}
     </aside>
-    <div className={styles.submit}>
+    <div ref={submitPanel} className={styles.submit} data-error={!!submitError}>
+      {submitError && <p className={shared.error + " w-full"} role="alert">{submitError}</p>}
       <p className={styles.cloudNotice}>{count ? "店名、创作要求和所选参考照片将发送至阿里云百炼。" : "门店资料和想法将发往阿里云百炼，无需参考照片。"}</p>
       <div className={shared.line}>
         <button type="button" className={shared.button} disabled={disabled} onClick={() => submit("review")}><FilePenLine size={16}/>先看分镜</button>

@@ -1,6 +1,6 @@
 /** 到店评价开始于顾客主动选择评分。步骤只记录页面阶段，不收集顾客文本或身份。 */
 export const TASK_STEP_LABEL = {
-  details: "勾选评价事实", draft: "查看并编辑草稿", private_feedback: "填写内部反馈", rating: "返回选择评分",
+  details: "填写到店体验", draft: "查看并编辑草稿", private_feedback: "填写内部反馈", rating: "返回选择评分",
 } as const;
 export type TaskStep = keyof typeof TASK_STEP_LABEL;
 
@@ -41,7 +41,7 @@ export function a1TaskClaims(funnel: A1Funnel) {
     id: "a1-task-completion",
     observation: scope + "共有 " + now.started + " 次主动评分开始到店评价，截至诊断时刻其中 " + now.completed + " 次已提交，完成率为 " + now.rate + "%" +
       (now.coverage === "full" && prior.coverage === "full" && prior.rate !== null ? "，对照期为 " + prior.rate + "%" : "") + "。",
-    reason: "只统计同一开始访问的实际确认草稿或已提交内部反馈，未完成访问中仍可能有人继续。",
+    reason: "只统计同次访问内发送给商家的反馈，平台点击单独统计，未完成访问中仍可能有人继续。",
     action: { label: "核对评价任务记录", href: funnel.href },
   }];
   for (const [step, label] of Object.entries(TASK_STEP_LABEL)) {

@@ -4,7 +4,7 @@ import { listMonitorSources, requireMonitorAccess } from "@/server/monitor/acces
 import type { PrivateMonitorConfig } from "@/server/monitor/config";
 import { readMonitorConfig, saveMonitorLayout } from "@/server/monitor/repository";
 import { readMonitorTree } from "@/server/monitor/tree";
-import { readShopJson, sameShopOrigin, shopEndpoint, ShopError, shopIdentity } from "@/server/shops/http";
+import { readShopJson, sameShopOrigin, shopEndpoint, ShopError } from "@/server/shops/http";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -17,8 +17,7 @@ async function monitorScope(request: Request, context: Context): Promise<{
   owner: string; shopId: string; auth: PrivateMonitorConfig;
 }> {
   sameShopOrigin(request);
-  const auth = await requireMonitorAccess(request);
-  const { owner } = shopIdentity(request);
+  const { owner, auth } = await requireMonitorAccess(request);
   const { id: shopId } = await context.params;
   return { owner, shopId, auth };
 }

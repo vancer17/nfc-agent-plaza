@@ -193,9 +193,15 @@ textarea:focus-visible {
     background: var(--canvas);
   }
 
-  .b-page-width {
+  .b-page-width,
+  .b-site > main > .b-workspace-page {
     width: min(100% - 2rem, 1200px);
     margin-inline: auto;
+  }
+
+  /* 游客从广场进入应用目录时没有工作台侧栏，沿用广场内容宽度。 */
+  .b-site > main > .b-workspace-page {
+    padding-block: clamp(1.5rem, 3vw, 2.5rem) 3rem;
   }
 
   .b-topbar {
@@ -614,7 +620,8 @@ textarea:focus-visible {
     padding: 2rem clamp(1.5rem, 3vw, 3rem) 3rem;
   }
 
-  .b-workspace-content h1 {
+  .b-workspace-content h1,
+  .b-site > main > .b-workspace-page h1 {
     color: var(--ink);
     font-size: 1.75rem;
     line-height: 1.35;
@@ -736,7 +743,8 @@ textarea:focus-visible {
   .b-workspace-topbar .b-topbar-inner { gap: 0.85rem; padding-inline: 1rem; }
   .b-workspace-brand-label { padding-left: 0.85rem; }
   .b-workspace-content { padding: 1.5rem 1rem 2rem; }
-  .b-workspace-content h1 { font-size: 1.5rem; }
+  .b-workspace-content h1,
+  .b-site > main > .b-workspace-page h1 { font-size: 1.5rem; }
   html:has(.b-workspace-drawer[open]) { overflow: hidden; }
 }
 

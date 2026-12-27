@@ -9,6 +9,8 @@ import { GET,POST,PATCH,DELETE } from "@/app/api/merchant/shops/[id]/diagnosis/r
 import { createShop, getShop } from "@/server/shops/store";
 import type { B1View } from "@/domain/b1/diagnosis";
 
+vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
+
 const secret = "a".repeat(64);
 const owner = createHash("sha256").update(secret).digest("hex");
 const asOf = "2026-09-08T04:00:00.000Z";

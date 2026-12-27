@@ -18,7 +18,7 @@ def fields(parent: Element, namespace: str, **items: str | int) -> None:
         SubElement(parent, namespace + name).text = str(value)
 
 
-def capabilities() -> Element:
+def capabilities(d: Device) -> Element:
     """局域网免密只读设备，仅声明支持本地发现，不提供账户管理和设备写入。"""
     c = Element(_D + "Capabilities")
     SubElement(c, _D + "Network", IPVersion6="false", DynDNS="false")
@@ -27,7 +27,7 @@ def capabilities() -> Element:
         c,
         _D + "System",
         DiscoveryResolve="true",
-        DiscoveryBye="true",
+        DiscoveryBye=str(d.announces).lower(),
         RemoteDiscovery="false",
         FirmwareUpgrade="false",
     )
@@ -45,7 +45,7 @@ def _legacy(parent: Element, d: Device, category: str) -> None:
             system,
             _T,
             DiscoveryResolve="true",
-            DiscoveryBye="true",
+            DiscoveryBye=str(d.announces).lower(),
             RemoteDiscovery="false",
             SystemBackup="false",
             SystemLogging="false",
@@ -110,13 +110,13 @@ def respond(d: Device, req: Element) -> Element:
             fields(service, _D, Namespace=namespace, XAddr=d.endpoint(kind))
             if include:
                 SubElement(service, _D + "Capabilities").append(
-                    capabilities()
+                    capabilities(d)
                     if kind == "device"
-                    else media.capabilities(namespace)
+                    else media.capabilities(namespace, d)
                 )
             fields(SubElement(service, _D + "Version"), _T, Major=2, Minor=60)
     elif name == "GetServiceCapabilities":
-        result.append(capabilities())
+        result.append(capabilities(d))
     elif name == "GetCapabilities":
         _legacy(result, d, req.findtext(_D + "Category", "All").strip() or "All")
     elif name == "GetEndpointReference":

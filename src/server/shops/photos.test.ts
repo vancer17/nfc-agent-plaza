@@ -14,6 +14,8 @@ import { shopIdentity } from "./http";
 import { expireUnlinkedPhotos } from "./photo-files";
 import { reviewReady } from "../../../test/fixtures/review";
 
+vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
+
 beforeAll(() => {
   vi.stubGlobal("localStorage", { clear() {} });
   vi.stubGlobal("sessionStorage", { clear() {} });

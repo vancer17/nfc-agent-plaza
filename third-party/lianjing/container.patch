@@ -1,0 +1,193 @@
+diff --git a/backend/internal/handler/user.go b/backend/internal/handler/user.go
+index b9d1e3b..9401920 100644
+--- a/backend/internal/handler/user.go
++++ b/backend/internal/handler/user.go
+@@ -1,6 +1,9 @@
+ package handler
+ 
+ import (
++	"crypto/subtle"
++	"net/http"
++
+ 	"github.com/gin-gonic/gin"
+ 
+ 	"video-canvas/internal/model"
+@@ -23,6 +26,31 @@ func clientMeta(c *gin.Context) service.ClientMeta {
+ 	return service.ClientMeta{IP: c.ClientIP(), UserAgent: c.GetHeader("User-Agent")}
+ }
+ 
++// PlazaInit 校验部署端凭据，只接收两份内部登录信息，不接受客户端指定角色或余额。
++func (h *UserHandler) PlazaInit(secret string) gin.HandlerFunc {
++	// 仅返回事务成败。已有账号必须另走正常登录，绝不使用本接口重置口令。
++	return func(c *gin.Context) {
++		if len(secret) < 32 || subtle.ConstantTimeCompare([]byte(c.GetHeader("X-Plaza-Init")), []byte(secret)) != 1 {
++			c.AbortWithStatus(http.StatusForbidden)
++			return
++		}
++		var req struct {
++			Admin model.LoginUserReq `json:"admin" binding:"required"`
++			App   model.LoginUserReq `json:"app" binding:"required"`
++		}
++		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4096)
++		if c.ShouldBindJSON(&req) != nil {
++			c.AbortWithStatus(http.StatusBadRequest)
++			return
++		}
++		if err := h.svc.PlazaInit(c.Request.Context(), req.Admin, req.App, clientMeta(c)); err != nil {
++			c.AbortWithStatus(http.StatusConflict)
++			return
++		}
++		response.OK(c, nil)
++	}
++}
++
+ // Config 返回登录页需要的注册配置（GET /auth/config）。
+ func (h *UserHandler) Config(c *gin.Context) {
+ 	cfg, err := h.svc.AuthConfig(c.Request.Context())
+diff --git a/backend/internal/repository/user_admin.go b/backend/internal/repository/user_admin.go
+index f9d3ea7..dc9b960 100644
+--- a/backend/internal/repository/user_admin.go
++++ b/backend/internal/repository/user_admin.go
+@@ -16,6 +16,8 @@ type UserTx interface {
+ 	// LockRegistration 取事务级咨询锁，串行化所有注册事务：
+ 	// “users 表是否为空”的判断与随后的插入必须在锁内完成，否则并发注册会产生多个 super_admin。锁在事务结束时自动释放。
+ 	LockRegistration(ctx context.Context) error
++	// RegisteredCount 仅用于广场初始化，已注销账号也表明当前实例不是空库。
++	RegisteredCount(ctx context.Context) (int64, error)
+ 	// Count 统计用户数（不含软删除）。
+ 	Count(ctx context.Context) (int64, error)
+ 	// UsernameExists 用户名是否已存在。
+@@ -85,6 +87,13 @@ func (r *UserRepository) ResetPassword(ctx context.Context, id uint64, hash stri
+ 	return nil
+ }
+ 
++// RegisteredCount 在注册锁内核对历史记录，禁止将只有软删除账号的库视为全新部署。
++func (r *UserRepository) RegisteredCount(ctx context.Context) (int64, error) {
++	var n int64
++	err := r.db.WithContext(ctx).Unscoped().Model(&model.User{}).Count(&n).Error
++	return n, err
++}
++
+ // Count 统计用户数（软删除的不算）。
+ func (r *UserRepository) Count(ctx context.Context) (int64, error) {
+ 	var n int64
+diff --git a/backend/internal/router/router.go b/backend/internal/router/router.go
+index d369b29..119e954 100644
+--- a/backend/internal/router/router.go
++++ b/backend/internal/router/router.go
+@@ -1,6 +1,8 @@
+ package router
+ 
+ import (
++	"os"
++
+ 	"github.com/gin-gonic/gin"
+ 
+ 	"video-canvas/internal/handler"
+@@ -95,9 +97,8 @@ func New(mode, jwtSecret string, h Handlers) *gin.Engine {
+ 	v1 := r.Group("/api/v1")
+ 	{
+ 		// 无需鉴权
+-		v1.GET("/auth/config", h.User.Config)
+-		v1.POST("/auth/register/code", h.User.SendRegisterCode)
+-		v1.POST("/auth/register", h.User.Register)
++		// 广场内部实例不开放通用注册。只有部署作业可在空库初始化专用账号。
++		v1.POST("/auth/plaza-init", h.User.PlazaInit(os.Getenv("APP_BOOTSTRAP_SECRET")))
+ 		v1.POST("/auth/login", h.User.Login)
+ 		// 命令行登录：设备授权（RFC 8628 简化版）。申请与轮询发生在拿到令牌之前，不能要求登录态。
+ 		v1.POST("/auth/cli/device", h.CLIDevice.Start)
+diff --git a/backend/internal/service/ai_channel_ops.go b/backend/internal/service/ai_channel_ops.go
+index 87406ab..df63b85 100644
+--- a/backend/internal/service/ai_channel_ops.go
++++ b/backend/internal/service/ai_channel_ops.go
+@@ -21,6 +21,15 @@ func (s *AIChannelService) SetSecret(ctx context.Context, actorID uint64, key, v
+ 	if _, err := s.load(ctx, key); err != nil {
+ 		return err
+ 	}
++	// 渠道凭据只写不读。在服务内对账，避免重复加密和生成审计流水。
++	// 已有密文解密失败时必须恢复原主密钥，不能用新主密钥静默覆盖。
++	current, err := s.secrets.Get(ctx, model.ChannelSecretName(key))
++	if err == nil && value == current {
++		return nil
++	}
++	if err != nil && !errors.Is(err, ErrAISecretNotSet) {
++		return err
++	}
+ 	// 2. 加密入库（空值、超长、没有主密钥等错误由凭证服务给出）
+ 	if err := s.secrets.SetSecret(ctx, model.ChannelSecretName(key), value, actorID); err != nil {
+ 		return err
+diff --git a/backend/internal/service/user_register.go b/backend/internal/service/user_register.go
+index 7c3d342..05c5c23 100644
+--- a/backend/internal/service/user_register.go
++++ b/backend/internal/service/user_register.go
+@@ -191,6 +191,41 @@ func (s *UserService) Register(ctx context.Context, req *model.RegisterUserReq,
+ 	return s.issueToken(user)
+ }
+ 
++// PlazaInit 仅为空库创建一对内部账号，复用原生注册锁、密码校验、积分账户和初始流水。
++// 任一账号创建失败会回滚整个事务。旧库即使余额不足也不重置，交由运维核查。
++func (s *UserService) PlazaInit(ctx context.Context, admin, app model.LoginUserReq, meta ClientMeta) error {
++	if n, err := s.Repo.Count(ctx); err != nil || n != 0 {
++		return err
++	}
++	users := make([]*model.User, 0, 2)
++	for _, req := range []model.LoginUserReq{admin, app} {
++		if err := validateNewPassword(req.Username, req.Password); err != nil {
++			return err
++		}
++		hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
++		if err != nil {
++			return err
++		}
++		users = append(users, &model.User{
++			Username: req.Username, Password: string(hash), Status: model.UserStatusActive,
++			Email: normalizeEmail(req.Username + "@plaza.invalid"),
++		})
++	}
++	// 在同一把注册锁内再次确认空库，避免并发初始化造成重复入账。
++	return s.Repo.WithTx(ctx, func(tx repository.UserTx) error {
++		if err := tx.LockRegistration(ctx); err != nil {
++			return err
++		}
++		if n, err := tx.RegisteredCount(ctx); err != nil || n != 0 {
++			return err
++		}
++		if err := s.registerInTx(ctx, tx, users[0], 0, false, false, meta); err != nil {
++			return err
++		}
++		return s.registerInTx(ctx, tx, users[1], 500, false, false, meta)
++	})
++}
++
+ // registerInTx 是注册事务体：
+ //  1. 取注册锁，串行化所有注册，让“表是否为空”的判断与插入原子；
+ //  2. 锁内重新判断是否第一个用户：预检（锁外）之后可能已有别人注册，此时必须按“非首个”的规则复核，
+diff --git a/backend/internal/tests/handler/user_admin_test.go b/backend/internal/tests/handler/user_admin_test.go
+index dd10fc3..d1e5df9 100644
+--- a/backend/internal/tests/handler/user_admin_test.go
++++ b/backend/internal/tests/handler/user_admin_test.go
+@@ -114,6 +114,10 @@ func (r *uaUserRepo) InsertLoginLog(context.Context, *model.UserLoginLog) error
+ func (r *uaUserRepo) WithTx(_ context.Context, fn func(tx repository.UserTx) error) error {
+ 	return fn(r)
+ }
++
++// RegisteredCount 在无软删除记录的测试仓储中沿用现有计数。
++func (r *uaUserRepo) RegisteredCount(ctx context.Context) (int64, error) { return r.Count(ctx) }
++
+ func (r *uaUserRepo) LockRegistration(context.Context) error { return nil }
+ func (r *uaUserRepo) UsernameExists(ctx context.Context, name string) (bool, error) {
+ 	_, err := r.GetByUsername(ctx, name)
+diff --git a/backend/internal/tests/service/user_fakes_test.go b/backend/internal/tests/service/user_fakes_test.go
+index 40c3ad4..d235db3 100644
+--- a/backend/internal/tests/service/user_fakes_test.go
++++ b/backend/internal/tests/service/user_fakes_test.go
+@@ -139,6 +139,9 @@ func (r *fakeUserRepo) UsernameExists(_ context.Context, name string) (bool, err
+ 	return false, nil
+ }
+ 
++// RegisteredCount 在无软删除记录的测试仓储中沿用现有计数。
++func (r *fakeUserRepo) RegisteredCount(ctx context.Context) (int64, error) { return r.Count(ctx) }
++
+ func (r *fakeUserRepo) LockRegistration(context.Context) error { r.locked++; return nil }
+ 
+ func (r *fakeUserRepo) Create(_ context.Context, u *model.User) error {

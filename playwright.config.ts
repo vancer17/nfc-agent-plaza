@@ -50,7 +50,7 @@ export default defineConfig({
     {
       name: "chromium-mobile",
       dependencies: writeDependencies,
-      testMatch: ["**/a1.spec.ts", "**/a2.spec.ts", "**/a3.spec.ts", "**/c1.spec.ts", "**/b1-media.spec.ts", "**/b2.spec.ts"],
+      testMatch: ["**/review-targets.spec.ts", "**/a1.spec.ts", "**/a2.spec.ts", "**/a3.spec.ts", "**/c1.spec.ts", "**/b1-media.spec.ts", "**/b2.spec.ts"],
       use: {
         ...devices["Pixel 7"],
         viewport: { width: 390, height: 844 },
@@ -61,7 +61,7 @@ export default defineConfig({
       name: "chromium-desktop",
       dependencies: writeDependencies,
       grepInvert: /未登记门店的工作台与应用均为空/,
-      testMatch: ["**/b-end.spec.ts", "**/shop-onboarding.spec.ts", "**/store-photos.spec.ts", "**/shop-map-pin.spec.ts", "**/baidu-shop-map.spec.ts", "**/b2.spec.ts"],
+      testMatch: ["**/review-targets.spec.ts", "**/b-end.spec.ts", "**/shop-onboarding.spec.ts", "**/store-photos.spec.ts", "**/store-materials.spec.ts", "**/shop-map-pin.spec.ts", "**/baidu-shop-map.spec.ts", "**/b2.spec.ts"],
       use: {
         ...devices["Desktop Chrome"],
         viewport: { width: 1440, height: 1000 },
@@ -69,13 +69,13 @@ export default defineConfig({
       },
     },
   ],
-  webServer: {
+  webServer: !empty && process.env.PLAYWRIGHT_EXTERNAL_SERVER === "1" ? undefined : {
     command: "node e2e/start-server.mjs",
     // 给启动脚本留出关闭 Next 和清理本组临时数据库的时间。
     gracefulShutdown: { signal: "SIGTERM", timeout: 5_000 },
     url: baseURL,
     env: { PLAYWRIGHT_PORT: testPort, CUSTOMER_PUBLIC_ORIGIN: baseURL },
-    reuseExistingServer: !empty && process.env.PLAYWRIGHT_EXTERNAL_SERVER === "1",
+    reuseExistingServer: false,
     timeout: 60_000,
   },
 });

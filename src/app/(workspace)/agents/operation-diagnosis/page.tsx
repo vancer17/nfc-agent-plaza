@@ -4,7 +4,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Store } from "lucide-react";
 import { resolveShopScope } from "@/domain/shop-scope";
-import { resolveMerchantContext } from "@/server/merchant-context";
+import { requireWorkspace } from "@/server/auth/page";
 import { listOwnedShops } from "@/server/shops/store";
 import { diagnosisCapabilities } from "@/server/b1/capabilities";
 import { groupPageScope } from "@/server/b1/group-scope";
@@ -20,7 +20,7 @@ interface PageQuery { shop?: string|string[]; scope?:string|string[]; period?: s
 export default async function Page({searchParams}: {searchParams: Promise<PageQuery>}) {
   const query = await searchParams;
   const requestHeaders = await headers();
-  const { owner } = resolveMerchantContext(requestHeaders);
+  const { owner } = requireWorkspace(requestHeaders, "/agents/operation-diagnosis", query);
   const shops = listOwnedShops(owner).map(({merchant}) => ({
     id: merchant.id, name: merchant.name, address: merchant.address, mapPin: merchant.mapPin ?? undefined,
   }));

@@ -1,132 +1,101 @@
-/** 注册和相册共用的取景器。编辑仅改变本地参数，应用后再随门店资料保存。 */
+/** 注册、门店相册、项目照片共用取景器。只修改显示参数，完整照片仍可浏览。 */
 "use client";
 
-import { useEffect, useId, useRef, useState } from "react";
-import { ChevronRight, Crop, Maximize, Monitor, RotateCcw, Smartphone, X } from "lucide-react";
+import { useId, useState, type ChangeEvent, type ReactElement } from "react";
+import { Crop, Maximize, X } from "lucide-react";
 import type { CoverView } from "@/domain/shops";
-import { CoverFrame, type CoverCrop, type ImageSize } from "./cover-frame";
-import home from "./storefront.module.css";
+import { CoverFrame, type CoverCrop } from "./cover-frame";
+import { useStorefrontDialog } from "./storefront-dialog";
+import { StorefrontMediaTools } from "./storefront-hero";
 import styles from "./cover-editor.module.css";
 
+/** 注册入口由按钮启动，相册可以直接打开取景器。 */
 interface EditorProps {
   src: string;
   view?: CoverView;
   photoCount: number;
   hasPin?: boolean;
   disabled?: boolean;
+  kind?: "store" | "item";
+  autoOpen?: boolean;
   onApply: (next: CoverView) => void;
+  onDismiss?: () => void;
 }
 
 const centered: CoverCrop = { fit: "cover", zoom: 1, x: .5, y: .5 };
 
-export function CoverEditor(props: EditorProps) {
-  const [open, setOpen] = useState(false);
+/** 每次打开重新创建局部草稿，取消后恢复上次应用的取景。 */
+export function CoverEditor(props: EditorProps): ReactElement {
+  const [open, setOpen] = useState(Boolean(props.autoOpen));
+
+  /** 通知宿主关闭本次取景。 */
+  function close(): void {
+    setOpen(false);
+    props.onDismiss?.();
+  }
+
   return <>
-    <button type="button" className={styles.launch} aria-haspopup="dialog" disabled={props.disabled} onClick={() => setOpen(true)}>
-      <Crop size={16} aria-hidden="true" />调整封面取景
-    </button>
-    {open && <CoverDialog {...props} onDismiss={() => setOpen(false)} />}
+    {!props.autoOpen && <button type="button" className={styles.launch} aria-haspopup="dialog" disabled={props.disabled}
+      onClick={/** 从当前图片进入取景。 */ (): void => setOpen(true)}>
+      <Crop size={16} aria-hidden="true" />调整{props.kind === "item" ? "主图" : "封面"}取景
+    </button>}
+    {open && <CoverDialog {...props} onDismiss={close} />}
   </>;
 }
 
-function CoverDialog({ src, view, hasPin, photoCount, onApply, onDismiss }: EditorProps & { onDismiss: () => void }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const area = useRef<HTMLDivElement>(null);
+/** 使用顾客端画幅和实际交互控件的占位，缩放与移动均可撤销。 */
+function CoverDialog({
+  src, view, kind, hasPin, photoCount, onApply, onDismiss,
+}: EditorProps & { onDismiss: () => void }): ReactElement {
+  const { dialogProps, dismiss } = useStorefrontDialog(onDismiss, false);
   const title = useId();
-  const [width, setWidth] = useState(390);
-  const [available, setAvailable] = useState(0);
-  const [image, setImage] = useState<ImageSize>();
-  const [failed, setFailed] = useState(false);
+  const item = kind === "item";
+  const [status, setStatus] = useState<"loading" | "ready" | "failed">("loading");
   const [filling, setFilling] = useState(view?.fit === "cover");
   const [crop, setCrop] = useState(view?.fit === "cover" ? view : centered);
-  const [preview, setPreview] = useState(false);
-  const draft: CoverView = filling ? crop : { fit: "contain" };
-  const scale = available ? Math.min(available / width, 1) : 1;
-  const height = width * 9 / 16;
-  const factor = image ? (filling ? Math.max(width / image.width, height / image.height) * crop.zoom
-    : Math.min(width / image.width, height / image.height)) : 0;
-  const percent = image && filling ? Math.round(100 * width * height / (image.width * image.height * factor ** 2)) : 100;
 
-  useEffect(() => {
-    const node = dialog.current;
-    node?.showModal();
-    const observer = new ResizeObserver(([entry]) => setAvailable(entry.contentRect.width));
-    if (area.current) observer.observe(area.current);
-    return () => { observer.disconnect(); node?.close(); };
-  }, []);
-
-  function dismiss() {
-    dialog.current?.close();
-    onDismiss();
+  /** 在确认后仅向上层草稿写入当前选择的显示方式。 */
+  function apply(): void {
+    if (status !== "ready") return;
+    onApply(filling ? crop : { fit: "contain" });
+    dismiss();
   }
 
-  return <dialog className={styles.dialog} ref={dialog} aria-labelledby={title}
-    onCancel={event => { event.preventDefault(); event.stopPropagation(); dismiss(); }}
-    onClose={event => event.stopPropagation()}
-    onClick={event => { if (event.target === event.currentTarget) dismiss(); }}>
+  return <dialog {...dialogProps} className={styles.dialog} aria-labelledby={title}>
     <div className={styles.sheet}>
       <header className={styles.head}>
-        <h2 id={title}>封面取景</h2>
+        <h2 id={title}>{item ? "主图取景" : "封面取景"}</h2>
         <button type="button" aria-label="关闭取景" onClick={dismiss}><X size={19} /></button>
       </header>
       <div className={styles.body}>
-        <div className={styles.row}>
-          <div className={styles.tabs} role="group" aria-label="预览尺寸">
-            <button type="button" aria-pressed={width === 390} onClick={() => setWidth(390)}><Smartphone size={16} />手机</button>
-            <button type="button" aria-pressed={width === 640} onClick={() => setWidth(640)}><Monitor size={16} />电脑</button>
+        <div className={styles.stage} data-item={item}>
+          <CoverFrame src={src} alt={item ? "项目主图取景" : "门店封面取景"} view={filling ? crop : { fit: "contain" }}
+            cropLabel={item ? "主图" : "封面"} onCrop={filling ? setCrop : undefined}
+            onSize={/** 加载成功后允许提交。 */ (): void => setStatus("ready")}
+            onError={/** 防止提交不可用的图片。 */ (): void => setStatus("failed")} />
+          {!item && <StorefrontMediaTools hasPin={Boolean(hasPin)} photoCount={photoCount} />}
+        </div>
+        {status === "failed" ? <p role="alert" className={styles.warning}>照片无法加载，请重新选择照片。</p> : <>
+          <div className={styles.tabs} role="group" aria-label="显示方式">
+            <button type="button" aria-pressed={!filling} onClick={/** 还原完整照片。 */ (): void => setFilling(false)}>
+              <Maximize size={16} />完整展示
+            </button>
+            <button type="button" aria-pressed={filling} onClick={/** 恢复上次的取景。 */ (): void => setFilling(true)}>
+              <Crop size={16} />铺满裁剪
+            </button>
           </div>
-          <small>{width} px · 16∶9</small>
-        </div>
-        <div ref={area} className={styles.area}>
-          <div className={styles.window} style={{ width }}>
-            <div className={styles.stage} style={{ width, transform: `scale(${scale})` }}>
-              <CoverFrame src={src} alt="门店封面取景" view={draft} onSize={setImage} onError={() => setFailed(true)}
-                onCrop={filling && !preview ? setCrop : undefined} />
-              <div className={home.mediaTabs} aria-hidden="true" style={{ pointerEvents: "none" }}>
-                <span aria-pressed="true">封面</span>
-                {hasPin && <span>地图</span>}
-                <span>相册 {photoCount}<ChevronRight size={13} aria-hidden="true" /></span>
-              </div>
-            </div>
-          </div>
-        </div>
-        <div className={styles.tabs} role="group" aria-label="显示方式">
-          <button type="button" aria-pressed={!filling} onClick={() => { setFilling(false); setPreview(false); }}>
-            <Maximize size={16} />完整展示
-          </button>
-          <button type="button" aria-pressed={filling} onClick={() => { setFilling(true); setPreview(false); }}>
-            <Crop size={16} />铺满裁剪
-          </button>
-        </div>
-        {filling && <div>
-          <label className={styles.row}>
-            <span>等比缩放</span>
+          {filling && <label className={styles.row}>
+            缩放
             <input aria-label="等比缩放" type="range" min="1" max="3" step=".01" value={crop.zoom}
-              onChange={event => { setCrop({ ...crop, zoom: Number(event.target.value) }); setPreview(false); }} />
+              onChange={/** 等比缩放并保留主体位置。 */ (event: ChangeEvent<HTMLInputElement>): void =>
+                setCrop({ ...crop, zoom: Number(event.target.value) })} />
             <span>{crop.zoom.toFixed(2)} ×</span>
-          </label>
-          <div className={styles.row}>
-            <button type="button" onClick={() => { setCrop({ ...crop, x: .5, y: .5 }); setPreview(false); }}>重新居中</button>
-            <button type="button" onClick={() => setPreview(!preview)}>{preview ? "继续调整" : "预览取景"}</button>
-          </div>
-        </div>}
-        <div className={styles.hint}>
-          {failed ? <p role="alert">照片无法加载，请重新选择照片。</p> : <>
-            <p>{filling ? (preview ? "已隐藏辅助线。" : "拖动照片或用方向键移动主体。") + `保留约 ${percent}% 的画面。`
-              : "保留整张照片，用柔化背景填充余白。"}</p>
-            <p>请避开左下方按钮。取景仅用于封面，保留相册中的完整照片。</p>
-            {image && factor > Math.min(1, 1280 / Math.max(image.width, image.height)) &&
-              <p className={styles.warning} role="status">当前取景可能不够清晰。建议使用更清晰的照片或减少放大。</p>}
-          </>}
-        </div>
+          </label>}
+        </>}
       </div>
       <footer className={styles.foot}>
-        <button type="button" onClick={() => { setFilling(false); setCrop(centered); setPreview(false); }}>
-          <RotateCcw size={15} />重置
-        </button>
         <button type="button" className="b-button-secondary" onClick={dismiss}>取消</button>
-        <button type="button" className="b-button-primary" disabled={!image || failed}
-          onClick={() => { onApply(draft); dismiss(); }}>应用取景</button>
+        <button type="button" className="b-button-primary" disabled={status !== "ready"} onClick={apply}>确定</button>
       </footer>
     </div>
   </dialog>;

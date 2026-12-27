@@ -1,6 +1,6 @@
 /** 独立门店顾客入口的端到端验收。所有门店和素材均由隔离测试服务创建。 */
 import { randomUUID } from "node:crypto";
-import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Page } from "./fixtures";
 import type { ShopConfig, ShopPhoto } from "../src/domain/shops";
 import { configureRestaurant } from "../test/fixtures/restaurant";
 import { mockNextDraft } from "./mock-a1-draft";
@@ -75,7 +75,7 @@ async function expectUnavailable(page: Page, path: string) {
   await expect(page.getByRole("button", { name: "确认加入", exact: true })).toHaveCount(0);
 }
 
-test("独立链接在新浏览器直达，同一次访问穿过三项服务与剪辑台后返回本店，旧 NFC 入口仍可用", async ({ browser, request, baseURL }) => {
+test("独立链接在新浏览器直达，同一次访问穿过三项服务与剪辑台后返回本店，旧 NFC 入口仍可用", async ({ browser, request, baseURL, page: manager }) => {
   test.setTimeout(150_000);
   const shop = await newStore(request);
   const customer = await browser.newContext({ baseURL, viewport: { width: 390, height: 844 } });
@@ -132,7 +132,6 @@ test("独立链接在新浏览器直达，同一次访问穿过三项服务与�
     await returnHome(page, physical);
     expect(new Set(visits.map(visit => visit.card)).size).toBe(2);
 
-    const manager = await customer.newPage();
     await manager.goto("/merchant/touchpoints?shop=" + shop.merchant.id);
     const online = manager.getByRole("row").filter({ has: manager.getByRole("rowheader", { name: "线上门店", exact: true }) });
     await expect(online).not.toContainText("已移除");
@@ -153,7 +152,8 @@ test("公开封面和项目独立于评价开关，私有照片不公开，关�
   ] });
   const path = home(shop.merchant.id);
   await page.goto(path);
-  await expect(page.getByRole("button", { name: "相册 1", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "查看完整封面", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: /相册/ })).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "本店项目", exact: true })).toBeVisible();
   await expect(page.getByRole("link", { name: "写到店评价", exact: true })).toHaveCount(0);
   const publicUrl = "/api/shop-photos/" + shop.merchant.id + "/" + cover.id;
@@ -165,7 +165,8 @@ test("公开封面和项目独立于评价开关，私有照片不公开，关�
 
   shop = await saveStore(request, { ...(await readStore(request, shop.merchant.id)), enabledApps: [] });
   expect((await page.goto(path))!.status()).toBe(200);
-  await expect(page.getByRole("button", { name: "相册 1", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "查看完整封面", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: /相册/ })).toHaveCount(0);
   await expect(page.getByRole("link", { name: /写到店评价|AI 帮我出片|加入本店会员/ })).toHaveCount(0);
   expect((await request.get(publicUrl)).status()).toBe(200);
   await expectUnavailable(page, path + "/video");
@@ -181,12 +182,15 @@ test("线上入口可以真实保存评价，生成调用使用隔离响应，�
   await page.getByRole("button", { name: "服务友好", exact: true }).click();
   const text = "这次来店里，工作人员说话很亲切，点单时也耐心介绍。";
   await mockNextDraft(page, text);
-  await page.getByRole("button", { name: "生成评论草稿", exact: true }).click();
-  await expect(page.getByRole("textbox", { name: "可编辑评论草稿", exact: true })).toHaveValue(text);
+  await page.getByRole("button", { name: "AI 帮我写评价", exact: true }).click();
+  await expect(page.getByRole("textbox", { name: "可编辑评价草稿", exact: true })).toHaveValue(text);
+  await expect(page.getByRole("button", { name: "复制评价", exact: true })).toBeEnabled();
+  await expect(page.getByRole("region", { name: "平台评价" })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "去绑定", exact: true })).toHaveCount(0);
   const saved = page.waitForResponse(r => r.url().includes("/api/shop-visits/") && r.request().postDataJSON()?.feedback && r.ok());
-  await page.getByRole("button", { name: "确认这段表达", exact: true }).click();
+  await page.getByRole("button", { name: "仅发送给商家", exact: true }).click();
   await saved;
-  await expect(page.getByRole("button", { name: "复制已确认文本", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "反馈已送达", exact: true })).toBeVisible();
   await returnHome(page, path);
   expect(new Set(visits.map(visit => visit.visitId)).size).toBe(1);
   await page.goto("/merchant/reviews?shop=" + shop.merchant.id);
@@ -245,9 +249,11 @@ test("管理预览不记录访问，未保存修改不公开，点位分享与�
   await page.goto("/merchant/stores/" + shop.merchant.id);
   await expect(page.getByRole("heading", { name: shop.merchant.name, exact: true })).toBeVisible();
   const card = shop.cards[0].cardId;
-  const point = page.getByRole("group", { name: "点位入口 · 临窗桌台", exact: true });
+  const point = page.getByRole("dialog", { name: "分享 · 临窗桌台", exact: true });
+  await page.getByRole("button", { name: "分享点位 · 临窗桌台" }).click();
   const open = point.getByRole("link", { name: "以顾客身份打开门店首页 · 新窗口", exact: true });
   await expect(open).toHaveAttribute("href", new RegExp("/t/" + card + "$"));
+  await page.keyboard.press("Escape");
   const savedName = shop.merchant.name;
   const draftName = "尚未保存-" + randomUUID().slice(0, 8);
   await page.getByLabel("门店名称", { exact: true }).fill(draftName);
@@ -264,7 +270,7 @@ test("管理预览不记录访问，未保存修改不公开，点位分享与�
   expect(html).not.toContain(draftName);
   await preview.getByRole("button", { name: "关闭预览", exact: true }).click();
   await page.getByRole("button", { name: "取消修改", exact: true }).click();
-  await point.getByRole("button", { name: "显示二维码", exact: true }).click();
+  await page.getByRole("button", { name: "分享点位 · 临窗桌台" }).click();
   const qr = page.locator('img[src*="/api/stores/entry/' + card + '/qr"]');
   await expect(qr).toBeVisible();
   await expect.poll(() => qr.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0);
@@ -443,8 +449,11 @@ test("门店管理的工作台体验保留线上点位和经营范围，两个�
   const visits = watchVisits(page);
   await page.goto(edit);
   await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
-  const point = page.getByRole("group", { name: "点位入口 · 临窗桌台", exact: true }).first();
+  const point = page.getByRole("dialog", { name: "分享 · 临窗桌台", exact: true }).first();
+  await page.getByRole("button", { name: "分享点位 · 临窗桌台" }).click();
   await expect(point.getByRole("link", { name: /以顾客身份打开门店首页/ })).toHaveAttribute("href", new RegExp("/t/" + shop.cards[0].cardId + "$"));
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "更多操作" }).click();
   await page.getByRole("link", { name: "在工作台体验", exact: true }).first().click();
   await expect(page).toHaveURL(base);
   await expect.poll(() => visits.length).toBeGreaterThan(0);
@@ -458,8 +467,8 @@ test("门店管理的工作台体验保留线上点位和经营范围，两个�
       if (side === "left") await page.reload();
       if (path === "/review" && side === "left") {
         await page.getByRole("button", { name: "2 星", exact: true }).click();
-        await page.getByPlaceholder(/例如：结账时/).fill("等候有点久，希望有进度提示。");
-        await page.getByRole("button", { name: "发送给商家" }).click();
+        await page.getByLabel("补充感受", { exact: true }).fill("等候有点久，希望有进度提示。");
+        await page.getByRole("button", { name: "仅发送给商家", exact: true }).click();
         await expect(page.getByRole("heading", { name: "反馈已送达" })).toBeVisible();
       }
       if (path === "/video") {
@@ -491,6 +500,7 @@ test("门店管理的工作台体验保留线上点位和经营范围，两个�
   expect(new Set(visits.map(v => v.card)).size).toBe(1);
   await page.goto(edit);
   const card = shop.cards[0].cardId;
+  await page.getByRole("button", { name: "分享点位 · 临窗桌台" }).click();
   await expect(point.getByRole("link", { name: /以顾客身份/ })).toHaveAttribute("href", new RegExp("/t/" + card + "$"));
   await point.getByRole("link", { name: "在工作台体验" }).click();
   await expect(page).toHaveURL(base + "/point/" + card);

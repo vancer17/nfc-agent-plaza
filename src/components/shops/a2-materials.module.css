@@ -1,0 +1,25 @@
+/* 碰卡出片授权沿用应用抽屉和表单控件，素材缩略图展示完整内容。 */
+.head, .row { align-items: center; gap: .75rem; min-width: 0; }
+.head { display: flex; justify-content: space-between; flex-wrap: wrap; }
+.head > div { max-width: min(17rem, 100%); }
+.list { display: grid; grid-template-columns: minmax(0, 1fr); }
+.list .head { padding-bottom: .75rem; }
+.row {
+  display: grid;
+  grid-template-columns: 4.25rem minmax(0, 1fr) auto;
+  padding: .8rem 0;
+  border-top: 1px solid var(--line);
+}
+.thumb { border-radius: .5rem; cursor: zoom-in; background: #f3f5f8; }
+.thumb img { display: block; width: 100%; aspect-ratio: 1; object-fit: contain; border-radius: inherit; }
+.row[data-selected="true"] select { color: var(--accent-deep); border-color: #b9c9f1; background: #f5f8ff; }
+.identity { display: grid; min-width: 0; gap: .18rem; }
+.identity strong { font-size: .88rem; font-weight: 600; }
+.identity small, .empty { font-size: .81rem; color: var(--muted); }
+.caption { grid-column: 2 / -1; }
+.empty { padding: 1rem 0; text-align: center; }
+@media (max-width: 440px) {
+  .row { grid-template-columns: 3.4rem minmax(0, 1fr) auto; gap: .5rem; }
+  .row select { padding-inline: .35rem; }
+  .caption { grid-column: 1 / -1; }
+}

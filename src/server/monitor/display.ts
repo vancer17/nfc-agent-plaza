@@ -1,4 +1,4 @@
-/** 监控与经营诊断共用的展示数据。只用稳定编号关联，不读取地址或访问码。 */
+/** 监控与经营诊断共用的展示数据。只用稳定编号关联，不读取地址或设备密钥。 */
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { analysisZoneSchema, type AnalysisRule } from "../../domain/monitor-analytics";

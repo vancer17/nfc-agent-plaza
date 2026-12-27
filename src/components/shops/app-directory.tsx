@@ -7,7 +7,7 @@ import { ShopCover } from "./store-gallery";
 import styles from "./app-directory.module.css";
 
 const directory = {
-  a1: { action: "写评论", hint: "选择这次到访的门店和点位，写下你的感受。" },
+  a1: { action: "写评价", hint: "选择这次到访的门店和点位。" },
   a2: { action: "AI 帮我出片", hint: "选择门店和点位，写下想法或交给 AI 自由创作。参考照片选填。" },
   a3: { action: "查看会员卡", hint: "选择门店和点位，加入会员或查看已保存的到店偏好。" },
 };

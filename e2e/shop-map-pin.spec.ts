@@ -1,5 +1,5 @@
 /** 地点服务使用固定响应；地图交互、门店保存和 B1 的入口读取走正常路径。 */
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page } from "./fixtures";
 import { resolveShopLocation } from "../src/domain/b1/shop-location";
 import type { ShopConfig } from "../src/domain/shops";
 
@@ -168,6 +168,7 @@ test("标注门店入口：晚到的定位反查不会覆盖经营者手动选�
       configurable: true,
       value: {
         getCurrentPosition: (ok: (position: Partial<GeolocationPosition>) => void) => {
+          document.documentElement.dataset.locationRequested = "yes";
           window.addEventListener("deliver-test-position", () => ok({
             coords: { latitude: 30.142, longitude: 120.265, accuracy: 80 } as GeolocationCoordinates,
             timestamp: Date.now(),
@@ -191,7 +192,9 @@ test("标注门店入口：晚到的定位反查不会覆盖经营者手动选�
     }
     await route.fallback();
   });
-  await page.evaluate(() => window.dispatchEvent(new Event("deliver-test-position")));
+  // 生产构建异步加载标注界面，等待定位回调注册后再模拟设备返回。
+  await expect(page.locator("html")).toHaveAttribute("data-location-requested", "yes");
+  await page.evaluate(/** 投递已等待的定位请求。 */ () => window.dispatchEvent(new Event("deliver-test-position")));
   await arrived.promise;
   const city = dialog.getByRole("button", { name: "切换搜索城市" });
   await city.click();

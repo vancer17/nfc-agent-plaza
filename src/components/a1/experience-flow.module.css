@@ -1,0 +1,126 @@
+/** 小屏平台面板贴底，宽屏居中。打开期间只允许面板本身滚动。 */
+html:has(.platformSheet[open]) {
+  overflow: hidden;
+}
+
+.platformSheet {
+  position: fixed;
+  inset: auto 0 0;
+  width: 100%;
+  max-width: 28rem;
+  max-height: 90dvh;
+  margin: 0 auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-radius: 1.5rem 1.5rem 0 0;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 20px 40px rgb(15 23 42 / 15%);
+}
+
+.platformSheet::backdrop {
+  background: rgb(15 23 42 / 40%);
+}
+
+@media (min-width: 640px) {
+  .platformSheet {
+    inset: 0;
+    margin: auto;
+    border-radius: 1.5rem;
+  }
+}
+
+/* 长表单中保留一处生成入口，取消操作与进度并排，输入区域可滚动到按钮上方。 */
+.generate {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  display: flex;
+  gap: .5rem;
+  padding: 1rem 0 max(.5rem, env(safe-area-inset-bottom));
+  background: linear-gradient(transparent, white 1rem);
+}
+
+/* 短屏给拍照、相册和换图操作留出独立空间，避免底部按钮遮住工具栏。 */
+@media (max-height: 48rem) {
+  .generate { position: static; }
+}
+
+/* 标题、原文复制与图片说明共用一行，说明展开时占据下一整行。 */
+.noteHeading {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  column-gap: .375rem;
+}
+.privacy {
+  grid-column: 3;
+  display: grid;
+  width: 44px;
+  height: 44px;
+  margin-right: -.625rem;
+  place-items: center;
+  color: #586781;
+  cursor: pointer;
+  border-radius: .75rem;
+}
+.privacy:hover, .privacy[aria-expanded=true] {
+  color: var(--accent-deep);
+  background: #eef4ff;
+}
+
+/* 文字与工具栏保持正常文档流，扩大编辑区或换图都不会挡住正文。 */
+.composer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .25rem;
+  padding: .75rem .625rem .5rem;
+  border: 1px solid var(--line);
+  border-radius: .9rem;
+  background: var(--surface);
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+.composer:focus-within {
+  border-color: rgba(49, 94, 251, .55);
+  box-shadow: 0 0 0 4px rgba(49, 94, 251, .08);
+}
+.composer textarea {
+  width: 100%;
+  min-height: 3.5rem;
+  resize: vertical;
+  padding: 0 .25rem;
+  line-height: 1.5;
+  color: var(--ink);
+}
+.composer textarea:focus-visible { outline: none; }
+.composer textarea::placeholder { color: var(--muted); }
+
+.tags {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: .5rem;
+}
+.tags button {
+  flex: none;
+  width: max-content;
+  max-width: 100%;
+}
+/* 三个超长已选标签也要能放入两行。长文案在按钮内部自然换行。 */
+.tags[data-full] button[aria-pressed=true]:has(~ button[aria-pressed=true]) {
+  max-width: calc(50% - .25rem);
+}
+/* 展开时显示商户原文，折叠时长标签不把下方编辑器推离首屏。 */
+.tags[data-collapsed] button span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+/* 保留真实宽度供 ResizeObserver 测量，折叠项不占行、不可聚焦。 */
+.folded {
+  position: absolute;
+  inset: 0 auto auto 0;
+  visibility: hidden;
+}

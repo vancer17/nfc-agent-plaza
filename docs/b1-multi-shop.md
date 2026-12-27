@@ -13,7 +13,7 @@
 
 ## 生成初始分析库
 
-在工作台主机的仓库根目录用 Node.js 24 运行，确保 `SHOP_DATA_DIR` 和 `DEMO_MERCHANT_OWNER` 与工作台服务一致。以下命令从 `.env.local` 补充配置，服务环境已注入时可省略该参数。
+在工作台主机的仓库根目录用 Node.js 24 运行，确保 `SHOP_DATA_DIR` 与工作台服务一致。可在每条导出命令末尾添加 `--username 正式账号名` 选择该账号的门店。指定的账号不存在时会停止导出。省略该参数时沿用原部署的 `DEMO_MERCHANT_OWNER` 或其默认值，以兼容升级前的导出任务。以下命令从 `.env.local` 补充配置，服务环境已注入时可省略该参数。
 
 ```sh
 node --experimental-transform-types --env-file-if-exists=.env.local scripts/b1-host-policy/export_snapshot.mjs --list

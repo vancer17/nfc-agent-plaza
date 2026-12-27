@@ -1,5 +1,7 @@
 """门店小米采流服务。每路独立连接与恢复，材料保留在私有目录，向本机媒体网关提供固定 RTSP 端点。"""
 
+from __future__ import annotations
+
 import argparse
 import json
 import logging
@@ -13,9 +15,11 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-import av
+if TYPE_CHECKING:
+    import av
 
 from .gateway import check_gateway, gateway
 from .inventory import InventoryError, fetch_inventory, inventory_key, refreshed_source
@@ -34,8 +38,10 @@ class Route:
     mac: str = field(repr=False)
 
 
-def read_private(path: Path) -> dict:
+def read_private(path: Path, limit: int = 65536) -> dict:
     """用同一描述符确认归属、权限、大小和文件类型，不读取设备或符号链接。"""
+    if type(limit) is not int or limit <= 0:
+        raise ValueError("配置大小限制无效")
     with os.fdopen(
         os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
     ) as stream:
@@ -47,8 +53,8 @@ def read_private(path: Path) -> dict:
             or info.st_nlink != 1
         ):
             raise PermissionError("非私有文件")
-        raw = stream.read(65537)
-        if len(raw) > 65536:
+        raw = stream.read(limit + 1)
+        if len(raw) > limit:
             raise ValueError("配置过大")
     obj = json.loads(raw)
     if not isinstance(obj, dict):
@@ -66,8 +72,8 @@ def routes(root: Path) -> dict[str, Route]:
     ):
         raise PermissionError("非私有目录")
     config = read_private(root / "routes.json")
-    if not 1 <= len(config) <= 9:
-        raise ValueError("需要 1–9 个机位")
+    if len(config) > 9:
+        raise ValueError("最多允许 9 个小米机位")
     result = {}
     for name, record in config.items():
         if not re.fullmatch("[a-zA-Z0-9_-]{1,64}", name) or not isinstance(
@@ -223,6 +229,8 @@ def serve_channel(
     source_root: Path | None = None,
 ) -> None:
     """独立的每路重连循环；路由与可写设备来源目录分别挂载，媒体失败只替换该路网关。"""
+    import av
+
     path = (source_root or root) / (name + ".source.json")
     delay = 1
     connected_at = 0
@@ -325,14 +333,21 @@ def main() -> None:
     parser.add_argument("--gateway", type=Path, required=True)
     args = parser.parse_args()
     os.umask(0o077)
+    stopped = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stopped.set())
+    configured = routes(args.config)
+    if not configured:
+        # 仅使用标准摄像头时保持待机，不检查小米网关或启动采流进程。
+        stopped.wait()
+        return
+    import av
+
     av.logging.set_level(None)
     av.logging.set_libav_level(-8)
     binary = args.gateway.resolve(strict=True)
     check_gateway(binary)
     pool = Inventory(binary)
-    stopped = threading.Event()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: stopped.set())
     threads = [
         threading.Thread(
             target=serve_channel,
@@ -340,7 +355,7 @@ def main() -> None:
             name="capture-" + name,
             daemon=True,
         )
-        for name, route in routes(args.config).items()
+        for name, route in configured.items()
     ]
     for thread in threads:
         thread.start()

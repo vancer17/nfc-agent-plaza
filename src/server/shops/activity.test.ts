@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { reviewSelectionKey } from "@/domain/shops";
 import { reviewReady } from "../../../test/fixtures/review";
-import { readActivity, recordVisit } from "./activity";
+import { readActivity, readReviewClicks, recordVisit } from "./activity";
 import { createShop, saveShop } from "./store";
 
 let directory: string;
@@ -45,7 +45,7 @@ it("一次访问只计一次，重复确认幂等，历史反馈保留提交时�
   expect(readActivity([changed]).feedbacks[0].feedbackId).toBe(visit);
   expect(feedbacks[0]).toMatchObject({ shopName: "星光网咖", facts: [{ label: fact.label }], text: feedback.text });
   expect(() => recordVisit(card, randomUUID(), feedback)).toThrow("选项已更新");
-  expect(() => recordVisit(card, randomUUID(), { ...feedback, tagIds: [] })).toThrow("无效");
+  expect(() => recordVisit(card, randomUUID(), { ...feedback, text: "  ", tagIds: [] })).toThrow("无效");
   saveShop("owner", id, { ...changed, status: "paused" });
   expect(() => recordVisit(card, randomUUID())).toThrow("暂未开放");
   expect(readActivity([changed]).visits[0].count).toBe(1);
@@ -79,4 +79,42 @@ it("移除点位后按原门店归集访问，名称取最后一次访问时的�
   expect(readActivity([replaced]).visits).toEqual([{
     shopId: shop.merchant.id, cardId: card.cardId, pointLabel: "A桌", count: 2, source: "point",
   }]);
+});
+
+it("同一访问的多次平台点击只累计入口点击，不生成反馈或重复计访", () => {
+  const draft = createShop("owner", { name: "湖边餐厅", category: "restaurant" });
+  const id = draft.merchant.id;
+  const shop = saveShop("owner", id, reviewReady({ ...draft, status: "active", enabledApps: ["a1"],
+    merchant: { ...draft.merchant, reviewTargets: [
+      { id: "legacy", platform: "dianping", displayName: "大众点评", webUrl: "https://m.dianping.com/shop/1", appUrl: "dianping://" },
+    ] } }));
+  const card = shop.cards[0].cardId;
+  const visit = randomUUID();
+  const click = (platform: string) => recordVisit(card, visit, undefined, undefined, undefined, platform);
+  click("dianping");
+  click("dianping");
+  expect(() => click("other")).toThrow("评价平台已更新");
+  expect(readReviewClicks([shop])).toEqual([{ platform: "dianping", name: "大众点评", clicks: 2 }]);
+  expect(readReviewClicks([createShop("other", { name: "另一家店", category: "other" })])).toEqual([]);
+  expect(readActivity([shop]).visits[0].count).toBe(1);
+  expect(readActivity([shop]).feedbacks).toEqual([]);
+  saveShop("owner", id, { ...shop, enabledApps: ["a2"] });
+  expect(() => click("dianping")).toThrow("暂未开放评价");
+});
+
+it.each([1, 2, 3, 4, 5])("%i 星可提交无标签原文或店内整理稿，按提交方式校验长度和幂等性", score => {
+  const draft = createShop("owner", { name: "体验店", category: "other" });
+  const shop = saveShop("owner", draft.merchant.id, { ...draft, status: "active", enabledApps: ["a1"] });
+  const card = shop.cards[0].cardId;
+  const id = randomUUID();
+  const input = { itemId: null, score, tagIds: [], text: "好", contentKind: "original" as const };
+  recordVisit(card, id, input);
+  expect(() => recordVisit(card, id, { ...input, contentKind: "assisted" })).toThrow("已经提交");
+  recordVisit(card, randomUUID(), { ...input, text: "好".repeat(2000) });
+  recordVisit(card, randomUUID(), { ...input, contentKind: "assisted" });
+  expect(() => recordVisit(card, randomUUID(), { ...input, text: "好".repeat(2001) })).toThrow("无效");
+  expect(() => recordVisit(card, randomUUID(), { ...input, contentKind: "assisted", text: "好".repeat(201) })).toThrow("无效");
+  const { feedbacks } = readActivity([shop]);
+  expect(feedbacks.filter(row => row.contentKind === "original")).toHaveLength(2);
+  expect(feedbacks.filter(row => row.contentKind === "assisted")).toHaveLength(1);
 });

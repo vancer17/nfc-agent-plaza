@@ -2,7 +2,22 @@
 
 本集成固定连镜（https://github.com/zaylora/video-canvas）提交 `bf1230240c97c998e02d52874f462e3a82e42842`。主项目采用 MIT 许可证，原许可证见本目录 LICENSE。上游创作方法的其他署名保留在其 `backend/internal/marketing/methods/NOTICE.md`。本目录补丁支持到店纯文字创作、多图参考和分阶段错误提示，普通营销项目继续要求商品图。累计补丁基于上述固定提交生成，SHA-256 为 `27b8f5f6d822c82b95feb79ecaddbe1e8d84b19ed78d003122e3cc52c960c36a`。
 
-## Debian 安装
+## 容器交付
+
+生产部署与迁移使用 [Compose 部署说明](../../deploy/README.md)。[连镜镜像](../../deploy/docker/lianjing.Dockerfile) 从本页首段读取上游提交与补丁摘要。升级时同时更新两项，先在干净检出中应用 `visit-diary.patch`，再应用仅供容器使用的 `container.patch`。CI 按 `go.sum` 验证依赖，用本地 HTTP 测试服务执行内嵌万相插件的无图用例，随后编译带嵌入式 SQL 迁移和 JS 插件的服务。现场使用预先构建的镜像。
+
+容器在专用网络内连接 PostgreSQL，宿主机只通过 `127.0.0.1:38180` 访问连镜。广场 Web 的 SQLite 队列继续负责顾客任务和成片入库。恢复已有连镜时应一并恢复 PostgreSQL、素材目录、数据库口令、加密主密钥、JWT 密钥和内部账号凭据，防止任务失去素材或原有凭据无法解密。
+
+| 镜像命令 | 执行内容 |
+| --- | --- |
+| `server` | 验证素材目录可写，执行上游数据库与队列迁移，核对 0094、0095 已应用后启动服务。 |
+| `health` | 检查进程与数据库。外部模型故障不触发进程重启。 |
+| `init` | 在主机网络中取得单实例锁，登录并核验两种内部身份，对账渠道密钥、插件及模型。最后以普通账号核验能力、积分及两组分镜报价。 |
+| `check` | 只使用普通账号执行上述业务核验，另查站点指定的视觉与视频服务 DNS 和 TLS。 |
+
+容器关闭公开注册。只有持有初始化凭据的部署任务可在空库中建号。服务在同一注册事务中创建内部管理员、普通服务账号和初始积分流水，失败时整体回滚。已有库只允许使用原账号登录，凭据不符时应恢复备份。重复执行不会补充积分或重置口令。两种连镜身份都独立于广场的正式用户和游客。模型和渠道由部署器从站点配置派生，容器不搜索用户主目录或 `.env.local`。
+
+## Debian 原生安装
 
 安装 git、curl、Python 3、FFmpeg、PostgreSQL、OpenSSL、Go 1.27。Debian 13 可从 trixie-backports 安装 golang-1.27-go。确保 PostgreSQL 服务就绪。以实际运行 A2 的普通用户从 AI 超市仓库根目录执行以下命令。安装器只在数据库初始化及 systemd 服务安装时使用 sudo。
 
@@ -21,7 +36,9 @@ python3 scripts/nfc-a2/register-accounts.py
 
 ## 发布检查与 DNS 排障
 
-在主项目根目录，以运行 A2 的普通账号执行 `python3 scripts/a2-generation/check-service.py`。脚本检查百炼 API 域名解析与 TLS、连镜健康状态、普通账号登录、无图与幂等建单能力，以及无图和单图分镜估价。不会发起模型生成。可用 `--env` 指定连镜普通账号文件。传入域名列表会替换默认值，如需检查下载服务，请同时传入当前渠道和实际下载主机名，勿传入带签名的 URL。
+裸机安装完成后，在主项目根目录运行 `python3 scripts/a2-generation/configure-bailian.py` 注册模型。可用 `--admin-env` 和 `--app-env` 分别指定连镜管理账号与百炼配置文件。然后以运行 A2 的普通账号执行 `python3 scripts/a2-generation/check-service.py`。可用 `--env` 指定连镜普通账号文件。传入域名列表会替换默认值，如需检查下载服务，请同时传入当前渠道和实际下载主机名，勿传入带签名的 URL。
+
+分镜报价接口在模型缺失时可能自动选用其他模型。检查脚本会先核对普通账号的可见模型、视觉能力及视频模型的 `t2v` 和 `omni` 能力，再核验无图和单图分镜估价、无图分析零收费及可用积分。此过程不会向供应商提交生成任务，不能确认供应商实际授权、账户余额和完整视频链路。
 
 连镜会检查同一主机名解析出的全部地址。若日志出现 `blocked_address`，请检查 A、AAAA 两类记录和实际下载主机名。保留服务端内网地址校验与 TLS 验证，避免使用代理合成的非公网地址、写死上游 IP 或记录签名链接。处于转存重试中的任务可以等待原任务恢复。
 
@@ -36,9 +53,9 @@ python3 scripts/nfc-a2/register-accounts.py
 1. 等待正在执行的任务完成，备份 PostgreSQL、素材与服务配置。使用原服务账号和原配置目录运行 `bash scripts/nfc-a2/install-service.sh`，保留数据库、密钥与已有账号。
 2. 启动时自动执行 `0094`、`0095` 两个迁移，为建单请求增加可空 UUID、请求摘要和按账号隔离的唯一索引。旧项目不需要补填编号。
 3. 检查 `/health`，用原普通账号登录后请求 `GET /api/v1/marketing/options`，确认 `visit_text` 和 `project_idempotency` 均为 `true`。旧服务只允许有图出片，主应用会提示无图任务需要升级。
-4. 原有万相 3.0 的 `omni` 配置兼容无图输入。新安装通过主项目 `scripts/a2-generation/configure-bailian.py` 同时声明 `t2v` 和 `omni`。已有账号无需重新注册或充值。
+4. 旧配置若仅声明 `omni`，使用主项目 `scripts/a2-generation/configure-bailian.py` 对账并同时声明 `t2v` 和 `omni`。已有账号无需重新注册或充值。
 
-## 运行与模型
+## 原生运行与模型
 
 服务仅在 `127.0.0.1:38180` 监听；后台队列使用 PostgreSQL。主进程以普通用户身份运行并启动上游插件子进程。安装器生成的数据库密码、加密主密钥、JWT 签名密钥及账号密码分开保存在该用户的 `~/.config/nfc-agent-plaza/`，文件权限仅允许本人读取。数据库名为 `nfc_lianjing`，素材目录为 `~/.local/share/nfc-lianjing/assets`。运行状态可用 `systemctl status nfc-lianjing` 查看，升级补丁时先核对并等待活跃任务完成。
 

@@ -4,8 +4,8 @@ import { ZodError } from "zod";
 import { boundedBody, RequestError, sameOrigin } from "@/server/request";
 export { RequestError as ShopError, sameOrigin as sameShopOrigin };
 
-/** 兼容既有经营 API 的上下文入口；Demo 不签发或读取经营者浏览器凭据。 */
-export function shopIdentity(request: Request): { owner: string } {
+/** 同一账号的多个会话共享门店归属，游客没有经营身份。 */
+export function shopIdentity(request: Request) {
   return resolveMerchantContext(request);
 }
 

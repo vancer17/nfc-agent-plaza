@@ -74,7 +74,7 @@ def prepare(home: Path) -> None:
     host, port = outbound["rtspAddress"].split(":")
     if not isinstance(reader["ips"], list) or not reader["ips"]:
         raise ValueError("缺少局域网读者范围")
-    listen, allow = lan.network(host, reader["ips"])
+    listen, allow = lan.network(host, reader["ips"], int(port))
     paths = {f"{key}/{codec}" for key in CAMERAS for codec in ("h264", "h265")}
     if (
         listen != outbound["rtspAddress"]

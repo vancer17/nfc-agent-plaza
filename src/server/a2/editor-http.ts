@@ -3,6 +3,7 @@ import { occOperationSchema } from "@/domain/a2/occ";
 import { A2Error, boundedBody, identity, sameOrigin } from "./http";
 import { applyEdits, checkVersion, copyEditor, loadEditor, renameEditor } from "./editor-project";
 import { planEdits, selectionSchema } from "./edit-intent";
+import { requireContentCard } from "./entry-scope";
 const version=z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const name=z.string().trim().min(1).max(64);
 const edit=z.union([
@@ -43,6 +44,8 @@ export async function updateEditor(req:Request,id:string) {
   return Response.json({project,name:state.row.name});
 }
 export async function duplicateEditor(req:Request,id:string) {
-  const owner=identity(req).owner;
-  return Response.json({record:await copyEditor(owner,id,await body(req,copy),new URL(req.url).searchParams.get("cardId"))},{status:201});
+  const {owner, merchantOwner}=identity(req);
+  const draft = await body(req,copy);
+  requireContentCard(draft.cardId, merchantOwner);
+  return Response.json({record:await copyEditor(owner,id,draft,new URL(req.url).searchParams.get("cardId"))},{status:201});
 }

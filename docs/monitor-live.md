@@ -21,13 +21,12 @@ gateway ┬→ WebRTC → 监控台 video
 
 ## 已部署主机
 
-在 Debian 终端检查运行情况。服务均归系统级 systemd 托管，以部署用户身份运行。浏览器只在同一台主机打开，默认端口 3189。现场核查目录的 `url` 文件保存完整门店链接。访问码只在私有终端查看。
+在 Debian 终端检查运行情况。服务均归系统级 systemd 托管，以部署用户身份运行。浏览器只在同一台主机打开，默认端口 3189。现场核查目录的 `url` 文件保存完整门店链接。在本机浏览器登录正式账号即可进入监控。
 
 ```bash
 live="$HOME/.local/share/nfc-agent-plaza/monitor-live"
 systemctl list-units 'plaza-live*' --all
 sudo journalctl -u 'plaza-live-*' --since '5 minutes ago' --no-pager
-SHOP_DATA_DIR="$live/data" npm run monitor:key
 ```
 
 | 操作 | Debian 命令 |
@@ -63,7 +62,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now plaza-live.target
 ```
 
-6. 访问本机工作台，选择门店，用访问码解锁。两路画面自动显示。按[标定步骤](monitor-vision.md#给一个机位设置规则)设置入口和区域。入口必须能看到进出两侧地面。拍不到实际门槛时，临时通道线只能统计穿线次数。两个机位有共同视野时不可相加推算全店唯一人数。
+6. 登录本机工作台，选择门店并打开「门店监控」。两路画面自动显示。按[标定步骤](monitor-vision.md#给一个机位设置规则)设置入口和区域。入口必须能看到进出两侧地面。拍不到实际门槛时，临时通道线只能统计穿线次数。两个机位有共同视野时不可相加推算全店唯一人数。
 
 ## 局域网录像机共享
 
@@ -74,7 +73,7 @@ sudo systemctl enable --now plaza-live.target
 | 门口 | `rtsp://192.168.50.20:8554/door/h264` | `rtsp://192.168.50.20:8554/door/h265` |
 | 室内 | `rtsp://192.168.50.20:8554/area/h264` | `rtsp://192.168.50.20:8554/area/h265` |
 
-`plaza-live-lan-rtsp.service` 只允许免密读取已选机位的静音画面。H.265 复用 go2rtc 回环别名，H.264 复用已有转码中继。每个路径首位读者到达时才订阅本机，最多同时 6 位读者，最后一位离开约 10 秒后释放该订阅。录像机不需要登录工作台。实体相机授权、内部中继与监控台访问码保持独立。
+`plaza-live-lan-rtsp.service` 只允许免密读取已选机位的静音画面。H.265 复用 go2rtc 回环别名，H.264 复用已有转码中继。每个路径首位读者到达时才订阅本机，最多同时 6 位读者，最后一位离开约 10 秒后释放该订阅。录像机不需要登录工作台。实体相机授权、内部中继与工作台账号保持独立。
 
 ### 生成和安装 RTSP 出口
 

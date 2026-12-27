@@ -1,6 +1,6 @@
-/** 公开体验草稿与顾客补充在输入、输出和编辑时共用的字素规则。 */
+/** 到店评价草稿与顾客原话在输入、输出和编辑时共用的字素规则。 */
 export const DRAFT_MAX_LENGTH = 200;
-export const NOTE_MAX_LENGTH = 200;
+export const NOTE_MAX_LENGTH = 2000;
 
 const graphemes = new Intl.Segmenter("zh-CN", { granularity: "grapheme" });
 

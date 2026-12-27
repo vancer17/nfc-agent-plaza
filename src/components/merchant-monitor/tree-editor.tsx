@@ -1,15 +1,17 @@
 /** 只编辑当前门店的设备树。机位编号、采流来源、画面顺序和客流规则均由各自的服务管理。 */
 import { useEffect, useId, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, FolderPlus, Save, Trash2, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Cable, FolderPlus, Save, Trash2, X } from "lucide-react";
 import { MONITOR_TREE_LIMITS, monitorTreeSchema, type MonitorTree, type MonitorTreeGroup } from "@/domain/monitor-tree";
 import { createAnonymousId } from "@/lib/anonymous-id";
 import { deviceLabel } from "./device-label";
 import styles from "./tree-editor.module.css";
 
+/** 展示偏好沿用设备树保存，视频接入由单店管理面板单独处理。 */
 interface TreeEditorProps {
   tree: MonitorTree;
   onSave: (tree: MonitorTree) => Promise<void>;
   onClose: () => void;
+  onConnections?: () => void;
 }
 
 /** 选择上级时排除本组与所有子孙节点，重名的不同层级由完整路径区分。 */
@@ -46,7 +48,7 @@ function swap<T>(items: T[], source: number, target: number) {
 }
 
 /** 打开时固定版本，轮询不覆盖本地草稿。保存冲突后保留输入供核对。 */
-export function TreeEditor({ tree, onSave, onClose }: TreeEditorProps) {
+export function TreeEditor({ tree, onSave, onClose, onConnections }: TreeEditorProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   const title = useId();
   const [draft, setDraft] = useState(tree);
@@ -148,7 +150,13 @@ export function TreeEditor({ tree, onSave, onClose }: TreeEditorProps) {
           </div>;
         })}
       </>}
-      <div className={styles.heading}><h3>设备 <small>{devices.length}</small></h3></div>
+      <div className={styles.heading}>
+        <h3>设备 <small>{devices.length}</small></h3>
+        {onConnections && <button type="button" aria-haspopup="dialog" disabled={changed}
+          title={changed ? "请先保存设备设置" : "添加和管理摄像头、录像机"} onClick={onConnections}>
+          <Cable size={16} aria-hidden />视频接入
+        </button>}
+      </div>
       <p>{devices.length ? "隐藏摄像头不会停止视频采集和客流统计。" :
         "新接入的摄像头将在这里显示。"}</p>
       {devices.map((device, i) => {

@@ -1,12 +1,14 @@
 /** 门店监控的视频墙。仅挂载可见机位，布局按门店范围保存，临时放大和翻页不改变配置。 */
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type DragEvent, type TouchEvent } from "react";
 import {
   ArrowLeftRight, CameraOff, ChevronLeft, ChevronRight, Cctv, Expand, Fullscreen,
-  Minimize, Minimize2, PanelLeftOpen, ScanLine, Settings2, Video, VideoOff, X,
+  Minimize, Minimize2, PanelLeftOpen, Plus, ScanLine, Settings2, Video, VideoOff, X,
 } from "lucide-react";
 import { MERCHANT_ROUTES } from "@/components/merchant-shell/navigation-items";
+import { useUnsavedGuard } from "@/components/merchant-shell/use-unsaved-guard";
 import { splitWallKey } from "@/domain/monitor";
 import type { MonitorCamera, MonitorConfig, MonitorLayout, MonitorLayoutInput, MonitorSource } from "@/domain/monitor";
 import type { AnalysisRule } from "@/domain/monitor-analytics";
@@ -15,14 +17,16 @@ import { AnalysisEditor } from "./analysis-editor";
 import { useAnalysisFeed, type AnalysisFeed, type Layers } from "./analysis-feed";
 import { TrafficDetails } from "./traffic-details";
 import type { MonitorTree } from "@/domain/monitor-tree";
-import { MonitorHeader } from "./monitor-header";
+import { MonitorHeader, MonitorHeading } from "./monitor-header";
 import { CameraTree, TreeEditor } from "./camera-tree";
 import { deviceLabel } from "./device-label";
 import { CameraPlayer } from "./camera-player";
+import { readLayoutDraft, storeLayoutDraft, type LayoutDraft } from "./layout-draft";
 import styles from "./monitor-wall.module.css";
 
 /** 父页持有已授权的本范围数据和保存动作。视频墙只编辑布局及机位顺序。 */
 interface WallProps {
+  draftKey: string;
   shopId?: string;
   unavailableShops?: string[];
   initialCamera?: string;
@@ -30,11 +34,12 @@ interface WallProps {
   shops: { id: string; name: string }[];
   tree: MonitorTree;
   onSaveTree: (tree: MonitorTree) => Promise<void>;
+  onConnections?: () => void;
   config: MonitorConfig;
   sources: MonitorSource[];
   paused?: boolean;
   onSave: (layout: MonitorLayoutInput) => Promise<boolean>;
-  onLocked: () => void;
+  onLocked: (status?: number) => void;
 }
 
 /** 各分屏对应实际可见通道数，六路布局的第一个机位占两行两列。 */
@@ -69,9 +74,6 @@ function collapsed(shopId: string) {
   catch { return false; }
 }
 
-/** 保留用户主动修改的字段，其余字段跟随边缘清单和已保存的布局。 */
-type Draft = Pick<MonitorLayoutInput, "version"> & Partial<Pick<MonitorLayoutInput, "layout" | "order">>;
-
 /** 仅打开的面板跟随对应机位的计数卡片更新，视频墙本身不随检测频率刷新。 */
 function CameraDetails({ camera, feed, onClose }: { camera: MonitorCamera; feed: AnalysisFeed; onClose: () => void }) {
   const watch = useCallback((changed: () => void) => feed.watch(camera.id, changed), [camera.id, feed]);
@@ -88,12 +90,14 @@ function visibleOrder(current: string[], reordered?: string[]): string[] {
 }
 
 /** 保留原配置作为撤销基础，仅在主动保存时向父页提交最新的全店通道顺序。 */
-export function MonitorWall({ shopId, shops, config, sources, paused, tree, onSaveTree,
+export function MonitorWall({ shopId, shops, config, sources, paused, tree, onSaveTree, onConnections, draftKey,
   onSave, onLocked, unavailableShops, initialCamera, initialEdit }: WallProps) {
   const root = useRef<HTMLElement>(null);
   const dragged = useRef<string | null>(null);
   const touch = useRef<{ x: number; y: number } | null>(null);
-  const [draft, setDraft] = useState<Draft | null>(null);
+  const [draft, setDraft] = useState<LayoutDraft | null>(/** 仅在授权后的首次挂载恢复本范围布局。 */
+    () => readLayoutDraft(draftKey, !shopId, config.version));
+  const [restored, setRestored] = useState(Boolean(draft));
   const [requestedPage, setPage] = useState<number | undefined>(initialCamera ? undefined : 0);
   const [zoomId, setZoom] = useState<string | null>(null);
   const [focusId, setFocus] = useState<string | null>(initialCamera ?? null);
@@ -143,6 +147,25 @@ export function MonitorWall({ shopId, shops, config, sources, paused, tree, onSa
   const multi = cameras.length > 1;
   const layout = multi ? draft?.layout ?? (mobileDefault && config.layout > 2 ? 2 : config.layout) : 1;
   const changed = multi && (draft?.layout !== undefined && layout !== config.layout || order.some((id, i) => id !== config.order[i]));
+  const discardLayout = useCallback(/** 明确还原或确认离开后，即便立即卸载也不再恢复。 */ (): void => {
+    storeLayoutDraft(draftKey, null);
+    setDraft(null);
+    setRestored(false);
+  }, [draftKey]);
+  // 仅剩单路或部分分店暂时无法读取时，不能据临时清单推断换位草稿已保存。
+  const keepLayout = changed || !multi || !!unavailableShops?.length;
+  // 保存回执丢失后重进页面，如果服务器已采用相同布局，后续轮询继续跟随服务器。
+  if (draft && !keepLayout) setDraft(null);
+  useEffect(/** 浏览器后退、前进和刷新可能不经过站内链接，编辑时即暂存。 */ () => {
+    storeLayoutDraft(draftKey, keepLayout ? draft : null);
+  }, [draftKey, draft, keepLayout]);
+  useEffect(/** 同版恢复只短暂提示，跨版本继续显示已有的核对提示。 */ () => {
+    if (!restored) return;
+    const timer = window.setTimeout(/** 保留布局，收起通知。 */ () => setRestored(false), 3000);
+    return /** 页面卸载时不再更新提示。 */ () => window.clearTimeout(timer);
+  }, [restored]);
+  const confirmLeave = useUnsavedGuard(saving ? "正在保存监控布局，离开后将无法确认保存结果。仍要离开吗？"
+    : changed ? "监控布局尚未保存。放弃修改并离开吗？" : "", discardLayout);
   const zoomed = multi ? cameras.find(camera => camera.id === zoomId) : undefined;
   const size = zoomed ? 1 : layout;
   const initialPage = requestedPage ?? pageFor(Math.max(0, cameras.findIndex(c => c.id === initialCamera)), layout, 0);
@@ -166,7 +189,7 @@ export function MonitorWall({ shopId, shops, config, sources, paused, tree, onSa
   const visibleIds = visible.filter(/** 撤回的视频源不再订阅。 */ camera =>
     sources.some(/** 用机位当前绑定的源匹配。 */ source => source.id === camera.sourceId))
     .map(/** 订阅以机位编号为键。 */ camera => camera.id);
-  const feed = useAnalysisFeed(shopId, paused ? [] : visibleIds);
+  const feed = useAnalysisFeed(shopId, paused ? [] : visibleIds, onLocked);
   const canHeat = visibleIds.some(id => heatStates.get(id) === "available" || heatStates.get(id) === "visible");
   const showLegend = layers.heat !== "off" && visibleIds.some(id => heatStates.get(id) === "visible");
   const hasMenu = !!selectedSource || multi || (!treeOpen && !!tree.devices.length);
@@ -261,6 +284,7 @@ export function MonitorWall({ shopId, shops, config, sources, paused, tree, onSa
 
   /** 未改动的字段跟随服务端更新，手动还原全部修改时清除草稿。 */
   function adjust(nextLayout: MonitorLayout, nextOrder: string[]): void {
+    setRestored(false);
     const reordered = nextOrder.some(/** 对比当前清单中的对应槽位。 */ (id, i) => id !== config.order[i]);
     setDraft(nextLayout === config.layout && !reordered ? null : {
       version: config.version,
@@ -294,7 +318,7 @@ export function MonitorWall({ shopId, shops, config, sources, paused, tree, onSa
     setSaving(true);
     setError("");
     try {
-      if (await onSave({ version: config.version, layout: draft?.layout ?? config.layout, order })) setDraft(null);
+      if (await onSave({ version: config.version, layout: draft?.layout ?? config.layout, order })) discardLayout();
       else setError("布局未保存，请重试。");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "布局保存失败，请重试。");
@@ -367,20 +391,22 @@ export function MonitorWall({ shopId, shops, config, sources, paused, tree, onSa
     setDetail(id);
   }
 
-  if (paused) return null;
+  if (paused) return <MonitorHeading shops={shops} shopId={shopId} confirmLeave={confirmLeave} />;
   const notice = swapping ? "请选择另一个画面或机位" :
-    changed && draft?.version !== config.version ? "其他终端更新了布局，请核对后保存或还原" : "";
+    changed && draft?.version !== config.version ? "其他终端更新了布局，请核对后保存或还原" :
+    changed && restored ? "已恢复未保存的布局" : "";
   return <>
-    <MonitorHeader shops={shops} shopId={shopId} heat={layers.heat} onHeat={heat => setLayers({ ...layers, heat })}
+    <MonitorHeader shops={shops} shopId={shopId} confirmLeave={confirmLeave} heat={layers.heat}
+      onHeat={/** 仅切换可视图层。 */ heat => setLayers({ ...layers, heat })}
       compact={compact} treeOpen={treeOpen} onToggleTree={toggleTree} saving={saving} changed={changed} onSave={commit}
-      onReset={() => { resetView(); setDraft(null); }} canHeat={canHeat} hasMenu={hasMenu}>
+      onReset={/** 仅还原当前范围的布局。 */ () => { resetView(); discardLayout(); }} canHeat={canHeat} hasMenu={hasMenu}>
       {selected && <>
         <strong title={caption}>{caption}</strong>
         {layout !== 1 && !swapping && <button type="button" onClick={() => magnify(selected.id)}>
           {zoomed ? <Minimize2 /> : <Expand />}{zoomed ? "缩小画面" : "放大画面"}
         </button>}
-        {single && !swapping && <a href={single + "&edit=analytics"}><ScanLine />前往门店设置客流</a>}
-        {single && !treeOpen && <a href={single + "&edit=tree"}><Settings2 />前往门店管理设备</a>}
+        {single && !swapping && <Link prefetch={false} href={single + "&edit=analytics"}><ScanLine />前往门店设置客流</Link>}
+        {single && !treeOpen && <Link prefetch={false} href={single + "&edit=tree"}><Settings2 />前往门店管理设备</Link>}
         {shopId && selectedSource && !swapping && <button type="button" aria-haspopup="dialog" onClick={() => setEditing({
           camera: selected, quality: selectedQuality, hasSub: selectedSource.hasSub,
           video: tiles.current.get(selected.id)?.querySelector("video") ?? null,
@@ -441,7 +467,16 @@ export function MonitorWall({ shopId, shops, config, sources, paused, tree, onSa
             </div> : <div className={styles.empty}>
               <Cctv size={32} />
               <h2>{tree.devices.length ? "所有机位均已隐藏" : "等待摄像头接入"}</h2>
-              {!!tree.devices.length && <p>可在设备管理中恢复显示。</p>}
+              {!tree.devices.length && shopId && onConnections &&
+                <button className="b-button-primary" type="button" aria-haspopup="dialog" onClick={onConnections}>
+                  <Plus size={16} aria-hidden />{config.cameras.length ? "管理视频接入" : "添加设备"}
+                </button>}
+              {!tree.devices.length && !shopId && <p>选择单个门店后可添加设备。</p>}
+              {!!tree.devices.length && (shopId
+                ? <button className="b-button-secondary" type="button" aria-haspopup="dialog" onClick={manage}>
+                  <Settings2 size={16} aria-hidden="true" />管理隐藏机位
+                </button>
+                : <p>选择单个门店后可管理隐藏机位。</p>)}
             </div>}
             {error ? <div className={styles.alert} role="alert">{error}
               <button type="button" aria-label="关闭提示" onClick={() => setError("")}><X size={16} /></button>
@@ -488,8 +523,12 @@ export function MonitorWall({ shopId, shops, config, sources, paused, tree, onSa
       </div>
       {detailId && selected && <CameraDetails camera={selected} feed={feed} onClose={() => setDetail(null)} />}
     </section>
-    {shopId && managing && <TreeEditor tree={tree} onSave={onSaveTree} onClose={() => setManaging(false)} />}
-    {shopId && editing && <AnalysisEditor shopId={shopId} {...editing} onMatchPreview={quality => {
+    {shopId && managing && <TreeEditor tree={tree} onSave={onSaveTree} onClose={() => setManaging(false)}
+      onConnections={onConnections && (/** 离开展示设置后再打开单店视频接入，不叠加两层模态框。 */ (): void => {
+        setManaging(false);
+        onConnections();
+      })} />}
+    {shopId && editing && <AnalysisEditor shopId={shopId} {...editing} onLocked={onLocked} onMatchPreview={quality => {
       setStreams(new Map(streams).set(editing.camera.id, quality));
       setEditing({ ...editing, quality });
     }} onClose={saved => {

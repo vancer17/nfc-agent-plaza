@@ -16,11 +16,10 @@ interface PreviewProps {
 
 /** 已保存状态决定顾客入口；未保存的选择只体现在当前预览中。 */
 export function storefrontStatusNote(saved: ShopConfig, dirty: boolean): string {
-  const current = dirty ? "预览含未保存的修改。" : "";
-  if (saved.status === "draft") return current + "门店为草稿，发布后顾客可访问已开通的服务。";
-  if (saved.status === "paused") return current + "门店已暂停，顾客入口已关闭。";
-  if (!saved.enabledApps.length) return current + "顾客可浏览门店公开资料，暂未开放服务。";
-  return current + (dirty ? "顾客仍看到已保存的版本。" : "顾客可通过专属主页或已开放的点位访问。");
+  const current = dirty ? "含未保存的修改 · " : "";
+  if (saved.status === "draft") return current + "门店尚未发布";
+  if (saved.status === "paused") return current + "门店已暂停";
+  return current + "预览不记录访问";
 }
 
 /** 通过稳定的点位 ID 切换预览，也支持尚未获分配短码的新点位。 */

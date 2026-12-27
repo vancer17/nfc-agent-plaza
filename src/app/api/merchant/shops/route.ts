@@ -4,7 +4,7 @@ import { createShop, listOwnedShops } from "@/server/shops/store";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-/** 各设备从统一经营上下文读取同一批 Demo 门店。 */
+/** 同一账号的各台设备读取相同的门店。 */
 export function GET(request: Request): Promise<Response> {
   return shopEndpoint(() => {
     sameShopOrigin(request);

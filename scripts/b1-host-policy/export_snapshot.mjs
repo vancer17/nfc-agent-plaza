@@ -33,21 +33,29 @@ registerHooks({
 });
 
 async function run() {
-  const { values: { list, group, "owner-group":ownerGroup, shop, out } } = parseArgs({ options: {
+  const { values: { list, group, "owner-group":ownerGroup, shop, out, username } } = parseArgs({ options: {
     list: { type:"boolean" }, group: { type:"boolean" }, "owner-group": { type:"boolean" },
-    shop: { type:"string" }, out: { type:"string" },
+    shop: { type:"string" }, out: { type:"string" }, username: { type:"string" },
   } });
   if ([list, group, ownerGroup, shop].filter(Boolean).length !== 1 || (list ? out !== undefined : !out || !isAbsolute(out))) {
     throw new Error("请使用 --list、--owner-group --out <绝对路径>、--group --out <绝对路径> 或 --shop <门店ID> --out <绝对路径>。");
   }
-  const { resolveMerchantContext } = await import("../../src/server/merchant-context.ts");
+  const { getServerRuntimeConfig } = await import("../../src/config/runtime.ts");
   const { refreshShopSnapshot } = await import("../../src/server/b1/host-snapshot.ts");
   const { groupScopeKey, ownerGroupKey, refreshGroupSnapshot } = await import("../../src/server/b1/group-snapshot.ts");
-  const { owner } = resolveMerchantContext();
-  const source = resolve(process.env.SHOP_DATA_DIR || ".shop-data", "shops.sqlite");
+  const config = getServerRuntimeConfig();
+  const source = resolve(config.storage.shopDataDir, "shops.sqlite");
   const db = new DatabaseSync(source, { readOnly:true });
+  // 运维脚本没有浏览器会话。未指定账号时兼容原导出任务，显式指定时严禁回退到旧归属。
+  let owner = config.identity.demoMerchantOwner || "demo-merchant";
   let shopIds;
   try {
+    if (username !== undefined) {
+      const registered = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'").get()
+        && db.prepare("SELECT owner_key FROM users WHERE username=?").get(username.trim());
+      if (!registered) throw new Error("未找到指定的正式账号。");
+      owner = registered.owner_key;
+    }
     shopIds = db.prepare("SELECT id FROM shops WHERE owner=? ORDER BY id").all(owner).map(row => row.id);
   } finally { db.close(); }
   if (!shopIds.length) throw new Error("当前经营者没有门店，请核对工作台的服务环境。");

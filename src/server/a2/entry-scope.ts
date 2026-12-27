@@ -3,6 +3,14 @@ import { isShopAppOpen } from "@/domain/shops";
 import { RequestError as A2Error } from "@/server/request";
 import { getShopByCard, getShopStorefrontEntry, getStorefrontShop, withShopDb } from "@/server/shops/store";
 
+/** 顾客入口沿用公开点位校验。经营内容只能关联当前账号下的点位。 */
+export function requireContentCard(cardId: string, merchantOwner?: string): void {
+  if (merchantOwner === undefined) return;
+  const owned = withShopDb(db => db.prepare(`SELECT 1 FROM shop_points p JOIN shops s ON s.id=p.shop_id
+    WHERE p.card=? AND s.owner=?`).get(cardId.trim().toUpperCase(), merchantOwner));
+  if (!owned) throw new A2Error(404, "找不到当前账号的创作点位。");
+}
+
 export function historicalCardShopId(cardId: string): string | null {
   return withShopDb(db => {
     const row = db.prepare(`SELECT p.shop_id FROM shop_points p JOIN shops s ON s.id=p.shop_id

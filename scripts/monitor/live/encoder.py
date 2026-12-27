@@ -1,5 +1,7 @@
 """本机 H.265 等视频转为单路低延迟 H.264。在预览与分析分流前转换，不读取检测状态。"""
 
+from __future__ import annotations
+
 import argparse
 import logging
 import os
@@ -11,9 +13,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-import av
+if TYPE_CHECKING:
+    import av
 
 from ..capture.service import read_private
 
@@ -34,7 +38,7 @@ class Channel:
 def channels(path: Path) -> list[Channel]:
     """本机私有配置。禁止远端发布、非 RTSP 输入、重复路径与非标准机位名。"""
     data = read_private(path)
-    if not 1 <= len(data) <= 9:
+    if len(data) > 9:
         raise ValueError("通道数错误")
     result = []
     seen = set()
@@ -105,9 +109,12 @@ def ticks(frame: av.VideoFrame) -> int:
 
 
 def publish(
-    channel: Channel, stop: threading.Event, progress: Callable[[], None]
+    channel: Channel, stop: threading.Event, progress: Callable[[], None],
+    *, expected_size: tuple[int, int] | None = None,
 ) -> None:
     """每个输入帧只编码一次，独立推给本机中继。断流或画幅改变时重建该路会话。"""
+    import av
+
     with av.open(
         channel.source,
         format="rtsp",
@@ -136,6 +143,15 @@ def publish(
             for frame in source.decode(video):
                 if stop.is_set():
                     return
+                if expected_size is not None:
+                    # 标准设备可能从 GOP 中途接入，只在首个完整且时间有效的关键帧开始转码。
+                    # 已标定的画幅不能静默改变。固定采流沿用原有时钟校验和恢复策略。
+                    if (frame.width, frame.height) != expected_size:
+                        raise ValueError("设备画幅变更")
+                    if encoder is None and (not frame.key_frame or frame.is_corrupt or frame.pts is None or not frame.time_base):
+                        if time.monotonic() - report > 8:
+                            raise ValueError("等待有效关键帧超时")
+                        continue
                 at = ticks(frame)
                 if encoder is None:
                     size = frame.width, frame.height
@@ -176,6 +192,8 @@ def published() -> None:
 
 def supervise(channel: Channel, stop: threading.Event) -> None:
     """每路独立退避，不在日志中输出源、密码和第三方库异常详情。"""
+    import av
+
     delay = 1
     while not stop.is_set():
         began = time.monotonic()
@@ -208,6 +226,8 @@ def supervise(channel: Channel, stop: threading.Event) -> None:
 
 def main() -> None:
     """Linux 服务管理器按机位独立托管，单路解码或发布超时只会重启该路。"""
+    import av
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--channel", required=True)

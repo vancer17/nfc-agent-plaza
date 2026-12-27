@@ -211,24 +211,32 @@ class _Responder:
         return []
 
 
-def run(devices: list[Device], stop: threading.Event) -> None:
+def run(
+    devices: list[Device], stop: threading.Event, *, ready: threading.Event | None = None,
+) -> None:
     """在 Linux 的指定 IPv4 接口上加入发现组。始终仅向请求源单播，绝不转发 ReplyTo。"""
     (host,) = {device.host for device in devices}
+    (announce,) = {device.announces for device in devices}
     local = socket.inet_aton(host)
     group = socket.inet_aton(_GROUP[0])
     server = _Responder(devices)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_PKTINFO, 1)
-        sock.bind(("", _GROUP[1]))
+        # 动态设备只加入发现组，避免两个通配监听争用发往旧机位的单播请求。
+        sock.bind(("", _GROUP[1]) if announce else _GROUP)
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, group + local)
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, local)
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 0)
         sock.settimeout(0.5)
         _LOG.info("ONVIF 发现已启动，设备数 %d", len(devices))
-        for packet in server.announce("Hello"):
-            sock.sendto(packet, _GROUP)
+        # 仅限指定读者的动态机位不向整个子网广播名称、UUID 或端口。
+        if announce:
+            for packet in server.announce("Hello"):
+                sock.sendto(packet, _GROUP)
+        if ready is not None:
+            ready.set()
         while not stop.is_set():
             try:
                 data, meta, flags, peer = sock.recvmsg(
@@ -250,6 +258,8 @@ def run(devices: list[Device], stop: threading.Event) -> None:
                     sock.sendto(packet, peer)
                 except OSError:
                     break
+        if not announce:
+            return
         for packet in server.announce("Bye"):
             try:
                 sock.sendto(packet, _GROUP)

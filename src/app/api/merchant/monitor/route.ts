@@ -2,7 +2,7 @@
 import { mixedMonitorLayoutSchema } from "@/domain/monitor";
 import { requireMonitorAccess } from "@/server/monitor/access";
 import { mixedWall } from "@/server/monitor/mixed-wall";
-import { readShopJson, sameShopOrigin, shopEndpoint, ShopError, shopIdentity } from "@/server/shops/http";
+import { readShopJson, sameShopOrigin, shopEndpoint, ShopError } from "@/server/shops/http";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -10,17 +10,17 @@ export const dynamic = "force-dynamic";
 export function GET(request: Request) {
   return shopEndpoint(async () => {
     sameShopOrigin(request);
-    const auth = await requireMonitorAccess(request);
-    return Response.json(mixedWall(shopIdentity(request).owner, auth));
+    const { owner, auth } = await requireMonitorAccess(request);
+    return Response.json(mixedWall(owner, auth));
   });
 }
 
 export function PUT(request: Request) {
   return shopEndpoint(async () => {
     sameShopOrigin(request);
-    const auth = await requireMonitorAccess(request);
+    const { owner, auth } = await requireMonitorAccess(request);
     const input = mixedMonitorLayoutSchema.safeParse(await readShopJson(request));
     if (!input.success) throw new ShopError(422, "请检查分屏布局和画面顺序。");
-    return Response.json(mixedWall(shopIdentity(request).owner, auth, input.data));
+    return Response.json(mixedWall(owner, auth, input.data));
   });
 }

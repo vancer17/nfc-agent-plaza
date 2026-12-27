@@ -14,3 +14,10 @@ playwright-report
 blob-report
 *.sqlite*
 *.log
+tmp
+**/secret.md
+**/*.env
+**/secrets
+**/__pycache__
+.ruff_cache
+*.tsbuildinfo

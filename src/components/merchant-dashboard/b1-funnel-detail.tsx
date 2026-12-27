@@ -45,7 +45,7 @@ export function B1FunnelDetail({ shop, query }: { shop: ShopConfig; query: B1Dri
         {selected.slice((page - 1) * size,page * size).map((row,index) => <li key={index}>
           <div className={memberStyles.line}><strong>{row.pointLabel} · {TASK_SOURCE_LABEL[row.origin]}</strong>
             <time dateTime={row.started}>{format(row.started)} 开始</time></div>
-          <dl><dt>评价类型</dt><dd>{row.firstStep === "details" ? "评价草稿" : "内部反馈"}</dd>
+          <dl><dt>初始步骤</dt><dd>{row.firstStep === "details" ? "填写到店体验" : "填写内部反馈"}</dd>
             <dt>最后步骤</dt><dd>{TASK_STEP_LABEL[row.step]} · {format(row.observed)}</dd>
             <dt>提交状态</dt><dd>{row.completedAt ? format(row.completedAt) + " 已完成" : row.idle ? "超过 " + IDLE_MINUTES + " 分钟未更新" : "观察中"}</dd></dl>
         </li>)}

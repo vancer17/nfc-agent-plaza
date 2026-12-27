@@ -2,7 +2,7 @@
 import type { Metadata } from "next";
 import { headers } from "next/headers";
 import { getServerRuntimeConfig } from "@/config/runtime";
-import type { ShopConfig } from "@/domain/shops";
+import { selectShopCover, type ShopConfig } from "@/domain/shops";
 
 /** 配置优先；未配置时使用实际请求地址，兼容局域网与反向代理。 */
 export function customerOrigin(request: Request): string {
@@ -38,8 +38,7 @@ export async function customerPageMetadata(
   const url = new URL(pagePath, origin).href;
   const title = shop.merchant.name + " · " + pageTitle;
   const description = shop.merchant.description.trim() || "查看" + shop.merchant.name + "的门店资料与可用服务。";
-  const photo = shop.photos.find(photo => photo.visible && photo.cover && photo.itemId === null)
-    ?? shop.photos.find(photo => photo.visible && photo.itemId === null);
+  const photo = selectShopCover(shop.photos);
   const images = photo ? [{ url: new URL("/api/shop-photos/" + encodeURIComponent(shop.merchant.id)
     + "/" + encodeURIComponent(photo.id), origin).href, alt: shop.merchant.name + "门店封面" }] : [];
   return { title, description, metadataBase: new URL(origin), alternates: { canonical: url },

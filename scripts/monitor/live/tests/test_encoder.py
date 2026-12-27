@@ -34,7 +34,7 @@ def frame(stamp, width=64):
     return picture
 
 
-def publish_to_memory(frames):
+def publish_to_memory(frames, **options):
     """隔离 RTSP 传输，经过实际发布循环、libx264 和 MP4 封装。"""
     source = MagicMock()
     source.__enter__.return_value = source
@@ -44,9 +44,9 @@ def publish_to_memory(frames):
     source.decode.return_value = iter(frames)
     buffer = io.BytesIO()
     output = av.open(buffer, "w", format="mp4")
-    with patch.object(encoder.av, "open", side_effect=[source, output]):
+    with patch.object(av, "open", side_effect=[source, output]):
         try:
-            encoder.publish(_CHANNEL, threading.Event(), MagicMock())
+            encoder.publish(_CHANNEL, threading.Event(), MagicMock(), **options)
         except EOFError:
             # 合成输入耗尽时，实时发布循环应报告断流。
             buffer.seek(0)
@@ -110,6 +110,19 @@ class EncoderTests(unittest.TestCase):
                 [Fraction(stamp - stamps[0], 1000) for stamp in stamps],
             )
 
+    def test_standard_camera_waits_for_timed_keyframe(self):
+        """中途接入的标准码流跳过不完整的首帧，固定机位的校验不变。"""
+        missing, key = frame(0), frame(100)
+        missing.pts = None
+        missing.key_frame = key.key_frame = True
+        buffer = publish_to_memory([missing, frame(50), key, frame(200)], expected_size=(64, 48))
+        with av.open(buffer, "r", format="mp4") as video:
+            self.assertEqual(len(list(video.decode(video.streams.video[0]))), 2)
+        with self.assertRaises(ValueError):
+            publish_to_memory([key], expected_size=(128, 48))
+        with self.assertRaises(ValueError):
+            publish_to_memory([missing])
+
     def test_stream_discontinuity_stops_current_encoder(self):
         for next_frame in (frame(100), frame(90), frame(3100), frame(200, width=80)):
             with self.subTest(next_frame=next_frame), self.assertRaises(ValueError):
@@ -129,7 +142,7 @@ class EncoderTests(unittest.TestCase):
         stream.encode.return_value = [object()]
         stop = threading.Event()
         with (
-            patch.object(encoder.av, "open", side_effect=[source, output]),
+            patch.object(av, "open", side_effect=[source, output]),
             patch.object(encoder, "configure", return_value=stream),
             patch.object(encoder.signal, "alarm", create=True) as alarm,
             patch.object(stop, "wait", side_effect=lambda _: stop.set()),

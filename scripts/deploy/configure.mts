@@ -1,0 +1,159 @@
+/** 部署入口。使用工作台同一份运行配置契约，按消费者派生受限文件，绝不输出原始配置。 */
+import {
+  closeSync, constants, existsSync, fchmodSync, fstatSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
+import { randomBytes, randomUUID } from "node:crypto";
+import { ZodError } from "zod";
+import { getServerRuntimeConfig, readConfigFile } from "../../src/config/runtime.ts";
+import { readSecrets, requireSecret, externalKeys } from "./secrets.mts";
+
+const output = process.env.PLAZA_GENERATED || "/var/lib/plaza/generated";
+const internal = process.env.PLAZA_PRIVATE_STATE || "/var/lib/plaza/private";
+const secrets = process.env.PLAZA_SECRET_ENV_FILE || "/run/secrets/plaza.env";
+
+/** 重复部署也收紧旧文件权限，检查和改权使用同一文件描述符，避免操作链接指向的其他文件。 */
+function emit(path: string, body: string): void {
+  if (existsSync(path)) {
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.nlink !== 1) {
+        throw new Error("派生配置必须是运行用户独占的普通文件");
+      }
+      if ((stat.mode & 0o7777) !== 0o600) fchmodSync(fd, 0o600);
+      if (readFileSync(fd, "utf8") === body) return;
+    } finally { closeSync(fd); }
+  }
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const temp = path + "." + randomUUID();
+  writeFileSync(temp, body, { mode: 0o600, flag: "wx" });
+  renameSync(temp, path);
+}
+
+/** 写入只供一个角色挂载的原始 env，不按 shell 模式转义。 */
+function envBody(values: Record<string, string>): string {
+  let result = "";
+  for (const [name, value] of Object.entries(values)) {
+    if (/[\n\r\0]/.test(value)) throw new Error(`${name} 不允许换行`);
+    result += name + "=" + value + "\n";
+  }
+  return result;
+}
+
+/** 已有数据库必须配套恢复原密钥，升级与重复执行不触发轮换。 */
+function credentials(existing: boolean): Record<string,string> {
+  const file = join(internal, "credentials.env");
+  const names = ["POSTGRES_PASSWORD","LIANJING_DB_PASSWORD","APP_JWT_SECRET","APP_AI_SECRET_KEY",
+    "APP_BOOTSTRAP_SECRET","A2_LIANJING_ADMIN_PASSWORD","A2_LIANJING_PASSWORD"];
+  if (existsSync(file)) {
+    const saved = readSecrets(file, names);
+    for (const name of names) {
+      const value = requireSecret(saved, name);
+      // 原生部署的两个连镜账号使用 24 字节十六进制口令，迁移时保留原值。
+      const account = name === "A2_LIANJING_ADMIN_PASSWORD" || name === "A2_LIANJING_PASSWORD";
+      if (!/^[a-f0-9]{64}$/.test(value) && !(account && /^[a-f0-9]{48}$/i.test(value))) {
+        throw new Error(`内部凭据 ${name} 不完整，请恢复备份`);
+      }
+    }
+    return saved;
+  }
+  if (existing) throw new Error("连镜数据库已存在，缺少原始 credentials.env，拒绝重建密钥");
+  const values: Record<string,string> = {};
+  for (const name of names) values[name] = randomBytes(32).toString("hex");
+  mkdirSync(internal, { recursive: true, mode: 0o700 });
+  writeFileSync(file, envBody(values), { mode: 0o600, flag: "wx" });
+  return values;
+}
+
+/** 同一个百炼密钥只投递给受支持的供应商端点。 */
+function validateEndpoint(url: string, video = false): void {
+  const target = new URL(url);
+  if (target.protocol !== "https:" || target.username || target.password || target.port || target.search ||
+      target.hash || !/^dashscope(?:-intl|-us)?\.aliyuncs\.com$/.test(target.hostname) ||
+      target.pathname.replace(/\/$/,"") !== (video ? "" : "/compatible-mode/v1")) {
+    throw new Error("百炼地址或路径无效，请核对服务区域和模型端点");
+  }
+}
+
+/** 只做鉴权与模型目录查询，不创建评价、视频或供应商订单。 */
+async function checkAlibaba(key: string, baseUrl: string, model: string): Promise<void> {
+  const reply = await fetch(baseUrl.replace(/\/$/,"") + "/models", {
+    headers: { Authorization: "Bearer " + key }, redirect: "error", signal: AbortSignal.timeout(8000),
+  });
+  if (!reply.ok) throw new Error("百炼模型目录查询失败，HTTP " + reply.status);
+  const result: unknown = await reply.json();
+  if (!result || typeof result !== "object" || !("data" in result) || !Array.isArray(result.data) ||
+    !result.data.some(/** 目录只核对指定模型 ID。 */ (item: unknown): boolean =>
+      !!item && typeof item === "object" && "id" in item && item.id === model)) {
+    throw new Error("百炼目录中未找到 A1 模型，请核对区域和授权");
+  }
+  console.info("A1 已通过鉴权和模型目录检查，未发起生成");
+}
+
+/** 预检与正式渲染走同一条路径。检查模式不写文件，不创建账号或密钥。 */
+async function configure(): Promise<void> {
+  if (!process.env.PLAZA_CONFIG_FILE) throw new Error("必须挂载 plaza.yaml");
+  const config = readConfigFile();
+  if (Object.keys(config.storage).length || config.monitor.privateConfigPath) {
+    throw new Error("容器路径由 Compose 提供，请移除 storage 及 monitor.privateConfigPath");
+  }
+  if (!config.monitor.site) throw new Error("缺少 monitor.site");
+  if (!readFileSync("src/server/a1/review-writing/SKILL.md","utf8").trim()) {
+    throw new Error("到店评价写作指引为空");
+  }
+  const { ai } = getServerRuntimeConfig();
+  const a2 = ai.a2Generation;
+  if (!a2) throw new Error("缺少 ai.a2Generation");
+  const values = readSecrets(secrets, externalKeys);
+  const key = requireSecret(values,"ALIBABA_API_KEY");
+  validateEndpoint(ai.a1.baseUrl);
+  validateEndpoint(ai.a2Edit.baseUrl);
+  // 复用同一密钥时，即使显式填在独立字段也不能绕过百炼端点限制。
+  if (!values.B2_LLM_API_KEY || values.B2_LLM_API_KEY === key) validateEndpoint(ai.b2.baseUrl);
+  if (!values.B1_VISION_API_KEY || values.B1_VISION_API_KEY === key) validateEndpoint(ai.b1Vision.baseUrl);
+  validateEndpoint(a2.visionBaseUrl);
+  validateEndpoint(a2.videoBaseUrl,true);
+  const b1 = config.b1;
+  if (process.argv.includes("--b1")) {
+    requireSecret(values,"QWENPAW_DATA_API_TOKEN");
+    if (!b1.sshConfig || !b1.snapshot || !b1.hostUrl) throw new Error("B1 缺少 SSH、快照配置或 Host 地址");
+  }
+  if (process.argv.includes("--online")) await checkAlibaba(key,ai.a1.baseUrl,ai.a1.model);
+  const existing = process.argv.includes("--existing");
+  if (process.argv.includes("--check")) {
+    if (existing) credentials(true);
+    console.info("已校验站点配置及生成服务凭据");
+    return;
+  }
+  const persistent = credentials(existing);
+  const app = { A2_LIANJING_USERNAME: "nfc_agent_plaza", A2_LIANJING_PASSWORD: persistent.A2_LIANJING_PASSWORD };
+  const { APP_AI_SECRET_KEY, APP_BOOTSTRAP_SECRET, APP_JWT_SECRET, POSTGRES_PASSWORD, LIANJING_DB_PASSWORD } = persistent;
+  emit(join(output,"web.env"), envBody({ ...values, ...app }));
+  emit(join(output,"postgres.env"), envBody({ POSTGRES_PASSWORD, LIANJING_DB_PASSWORD }));
+  emit(join(output,"lianjing-server.env"), envBody({
+    APP_DATABASE_DSN: "host=lianjing-db port=5432 user=nfc_lianjing dbname=nfc_lianjing sslmode=disable TimeZone=Asia/Shanghai password=" + LIANJING_DB_PASSWORD,
+    APP_JWT_SECRET, APP_AI_SECRET_KEY, APP_BOOTSTRAP_SECRET,
+  }));
+  emit(join(output,"lianjing-init.env"),envBody({
+    ...app, APP_BOOTSTRAP_SECRET, ALIBABA_API_KEY:key, A2_LIANJING_ADMIN_USERNAME:"nfc_operator",
+    A2_LIANJING_ADMIN_PASSWORD:persistent.A2_LIANJING_ADMIN_PASSWORD,
+  }));
+  emit(join(output,"lianjing-check.env"),envBody(app));
+  emit(join(output,"lianjing.json"),JSON.stringify(a2));
+  if (b1.snapshot && b1.sshConfig) {
+    emit(join(output,"snapshot.yaml"),JSON.stringify(b1.snapshot));
+    emit(join(output,"ssh_config"),b1.sshConfig+"\n");
+  }
+  console.info("已按服务生成运行配置，未覆盖历史账号与凭据");
+}
+
+try {
+  await configure();
+} catch (error) {
+  const paths = error instanceof ZodError ? error.issues.map(
+    /** 只使用字段路径，不输出配置内容。 */ issue => issue.path.join(".")).join(", ") : "";
+  console.error("部署配置失败", paths || (error instanceof Error && error.constructor === Error
+    ? error.message : "请检查配置、私密文件或外部连接"));
+  process.exitCode = 1;
+}

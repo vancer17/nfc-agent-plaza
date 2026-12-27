@@ -115,4 +115,8 @@ it("本机导出命令采用工作台的经营者范围，自动生成跨店标�
   expect(() => exportSnapshot("--shop","other","--out",join(dir,"other.sqlite"))).toThrow("门店不在当前经营范围内");
   const one = join(dir,"one.sqlite");
   expect(exportSnapshot("--shop","one","--out",one)).toMatchObject({shopId:"one",dataFile:one});
+  db.exec(`CREATE TABLE users(username TEXT, owner_key TEXT); INSERT INTO users VALUES ('store-b','another')`);
+  expect(exportSnapshot("--list", "--username", "store-b")).toMatchObject({shopIds:["other"]});
+  expect(() => exportSnapshot("--list", "--username", "unknown")).toThrow("未找到指定的正式账号");
+  expect(() => exportSnapshot("--shop","one","--out",one,"--username","store-b")).toThrow("门店不在当前经营范围内");
 });

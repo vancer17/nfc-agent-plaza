@@ -56,7 +56,8 @@ it("详情只消费选中机位的已显示结果，不替换播放器的原订�
 it("可见机位只用一条流，停用、隐藏及旧连接迟到包都不能恢复旧框", /** 以真实 hook 驱动连接。 */ () => {
   vi.stubGlobal("EventSource", Stream);
   const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
-  const wall = renderHook(/** 模拟视频墙的订阅参数。 */ (ids: string[]) => useAnalysisFeed("shop", ids),
+  const onLocked = vi.fn();
+  const wall = renderHook(/** 模拟视频墙的订阅参数。 */ (ids: string[]) => useAnalysisFeed("shop", ids, onLocked),
     { initialProps: ["two", "one"] });
   const listener = vi.fn<(update: AnalysisUpdate) => void>();
   wall.result.current.subscribe("one", listener);
@@ -93,7 +94,8 @@ it("可见机位只用一条流，停用、隐藏及旧连接迟到包都不能�
   wall.rerender(["one"]);
   expect(Stream.opened[1].close).toHaveBeenCalledOnce();
   const last = Stream.opened[2];
-  last.send("revoked", {});
+  last.send("revoked", { status: 401 });
+  expect(onLocked).toHaveBeenCalledWith(401);
   expect(last.close).toHaveBeenCalledOnce();
   document.dispatchEvent(new Event("visibilitychange"));
   wall.rerender([]);

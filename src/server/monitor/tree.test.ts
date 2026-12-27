@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { POST as unlock } from "@/app/api/merchant/monitor-session/route";
+import { loginFixture } from "./session-fixture";
 import { GET as snapshot, PUT as saveLayout } from "@/app/api/merchant/shops/[id]/monitor/route";
 import { PUT as saveTree } from "@/app/api/merchant/shops/[id]/monitor/tree/route";
 import { monitorTreeSchema, type MonitorTree } from "@/domain/monitor-tree";
@@ -43,7 +43,7 @@ function setSources(second: "on" | "off" | "missing" = "on", extra = false) {
   writeFileSync(file, JSON.stringify({ accessKey, sources }), { mode: 0o600 });
 }
 
-/** 保留监控会话、经营范围和边缘清单的实际授权链。 */
+/** 保留经营会话、经营范围和边缘清单的实际授权链。 */
 async function call(body?: unknown, options: { shop?: string; origin?: string; cookie?: string; layout?: boolean } = {}) {
   const shopId = options.shop ?? id;
   const put = body !== undefined;
@@ -63,19 +63,15 @@ async function tree(body?: MonitorTree): Promise<MonitorTree> {
   return (await result.json()).tree;
 }
 
-beforeEach(async () => {
+beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "monitor-tree-"));
   vi.stubEnv("SHOP_DATA_DIR", root);
-  vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
   id = createShop(owner, { name: "一店", category: "restaurant" }).merchant.id;
   other = createShop(owner, { name: "二店", category: "restaurant" }).merchant.id;
   mkdirSync(join(root, "monitor"), { mode: 0o700 });
   file = join(root, "monitor", "config.json");
   setSources();
-  const session = await unlock(new Request(site + "/api/merchant/monitor-session", {
-    method: "POST", headers: { origin: site }, body: JSON.stringify({ accessKey }),
-  }));
-  cookie = session.headers.get("set-cookie")?.split(";")[0] ?? "";
+  cookie = loginFixture(owner).cookie;
 });
 
 afterEach(() => {
@@ -117,6 +113,20 @@ it("手动建组、重命名、排序和隐藏只改变树，单独校验并发�
   expect((await (await call()).json()).config.layout).toBe(1);
 });
 
+it("撤下的偏好不占用现役 64 路名额，原设备恢复时保留完整命名与分组", async () => {
+  await tree(edited);
+  const sources = Array.from({ length: 64 }, /** 用新清单替换旧摄像头。 */ (_, index) => ({
+    shopId: id, id: "nvr-" + index, label: "通道 " + index, main: "rtsp://cam.test/live/" + index,
+  }));
+  writeFileSync(file, JSON.stringify({ accessKey, sources }));
+  const current = await tree();
+  expect(current.devices).toHaveLength(64);
+  const saved = await tree(current);
+  expect(await tree()).toEqual(saved);
+  setSources();
+  expect(await tree()).toEqual({ ...edited, version: saved.version });
+});
+
 it("增减或停用机位不污染其他设备，暂时移除的机位在编辑后仍可恢复", async () => {
   const saved = await tree(edited);
   setSources("missing", true);
@@ -134,15 +144,16 @@ it("增减或停用机位不污染其他设备，暂时移除的机位在编辑�
   });
 });
 
-it("拒绝跨域、未解锁、非经营者以及跨店和缺少成员的请求", async () => {
+it("拒绝跨域、未登录、非经营者以及跨店和缺少成员的请求", async () => {
   expect((await call(edited, { origin: "https://other.test" })).status).toBe(403);
   expect((await call(edited, { cookie: "" })).status).toBe(401);
   expect((await call(edited, { shop: other })).status).toBe(422);
   expect((await call({ ...flat, devices: [flat.devices[0]] })).status).toBe(422);
   expect((await call({ ...flat, devices: [flat.devices[0], { ...flat.devices[1], id: "other" }] })).status).toBe(422);
-  vi.stubEnv("DEMO_MERCHANT_OWNER", "new-owner");
+  const original = cookie;
+  cookie = loginFixture("new-owner").cookie;
   expect((await call(edited)).status).toBe(404);
-  vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
+  cookie = original;
   expect(await tree()).toEqual(flat);
   const response = await call(edited);
   const text = await response.text();

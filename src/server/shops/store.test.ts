@@ -4,10 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { shopTagOptions, type ShopConfig } from "@/domain/shops";
+import { reviewPlatformLinks, reviewPlatformWebUrl } from "@/lib/review-platforms";
 import { GET as list, POST as register } from "@/app/api/merchant/shops/route";
 import { GET as detail, PUT as update } from "@/app/api/merchant/shops/[id]/route";
 import { createShop, getShop, getShopByCard, listOwnedShops, listPublicShops, saveShop, withShopDb } from "./store";
-import { genericReviewFact, reviewReady } from "../../../test/fixtures/review";
+import { reviewReady } from "../../../test/fixtures/review";
+
+vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
 
 let dir: string;
 beforeEach(() => {
@@ -18,6 +21,26 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllEnvs();
   rmSync(dir, { recursive: true, force: true });
+});
+
+it("旧版整店保存不丢失已核对的分店，修改链接不再唤起旧分店", () => {
+  const shop = createShop("owner", { name: "小馆", category: "restaurant" });
+  const { id } = shop.merchant;
+  const link = { id: "binding", platform: "dianping", displayName: "大众点评", poiId: "oldPOI",
+    ...reviewPlatformLinks("dianping", "oldPOI"), webUrl: reviewPlatformWebUrl("dianping", "oldPOI") };
+  shop.merchant.reviewTargets = [link];
+  expect(() => saveShop("owner", id, shop)).toThrow("核对评价平台分店");
+  const confirmed = { ...link, verifiedAt: new Date().toISOString(), storeName: "小馆" };
+  shop.merchant.reviewTargets = [confirmed];
+  const saved = saveShop("owner", id, shop);
+  const legacy = { id: link.id, platform: link.platform, displayName: link.displayName, appUrl: link.appUrl, webUrl: link.webUrl };
+  saved.merchant.reviewTargets = [legacy];
+  const restored = saveShop("owner", id, saved);
+  expect(restored.merchant.reviewTargets).toEqual([confirmed]);
+  restored.merchant.reviewTargets = [{ ...legacy, webUrl: "https://m.dianping.com/shopinfo/other" }];
+  const updated = saveShop("owner", id, restored);
+  expect(updated.merchant.reviewTargets[0].appUrl).toBeUndefined();
+  expect(updated.merchant.reviewTargets[0].poiId).toBeUndefined();
 });
 
 it("空库只建立业务表，顾客目录和经营者目录都为空，重开不会恢复样例", () => {
@@ -69,9 +92,8 @@ it("A2 可独立开放且不依赖评价事实，两个应用可分别关闭，�
   const video = saveShop("owner", id, { ...draft, status: "active", enabledApps: ["a2"], facts: [] });
   expect(listPublicShops()).toEqual([]);
   expect(listPublicShops("a2").map(shop => shop.merchant.id)).toEqual([id]);
-  expect(() => saveShop("owner", id, { ...video, enabledApps: ["a1", "a2"] })).toThrow(/至少启用一个评价项/);
   expect(() => saveShop("owner", id, { ...video, cards: [] })).toThrow(/入口/);
-  const both = saveShop("owner", id, { ...video, enabledApps: ["a1", "a2"], facts: [genericReviewFact()] });
+  const both = saveShop("owner", id, { ...video, enabledApps: ["a1", "a2"], facts: [] });
   expect(listPublicShops("a1")).toHaveLength(1);
   const review = saveShop("owner", id, { ...both, enabledApps: ["a1"] });
   expect(listPublicShops("a2")).toEqual([]);
@@ -106,7 +128,6 @@ it("配置保存失败或版本冲突不会影响已发布版本", () => {
   expect(() => saveShop("owner", id, { ...created, status: "paused" })).toThrow(/重新载入/);
   expect(() => saveShop("owner", id, { ...active, cards: [{ ...active.cards[0], cardId: "N8D2A1" }] })).toThrow(/不匹配/);
   expect(() => saveShop("wrong", id, active)).toThrow(/找不到/);
-  expect(() => saveShop("owner", id, { ...active, facts: [] })).toThrow(/至少启用一个评价项/);
   expect(() => saveShop("owner", id, { ...active, facts: [{ ...active.facts[0], itemId: "other" }] })).toThrow(/不存在/);
   expect(getShopByCard(active.cards[0].cardId)).toEqual(active);
 });
@@ -128,7 +149,7 @@ it("自定义维度的正负选项各有稳定标识，对象中覆盖的选项�
   expect(shopTagOptions(saved, null).some((opt) => opt.tagId === "depth_small")).toBe(false);
 });
 
-it("管理 API 跨浏览器共享 Demo 数据，范围外门店与跨站写入仍拒绝", async () => {
+it("管理 API 的同一账号跨浏览器共享门店数据，范围外门店与跨站写入仍拒绝", async () => {
   const url = "http://site.test/api/merchant/shops";
   const created = await register(new Request(url, {
     method: "POST", body: JSON.stringify({ name: "云岭", category: "hotel" }),

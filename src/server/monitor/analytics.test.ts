@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { DELETE as logout, POST as unlock } from "@/app/api/merchant/monitor-session/route";
+import { loginFixture, revokeFixture } from "./session-fixture";
 import { GET, PUT } from "@/app/api/merchant/shops/[id]/monitor/analytics/config/route";
 import { GET as snapshot } from "@/app/api/merchant/shops/[id]/monitor/analytics/snapshot/route";
 import { GET as stream } from "@/app/api/merchant/shops/[id]/monitor/analytics/stream/route";
@@ -35,7 +35,7 @@ const item: AnalysisItem = {
 };
 let root: string, shopId: string, otherShop: string, cookie: string;
 
-/** 模拟管理员更换来源或访问码。 */
+/** 模拟管理员更换来源或设备密钥。 */
 function register(address = "rtsp://cam.test/original", accessKey = key, enabled = true, cameraId = camera.id): void {
   writeFileSync(join(root, "monitor", "config.json"), JSON.stringify({ accessKey, sources: [
     { shopId, id: "door", cameraId, enabled, label: "前门", main: address },
@@ -62,18 +62,14 @@ async function save(input = plan): Promise<AnalysisConfig> {
   return response.json();
 }
 
-beforeEach(/** 每个场景使用相互隔离的真实门店和会话。 */ async () => {
+beforeEach(/** 每个场景使用相互隔离的真实门店和会话。 */ () => {
   root = mkdtempSync(join(tmpdir(), "monitor-analytics-"));
   vi.stubEnv("SHOP_DATA_DIR", root);
-  vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
   shopId = createShop(owner, { name: "一店", category: "restaurant" }).merchant.id;
   otherShop = createShop(owner, { name: "二店", category: "restaurant" }).merchant.id;
   mkdirSync(join(root, "monitor"), { mode: 0o700 });
   register();
-  const response = await unlock(new Request(site + "/api/merchant/monitor-session", {
-    method: "POST", headers: { origin: site }, body: JSON.stringify({ accessKey: key }),
-  }));
-  cookie = response.headers.get("set-cookie")?.split(";")[0] ?? "";
+  cookie = loginFixture(owner).cookie;
 });
 
 afterEach(/** 清除测试临时资源。 */ () => {
@@ -245,7 +241,7 @@ async function readFrame(reader: ReadableStreamDefaultReader<Uint8Array>): Promi
   return new TextDecoder().decode(next.value);
 }
 
-it("SSE 首发配置，合并重复帧，服务不可用时清框，轮换密钥终止订阅", async () => {
+it("SSE 首发配置，合并重复帧，服务不可用时清框，登录过期终止订阅", async () => {
   await save();
   const fetcher = vi.fn<typeof fetch>()
     .mockResolvedValueOnce(Response.json({ items: [item] }))
@@ -260,19 +256,16 @@ it("SSE 首发配置，合并重复帧，服务不可用时清框，轮换密钥
     expect(await readFrame(reader)).toContain('"trackId":7');
     expect(await readFrame(reader)).toBe('data: {"items":[]}\n\n');
     expect(fetcher).toHaveBeenCalledTimes(3);
-    register("rtsp://cam.test/original", "c".repeat(48));
+    withShopDb(db => db.prepare("UPDATE user_sessions SET expires_at=0").run());
     expect(await readFrame(reader)).toContain("event: revoked");
     expect((await reader.read()).done).toBe(true);
     expect((await readPrivateConfig()).sources[0].enabled).toBe(true);
   } finally { await reader.cancel(); }
 });
 
-it("锁定使已建立的分析流及旧 Cookie 同时失效，不会撤销其他独立登录", async () => {
+it("退出使已建立的分析流及旧 Cookie 同时失效，不会撤销其他独立登录", async () => {
   await save();
-  const second = await unlock(new Request(site + "/api/merchant/monitor-session", {
-    method: "POST", headers: { origin: site }, body: JSON.stringify({ accessKey: key }),
-  }));
-  const another = second.headers.get("set-cookie")?.split(";")[0] ?? "";
+  const another = loginFixture(owner).cookie;
   const fakeOld = "plaza_monitor=" + (Date.now() + 100000) + "." + key.padEnd(64, "0");
   expect((await call("config", undefined, { auth: fakeOld })).status).toBe(401);
   vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockImplementation(
@@ -281,10 +274,7 @@ it("锁定使已建立的分析流及旧 Cookie 同时失效，不会撤销其�
   try {
     await readFrame(reader);
     expect(await readFrame(reader)).toContain('"trackId":7');
-    const locked = await logout(new Request(site + "/api/merchant/monitor-session", {
-      method: "DELETE", headers: { cookie, origin: site },
-    }));
-    expect(locked.status).toBe(200);
+    revokeFixture(cookie);
     expect(await readFrame(reader)).toContain("event: revoked");
     expect((await call()).status).toBe(401);
     expect((await call("config", undefined, { auth: another })).status).toBe(200);
@@ -446,10 +436,7 @@ it("当日进出提示只取同店同源同标定的记录，按需启用且不�
   const clock = vi.spyOn(Date, "now").mockReturnValue(now);
   const db = new DatabaseSync(join(root, "monitor", "traffic.sqlite"));
   try {
-    const login = await unlock(new Request(site + "/api/merchant/monitor-session", {
-      method: "POST", headers: { origin: site }, body: JSON.stringify({ accessKey: key }),
-    }));
-    cookie = login.headers.get("set-cookie")!.split(";")[0];
+    cookie = loginFixture(owner).cookie;
     await save();
     const cols = "shop TEXT, camera TEXT, source TEXT, quality TEXT, revision INTEGER, start INTEGER";
     db.exec(`CREATE TABLE heat_5m (${cols},valid_seconds REAL);

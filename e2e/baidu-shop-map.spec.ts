@@ -1,5 +1,5 @@
 /** 百度真实地点检索在隔离门店上按需运行，测试轨迹不保存地图凭据。 */
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page } from "./fixtures";
 import { resolveShopLocation } from "../src/domain/b1/shop-location";
 import type { ShopConfig } from "../src/domain/shops";
 import { reviewReady } from "../test/fixtures/review";
@@ -212,7 +212,7 @@ test("百度首次打开自动显示异地设备，输入前没有地点检索�
   expect((await shop.read()).merchant.mapPin).toBeFalsy();
 });
 
-test("顾客首页按需显示百度地图，展开、收起及变更屏宽后图钉持续居中", async ({ page, browser, baseURL }) => {
+test("顾客首页按需显示百度地图，展开、收起及变更屏宽后图钉持续居中", /** 核对单图门店的真实百度地图。 */ async ({ page, browser, baseURL }) => {
   test.skip(process.env.B1_E2E_BAIDU_LIVE !== "1", "需要启用百度地图的独立测试服务");
   test.setTimeout(55_000);
   const origin = new URL(baseURL!);
@@ -263,27 +263,37 @@ test("顾客首页按需显示百度地图，展开、收起及变更屏宽后�
       }, { message: mode + "状态的可见入口图钉应在地图中心 8 像素内", timeout: 3500 }).toBeLessThanOrEqual(8);
     }
     const hero = guest.locator("header[data-media-mode]");
+    const media = hero.locator("[data-store-media]");
+    const addressButton = hero.getByRole("button", { name: address });
     await expect(hero).toHaveAttribute("data-media-mode", "album");
     await expect(map).toHaveCount(0);
-    await expect(hero.getByRole("button", { name: address })).toBeVisible();
+    await expect(addressButton).toBeVisible();
+    await expect(hero.getByRole("button", { name: /^相册/ })).toHaveCount(0);
+    const desktop = (await media.boundingBox())!;
+    expect((await addressButton.boundingBox())!.x).toBeGreaterThan(desktop.x + desktop.width);
     expect(mapRequests).toHaveLength(0);
-    await hero.getByRole("button", { name: address }).click();
+    await addressButton.click();
     await checkCenter("expanded");
     await guest.getByRole("button", { name: "关闭地图" }).click();
     await expect(map).toHaveCount(0);
     await guest.getByRole("button", { name: "地图", exact: true }).click();
     await checkCenter("compact");
+    expect(await media.boundingBox()).toEqual(desktop);
     await guest.getByRole("button", { name: "展开地图", exact: true }).click();
     await checkCenter("expanded");
     await guest.getByRole("button", { name: "关闭地图" }).click();
     await checkCenter("compact");
     await guest.setViewportSize({ width: 390, height: 844 });
     await checkCenter("compact");
+    const mobile = (await media.boundingBox())!;
+    expect(mobile.width / mobile.height).toBeCloseTo(16 / 9, 1);
+    expect((await addressButton.boundingBox())!.y).toBeGreaterThan(mobile.y + mobile.height);
     await guest.getByRole("button", { name: "封面", exact: true }).click();
     await expect(map).toHaveCount(0);
+    expect(await media.boundingBox()).toEqual(mobile);
     await guest.getByRole("button", { name: "地图", exact: true }).click();
     await checkCenter("compact");
-    await guest.getByRole("button", { name: address }).click();
+    await addressButton.click();
     await checkCenter("expanded");
     await guest.setViewportSize({ width: 1360, height: 900 });
     await checkCenter("expanded");

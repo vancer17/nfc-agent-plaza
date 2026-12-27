@@ -19,6 +19,7 @@ interface EditorProps {
   video: HTMLVideoElement | null;
   quality: AnalysisRule["quality"];
   hasSub: boolean;
+  onLocked?: (status: number) => void;
   onMatchPreview?: (quality: AnalysisRule["quality"]) => void;
   onClose: (saved?: AnalysisConfig) => void;
 }
@@ -27,7 +28,7 @@ interface EditorProps {
 type Tool = "line" | "inside" | "outside" | "zone";
 
 /** 标定操作在当前对话框内暂存，首次创建按正在观看的码流取图。 */
-export function AnalysisEditor({ shopId, camera, video, quality, hasSub, onMatchPreview, onClose }: EditorProps) {
+export function AnalysisEditor({ shopId, camera, video, quality, hasSub, onMatchPreview, onLocked, onClose }: EditorProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   const still = useRef<HTMLCanvasElement>(null);
   const lines = useRef<HTMLCanvasElement>(null);
@@ -70,6 +71,8 @@ export function AnalysisEditor({ shopId, camera, video, quality, hasSub, onMatch
         const result = await fetch(path, {
           cache: "no-store", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(9000)]),
         });
+        if (controller.signal.aborted) return;
+        if (onLocked && [401, 403, 404].includes(result.status)) return onLocked(result.status);
         if (!result.ok) throw new Error();
         const config = analysisConfigSchema.parse(await result.json());
         if (controller.signal.aborted) return;
@@ -86,7 +89,7 @@ export function AnalysisEditor({ shopId, camera, video, quality, hasSub, onMatch
       controller.abort();
       element.close();
     };
-  }, [path, id, sourceId, initialQuality]);
+  }, [path, id, sourceId, initialQuality, onLocked]);
 
   /** 冻结当前播放器原始画幅，在本机内存中使用，用户可按需更新。 */
   function capture(target: HTMLCanvasElement, source: HTMLVideoElement | null): void {
@@ -205,6 +208,8 @@ export function AnalysisEditor({ shopId, camera, video, quality, hasSub, onMatch
         method: "PUT", headers: { "Content-Type": "application/json" },
         body: JSON.stringify(checked.data), signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
       });
+      if (signal.aborted) return;
+      if (onLocked && [401, 403, 404].includes(result.status)) return onLocked(result.status);
       const data = await result.json();
       if (signal.aborted) return;
       if (!result.ok) {
