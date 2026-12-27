@@ -8,7 +8,15 @@ from .model import Device
 MEDIA1 = "http://www.onvif.org/ver10/media/wsdl"
 MEDIA2 = "http://www.onvif.org/ver20/media/wsdl"
 _TT = "{http://www.onvif.org/ver10/schema}"
-_CODECS = {MEDIA1: ("h264",), MEDIA2: ("h264", "h265")}
+
+
+def _codecs(namespace: str, d: Device) -> tuple[str, ...]:
+    """Media1 只提供兼容 H.264，Media2 仅声明此机位真实存在的路径。"""
+    if namespace == MEDIA1:
+        return ("h264",)
+    if namespace == MEDIA2:
+        return d.codecs
+    raise NotImplementedError
 
 
 def _text(node: Element, tag: str, value: str | int) -> None:
@@ -26,7 +34,7 @@ def _field(request: Element, name: str, *, required: bool = False) -> str | None
     return value
 
 
-def capabilities(namespace: str) -> Element:
+def capabilities(namespace: str, d: Device) -> Element:
     """供 GetServiceCapabilities 和设备 GetServices 共用，只声明 RTSP 内嵌 TCP 单播能力。"""
     ns = "{" + namespace + "}"
     root = Element(
@@ -35,7 +43,7 @@ def capabilities(namespace: str) -> Element:
     profiles = SubElement(
         root,
         ns + "ProfileCapabilities",
-        MaximumNumberOfProfiles=str(len(_CODECS[namespace])),
+        MaximumNumberOfProfiles=str(len(_codecs(namespace, d))),
     )
     streaming = SubElement(
         root, ns + "StreamingCapabilities", RTPMulticast="false", RTP_RTSP_TCP="true"
@@ -75,13 +83,14 @@ def _encoder(node: Element, d: Device, codec: str, v2: bool) -> None:
     _resolution(node, d)
     _text(node, _TT + "Quality", 1)
     if v2:
-        if codec == "h264":
+        if codec == "h264" and d.fixed_encoder:
             node.set("GovLength", str(d.fps))
             node.set("Profile", "Baseline")
         return
-    h264 = SubElement(node, _TT + "H264")
-    _text(h264, _TT + "GovLength", d.fps)
-    _text(h264, _TT + "H264Profile", "Baseline")
+    if d.fixed_encoder:
+        h264 = SubElement(node, _TT + "H264")
+        _text(h264, _TT + "GovLength", d.fps)
+        _text(h264, _TT + "H264Profile", "Baseline")
     # Media1 要求提供组播字段。未指定地址、端口零、自动启动关闭表示禁用。
     multicast = SubElement(node, _TT + "Multicast")
     addr = SubElement(multicast, _TT + "Address")
@@ -110,7 +119,7 @@ def _profile(
         return
     configs = SubElement(node, ns + "Configurations")
     if kinds & {"All", "VideoSource"}:
-        _source(SubElement(configs, ns + "VideoSource"), d, len(_CODECS[MEDIA2]))
+        _source(SubElement(configs, ns + "VideoSource"), d, len(d.codecs))
     if kinds & {"All", "VideoEncoder"}:
         _encoder(SubElement(configs, ns + "VideoEncoder"), d, codec, True)
 
@@ -167,21 +176,21 @@ def _options(node: Element, d: Device, codec: str | None, v2: bool) -> None:
         _fixed(node, "QualityRange", 1)
         opts = SubElement(node, _TT + "H264")
         _resolution(opts, d, "ResolutionsAvailable")
-        _fixed(opts, "GovLengthRange", d.fps)
+        if d.fixed_encoder:
+            _fixed(opts, "GovLengthRange", d.fps)
         _fixed(opts, "FrameRateRange", d.fps)
         _fixed(opts, "EncodingIntervalRange", 1)
-        _text(opts, _TT + "H264ProfilesSupported", "Baseline")
+        if d.fixed_encoder:
+            _text(opts, _TT + "H264ProfilesSupported", "Baseline")
 
 
 def respond(d: Device, request: Element) -> Element:
     """处理 Media1/2 只读请求。所有令牌仅在本机位及当前协议的固定集合中解析。"""
     namespace, _, method = request.tag.removeprefix("{").partition("}")
-    if namespace not in _CODECS:
-        raise NotImplementedError
     ns = "{" + namespace + "}"
     result = Element(ns + method + "Response")
     v2 = namespace == MEDIA2
-    codecs = _CODECS[namespace]
+    codecs = _codecs(namespace, d)
     token = _field(
         request,
         "Token" if v2 and method == "GetProfiles" else "ProfileToken",
@@ -193,7 +202,7 @@ def respond(d: Device, request: Element) -> Element:
         if not codecs:
             raise ValueError("未知媒体配置")
     if method == "GetServiceCapabilities":
-        result.append(capabilities(namespace))
+        result.append(capabilities(namespace, d))
     elif method == "GetProfiles" or (not v2 and method == "GetProfile"):
         tag = ns + ("Profile" if method == "GetProfile" else "Profiles")
         kinds = {(item.text or "").strip() for item in request.findall("{*}Type")}
@@ -261,7 +270,7 @@ def _configuration_query(
         if options:
             _options(SubElement(result, tag), d, None, v2)
         else:
-            _source(SubElement(result, tag), d, len(_CODECS[namespace]))
+            _source(SubElement(result, tag), d, len(_codecs(namespace, d)))
         return
     if config is not None:
         codecs = tuple(c for c in codecs if config == f"{d.camera}-encoder-{c}")

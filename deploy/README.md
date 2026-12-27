@@ -10,10 +10,19 @@
 | [plaza.example.yaml](config/plaza.example.yaml) → /etc/nfc-agent-plaza/config/plaza.yaml | 站点策略。ai 下配置模型和端点，monitor.site 配置设备拓扑，monitor.gateway 和 monitor.vision 配置内部端口，b1 配置主机及绑定，maps 和 security 配置地图、会话与公开来源 |
 | [plaza.env.example](config/plaza.env.example) → /etc/nfc-agent-plaza/secrets/plaza.env | 外部密钥。每行原样填写一个 KEY=VALUE，禁止 export、引号、命令替换和重复字段 |
 | secrets/monitor/capture/、secrets/b1/ | 原有设备来源文件与 SSH 私钥、主机指纹。采流进程可以刷新来源文件 |
+| secrets/monitor/devices/ | 标准摄像头与录像机授权、机位、共享读者及虚拟设备标识。仅设备管理器挂载，需受限备份 |
 | secrets/monitor/state/、secrets/lianjing/ | 持久化监控及连镜身份。恢复时必须与业务库一起恢复 |
 | /var/lib/nfc-agent-plaza/ | shop-data/ 含门店、账号会话、图片、标定与 monitor/traffic.sqlite，a2-data/ 为素材、作品和任务，b1-data/ 为经营快照，models/monitor/ 为视觉模型，lianjing/ 为 PostgreSQL 和生成素材 |
 
-默认路径可通过部署参数换根。生成的 runtime/、generated/ 只由部署器管理，其中包含敏感信息。不要手工编辑或提交它们。视觉服务用 mode=ro 查询门店主库。SQLite 需要在其父目录创建 WAL 共享文件，不能将整个目录挂为只读。业务策略与密钥文件归部署用户所有，目录权限 0700，文件权限 0600。工作台只取得普通服务账号，初始化任务单独持有连镜管理权限。门店正式用户与游客会话沿用原 SQLite 记录。
+默认路径可通过部署参数换根。生成的 runtime/、generated/ 由部署器及设备管理器维护，其中包含敏感信息。不要手工编辑或提交它们。视觉服务用 mode=ro 查询门店主库。SQLite 需要在其父目录创建 WAL 共享文件，不能将整个目录挂为只读。业务策略与密钥文件归部署用户所有，目录权限 0700，文件权限 0600。工作台只取得普通服务账号，初始化任务单独持有连镜管理权限。门店正式用户与游客会话沿用原 SQLite 记录。
+
+## 标准摄像头与录像机
+
+在统一配置指定门店和监控网卡。标准设备可使用 `monitor.site.lanRtsp.bind` 指定绑定的直连 IPv4，省略时要求默认网卡有唯一私网 IPv4。纯标准设备站点设 `capture.channels: {}`，旧 `lanRtsp` 和 `onvif` 的 enabled 均设为 false，cameras 和 devices 分别清空为 [] 和 {}。已接入小米的门店保留原拓扑。详见[工作台操作](../docs/merchant-monitor.md#从工作台接入设备)。
+
+部署器创建权限为 0700 的 `secrets/monitor/devices/`。首次仅用 Compose 启动时也需先由部署用户建好此目录。设备管理器独占 0600 的 registry.json，包含上游授权，与 monitor/state 和业务数据库一并受控备份和恢复。工作台只经 `runtime/data/monitor/devices.sock` 发送同店命令。生成的 devices.json 和 config.json 仅向现有服务提供新增机位的回环路径。配置渲染会保留这些机位。私有登记损坏或门店绑定不一致时应恢复匹配的备份，不要删除登记后强行复用旧投影。
+
+标准机位按需中继使用回环 TCP 18563。授权共享后使用直连地址 TCP 18564 和每路一个 TCP 18100 至 18163 的 ONVIF 端口。局域网发现使用 UDP 3702。为选定读者按需配置防火墙，避免对公网开放。原有固定设备的端口、凭据和共享列表保持独立。仅对受信设备开通接入，变更后核验录像机原有录像时间轴和剩余连接容量。
 
 ## 安装与发布
 

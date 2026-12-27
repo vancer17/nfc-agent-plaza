@@ -322,6 +322,7 @@ export function getServerRuntimeConfig() {
     },
     monitor: {
       privateConfigPath: monitorConfigPath,
+      siteShopId: typeof file.monitor.site?.shopId === "string" ? file.monitor.site.shopId : undefined,
       gatewayHost,
       gatewaySignalingPort: envPort("MONITOR_GATEWAY_SIGNALING_PORT", file.monitor.gateway.signalingPort),
       gatewayRtspPort: envPort("MONITOR_GATEWAY_RTSP_PORT", file.monitor.gateway.rtspPort),

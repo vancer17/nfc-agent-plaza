@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
 import secrets
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
@@ -28,6 +31,8 @@ _NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _SHOP = re.compile(r"[A-Za-z0-9_-]{1,90}")
 _PATH = re.compile(r"[0-9a-f]{64}")
 _SECRET = re.compile(r"[0-9a-f]{48}")
+_DEVICE = re.compile(r"cam[0-9a-f]{16}")
+_BROKER = re.compile(r"rtsp://127\.0\.0\.1:18563/[0-9a-f]{32}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,8 +129,8 @@ def parse_site(raw: object, *, legacy: bool = False) -> Site:
         raise ValueError("shopId 格式无效")
     capture = _mapping(data.get("capture"), "capture", ("channels",))
     raw_channels = _mapping(capture.get("channels"), "capture.channels")
-    if not 1 <= len(raw_channels) <= 9:
-        raise ValueError("监控通道数必须为 1 至 9")
+    if len(raw_channels) > 9:
+        raise ValueError("最多允许 9 个小米通道")
     channels: list[Channel] = []
     for raw_name, raw_spec in raw_channels.items():
         name = _string(raw_name, "通道名")
@@ -240,16 +245,19 @@ def parse_site(raw: object, *, legacy: bool = False) -> Site:
     )
 
 
-def _write(path: Path, payload: object) -> None:
+def _write(path: Path, payload: object, limit: int = 65536) -> None:
     """原子替换变更的私有材料，验证前拒绝覆盖符号链接或其他用户的文件。"""
+    raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode()
+    if len(raw) > limit:
+        raise ValueError("配置过大")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if path.exists() or path.is_symlink():
-        if read_private(path) == payload:
+        if read_private(path, limit) == payload:
             return
     with NamedTemporaryFile(dir=path.parent, delete=False) as target:
         temporary = Path(target.name)
         try:
-            target.write((json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode())
+            target.write(raw)
             target.flush()
             os.fsync(target.fileno())
             os.replace(temporary, path)
@@ -257,33 +265,101 @@ def _write(path: Path, payload: object) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def _existing(path: Path) -> dict[str, Any]:
-    """缺文件表示尚未初始化，空对象或权限异常则必须显式恢复。"""
+@contextmanager
+def monitor_lock(directory: Path) -> Iterator[None]:
+    """渲染器和设备管理器共用目录锁，避免原子替换配置后锁住旧文件。"""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _managed_device(source: dict) -> bool:
+    """旧站点可自定义 cam 开头的机位名，只有同时指向专用回环路径才是管理器投影。"""
+    return bool(
+        _DEVICE.fullmatch(source["id"])
+        and isinstance(source.get("main"), str) and _BROKER.fullmatch(source["main"])
+    )
+
+
+def merge_devices(base: dict, projection: dict, shop_id: str) -> dict:
+    """替换同店的标准机位投影。禁止将摄像头地址或凭据直接交给工作台和预览网关。"""
+    _mapping(projection, "标准机位投影", ("shopId", "sources"))
+    if (
+        not _SHOP.fullmatch(shop_id) or projection.get("shopId") != shop_id
+        or not isinstance(projection.get("sources"), list)
+        or not isinstance(base.get("sources"), list)
+    ):
+        raise ValueError("标准机位投影与站点不匹配")
+    sources = []
+    for item in base["sources"]:
+        if (
+            not isinstance(item, dict) or item.get("shopId") != shop_id
+            or not isinstance(item.get("id"), str) or not _NAME.fullmatch(item["id"])
+        ):
+            raise ValueError("已有机位与站点不匹配")
+        if not _managed_device(item):
+            sources.append(item)
+    if len(sources) + len(projection["sources"]) > 64:
+        raise ValueError("每店最多允许 64 个机位")
+    paths: set[str] = set()
+    for item in projection["sources"]:
+        _mapping(item, "标准机位", ("shopId", "id", "cameraId", "label", "main", "sub", "enabled"))
+        if (
+            item.get("shopId") != shop_id
+            or not isinstance(item.get("id"), str) or not _DEVICE.fullmatch(item["id"])
+            or item.get("cameraId") != item["id"] or type(item.get("enabled")) is not bool
+        ):
+            raise ValueError("标准机位身份无效")
+        for quality in (("main", "sub") if "sub" in item else ("main",)):
+            url = item.get(quality)
+            if not isinstance(url, str) or not _BROKER.fullmatch(url) or url in paths:
+                raise ValueError("标准机位必须使用独立的本机中继地址")
+            paths.add(url)
+        label = _display(item.get("label"), "标准机位名称", 32)
+        if len(label.encode("utf-16-le")) > 64:
+            raise ValueError("标准机位名称过长")
+        sources.append({**item, "label": label})
+    if (
+        len({item["id"] for item in sources}) != len(sources)
+        or len({item.get("cameraId", item["id"]) for item in sources}) != len(sources)
+    ):
+        raise ValueError("机位或统计标识重复")
+    return {**base, "sources": sources}
+
+
+def _existing(path: Path, *, allow_empty: bool = False) -> dict[str, Any]:
+    """缺文件表示尚未初始化，除允许空路数的采流表外，空对象或权限异常必须显式恢复。"""
     if not path.exists() and not path.is_symlink():
         return {}
     data = read_private(path)
-    if not data:
+    if not data and not allow_empty:
         raise ValueError(f"已有 {path.name} 为空")
     return data
 
 
-def _runtime_identity(runtime: Path) -> dict[str, Any]:
+def _runtime_identity(runtime: Path, shop_id: str) -> dict[str, Any]:
     """从已有运行文件提取影响标定的最小材料，拒绝口令、路径和机位不完整的旧部署。"""
-    routes = _existing(runtime / "capture/routes.json")
+    route_file = runtime / "capture/routes.json"
+    routes = _existing(route_file, allow_empty=True)
     relay = _existing(runtime / "relay.json")
     monitor = _existing(runtime / "data/monitor/config.json")
     onvif = _existing(runtime / "onvif/devices.json")
-    if not any((monitor, routes, relay, onvif)):
+    if not any((monitor, route_file.exists(), relay, onvif)):
         return {}
-    if not (monitor and routes and relay):
+    if not (monitor and route_file.exists() and relay):
         raise ValueError("监控运行材料不完整，请先恢复设备密钥与机位配置")
     users = {item["user"]: item for item in relay["authInternalUsers"]}
     uuids = {item["camera"]: item["uuid"] for item in onvif.get("devices", [])}
-    sources = {item["id"]: item for item in monitor["sources"]}
-    shops = {item["shopId"] for item in monitor["sources"]}
+    # 标准机位的身份由管理器保存，不参与小米采流路径与中继权限的恢复。
+    sources = {item["id"]: item for item in monitor["sources"] if not _managed_device(item)}
+    shops = {item["shopId"] for item in monitor["sources"]} or {shop_id}
     if (
         len(shops) != 1
-        or len(sources) != len(monitor["sources"])
+        or len({item["id"] for item in monitor["sources"]}) != len(monitor["sources"])
         or set(sources) != set(routes)
         or len(users) != len(routes) * 2
         or len(users) != len(relay["authInternalUsers"])
@@ -322,7 +398,7 @@ def monitor_identity(
     """持久密钥优先；首次升级导入完整旧状态，仅全新站点或新机位生成随机身份。"""
     saved = _existing(private_state / "identity.json") if private_state else {}
     if not saved:
-        saved = _runtime_identity(runtime)
+        saved = _runtime_identity(runtime, site.shop_id)
     key_file = access_key_file or runtime / "access.key"
     key = key_file.read_text(encoding="utf-8").strip() if key_file.is_file() else None
     if saved:
@@ -332,8 +408,6 @@ def monitor_identity(
             raise ValueError("已有设备密钥来源冲突")
         key = saved["accessKey"]
         entries = _mapping(saved["channels"], "已有机位身份")
-        if not entries:
-            raise ValueError("已有机位身份为空")
     else:
         entries = {}
         if key is None:
@@ -404,7 +478,7 @@ def render(
     else:
         site = parse_site(monitor.get("site"))
     ports = validate_ports(site, monitor)
-    if check_only and source_dir is None:
+    if check_only and site.channels and source_dir is None:
         raise ValueError("设备预检需要 --source-dir")
     endpoints: dict[str, str] = {}
     if source_dir is not None:
@@ -471,7 +545,6 @@ def render(
         "capture/routes.json": routes,
         "encoder.json": encoder,
         "relay.json": relay,
-        "data/monitor/config.json": {"accessKey": identity["accessKey"], "sources": sources},
         "vision.json": {"snapshotPort": ports.snapshot, "rtspPort": ports.rtsp},
     }
     if site.lan_enabled:
@@ -510,16 +583,25 @@ def render(
                 failures.append(f"{channel.name} {reason}")
         if failures:
             raise ValueError("设备直连预检失败 " + "，".join(failures))
-        return {"checked": len(site.channels), "files": []}
-    if private_state:
-        _write(private_state / "identity.json", identity)
-    runtime_home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for name, payload in payloads.items():
-        _write(runtime_home / name, payload)
-    if private_state:
-        for optional in ("lan/mediamtx.json", "onvif/devices.json"):
-            if optional not in payloads:
-                (runtime_home / optional).unlink(missing_ok=True)
+    directory = runtime_home / "data/monitor"
+    # 预检不创建运行目录。正常渲染必须在锁内重新读取投影，避免覆盖刚保存的机位。
+    if not check_only:
+        runtime_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with nullcontext() if check_only and not directory.exists() else monitor_lock(directory):
+        projection = _existing(directory / "devices.json") or {"shopId": site.shop_id, "sources": []}
+        payloads["data/monitor/config.json"] = merge_devices(
+            {"accessKey": identity["accessKey"], "sources": sources}, projection, site.shop_id
+        )
+        if check_only:
+            return {"checked": len(site.channels), "files": []}
+        if private_state:
+            _write(private_state / "identity.json", identity)
+        for name, payload in payloads.items():
+            _write(runtime_home / name, payload)
+        if private_state:
+            for optional in ("lan/mediamtx.json", "onvif/devices.json"):
+                if optional not in payloads:
+                    (runtime_home / optional).unlink(missing_ok=True)
     return {
         "shopId": site.shop_id,
         "channels": [channel.name for channel in site.channels],

@@ -140,6 +140,16 @@ describe("设备管理", () => {
     Object.assign(prototype, { showModal, close });
   });
 
+  it("有设备设置未保存时禁止切换到视频接入", () => {
+    const onConnections = vi.fn();
+    render(<TreeEditor tree={initial()} onClose={vi.fn()} onSave={vi.fn()} onConnections={onConnections} />);
+    fireEvent.click(button("视频接入"));
+    expect(onConnections).toHaveBeenCalledOnce();
+    fireEvent.click(button("新建分组"));
+    expect(button("视频接入")).toBeDisabled();
+    expect(button("视频接入")).toHaveAttribute("title", "请先保存设备设置");
+  });
+
   it("调序改名后仍对原设备提交持久化编号", async () => {
     const tree = initial();
     tree.devices[0] = { ...tree.devices[0], number: 2, name: "摄像头 02" };

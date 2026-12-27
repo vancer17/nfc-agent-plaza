@@ -2,12 +2,13 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { VideoOff } from "lucide-react";
+import { Plus, VideoOff } from "lucide-react";
 import { redirectToLogin } from "@/components/auth/session";
 import type { MonitorTree } from "@/domain/monitor-tree";
 import type { MonitorConfig, MonitorLayoutInput, MonitorSource } from "@/domain/monitor";
 import { MonitorHeading } from "./monitor-header";
 import { MonitorWall } from "./monitor-wall";
+import { MonitorDevices } from "./monitor-devices";
 import { storeLayoutDraft } from "./layout-draft";
 import styles from "./monitor-console.module.css";
 
@@ -47,12 +48,21 @@ export function MonitorConsole({ shopId, shops, initialCamera, initialEdit, draf
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(true);
   const [refresh, setRefresh] = useState(0);
+  const [connections, setConnections] = useState(false);
+  const [missingConfig, setMissingConfig] = useState(false);
   const session = useRef<AbortController | null>(null);
+
+  /** 只在单店范围打开视频接入，清单为空时也可由独立的接入服务核验授权。 */
+  function openConnections(): void {
+    if (shopId) setConnections(true);
+  }
 
   /** 播放、标定和分析流共用同一撤权入口，过期时返回经营端登录页。 */
   const lock = useCallback((status = 401): void => {
     if (session.current?.signal.aborted) return;
     session.current?.abort();
+    setConnections(false);
+    setMissingConfig(false);
     storeLayoutDraft(draftKey, null);
     setSnapshot(null);
     setMessage(status === 401 ? "登录已失效，正在前往登录页。" :
@@ -78,6 +88,7 @@ export function MonitorConsole({ shopId, shops, initialCamera, initialEdit, draf
       try {
         const r = await fetch(path, { cache: "no-store", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(9000)]) });
         if (controller.signal.aborted || revoked(r.status)) return;
+        setMissingConfig(r.status === 503);
         if (!r.ok) throw new Error(await responseMessage(r));
         const data: Snapshot = await r.json();
         if (controller.signal.aborted) return;
@@ -143,6 +154,9 @@ export function MonitorConsole({ shopId, shops, initialCamera, initialEdit, draf
       <VideoOff size={30} aria-hidden />
       <h2>暂时无法查看监控</h2>
       <p role="alert">{message}</p>
+      {shopId && missingConfig && <button className="b-button-primary" type="button" aria-haspopup="dialog" onClick={openConnections}>
+        <Plus size={16} aria-hidden />添加设备
+      </button>}
       <button className="b-button-secondary" onClick={() => setRefresh(n => n + 1)}>重新连接</button>
     </>}
   </section>;
@@ -150,9 +164,15 @@ export function MonitorConsole({ shopId, shops, initialCamera, initialEdit, draf
   // 校验中断时由仍持有布局草稿的监控墙渲染切店保护，卸载视频与结果订阅。
   return <>
     {snapshot ? <MonitorWall shopId={shopId} shops={shops} {...snapshot} draftKey={draftKey} paused={!!message}
+      onConnections={shopId ? openConnections : undefined}
       initialCamera={initialCamera} initialEdit={initialEdit} onSave={save} onSaveTree={saveTree} onLocked={lock} />
       : <MonitorHeading shopId={shopId} shops={shops} />}
     {(!snapshot || message) && prompt}
     {snapshot && message && <p role="status">预览已暂停，正在自动重试。</p>}
+    {shopId && connections && <MonitorDevices shopId={shopId}
+      shopName={shops.find(/** 只显示当前授权门店的名称。 */ (item): boolean => item.id === shopId)?.name ?? ""}
+      onLocked={lock} onClose={/** 退出后不保留凭据、发现结果或预览静帧。 */ (): void => setConnections(false)}
+      onChanged={/** 成功写入后主动同步，不等待下一轮清单轮询。 */ (): void => setRefresh(
+        /** 连续接入时始终使用最新一次刷新。 */ (version): number => version + 1)} />}
   </>;
 }

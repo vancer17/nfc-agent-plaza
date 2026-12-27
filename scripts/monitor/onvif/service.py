@@ -88,10 +88,11 @@ class Application:
         """将接入端口固定到独立设备，验证部署映射不冲突。"""
         self.ports = {str(d.port): d for d in devices}
         if (
-            len(devices) != 2
-            or len(self.ports) != 2
-            or len({d.uuid for d in devices}) != 2
-            or {d.camera for d in devices} != {"area", "door"}
+            not devices
+            or len(self.ports) != len(devices)
+            or len({d.uuid for d in devices}) != len(devices)
+            or len({d.camera for d in devices}) != len(devices)
+            or len({d.host for d in devices}) != 1
         ):
             raise ValueError("设备身份重复")
 
@@ -144,6 +145,8 @@ def serve(config: Path) -> None:
         Device(**entry, host=info["host"], rtsp_port=info["rtsp_port"], allowed=allowed)
         for entry in info["devices"]
     ]
+    if {d.camera for d in devices} != {"area", "door"}:
+        raise ValueError("固定机位不完整")
     app = Application(devices)
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):

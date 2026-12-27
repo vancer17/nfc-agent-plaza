@@ -31,6 +31,7 @@ class ComposeTests(unittest.TestCase):
             "lianjing-db",
             "lianjing-dns",
             "monitor-config",
+            "monitor-device-manager",
             "monitor-relay",
             "monitor-capture",
             "monitor-encoder",

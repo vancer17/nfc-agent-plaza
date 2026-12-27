@@ -102,10 +102,23 @@ it("首次请求只发一次，连续失败后仍每 30 秒校验并自动恢复
   expect(request).toHaveBeenCalledOnce();
   await advance(1);
   expect(request).toHaveBeenCalledTimes(2);
+  expect(screen.getByRole("button", { name: "添加设备" })).toBeVisible();
   await advance(30000);
   expect(screen.getByText("机位1预览")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "添加设备" })).toBeNull();
   expect(screen.getByRole("combobox")).toHaveValue("shop");
   expect(request).toHaveBeenCalledTimes(3);
+});
+
+it("跨店总览不提供添加入口，也不读取单店设备清单", async () => {
+  request.mockResolvedValueOnce(new Response(null, { status: 503 }));
+  await act(/** 初始未绑定时保持在门店总览。 */ async (): Promise<void> => {
+    render(<MonitorConsole draftKey={draftKey} shops={[{ id: "shop", name: "门店" }, { id: "other", name: "分店" }]} />);
+  });
+  expect(screen.getByText("暂时无法查看监控")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "添加设备" })).toBeNull();
+  expect(request).toHaveBeenCalledOnce();
+  expect(request.mock.calls[0][0]).toBe("/api/merchant/monitor");
 });
 
 it("登录过期时取消保存并跳转，迟到响应无法恢复预览", async () => {

@@ -102,7 +102,7 @@ def _prepare(state: Path, secrets: Path) -> None:
     folders = [state / name for name in ("runtime", "generated", "shop-data", "shop-data/monitor",
                "a2-data", "b1-data", "models/monitor", "cache/web", "a2-occ", "a2-cutout", "b1-run",
                "lianjing/postgres", "lianjing/storage")]
-    for folder in [state, *folders, secrets / "lianjing", secrets / "monitor/state"]:
+    for folder in [state, *folders, secrets / "lianjing", secrets / "monitor/state", secrets / "monitor/devices"]:
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         if folder.is_symlink() or folder.stat().st_uid != os.getuid() or folder.stat().st_mode & 0o077:
             raise SystemExit(f"请确认 {folder} 由部署用户独占，权限 0700")
@@ -203,7 +203,7 @@ def _publish(args: argparse.Namespace, config: Path, secrets: Path, state: Path,
         available = set(_run(command + ["--profile", "*", "config", "--services"], capture=True).splitlines())
         if targets := sorted(removed.intersection(available)):
             _run(command + ["--profile", "*", "stop", *targets])
-    start(["monitor-relay", "monitor-capture", "b1-tunnel", "b1-snapshot", "monitor-lan-rtsp"])
+    start(["monitor-device-manager", "monitor-relay", "monitor-capture", "b1-tunnel", "b1-snapshot", "monitor-lan-rtsp"])
     start(["monitor-encoder", "monitor-gateway", "monitor-onvif", "monitor-rtsp-loopback"])
     start(["monitor-vision"])
     start(["web"])

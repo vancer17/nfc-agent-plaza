@@ -20,6 +20,10 @@ services:
     build:
       context: ..
       dockerfile: deploy/docker/monitor.Dockerfile
+  monitor-device-manager:
+    build:
+      context: ..
+      dockerfile: deploy/docker/monitor.Dockerfile
   monitor-gateway:
     build:
       context: ..

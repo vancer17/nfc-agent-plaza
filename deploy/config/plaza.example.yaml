@@ -87,7 +87,7 @@ monitor:
     shopId: replace-shop-id
 
     capture:
-      # 每个机位只需声明采流端口、路径、设备 MAC、帧率和展示信息。
+      # 仅登记已有小米采流通道。纯 ONVIF / RTSP 门店可填 channels: {}，在工作台添加设备。
       channels:
         door:
           port: 28554
@@ -113,7 +113,7 @@ monitor:
 
     lanRtsp:
       enabled: true
-      # 填写边缘主机实际局域网 IPv4，不接受公网地址。
+      # 标准设备也使用此直连私网 IPv4。无旧共享时设 enabled: false，cameras: []，可保留 bind。
       bind: 192.168.50.20
       port: 8554
       cameras: [door, area]

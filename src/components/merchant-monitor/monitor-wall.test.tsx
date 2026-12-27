@@ -321,12 +321,20 @@ describe("单店视频墙", () => {
     expect(screen.getByText("等待摄像头接入")).toBeInTheDocument();
     expect(channels()).toEqual(["2/main"]);
     const cameras = props.config.cameras.map(camera => ({ ...camera, enabled: false }));
-    view.rerender(<MonitorWall {...props} tree={flat(cameras)} config={{ ...props.config, cameras, version: 4 }} />);
+    const onConnections = vi.fn();
+    view.rerender(<MonitorWall {...props} tree={flat(cameras)} config={{ ...props.config, cameras, version: 4 }}
+      onConnections={onConnections} />);
     expect(channels()).toEqual([]);
     expect(screen.getByRole("heading", { name: "等待摄像头接入" })).toBeVisible();
     expect(screen.queryByRole("group", { name: "分屏布局" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "全屏" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "更多操作" })).not.toBeInTheDocument();
+    click("管理视频接入");
+    expect(onConnections).toHaveBeenCalledOnce();
+    view.rerender(<MonitorWall {...props} tree={flat([])} config={{ ...props.config, cameras: [], order: [], version: 4 }}
+      onConnections={onConnections} />);
+    click("添加设备");
+    expect(onConnections).toHaveBeenCalledTimes(2);
   });
 });
 

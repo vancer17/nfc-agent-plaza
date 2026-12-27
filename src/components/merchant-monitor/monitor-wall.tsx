@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type DragEvent, type TouchEvent } from "react";
 import {
   ArrowLeftRight, CameraOff, ChevronLeft, ChevronRight, Cctv, Expand, Fullscreen,
-  Minimize, Minimize2, PanelLeftOpen, ScanLine, Settings2, Video, VideoOff, X,
+  Minimize, Minimize2, PanelLeftOpen, Plus, ScanLine, Settings2, Video, VideoOff, X,
 } from "lucide-react";
 import { MERCHANT_ROUTES } from "@/components/merchant-shell/navigation-items";
 import { useUnsavedGuard } from "@/components/merchant-shell/use-unsaved-guard";
@@ -34,6 +34,7 @@ interface WallProps {
   shops: { id: string; name: string }[];
   tree: MonitorTree;
   onSaveTree: (tree: MonitorTree) => Promise<void>;
+  onConnections?: () => void;
   config: MonitorConfig;
   sources: MonitorSource[];
   paused?: boolean;
@@ -89,7 +90,7 @@ function visibleOrder(current: string[], reordered?: string[]): string[] {
 }
 
 /** 保留原配置作为撤销基础，仅在主动保存时向父页提交最新的全店通道顺序。 */
-export function MonitorWall({ shopId, shops, config, sources, paused, tree, onSaveTree, draftKey,
+export function MonitorWall({ shopId, shops, config, sources, paused, tree, onSaveTree, onConnections, draftKey,
   onSave, onLocked, unavailableShops, initialCamera, initialEdit }: WallProps) {
   const root = useRef<HTMLElement>(null);
   const dragged = useRef<string | null>(null);
@@ -466,6 +467,11 @@ export function MonitorWall({ shopId, shops, config, sources, paused, tree, onSa
             </div> : <div className={styles.empty}>
               <Cctv size={32} />
               <h2>{tree.devices.length ? "所有机位均已隐藏" : "等待摄像头接入"}</h2>
+              {!tree.devices.length && shopId && onConnections &&
+                <button className="b-button-primary" type="button" aria-haspopup="dialog" onClick={onConnections}>
+                  <Plus size={16} aria-hidden />{config.cameras.length ? "管理视频接入" : "添加设备"}
+                </button>}
+              {!tree.devices.length && !shopId && <p>选择单个门店后可添加设备。</p>}
               {!!tree.devices.length && (shopId
                 ? <button className="b-button-secondary" type="button" aria-haspopup="dialog" onClick={manage}>
                   <Settings2 size={16} aria-hidden="true" />管理隐藏机位
@@ -517,7 +523,11 @@ export function MonitorWall({ shopId, shops, config, sources, paused, tree, onSa
       </div>
       {detailId && selected && <CameraDetails camera={selected} feed={feed} onClose={() => setDetail(null)} />}
     </section>
-    {shopId && managing && <TreeEditor tree={tree} onSave={onSaveTree} onClose={() => setManaging(false)} />}
+    {shopId && managing && <TreeEditor tree={tree} onSave={onSaveTree} onClose={() => setManaging(false)}
+      onConnections={onConnections && (/** 离开展示设置后再打开单店视频接入，不叠加两层模态框。 */ (): void => {
+        setManaging(false);
+        onConnections();
+      })} />}
     {shopId && editing && <AnalysisEditor shopId={shopId} {...editing} onLocked={onLocked} onMatchPreview={quality => {
       setStreams(new Map(streams).set(editing.camera.id, quality));
       setEditing({ ...editing, quality });

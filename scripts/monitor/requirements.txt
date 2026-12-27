@@ -2,4 +2,5 @@
 -r vision/requirements.txt
 PyYAML==6.0.5
 defusedxml==0.7.1
+requests==2.34.2
 waitress==3.0.2

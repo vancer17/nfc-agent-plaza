@@ -113,6 +113,20 @@ it("手动建组、重命名、排序和隐藏只改变树，单独校验并发�
   expect((await (await call()).json()).config.layout).toBe(1);
 });
 
+it("撤下的偏好不占用现役 64 路名额，原设备恢复时保留完整命名与分组", async () => {
+  await tree(edited);
+  const sources = Array.from({ length: 64 }, /** 用新清单替换旧摄像头。 */ (_, index) => ({
+    shopId: id, id: "nvr-" + index, label: "通道 " + index, main: "rtsp://cam.test/live/" + index,
+  }));
+  writeFileSync(file, JSON.stringify({ accessKey, sources }));
+  const current = await tree();
+  expect(current.devices).toHaveLength(64);
+  const saved = await tree(current);
+  expect(await tree()).toEqual(saved);
+  setSources();
+  expect(await tree()).toEqual({ ...edited, version: saved.version });
+});
+
 it("增减或停用机位不污染其他设备，暂时移除的机位在编辑后仍可恢复", async () => {
   const saved = await tree(edited);
   setSources("missing", true);

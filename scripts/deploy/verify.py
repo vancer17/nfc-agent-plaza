@@ -18,7 +18,7 @@ from urllib.parse import urlencode
 _ROOT = Path(__file__).resolve().parents[2]
 # 系统必备的长期服务，防止生产清单误删某一服务后反被判为全部通过。
 CORE = {
-    "web", "monitor-capture", "monitor-relay", "monitor-encoder", "monitor-gateway",
+    "web", "monitor-device-manager", "monitor-capture", "monitor-relay", "monitor-encoder", "monitor-gateway",
     "monitor-vision", "lianjing-dns", "lianjing-db", "lianjing",
 }
 
@@ -121,11 +121,13 @@ def _vision(service: dict[str, Any], deadline: float) -> str:
     if file.is_symlink() or not file.is_file() or file.stat().st_mode & 0o077:
         raise VerificationError("monitor-vision 私有配置权限不安全")
     monitor = json.loads(file.read_bytes())
+    if monitor["sources"] == []:
+        return "本店尚未接入机位，未验证视频和客流"
     (shop,) = {entry["shopId"] for entry in monitor["sources"]}
-    disabled = {
-        entry["id"] for entry in monitor["sources"] if entry.get("enabled", True) is False
+    active = {
+        entry["id"] for entry in monitor["sources"] if entry.get("enabled", True)
     }
-    rules = {camera: rule for camera, rule in _rules(root, shop).items() if rule[0] not in disabled}
+    rules = {camera: rule for camera, rule in _rules(root, shop).items() if rule[0] in active}
     if not rules:
         return "未启用分析规则，供帧与客流写入尚未验证"
     key = monitor["accessKey"]

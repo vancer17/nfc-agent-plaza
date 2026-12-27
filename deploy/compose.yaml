@@ -333,6 +333,33 @@ services:
       monitor-relay:
         condition: service_healthy
 
+  # 工作台只经私有 Unix 套接字控制。设备账号与原始地址不挂入 Web、分析或预览网关。
+  monitor-device-manager:
+    <<: *monitor-service
+    command: ["python", "-B", "-m", "scripts.monitor.devices.service"]
+    volumes:
+      - type: bind
+        source: ${PLAZA_CONFIG_ROOT:-/etc/nfc-agent-plaza}/config/plaza.yaml
+        target: /etc/plaza/config/plaza.yaml
+        read_only: true
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime/data/monitor
+        target: /var/lib/plaza/runtime/data/monitor
+      - type: bind
+        source: ${PLAZA_SECRETS_ROOT:-/etc/nfc-agent-plaza/secrets}/monitor/devices
+        target: /run/secrets/monitor-devices
+        bind:
+          create_host_path: false
+    depends_on:
+      monitor-config:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-B", "-m", "scripts.monitor.devices.service", "--health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 8s
+
   # Node 网关读取统一配置中的端口并热更新 MediaMTX 路径。
   monitor-gateway:
     <<: *monitor-service
