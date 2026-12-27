@@ -23,10 +23,10 @@ afterEach(/** 还原测试中的对话框接口。 */ (): void => {
 it.each<[B2Status | undefined, string]>([
   [undefined, "起草回复"], ["pending", "起草回复"], ["queued", "查看进度"], ["running", "查看进度"],
   ["failed", "重试起草"], ["ready", "确认回复"], ["adopted", "查看回复"], ["skipped", "查看回复"], ["replied", "查看回复"],
-])("任务状态 %s 展示 %s，已确认草稿不进入回复待办", /** 只允许真实内部反馈进入 B2。 */ (replyStatus, label): void => {
+])("任务状态 %s 展示 %s，全部星级均提供回复入口", /** 只对已提交的真实反馈开放。 */ (replyStatus, label): void => {
   render(<FeedbackRecords feedbacks={[{ ...row, replyStatus }, { ...row, feedbackId: "other", score: 4 }]} />);
-  expect(screen.getAllByRole("link")).toHaveLength(1);
-  expect(screen.getByRole("link", { name: label })).toHaveAttribute("href", "/agents/review-reply?shop=shop-a&feedback=feedback-a");
+  expect(screen.getAllByRole("link")).toHaveLength(2);
+  expect(screen.getAllByRole("link", { name: label })[0]).toHaveAttribute("href", "/agents/review-reply?shop=shop-a&feedback=feedback-a");
 });
 
 it("生成完成后已打开的详情与列表使用一致的回复入口", /** 刷新进度不关闭抽屉。 */ (): void => {

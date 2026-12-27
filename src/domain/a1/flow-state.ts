@@ -1,22 +1,20 @@
 /**
  * A1 顾客体验流程状态域。
  *
- * 本文件只负责评分、项目选择、标签选择、草稿确认和低分反馈的纯状态转换，
+ * 本文件只负责评分、项目选择、标签选择、原话提交和整理稿确认的纯状态转换，
  * 不访问网络、浏览器存储或 React 组件内部状态。
  */
 import { DRAFT_MAX_LENGTH, NOTE_MAX_LENGTH, truncateGraphemes } from "./draft-text";
-import type { ReviewDraftResponse } from "./schema";
+import type { ReviewDraftResponse, ReviewSuggestions } from "./schema";
 
 /** A1 顾客页面当前所处的业务阶段。 */
 export const A1_SCREEN = {
-  /** 选择 1–5 星评分。 */
+  /** 同页填写素材，顾客尚未评分。 */
   RATING: "rating",
-  /** 选择体验项目和标签。 */
+  /** 已选择评分，沿用原统计口径。 */
   DETAILS: "details",
-  /** 查看、编辑并确认给商家的反馈。 */
+  /** 查看、编辑并决定评价去向。 */
   DRAFT: "draft",
-  /** 填写仅商家可见的低分反馈。 */
-  PRIVATE_FEEDBACK: "private_feedback",
   /** 商家收到反馈后的成功状态。 */
   SUBMITTED: "submitted",
 } as const;
@@ -40,6 +38,10 @@ export interface A1FlowState {
   draft: ReviewDraftResponse | null;
   /** 顾客正在编辑或已确认发送的反馈。 */
   editableText: string;
+  /** 暂时预览生成中文字。通过完整响应校验后才允许使用。 */
+  preview: string;
+  /** 素材不够时模型建议的可选体验，未经点选不送入下次请求。 */
+  suggestionSet: ReviewSuggestions | null;
   /** 当前步骤是否正在执行外部请求。 */
   busy: boolean;
   /** 可恢复的操作提示。 */
@@ -61,6 +63,7 @@ export type A1FlowAction =
       type: "SELECT_ITEM";
       /** 项目稳定标识。 */
       itemId: string | null;
+      retainedTagIds?: string[];
     }
   | {
       /** 顾客切换一个体验标签。 */
@@ -72,6 +75,17 @@ export type A1FlowAction =
       /** 顾客填写可跳过的体验补充。 */
       type: "EDIT_NOTE";
       text: string;
+    }
+  | {
+      type: "CHANGE_PHOTO" | "CANCEL_GENERATION";
+    }
+  | {
+      type: "PREVIEW_DRAFT";
+      text: string;
+    }
+  | {
+      type: "SUGGEST_EXPERIENCE";
+      suggestionSet: ReviewSuggestions;
     }
   | {
       /** 开始调用草稿生成接口。 */
@@ -100,18 +114,8 @@ export type A1FlowAction =
       type: "CONFIRM";
     }
   | {
-      /** 开始提交低分内部反馈。 */
-      type: "PRIVATE_SUBMIT_START";
-    }
-  | {
-      /** 低分内部反馈提交完成。 */
-      type: "PRIVATE_SUBMIT_SUCCESS";
-    }
-  | {
-      /** 低分内部反馈提交失败。 */
-      type: "PRIVATE_SUBMIT_ERROR";
-      /** 面向顾客的友好错误。 */
-      message: string;
+      /** 在原话与整理稿之间切换，保留两份独立的文字。 */
+      type: "BACK_TO_DETAILS" | "OPEN_DRAFT";
     }
   | {
       /** 回到第一步重新选择评分。 */
@@ -132,19 +136,22 @@ export function createInitialA1FlowState(): A1FlowState {
     customerNote: "",
     draft: null,
     editableText: "",
+    preview: "",
+    suggestionSet: null,
     busy: false,
     notice: null,
     error: null,
   };
 }
 
-/** 清空会随评分、项目或生成版本失效的草稿和标签状态。 */
+/** 原始素材改变后，旧整理稿失效；两个输入框始终互相独立。 */
 function clearDraftState(state: A1FlowState): A1FlowState {
   return {
     ...state,
-    selectedTagIds: [],
     draft: null,
     editableText: "",
+    preview: "",
+    suggestionSet: null,
     busy: false,
     notice: null,
     error: null,
@@ -157,21 +164,17 @@ export function reduceA1Flow(
   action: A1FlowAction,
 ): A1FlowState {
   switch (action.type) {
-    case "SELECT_RATING": {
-      const nextScreen =
-        action.rating >= 3 ? A1_SCREEN.DETAILS : A1_SCREEN.PRIVATE_FEEDBACK;
+    case "SELECT_RATING":
       return {
-        ...clearDraftState(state),
-        screen: nextScreen,
+        ...(state.rating === action.rating ? state : clearDraftState(state)),
+        screen: A1_SCREEN.DETAILS,
         rating: action.rating,
-        itemId: null,
-        customerNote: "",
       };
-    }
     case "SELECT_ITEM":
       return {
         ...clearDraftState(state),
         itemId: action.itemId,
+        selectedTagIds: action.retainedTagIds ?? [],
       };
     case "TOGGLE_TAG": {
       const selected = state.selectedTagIds.includes(action.tagId);
@@ -182,7 +185,7 @@ export function reduceA1Flow(
         };
       }
       return {
-        ...state,
+        ...clearDraftState(state),
         selectedTagIds: selected
           ? state.selectedTagIds.filter(
               /** 移除顾客刚刚取消的标签。 */
@@ -195,14 +198,23 @@ export function reduceA1Flow(
     }
     case "EDIT_NOTE":
       return {
-        ...state,
+        ...clearDraftState(state),
         customerNote: truncateGraphemes(action.text, NOTE_MAX_LENGTH),
         error: null,
       };
+    case "CHANGE_PHOTO":
+      return clearDraftState(state);
+    case "CANCEL_GENERATION":
+      return { ...state, busy: false, preview: "", error: null };
+    case "PREVIEW_DRAFT":
+      return state.busy ? { ...state, preview: action.text } : state;
+    case "SUGGEST_EXPERIENCE":
+      return { ...state, busy: false, preview: "", suggestionSet: action.suggestionSet };
     case "GENERATE_START":
       return {
         ...state,
         busy: true,
+        preview: "",
         notice: null,
         error: null,
       };
@@ -212,6 +224,8 @@ export function reduceA1Flow(
         screen: A1_SCREEN.DRAFT,
         draft: action.draft,
         editableText: action.draft.text,
+        preview: "",
+        suggestionSet: null,
         busy: false,
         notice: null,
         error: null,
@@ -221,50 +235,33 @@ export function reduceA1Flow(
         ...state,
         busy: false,
         error: action.message,
+        preview: "",
       };
     case "EDIT_TEXT":
       return {
         ...state,
         editableText: truncateGraphemes(action.text, DRAFT_MAX_LENGTH),
+        error: null,
         notice: null,
       };
-    case "CONFIRM":
-      if (!state.draft || state.editableText.trim().length === 0) {
-        return {
-          ...state,
-          notice: "请先确认草稿内容不为空。",
-        };
-      }
+    case "CONFIRM": {
+      if (state.busy) return state;
+      const text = (state.screen === A1_SCREEN.DRAFT ? state.editableText : state.customerNote).trim();
+      if (!state.rating || !text) return { ...state, notice: "请先确认反馈内容不为空。" };
       return {
         ...state,
         screen: A1_SCREEN.SUBMITTED,
-        editableText: state.editableText.trim(),
+        editableText: text,
         notice: null,
         error: null,
       };
-    case "PRIVATE_SUBMIT_START":
-      return {
-        ...state,
-        busy: true,
-        notice: null,
-        error: null,
-      };
-    case "PRIVATE_SUBMIT_SUCCESS":
-      return {
-        ...state,
-        screen: A1_SCREEN.SUBMITTED,
-        busy: false,
-        notice: null,
-        error: null,
-      };
-    case "PRIVATE_SUBMIT_ERROR":
-      return {
-        ...state,
-        busy: false,
-        error: action.message,
-      };
+    }
+    case "BACK_TO_DETAILS":
+      return { ...state, screen: A1_SCREEN.DETAILS, notice: null, error: null };
+    case "OPEN_DRAFT":
+      return state.draft ? { ...state, screen: A1_SCREEN.DRAFT, notice: null, error: null } : state;
     case "BACK_TO_RATING":
-      return createInitialA1FlowState();
+      return { ...state, screen: A1_SCREEN.RATING, notice: null, error: null };
     case "RESET":
       return createInitialA1FlowState();
   }

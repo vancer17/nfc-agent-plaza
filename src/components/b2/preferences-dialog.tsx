@@ -5,6 +5,7 @@ import { useState, type ReactElement } from "react";
 import type { B2Preferences } from "@/domain/b2/schema";
 import { EditorDrawer } from "@/components/merchant-shell/editor-drawer";
 import { b2Request } from "./api";
+import { RATINGS, ScorePicker } from "./score-picker";
 import styles from "./workspace.module.css";
 
 /** 保存成功时由工作区刷新当前门店，取消只放弃本次编辑。 */
@@ -20,15 +21,22 @@ interface PreferencesProps {
 export function PreferencesDialog({ shopId, shopName, preferences, onClose, onSaved }: PreferencesProps): ReactElement {
   const [base] = useState(preferences);
   const [autoDraft, setAutoDraft] = useState(base.autoDraft ?? true);
+  const [scores, setScores] = useState(base.autoScores ?? [1, 2]);
+  const [complaints, setComplaints] = useState(base.autoComplaints ?? false);
   const [voice, setVoice] = useState(base.voice);
   const [examples, setExamples] = useState(base.examples.join("\n\n---\n\n"));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const dirty = autoDraft !== (base.autoDraft ?? true) || voice !== base.voice || examples !== base.examples.join("\n\n---\n\n");
+  const dirty = autoDraft !== (base.autoDraft ?? true) || scores.join() !== (base.autoScores ?? [1, 2]).join()
+    || complaints !== (base.autoComplaints ?? false) || voice !== base.voice || examples !== base.examples.join("\n\n---\n\n");
 
   /** 检查每条样例的长度，单独一行的三个横线才视为分隔符。 */
   async function submit(): Promise<void> {
     if (busy) return;
+    if (autoDraft && !scores.length && !complaints) {
+      setError("请至少选择一项自动起草范围，或关闭自动起草。");
+      return;
+    }
     const samples = examples.split(/\n\s*---\s*\n/).map(/** 去除样例两端的空行。 */ (value): string => value.trim()).filter(Boolean);
     if (samples.length > 8 || samples.some(/** 逐条校验长度。 */ (value): boolean => value.length > 1500)) {
       setError("最多保存 8 条回复样例，每条不超过 1500 字。");
@@ -38,7 +46,9 @@ export function PreferencesDialog({ shopId, shopName, preferences, onClose, onSa
     setError("");
     try {
       const body = await b2Request<{ preferences: B2Preferences }>("/api/b2/preferences", {
-        method: "PUT", body: JSON.stringify({ voice, autoDraft, examples: samples, shopId, version: base.version }),
+        method: "PUT", body: JSON.stringify({
+          voice, autoDraft, autoScores: scores, autoComplaints: complaints, examples: samples, shopId, version: base.version,
+        }),
       });
       onSaved(body.preferences);
     } catch (failure) {
@@ -55,7 +65,20 @@ export function PreferencesDialog({ shopId, shopName, preferences, onClose, onSa
       <small>{shopName}</small>
       <label><input type="checkbox" checked={autoDraft} disabled={busy}
         onChange={/** 只切换此门店的自动起草。 */ (event): void => setAutoDraft(event.target.checked)} />自动起草回复</label>
-      <small>为新收到的内部反馈起草回复，由你确认后采用，不会自动发送。</small>
+      {autoDraft && <>
+        <div className={styles.scoreHead}>
+          <span>自动起草星级</span>
+          <button type="button" className={styles.textButton} disabled={busy}
+            onClick={() => setScores(scores.length === RATINGS.length ? [] : RATINGS)}>
+            {scores.length === RATINGS.length ? "清空星级" : "全部星级"}
+          </button>
+        </div>
+        <ScorePicker label="自动起草星级" scores={scores} disabled={busy} onChange={setScores} />
+        {scores.length < RATINGS.length && <label><input type="checkbox" disabled={busy} checked={complaints}
+          onChange={event => setComplaints(event.target.checked)} />其他星级中提到投诉或改进建议的反馈</label>
+        }
+      </>}
+      <small>仅处理新收到的店内反馈。历史和导入评价可手动起草，回复不会自动发送。</small>
     </div>
     <label className={styles.field}><span>回复语气</span>
       <textarea value={voice} onChange={/** 修改回复语气。 */ (event): void => setVoice(event.target.value)}

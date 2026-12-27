@@ -1,5 +1,6 @@
 /** 经营总览、顾客反馈和数据触点，按经营者有权访问的门店统计。 */
 import Link from "next/link";
+import { feedbackKind } from "@/domain/a1/feedback-kind";
 import { headers } from "next/headers";
 import { notFound } from "next/navigation";
 import { ArrowRight, ClipboardCheck, MessageSquareWarning, Nfc, Tags } from "lucide-react";
@@ -38,7 +39,7 @@ const feedbackTypes = {
   /** 已由顾客确认的草稿，不推断第三方发布结果。 */
   public: "已确认草稿",
   /** 仅提交给门店的反馈。 */
-  internal: "内部反馈",
+  internal: "顾客原文",
 } as const;
 type FeedbackType = keyof typeof feedbackTypes;
 
@@ -127,7 +128,7 @@ export async function StoreDashboard({ view, query: filters }: { view: View; que
     </section>}
   </div>;
 
-  const confirmed = feedbacks.filter(feedback => feedback.score >= 3).length;
+  const confirmed = feedbacks.filter(feedback => feedbackKind(feedback) === "assisted").length;
   const counts = { all: feedbacks.length, public: confirmed, internal: feedbacks.length - confirmed };
   const dimensions = new Map<string, number>();
   if (view === "overview") {
@@ -139,9 +140,8 @@ export async function StoreDashboard({ view, query: filters }: { view: View; que
   }
 
   const rows = view === "overview" ? feedbacks.slice(0, 5) : feedbacks.filter(row =>
-    feedbackType === "all" || (feedbackType === "internal" ? row.score < 3 : row.score >= 3));
+    feedbackType === "all" || feedbackKind(row) === (feedbackType === "internal" ? "original" : "assisted"));
   const replyStates = feedbackReplyStates(owner, rows
-    .filter(/** 顾客确认的高分草稿不进入内部反馈处理队列。 */ row => row.score < 3)
     .map(/** 只取当前列表中的反馈，避免总览加载整店任务。 */ row => row.feedbackId));
   return <div className="b-workspace-page">{header}
     {view === "overview" && <section className={styles.metrics} aria-label="经营指标">

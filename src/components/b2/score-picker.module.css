@@ -1,0 +1,52 @@
+/* 固定每个选项的宽度，选中和取消时其他星级的点击位置保持不变。 */
+.options {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(2.75rem, 1fr));
+  min-width: 0;
+  gap: .4rem;
+}
+.options[data-unscored=true] {
+  grid-template-columns: repeat(5, minmax(2.75rem, 1fr)) minmax(3.75rem, 1.3fr);
+}
+.option {
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-height: 2.4rem;
+  padding: .35rem .2rem;
+  background: var(--surface);
+  color: #425572;
+  font-size: .84rem;
+  font-weight: 500;
+  white-space: nowrap;
+  box-shadow: inset 0 0 0 1px var(--line);
+  border-radius: .55rem;
+}
+.option input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.option:has(:checked) {
+  background: #eef3ff;
+  box-shadow: inset 0 0 0 1px #95afff;
+  color: var(--accent-deep);
+  font-weight: 650;
+}
+.option svg { position: absolute; bottom: 3px; right: 3px; pointer-events: none; }
+.option:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+.option:has(:disabled) { opacity: .6; }
+.option input:disabled { cursor: not-allowed; }
+@media (hover: hover) {
+  .option:hover:has(:enabled) { box-shadow: inset 0 0 0 1px var(--accent); }
+}
+@media (pointer: coarse) {
+  .option { min-height: 2.75rem; }
+}
+@container (max-width: 20rem) {
+  .options[data-unscored=true] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}

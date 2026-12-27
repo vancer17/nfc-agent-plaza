@@ -210,3 +210,26 @@ it("关闭自动起草会取消当前队列，旧客户端省略开关也不会�
     expect((await preferences(request("/preferences", { ...settings, autoDraft: true }))).status).toBe(409);
     expect(generate).not.toHaveBeenCalled();
   });
+
+it("工作区仅接受可识别的来源和筛选值，组合筛选应用于整个队列", async () => {
+  const path = "/workspace?shop=" + shopId;
+  const filtered = await workspace(request(path + "&score=2&source=internal_feedback&priority=attention&status=queued&days=7"));
+  expect(await filtered.json()).toMatchObject({ total: 1, feedbacks: [{ score: 2 }] });
+  const multiple = await workspace(request(path + "&scores=5%2C2%2Cnone&source=internal_feedback&status=queued&days=7"));
+  expect(await multiple.json()).toMatchObject({ total: 1, feedbacks: [{ score: 2 }] });
+  expect(await (await workspace(request(path + "&scores=1,3,none"))).json()).toMatchObject({ total: 0, feedbacks: [] });
+  expect(await (await workspace(request(path + "&scores=empty"))).json()).toMatchObject({ total: 0, feedbacks: [] });
+  const hidden = await workspace(request(path + "&source=xiaohongshu"));
+  expect(await hidden.json()).toMatchObject({ total: 0, feedbacks: [] });
+  expect(await (await workspace(request(path + "&scope=auto"))).json())
+    .toMatchObject({ total: 1, effectiveScores: [1, 2, 3], outsideReadyCount: 0 });
+  expect(await (await workspace(request(path + "&scope=outside"))).json()).toMatchObject({ total: 0 });
+  for (const invalid of ["source=rehearsal", "score=6", "days=-1", "status=unknown", "priority=0", "scope=any",
+    "scope=auto&score=1", "scope=auto&scope=outside", "importId=1", "scope=auto&importId=" + randomUUID(),
+    "score=2&importId=" + randomUUID(), "scores=", "scores=1,2,6", "scores=0", "scores=none,none", "scores=2,2",
+    "scores=1,,2", "scores=3,", "scores=4,%205", "scores=3&scores=4", "scores=1,2&score=2", "scores=2&scope=auto",
+    "scores=empty,none", "scores=1,empty", "scores=empty&scope=auto", "score=empty",
+    "scores=1,none&scope=outside", "scores=1,3&importId=" + randomUUID()]) {
+    expect((await workspace(request(path + "&" + invalid))).status).toBe(422);
+  }
+});

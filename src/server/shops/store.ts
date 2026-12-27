@@ -1,4 +1,5 @@
 /** 商家配置的 SQLite 存储；同一版门店资料驱动经营管理、顾客选店和评价生成。 */
+import { initializeNewShopReplyPreferences } from "@/server/b2/preferences";
 import { randomInt, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { transaction, withShopDb } from "./database";
@@ -115,7 +116,7 @@ export function getShopStorefrontEntry(shopId: string): { shop: ShopConfig; card
   });
 }
 
-/** 注册门店时只建立通用空配置和一个入口；行业模板由经营者显式导入。 */
+/** 注册门店时只建立通用空配置和一个入口，项目与维度由经营者配置。 */
 export function createShop(owner: string, input: unknown): ShopConfig {
   const { name, category } = registerShopSchema.parse(input);
   return withShopDb((db) => transaction(db, () => {
@@ -126,6 +127,7 @@ export function createShop(owner: string, input: unknown): ShopConfig {
     };
     const insert = db.prepare("INSERT INTO shops(id,owner,config) VALUES(?,?,?)");
     insert.run(id, owner, JSON.stringify(shop));
+    initializeNewShopReplyPreferences(db, owner, id);
     const pointId = randomUUID();
     shop.cards.push({ merchantId: id, pointId, cardId: allocateCard(db, id, pointId), pointType: "entrance", pointLabel: "门店入口" });
     db.prepare("UPDATE shops SET config=? WHERE id=?").run(JSON.stringify(shop), id);
@@ -144,7 +146,7 @@ function checkTargets(shop: ShopConfig): void {
   for (const target of shop.merchant.reviewTargets) {
     const issue = reviewTargetIssue(target);
     if (issue) throw new ShopError(422, issue.message);
-    if (target.poiId && !target.verifiedAt) throw new ShopError(422, "请核对评价平台分店后再保存。");
+    if (target.needsConfirmation || (target.poiId && !target.verifiedAt)) throw new ShopError(422, "请核对评价平台分店后再保存。");
   }
 }
 
@@ -178,9 +180,6 @@ function checkReferences(shop: ShopConfig): void {
   }
   if (shop.status === "active" && shop.enabledApps.length && !shop.cards.length) {
     throw new ShopError(422, "开通顾客应用前，请至少保留一个入口。");
-  }
-  if (isShopAppOpen(shop, "a1") && !shop.facts.some(fact => fact.enabled)) {
-    throw new ShopError(422, "启用到店评价前，请至少启用一个评价项。");
   }
   checkTargets(shop);
 }

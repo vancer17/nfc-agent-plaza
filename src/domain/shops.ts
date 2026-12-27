@@ -215,6 +215,19 @@ export function shopTagOptions(shop: Pick<ShopConfig, "facts">, itemId: string |
   }));
 }
 
+/** 保留顾客已选的全店标签。项目覆盖同名全店标签时，换用当前可见编号，不跨项目携带专属标签。 */
+export function retainedShopTags(
+  shop: Pick<ShopConfig, "facts">, options: TagOption[], selected: string[], nextItemId: string | null,
+): string[] {
+  const general = new Set(shopTagOptions(shop, null).map(tag => tag.label));
+  const next = shopTagOptions(shop, nextItemId);
+  return selected.flatMap(id => {
+    const label = options.find(tag => tag.tagId === id)?.label;
+    const match = label && general.has(label) && next.find(tag => tag.label === label);
+    return match ? [match.tagId] : [];
+  });
+}
+
 /** 只比较顾客本次选中的文字，调整相册和其他选项不影响正在编写的评论。 */
 export function reviewSelectionKey(shop: ShopConfig, itemId: string | null, tagIds: string[]): string {
   const itemName = shop.items.find(item => item.id === itemId)?.name ?? null;
@@ -227,7 +240,8 @@ export function publicShop(shop: ShopConfig): ShopConfig {
   const merchant = { ...shop.merchant };
   delete merchant.mapPin;
   merchant.reviewTargets = isShopAppOpen(shop, "a1") ? merchant.reviewTargets
-    .filter(/** 旧链接也必须通过当前协议检查。 */ target => !reviewTargetIssue(target))
+    .filter(/** 已确认的分店和合法旧链接才能进入顾客页面。 */ target =>
+      !target.needsConfirmation && (!target.poiId || target.verifiedAt) && !reviewTargetIssue(target))
     .map(/** 仅分发跳转所需字段，核对资料和时间留在工作台。 */ target => {
       const { id, platform, displayName, webUrl, appUrl, poiId, reviewAppUrl, targetType } = target;
       return { id, platform, displayName, webUrl, appUrl, poiId, reviewAppUrl, targetType };

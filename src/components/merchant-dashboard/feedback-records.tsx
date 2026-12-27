@@ -3,6 +3,7 @@
 
 import { useEffect, useState, type ReactElement } from "react";
 import Link from "next/link";
+import { feedbackKind } from "@/domain/a1/feedback-kind";
 import { useRouter } from "next/navigation";
 import { ChevronRight, MessageSquareReply, Star } from "lucide-react";
 import { EditorDrawer } from "@/components/merchant-shell/editor-drawer";
@@ -33,9 +34,8 @@ const replyLabels = {
   replied: "查看回复",
 } satisfies Record<B2Status, string>;
 
-/** 内部反馈才可起草回复，列表与详情共用原始反馈和门店标识。 */
-function ReplyLink({ row, className }: { row: FeedbackRow; className: string }): ReactElement | null {
-  if (row.score >= 3) return null;
+/** 全部已提交反馈均可起草回复，列表与详情共用原始反馈和门店标识。 */
+function ReplyLink({ row, className }: { row: FeedbackRow; className: string }): ReactElement {
   return <Link className={className} href={"/agents/review-reply?" + new URLSearchParams({ shop: row.shopId, feedback: row.feedbackId })}>
     <MessageSquareReply size={15} aria-hidden="true" />{replyLabels[row.replyStatus ?? "pending"]}
   </Link>;
@@ -43,9 +43,9 @@ function ReplyLink({ row, className }: { row: FeedbackRow; className: string }):
 
 /** 在摘要和详情中用相同的类型名称、评分及提交时间标识反馈。 */
 function FeedbackMeta({ row }: { row: FeedbackRow }) {
-  const internal = row.score < 3;
+  const internal = feedbackKind(row) === "original";
   return <div className={styles.meta}>
-    <span className={styles.kind} data-internal={internal}>{internal ? "内部反馈" : "已确认草稿"}</span>
+    <span className={styles.kind} data-internal={internal}>{internal ? "顾客原文" : "已确认草稿"}</span>
     <strong className={styles.score}><Star size={14} aria-hidden="true" />{row.score} 星</strong>
     <time dateTime={row.submitted}>{row.displayTime}</time>
   </div>;
@@ -92,7 +92,7 @@ export function FeedbackRecords({ feedbacks }: { feedbacks: FeedbackRow[] }): Re
       onDismiss={/** 关闭详情时解除当前选择。 */ () => setSelectedId(null)}>
       <div className={styles.drawerBody}>
         <FeedbackMeta row={selected} />
-        <h3>{selected.score < 3 ? "顾客反馈原文" : "顾客确认的草稿"}</h3>
+        <h3>{feedbackKind(selected) === "original" ? "顾客反馈原文" : "顾客确认的草稿"}</h3>
         <p className={styles.fullText}>{selected.text}</p>
         <h3>提交记录</h3>
         <dl>

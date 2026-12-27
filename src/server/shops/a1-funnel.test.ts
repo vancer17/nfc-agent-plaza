@@ -74,7 +74,7 @@ it("采集前的成功反馈不回填任务，失败的提交不关闭任务，�
   const id = randomUUID();
   recordVisit(card,randomUUID(),{ score:1,tagIds:[],itemId:null,text:"仅有历史提交" });
   recordVisit(card,id,undefined,undefined,{ sequence:1,step:"private_feedback",source:"point" });
-  expect(() => recordVisit(card,id,{ score:2,tagIds:[],itemId:null,text:"短" })).toThrow();
+  expect(() => recordVisit(card,id,{ score:2,tagIds:[],itemId:null,text:"   " })).toThrow();
   time("02:00");
   const funnel = readB1Evidence(shop).funnel!;
   expect(funnel.current).toMatchObject({ started:1, completed:0, sources:{ point:1 }, lastSteps:{private_feedback:1} });

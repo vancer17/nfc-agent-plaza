@@ -12,6 +12,7 @@ const targets = [
   ["dianping", "大众点评", "ExampleABC", "com.dianping.v1"],
   ["meituan", "美团", "12345", "com.sankuai.meituan"],
   ["douyin", "抖音", "7123456789123456789", "com.ss.android.ugc.aweme"],
+  ["xiaohongshu", "小红书", "42304B30524C4C593247", "com.xingin.xhs"],
 ].map(([platform, displayName, poiId, app]) => {
   const target: ReviewTarget = { id: "test-" + platform, platform, displayName, poiId,
     webUrl: reviewPlatformWebUrl(platform, poiId, "example"), ...reviewPlatformLinks(platform, poiId, "example") };
@@ -29,7 +30,8 @@ it.each(targets)("Android 指定 $app，iOS 和其他移动浏览器优先使用
       ";package=" + app + ";S.browser_fallback_url=" + encodeURIComponent(pageUrl + "#review-app-unavailable") + ";end" });
   expect(reviewLaunch(target, android + " MicroMessenger/8", pageUrl)).toEqual({ kind: "browser" });
   expect(reviewLaunch(target, "Linux Chrome", pageUrl)).toEqual({ kind: "desktop", href });
-  expect(reviewLaunchLabel(target)).toBe(target.platform === "douyin" ? "打开抖音门店" : "去" + target.displayName + "写评价");
+  expect(reviewLaunchLabel(target)).toBe(target.platform === "douyin" ? "打开抖音门店" :
+    target.platform === "xiaohongshu" ? "打开小红书地点" : "去" + target.displayName + "写评价");
 });
 
 it("旧版无门店号的协议头仅使用原 HTTPS 入口，自定义平台保留指定地址", () => {

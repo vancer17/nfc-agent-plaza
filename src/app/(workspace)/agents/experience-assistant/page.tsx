@@ -3,6 +3,7 @@ import { notFound, redirect } from "next/navigation";
 import { ExperienceFlow } from "@/components/a1/experience-flow";
 import { TapRecorder } from "@/components/a1/tap-recorder";
 import { AgentExperienceLayout } from "@/components/agent-experience/agent-experience-layout";
+import { ReviewSetupHint } from "@/components/agent-experience/review-setup-hint";
 import { readWorkspaceEntry, type WorkspaceQuery } from "@/components/agent-experience/workspace-entry";
 import { workspaceAppHref } from "@/components/merchant-shell/navigation-items";
 import { ShopAppDirectory } from "@/components/shops/app-directory";
@@ -26,7 +27,7 @@ export default async function CustomerStores({ searchParams }: { searchParams: P
     redirect("/t/" + encodeURIComponent(card.toUpperCase()) + "/experience");
   }
 
-  const { card, shop, overviewHref, shops } = await readWorkspaceEntry("a1", query);
+  const { card, shop, overviewHref, shops, reviewTargetCounts } = await readWorkspaceEntry("a1", query);
   if (card === undefined) return <ShopAppDirectory app="a1" shops={shops} workspaceEntry={{ shop }} />;
 
   const code = card.toUpperCase();
@@ -41,6 +42,8 @@ export default async function CustomerStores({ searchParams }: { searchParams: P
   return <AgentExperienceLayout title="到店评价" points={points} overviewHref={overviewHref}
     selected={{ cardId: code, pointLabel: selected.pointLabel, shopName: store.merchant.name }}>
     <TapRecorder card={selected} />
+    <ReviewSetupHint shopId={store.merchant.id} savedCount={reviewTargetCounts?.get(store.merchant.id)}
+      visibleCount={store.merchant.reviewTargets.length} />
     <ExperienceFlow key={code} card={selected} shop={store} customer taskSource="directory" />
   </AgentExperienceLayout>;
 }

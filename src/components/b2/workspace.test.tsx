@@ -53,21 +53,24 @@ function click(name: string): void {
   fireEvent.click(screen.getByRole("button", { name }));
 }
 
-/** 敏感反馈和未就绪任务不参加批量操作，撤销只能使用成功回执的版本。 */
+/** 敏感反馈不参加批量操作，撤销只能使用成功回执的版本。 */
 it("全选排除需核实反馈，刷新保留同版勾选，撤销使用审核后的新版本", async (): Promise<void> => {
   const approved = { ...base, revision: 3, decision: { kind: "adopt", at: timestamp, draftVersion: 1, draft: base.draft } };
   const api = respond(list([base, flagged]), list([base, flagged]), Response.json({ tasks: [approved] }),
     list([flagged]), Response.json({ tasks: [{ ...base, revision: 4 }] }), list([{ ...base, revision: 4 }, flagged]));
   render(<B2Workspace shop={shop} shops={[shop]} />);
   await screen.findByText("需核实款项");
-  expect(screen.queryByLabelText("选择第 2 条反馈")).toBeNull();
+  expect(screen.queryByLabelText(/选择第 . 条反馈/)).toBeNull();
+  click("批量处理");
+  expect(screen.getByLabelText("选择第 2 条反馈")).toBeDisabled();
+  expect(screen.getByLabelText("选择第 2 条反馈")).toHaveAccessibleDescription("需核实款项");
   fireEvent.click(screen.getByLabelText("全选本页可批量处理的反馈"));
   click("刷新评价列表");
   await waitFor(/** 同版手动刷新允许继续审核。 */ (): void => {
-    expect(screen.getByRole("button", { name: "全部采用 (1)" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "采用所选 (1)" })).toBeEnabled();
   });
-  click("全部采用 (1)");
-  await screen.findByText("已采纳 1 条，未发送。");
+  click("采用所选 (1)");
+  await screen.findByText("已采用 1 条，未发送。");
   expect(JSON.parse(String(api.mock.calls[2][1]?.body))).toEqual({
     action: "adopt", shopId: shop.id, scope: "batch", items: [{ id: base.id, revision: 2, draftVersion: 1 }],
   });
@@ -77,17 +80,113 @@ it("全选排除需核实反馈，刷新保留同版勾选，撤销使用审核�
   expect(JSON.parse(String(api.mock.calls[4][1]?.body))).toMatchObject({ action: "reopen", items: [{ id: base.id, revision: 3 }] });
 });
 
+it("五星、无评分和已有稿件混选时只起草无稿项，完成后不沿用起草勾选", async () => {
+  const five = { ...base.review, id: "five", score: 5, text: "很细心。" };
+  const note = { ...base.review, id: "note", sourceKind: "platform_review" as const, score: null, text: "体验不错。" };
+  const feedbacks = [five, note, base.review, flagged.review];
+  const generated = [five, note].map(review => ({ ...base, review, id: "task-" + review.id }));
+  const progress = { batchId: "drafts", total: 2, queued: 2, running: 0, ready: 0, failed: 0, cancelled: 0 };
+  const api = respond(list([base, flagged], { feedbacks }),
+    Response.json({ tasks: generated, progress }), list([base, flagged, ...generated], { feedbacks }),
+    Response.json({ progress: { ...progress, queued: 0, ready: 2 } }));
+  render(<B2Workspace shop={shop} shops={[shop]} />);
+  fireEvent.click(await screen.findByRole("button", { name: "批量处理" }));
+  fireEvent.click(await screen.findByLabelText("全选本页可批量处理的反馈"));
+  expect(screen.getByRole("button", { name: "采用所选 (1)" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "无需回复 (3)" })).toBeEnabled();
+  click("批量起草 (2)");
+  await screen.findByText("已生成 2 条草稿");
+  expect(api.mock.calls[1][0]).toBe("/api/b2/batch");
+  expect(JSON.parse(String(api.mock.calls[1][1]?.body))).toEqual({
+    action: "draft", shopId: shop.id, items: [{ feedbackId: five.id }, { feedbackId: note.id }],
+  });
+  expect(screen.getByLabelText("选择第 1 条反馈")).not.toBeChecked();
+  expect(screen.getByLabelText("选择第 2 条反馈")).not.toBeChecked();
+  expect(screen.getByLabelText("选择第 3 条反馈")).toBeChecked();
+  expect(screen.getByLabelText("选择第 4 条反馈")).toBeDisabled();
+  expect(screen.getByLabelText("全选本页可批量处理的反馈")).toBePartiallyChecked();
+});
+
+it("已在起草、需单独重试的记录显示禁用原因，恢复的批次可取消，失败重试带原任务版本", async () => {
+  const queued = { ...base, draft: "", draftVersion: 0, automation: { attempts: 0, nextAt: 1, batchId: "batch1" } };
+  const failedEdit = { ...base, id: "edited", review: { ...base.review, id: "edited" }, runError: "未完成" };
+  const failed = { ...base, id: "failed", review: { ...base.review, id: "failed" }, draft: "", draftVersion: 0, runError: "未完成" };
+  const retryItems = [{ feedbackId: "failed", task: { id: "failed", revision: 2, draftVersion: 0 } }];
+  const progress = { batchId: "batch1", total: 2, queued: 1, running: 0, ready: 0, failed: 1, cancelled: 0, retryItems };
+  const retried = { ...progress, batchId: "batch2", total: 1, failed: 0, retryItems: [] };
+  const api = respond(list([queued, failedEdit, failed], { activeBatches: [progress] }),
+    Response.json({ progress: { ...progress, queued: 0, cancelled: 1 } }),
+    list([{ ...queued, automation: null }, failedEdit, failed]),
+    Response.json({ tasks: [failed], progress: retried }), list([queued], { activeBatches: [retried] }));
+  render(<B2Workspace shop={shop} shops={[shop]} />);
+  await screen.findByText("批量起草 1/2");
+  click("批量处理");
+  expect(screen.getByLabelText("选择第 1 条反馈")).toBeDisabled();
+  expect(screen.getByLabelText("选择第 1 条反馈")).toHaveAccessibleDescription("等待起草");
+  expect(screen.getByLabelText("选择第 2 条反馈")).toBeDisabled();
+  expect(screen.getByLabelText("选择第 2 条反馈")).toHaveAccessibleDescription("改写失败，请单独重试");
+  expect(screen.getByLabelText("选择第 3 条反馈")).toBeEnabled();
+  click("取消起草");
+  await screen.findByText("1 条已取消");
+  expect(JSON.parse(String(api.mock.calls[1][1]?.body))).toEqual({ shopId: shop.id, action: "cancel", batchId: "batch1" });
+  await waitFor(() => expect(screen.getByRole("button", { name: "重试失败项 (1)" })).toBeEnabled());
+  click("重试失败项 (1)");
+  await screen.findByText("批量起草 0/1");
+  expect(JSON.parse(String(api.mock.calls[3][1]?.body))).toEqual({ shopId: shop.id, action: "draft", items: retryItems });
+});
+
+it("失败项已由其他设备处理时，刷新批次后移除过期的重试操作", async () => {
+  const task = { ...base, draft: "", draftVersion: 0, runError: "未完成" };
+  const retryItems = [{ feedbackId: task.review.id, task: { id: task.id, revision: 2, draftVersion: 0 } }];
+  const progress = { batchId: "changed", total: 1, queued: 0, running: 0, ready: 0, failed: 1, cancelled: 0 };
+  respond(list([], { feedbacks: [base.review] }),
+    Response.json({ tasks: [task], progress: { ...progress, queued: 1, failed: 0 } }), list([task]),
+    Response.json({ progress: { ...progress, retryItems } }),
+    Response.json({ error: "回复内容或状态已有更新" }, { status: 409 }), list([{ ...base, revision: 3 }]),
+    Response.json({ progress }));
+  render(<B2Workspace shop={shop} shops={[shop]} />);
+  fireEvent.click(await screen.findByRole("button", { name: "批量处理" }));
+  fireEvent.click(await screen.findByLabelText("选择第 1 条反馈"));
+  click("批量起草 (1)");
+  fireEvent.click(await screen.findByRole("button", { name: "重试失败项 (1)" }));
+  await screen.findByText("回复内容或状态已有更新");
+  await waitFor(() => expect(screen.queryByRole("button", { name: /重试失败项/ })).toBeNull());
+  expect(screen.getByText(base.draft)).toBeVisible();
+  expect(screen.getByLabelText("选择第 1 条反馈")).not.toBeChecked();
+});
+
+it("无需回复可处理无稿记录，撤销使用服务端实际返回的版本", async () => {
+  const feedbacks = [base.review];
+  const saved = { ...base, revision: 2, draft: "", draftVersion: 0 };
+  const api = respond(list([], { feedbacks }), Response.json({ tasks: [saved] }), list([]),
+    Response.json({ tasks: [saved] }), list([saved]));
+  render(<B2Workspace shop={shop} shops={[shop]} />);
+  fireEvent.click(await screen.findByRole("button", { name: "批量处理" }));
+  fireEvent.click(await screen.findByLabelText("选择第 1 条反馈"));
+  click("无需回复 (1)");
+  await screen.findByText("已将 1 条标为无需回复。");
+  expect(JSON.parse(String(api.mock.calls[1][1]?.body))).toEqual({
+    shopId: shop.id, action: "skip", items: [{ feedbackId: base.review.id }],
+  });
+  await waitFor(() => expect(screen.getByRole("button", { name: "撤销" })).toBeEnabled());
+  click("撤销");
+  await screen.findByText("已撤销本次操作。");
+  expect(JSON.parse(String(api.mock.calls[3][1]?.body))).toEqual({
+    shopId: shop.id, action: "reopen", scope: "batch", items: [{ id: base.id, revision: 2, draftVersion: 0 }],
+  });
+});
+
 /** 手改后立即提交，审核必须等待最新正文落库。 */
 it("需要单条审核时在抽屉编辑，提交手动保存的新版本", async (): Promise<void> => {
   const changed = { ...flagged, draft: "很抱歉，款项还需核实。", revision: 3, draftVersion: 2 };
   const api = respond(list([flagged]), Response.json({ task: flagged }), Response.json({ task: changed }),
     Response.json({ tasks: [{ ...changed, revision: 4 }] }), list([]));
   render(<B2Workspace shop={shop} shops={[shop]} />);
-  fireEvent.click(await screen.findByRole("button", { name: "第 1 条反馈更多操作" }));
+  fireEvent.click(await screen.findByRole("button", { name: "去核实" }));
   const drawer = within(await screen.findByRole("dialog", { name: "反馈详情" }));
   fireEvent.change(drawer.getByLabelText("回复草稿"), { target: { value: changed.draft } });
   click("采用此条");
-  await screen.findByText("已采纳 1 条，未发送。");
+  await screen.findByText("已采用 1 条，未发送。");
   expect(JSON.parse(String(api.mock.calls[2][1]?.body))).toMatchObject({ action: "save_draft", draft: changed.draft });
   expect(JSON.parse(String(api.mock.calls[3][1]?.body))).toMatchObject({
     action: "adopt", scope: "single", items: [{ id: flagged.id, revision: 3, draftVersion: 2 }],
@@ -100,6 +199,7 @@ it("下一页取消勾选，实际回复只读并展示已登记时的正文", a
   const api = respond(list([base], { total: 21 }), list([base], { page: 2, total: 21 }),
     list([replied], { pendingCount: 0, historyCount: 1 }), Response.json({ task: replied }));
   render(<B2Workspace shop={shop} shops={[shop]} />);
+  fireEvent.click(await screen.findByRole("button", { name: "批量处理" }));
   fireEvent.click(await screen.findByLabelText("选择第 1 条反馈"));
   click("下一页");
   await screen.findByText("第 2 / 2 页");
@@ -107,11 +207,11 @@ it("下一页取消勾选，实际回复只读并展示已登记时的正文", a
   expect(screen.getByLabelText("选择第 1 条反馈")).not.toBeChecked();
   click("历史记录");
   await screen.findByText(replied.repliedDraft);
-  click("第 1 条反馈更多操作");
+  click("查看详情");
   const drawer = within(await screen.findByRole("dialog", { name: "反馈详情" }));
   expect(drawer.getByText(replied.repliedDraft)).toBeVisible();
   expect(drawer.queryByLabelText("回复草稿")).toBeNull();
-  expect(drawer.queryByText("移回待确认")).toBeNull();
+  expect(drawer.queryByText("移回待处理")).toBeNull();
 });
 
 /** 进入后台排队任务不会主动重复发送起草请求，停止后仍由商家决定下一步。 */
@@ -131,7 +231,7 @@ it("保存门店偏好提交自动起草与现有版本", async (): Promise<void
   const prefs = { ...EMPTY_B2_PREFERENCES, autoDraft: undefined, version: 3 };
   const api = respond(list([], { preferences: prefs }), Response.json({ preferences: { ...prefs, autoDraft: false } }), list([]));
   render(<B2Workspace shop={shop} shops={[shop]} />);
-  await screen.findByText("暂无待确认的回复");
+  await screen.findByText("当前偏好范围内暂无待处理评价");
   click("门店回复偏好");
   const checkbox = screen.getByLabelText("自动起草回复");
   expect(checkbox).toBeChecked();
@@ -139,4 +239,137 @@ it("保存门店偏好提交自动起草与现有版本", async (): Promise<void
   click("保存回复偏好");
   await waitFor(/** 抽屉关闭后同步最新列表。 */ (): void => { expect(api).toHaveBeenCalledTimes(3); });
   expect(JSON.parse(String(api.mock.calls[1][1]?.body))).toMatchObject({ autoDraft: false, version: 3, shopId: shop.id });
+});
+
+it("默认按门店偏好展示，改变星级清空选择，历史和临时筛选彼此独立", async () => {
+  const api = respond(list([base], { effectiveScores: [1, 3, 5] }), list([base]), list([base]), list([]), list([base]));
+  render(<B2Workspace shop={shop} shops={[shop]} />);
+  await screen.findByText(base.draft);
+  const options = within(screen.getByRole("group", { name: "评价星级" }));
+  expect(options.getAllByRole("checkbox", { checked: true })).toHaveLength(3);
+  for (const score of [1, 3, 5]) expect(options.getByLabelText(score + " 星")).toBeChecked();
+  expect(screen.queryByText("恢复偏好")).toBeNull();
+  expect(screen.queryByLabelText(/评价来源|回复状态|需重点关注/)).toBeNull();
+  expect(api.mock.calls[0][0]).toContain("scope=auto");
+  click("批量处理");
+  fireEvent.click(screen.getByLabelText("选择第 1 条反馈"));
+  fireEvent.click(options.getByLabelText("无评分"));
+  await waitFor(() => expect(screen.getByLabelText("选择第 1 条反馈")).not.toBeChecked());
+  fireEvent.change(screen.getByLabelText("评价时间"), { target: { value: "7" } });
+  await waitFor(() => expect(screen.getByRole("button", { name: "历史记录" })).toBeEnabled());
+  expect(decodeURIComponent(String(api.mock.calls[2][0]))).toMatch(/page=1.*scores=1,3,5,none.*days=7/u);
+  expect(screen.getByText("恢复偏好")).toBeVisible();
+  click("历史记录");
+  await screen.findByText("暂无历史记录");
+  expect(options.getAllByRole("checkbox", { checked: true })).toHaveLength(6);
+  expect(screen.queryByText("恢复偏好")).toBeNull();
+  expect(api.mock.calls[3][0]).not.toMatch(/scope=|scores?=|days=/u);
+  click("待处理");
+  await screen.findByText(base.draft);
+  expect(decodeURIComponent(String(api.mock.calls[4][0]))).toMatch(/scores=1,3,5,none.*days=7/u);
+  expect(screen.queryByLabelText(/选择第 . 条反馈/)).toBeNull();
+});
+
+it("快速连选时立即更新选中项，忽略迟到的请求，加载失败后回到已显示的范围", async () => {
+  const api = respond(list([base], { effectiveScores: [1, 2] }));
+  let finish!: (response: Response) => void;
+  api.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockResolvedValueOnce(list([base, flagged]))
+    .mockResolvedValueOnce(Response.json({ error: "本次读取失败" }, { status: 503 }));
+  render(<B2Workspace shop={shop} shops={[shop]} />);
+  await screen.findByText(base.draft);
+  const options = within(screen.getByRole("group", { name: "评价星级" }));
+  fireEvent.click(options.getByLabelText("3 星"));
+  expect(options.getByLabelText("3 星")).toBeChecked();
+  expect(screen.getByRole("button", { name: "采用" })).toBeDisabled();
+  fireEvent.click(options.getByLabelText("无评分"));
+  expect(api.mock.calls[1][1]?.signal?.aborted).toBe(true);
+  expect(decodeURIComponent(String(api.mock.calls[2][0]))).toContain("scores=1,2,3,none");
+  await screen.findByText("需核实款项");
+  finish(list([]));
+  fireEvent.click(options.getByLabelText("5 星"));
+  await screen.findByText("本次读取失败");
+  expect(options.getByLabelText("5 星")).not.toBeChecked();
+  expect(options.getByLabelText("无评分")).toBeChecked();
+  expect(screen.getAllByRole("article")).toHaveLength(2);
+});
+
+it("仅自动处理投诉时保留已有任务，清空和恢复不会改动门店设置", async () => {
+  const api = respond(list([base], { effectiveScores: [] }), list([base]), list([]), list([base], { effectiveScores: [] }));
+  render(<B2Workspace shop={shop} shops={[shop]} />);
+  await screen.findByText("仅已有任务");
+  const options = within(screen.getByRole("group", { name: "评价星级" }));
+  expect(options.queryAllByRole("checkbox", { checked: true })).toHaveLength(0);
+  click("全部");
+  await waitFor(() => expect(screen.getByRole("button", { name: "历史记录" })).toBeEnabled());
+  expect(options.getAllByRole("checkbox", { checked: true })).toHaveLength(6);
+  click("清空");
+  await screen.findByText("请选择星级或无评分");
+  expect(api.mock.calls[2][0]).toContain("scores=empty");
+  click("恢复偏好");
+  await screen.findByText(base.draft);
+  expect(api.mock.calls[3][0]).toContain("scope=auto");
+  expect(api.mock.calls.every(([, init]) => !init?.method)).toBe(true);
+});
+
+it("查看范围外就绪稿并返回，直接采用当前版本且不创建其他任务", async () => {
+  const home = { outsideReadyCount: 1, effectiveScores: [1, 2] };
+  const high = { ...base, review: { ...base.review, score: 5 } };
+  const api = respond(list([], home), list([high]), list([], home), list([high]),
+    Response.json({ tasks: [{ ...high, revision: 3 }] }), list([]));
+  render(<B2Workspace shop={shop} shops={[shop]} />);
+  fireEvent.click(await screen.findByRole("button", { name: /其他星级待审核/ }));
+  await screen.findByText(high.draft);
+  expect(api.mock.calls[1][0]).toContain("scope=outside");
+  click("返回列表");
+  fireEvent.click(await screen.findByRole("button", { name: /其他星级待审核/ }));
+  expect(api.mock.calls[2][0]).toContain("scope=auto");
+  fireEvent.click(await screen.findByRole("button", { name: "采用" }));
+  await screen.findByText("已采用 1 条，未发送。");
+  expect(api.mock.calls[4][0]).toBe("/api/b2/review");
+  expect(JSON.parse(String(api.mock.calls[4][1]?.body))).toEqual({
+    shopId: shop.id, action: "adopt", scope: "single", items: [{ id: base.id, revision: 2, draftVersion: 1 }],
+  });
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("查看未起草原评可直接手写，不触发模型", async () => {
+  const empty = { ...base, draft: "", draftVersion: 0 };
+  const api = respond(list([], { feedbacks: [base.review], total: 1 }), Response.json({ task: empty }));
+  render(<B2Workspace shop={shop} shops={[shop]} />);
+  fireEvent.click(await screen.findByRole("button", { name: "手写回复" }));
+  const drawer = within(await screen.findByRole("dialog"));
+  expect(drawer.getByLabelText("回复草稿")).toHaveValue("");
+  expect(api).toHaveBeenCalledTimes(2);
+});
+
+it("可仅选择任意星级或投诉入队，关闭全部条件须先关闭自动起草", async () => {
+  const api = respond(list([]), Response.json({ preferences: EMPTY_B2_PREFERENCES }), list([]));
+  render(<B2Workspace shop={shop} shops={[shop]} />);
+  await screen.findByText("当前偏好范围内暂无待处理评价");
+  click("门店回复偏好");
+  const drawer = within(await screen.findByRole("dialog", { name: "门店回复偏好" }));
+  for (const score of [1, 2]) fireEvent.click(drawer.getByLabelText(score + " 星"));
+  click("保存回复偏好");
+  expect(await drawer.findByRole("alert")).toHaveTextContent("至少选择");
+  expect(api).toHaveBeenCalledTimes(1);
+  fireEvent.click(drawer.getByLabelText("5 星"));
+  fireEvent.click(drawer.getByLabelText(/投诉或改进建议/));
+  click("保存回复偏好");
+  await waitFor(() => expect(api).toHaveBeenCalledTimes(3));
+  expect(JSON.parse(String(api.mock.calls[1][1]?.body))).toMatchObject({ autoScores: [5], autoComplaints: true });
+});
+
+it("全部星级仅在保存当前门店偏好后生效", async () => {
+  const api = respond(list([]), Response.json({ preferences: EMPTY_B2_PREFERENCES }), list([]));
+  render(<B2Workspace shop={shop} shops={[shop]} />);
+  await screen.findByText("当前偏好范围内暂无待处理评价");
+  click("门店回复偏好");
+  const drawer = within(await screen.findByRole("dialog", { name: "门店回复偏好" }));
+  fireEvent.click(drawer.getByRole("button", { name: "全部星级" }));
+  for (const score of [1, 2, 3, 4, 5]) expect(drawer.getByLabelText(score + " 星")).toBeChecked();
+  expect(api).toHaveBeenCalledTimes(1);
+  click("保存回复偏好");
+  await waitFor(() => expect(api).toHaveBeenCalledTimes(3));
+  expect(JSON.parse(String(api.mock.calls[1][1]?.body))).toMatchObject({ autoScores: [1, 2, 3, 4, 5] });
 });

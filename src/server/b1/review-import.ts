@@ -9,6 +9,7 @@ type Row = Record<string, SheetCell>;
 const columns = {
   text: ["评价内容","评论内容","评价正文","评价原文","顾客评价","评价","评论","内容","正文","rate_text","review_text","review","content","text"],
   source: ["评价来源","来源平台","平台名称","平台","渠道","来源","source","platform","channel"],
+  url: ["原评价链接","评价链接","原评链接","笔记链接","review_url","url"],
   id: ["平台评价id","评价id","评论id","评价编号","评论编号","评价单号","rate_id","review_id","comment_id"],
   date: ["评价日期","评价时间","评论日期","评论时间","发表时间","发布时间","日期","时间","date","review_date","create_time","time"],
   stars: ["评价星级","评价评分","评价分数","评分","星级","打分","stars","rate_score","rating","score"],
@@ -63,7 +64,7 @@ function day(value: SheetCell | undefined): string | null {
 
 function channel(source: string,type: string): ReviewRecord["channel"] {
   if (/店内|店主反馈|内部反馈|自有反馈|线下反馈|回访问卷/.test(source+" "+type)) return "店内反馈";
-  return /大众点评|美团|抖音|高德|腾讯地图|百度地图|饿了么|携程|口碑平台|Google|Yelp/i.test(source) ? "平台评价" : "商家导入";
+  return /大众点评|美团|抖音|小红书|高德|腾讯地图|百度地图|饿了么|携程|口碑平台|Google|Yelp/i.test(source) ? "平台评价" : "商家导入";
 }
 function mergeRecord(previous: ReviewRecord, record: ReviewRecord, line: number) {
   if ((previous.text && record.text && previous.text!==record.text) ||
@@ -77,7 +78,12 @@ function mergeRecord(previous: ReviewRecord, record: ReviewRecord, line: number)
   previous.stars ??= record.stars;
 }
 
-export function normalizeReviewRows(rows: Row[], shop: string, shopName: string) {
+/** 原评标识只传给明确执行导入的工作台，不进入诊断上下文。 */
+export interface ReviewRowSource {
+  id: string; externalStore: string; url: string; line: number; rawScore: string;
+}
+export function normalizeReviewRows(rows: Row[], shop: string, shopName: string,
+  onSource?: (record: ReviewRecord, source: ReviewRowSource) => void) {
   const keys=identify(Object.keys(rows[0]));
   const fingerprint=hash(JSON.stringify(rows));
   const text=(row: Row,field: keyof typeof columns) => String(row[keys[field] ?? ""] ?? "").trim();
@@ -108,6 +114,7 @@ export function normalizeReviewRows(rows: Row[], shop: string, shopName: string)
     const ref=id ? "P-"+hash(JSON.stringify([shop,sourceKey==="未注明来源"?fingerprint:sourceKey,id]))
       : "F-"+hash(JSON.stringify([shop,fingerprint,index]));
     const record: ReviewRecord={ref,source,channel:channel(source,type),date:day(value(row,"date")),stars,text:original,hasPlatformId:!!id};
+    onSource?.(record, { id, externalStore, url: text(row,"url"), line: index + 2, rawScore: text(row,"stars") });
     const previous=records.get(ref);
     if (previous) {duplicates++; mergeRecord(previous,record,index+2);}
     else records.set(ref,record);

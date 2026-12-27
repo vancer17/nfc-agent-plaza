@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * A1 草稿 API 契约测试。门店校验和生成逻辑经过真实路由，仅替换 SDK 的模型调用。
  */
@@ -36,9 +37,9 @@ afterEach(() => vi.unstubAllEnvs());
 afterAll(() => rmSync(directory, { recursive: true, force: true }));
 
 /** 通过真实 HTTP 入口发起一次评价生成请求。 */
-function request(overrides: Partial<ReviewDraftRequest["payload"]> = {}, cookie = ""): Promise<Response> {
+function request(overrides: Partial<ReviewDraftRequest["payload"]> = {}, cookie = "", signal?: AbortSignal): Promise<Response> {
   return POST(new Request("http://localhost/api/generate", {
-    method: "POST",
+    method: "POST", signal,
     headers: { "Content-Type": "application/json", cookie },
     body: JSON.stringify({
       type: "review_draft",
@@ -81,7 +82,7 @@ describe("POST /api/generate", () => {
     expect(messages).toHaveLength(1);
     expect(messages[0].role).toBe("user");
     const materials = JSON.parse(messages[0].content);
-    expect(Object.keys(materials).sort()).toEqual(["任务", "评分", "品类", "所选项目", "顾客勾选的体验", "顾客自己说的", "当前编辑稿"].sort());
+    expect(Object.keys(materials).sort()).toEqual(["任务", "门店", "评分", "品类", "所选项目", "顾客勾选的体验", "顾客自己说的", "当前编辑稿"].sort());
     expect(materials).toMatchObject({
       评分: 4,
       顾客自己说的: customerNote,
@@ -106,11 +107,88 @@ describe("POST /api/generate", () => {
   });
 
   it.each([
-    { score: 2 }, { tagIds: ["hotel_bed_comfort"] }, { itemId: "unknown" },
-    { customerNote: "话".repeat(201) },
+    { score: 0 }, { score: 6 }, { tagIds: ["hotel_bed_comfort"] }, { itemId: "unknown" },
+    { tagIds: [], itemId: null, customerNote: "  " }, { tagIds: [], itemId: null, photoItemName: " " },
+    { tagIds: [], itemId: null, photoObservations: [], experienceDetails: [] },
+    { photoObservations: [" "] }, { photoObservations: ["字".repeat(121)] },
+    { photoObservations: Array.from({ length: 7 }, (_, i) => String(i)) },
+    { photoObservations: ["联系方式 １３８ １２３４ ５６７８"] }, { experienceDetails: ["https://example.com"] },
+    { experienceDetails: ["字".repeat(41)] }, { experienceDetails: ["一个", "两个", "三个"] },
+    { customerNote: "话".repeat(2001) }, { photoItemName: "与门店项目互斥" },
+    { photoItemName: "字".repeat(81), itemId: null },
   ])("在模型调用前拒绝无效的业务输入 %o", async (fields) => {
     await expectError(await request(fields), 422);
     expect(generate).not.toHaveBeenCalled();
+  });
+
+  it.each([1, 2, 3, 4, 5])("支持 %i 星无标签无项目原话，保留顾客评价方向", async (score) => {
+    const customerNote = "无论评分如何，还是希望改进等位提醒。";
+    generate.mockResolvedValueOnce(modelOutput(customerNote, true));
+    const response = await request({ itemId: null, tagIds: [], score, customerNote });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ text: customerNote, sourceItemId: null, sourceTagIds: [] });
+    expect(JSON.parse(generate.mock.calls[0][0].messages[0].content)).toMatchObject({
+      评分: score, 顾客自己说的: customerNote, 顾客勾选的体验: [],
+    });
+  });
+
+  it("识别项目仅作顾客确认的文字素材，独立于门店项目", async () => {
+    generate.mockResolvedValueOnce(modelOutput("这份果盘感觉不错。", true));
+    const response = await request({ itemId: null, tagIds: [], photoItemName: "果盘", customerNote: "感觉不错" });
+    expect(response.status).toBe(200);
+    expect(JSON.parse(generate.mock.calls[0][0].messages[0].content)).toMatchObject({
+      所选项目: null, 顾客确认的照片项目名称: "果盘",
+    });
+  });
+
+  it.each([
+    [{ itemId: "scallion_noodle" }, { 所选项目: { id: "scallion_noodle" } }],
+    [{ photoItemName: "彩绘小课" }, { 顾客确认的照片项目名称: "彩绘小课" }],
+    [{ photoObservations: ["一排画笔放在窗边"] }, { 照片可见事实: ["一排画笔放在窗边"] }],
+    [{ experienceDetails: ["位置有点挤"] }, { 顾客点选的感受: ["位置有点挤"] }],
+  ] satisfies [Partial<ReviewDraftRequest["payload"]>, object][])("独立使用一种素材起草 %o", async (fields, expected) => {
+    generate.mockResolvedValueOnce(modelOutput("我给这次到店体验四星。"));
+    const response = await request({ tagIds: [], itemId: null, ...fields });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    const materials = JSON.parse(generate.mock.calls[0][0].messages[0].content);
+    expect(materials).toMatchObject({ ...expected, 顾客勾选的体验: [] });
+    expect(materials).not.toHaveProperty("顾客自己说的");
+    expect(materials.任务).not.toContain("仅供门店");
+  });
+
+  it("拒绝超大请求和跨站写入，不调用模型", async () => {
+    await expectError(await request({ customerNote: "A".repeat(65536) }), 413);
+    const origin = "https://example.com";
+    await expectError(await POST(new Request("http://localhost/api/generate", {
+      method: "POST", headers: { origin }, body: "{}",
+    })), 403);
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it("换稿保留可见事实、顾客点选的回答和当前编辑稿，各素材单独传递", async () => {
+    const previousDraft = "窗前有两张桌子。我坐在这里觉得光线很亮。";
+    const photoObservations = ["窗前并排放着两张桌子"];
+    const experienceDetails = ["光线很亮"];
+    generate.mockResolvedValueOnce(modelOutput("靠窗的两张桌子摆在一起，我觉得这边很亮。"));
+    const response = await request({
+      photoObservations, experienceDetails, previousDraft, variation: 2, score: 1, itemId: null, tagIds: [],
+    });
+    expect(response.status).toBe(200);
+    expect(JSON.parse(generate.mock.calls[0][0].messages[0].content)).toMatchObject({
+      评分: 1, 照片可见事实: photoObservations, 顾客点选的感受: experienceDetails, 当前编辑稿: previousDraft,
+    });
+  });
+
+  it("顾客取消请求后，即便模型迟到也不返回正文", async () => {
+    const controller = new AbortController();
+    generate.mockImplementationOnce(() => {
+      controller.abort();
+      return modelOutput("迟到的草稿。");
+    });
+    await expectError(await request({}, "", controller.signal), 499, "cancelled");
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(generate.mock.calls[0][0].abortSignal.aborted).toBe(true);
   });
 
   it("模型可以保留顾客本来就写好的句子", async () => {

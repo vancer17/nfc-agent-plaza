@@ -5,7 +5,7 @@ import {z} from "zod";
 import {recordVisit} from "@/server/shops/activity";
 import {sameShopOrigin,ShopError,shopEndpoint,readShopJson} from "@/server/shops/http";
 
-const feedback = z.object({score:z.number().int().min(1).max(5),text:z.string().trim().min(1).max(10000),
+const feedback = z.object({contentKind:z.enum(["original","assisted"]).optional(),score:z.number().int().min(1).max(5),text:z.string().trim().min(1).max(32768),
   itemId:z.string().nullable(),tagIds:z.array(z.string()).max(3).refine(ids=>new Set(ids).size===ids.length)}).strict();
 const body = z.object({visitId:z.string().uuid(), selectionKey:z.string().max(1200).optional(), feedback:feedback.optional(), progress:z.object({
   sequence:z.number().int().min(1).max(10000), step:z.enum(Object.keys(TASK_STEP_LABEL) as [keyof typeof TASK_STEP_LABEL, ...(keyof typeof TASK_STEP_LABEL)[]]),

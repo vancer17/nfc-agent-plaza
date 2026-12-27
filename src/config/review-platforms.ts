@@ -1,4 +1,4 @@
-/** 评价平台可选项。预设只用于填写建议名称，门店仍可配置任意 HTTPS 页面。 */
+/** 门店平台按固定顺序展示，旧版其他链接可继续维护。 */
 import { REVIEW_PLATFORM, type ReviewPlatform } from "@/domain/a1/schema";
 
 /** 单个内置评价平台预设。 */
@@ -12,6 +12,6 @@ export const REVIEW_PLATFORM_PRESETS: readonly ReviewPlatformPreset[] = [
   { id: REVIEW_PLATFORM.DIANPING, name: "大众点评" },
   { id: REVIEW_PLATFORM.MEITUAN, name: "美团" },
   { id: REVIEW_PLATFORM.DOUYIN, name: "抖音" },
-  { id: "xiaohongshu", name: "小红书" },
+  { id: REVIEW_PLATFORM.XIAOHONGSHU, name: "小红书" },
   { id: "google", name: "Google" },
 ];

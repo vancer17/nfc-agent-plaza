@@ -13,6 +13,7 @@ import { EditorDrawer } from "@/components/merchant-shell/editor-drawer";
 import { ConfirmDialog } from "@/components/merchant-shell/confirm-dialog";
 import { CoverFrame } from "./cover-frame";
 import { ShopPhotoEditor } from "./photo-editor";
+import { StoreVision } from "@/components/vision/store-vision";
 import { TagFields } from "./tag-fields";
 import { hasStoreChanges } from "./store-draft";
 import { shopPhotoUrl } from "./store-gallery";
@@ -276,9 +277,12 @@ export function EvaluationEditor({ shop, onChange, uploading, onUploadingChange,
     </tr>;
   }
 
-  const addButton = <button type="button" className="b-button-secondary" disabled={uploading} onClick={addItem}>
-    <Plus size={16} />添加项目
-  </button>;
+  const addButton = <div className={layout.itemActions}>
+    <StoreVision shop={shop} onChange={onChange} disabled={uploading} />
+    <button type="button" className="b-button-secondary" disabled={uploading} onClick={addItem}>
+      <Plus size={16} />添加项目
+    </button>
+  </div>;
   return <section className={layout.panel}>
     <header className={layout.panelHead}>
       <h2>本店项目 <span className={layout.count}>({shop.items.length})</span></h2>

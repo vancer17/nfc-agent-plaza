@@ -1,8 +1,9 @@
-/** B2 自动起草队列。沿用回复任务主键和租约，只有新增的真实内部反馈可在原事务中排队。 */
+/** B2 后台起草队列。自动起草仅处理新增店内反馈，手动批次以已入队的同店任务为准。 */
 import "server-only";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type { B2Task } from "@/domain/b2/schema";
+import { b2ReviewFlag, type B2Task } from "@/domain/b2/schema";
+import { autoDraftApplies } from "./preferences";
 import { transaction, withShopDb } from "@/server/shops/database";
 import {
   B2_RUN_LEASE_MS, ensureB2Tables, findOrCreateB2Task, preferencesFromDb, saveTask, storedTask, touch,
@@ -17,7 +18,10 @@ export function enqueueB2Draft(db: DatabaseSync, shopId: string, feedbackId: str
   const owner = db.prepare("SELECT owner FROM shops WHERE id=?").get(shopId)?.owner;
   if (typeof owner !== "string") return;
   ensureB2Tables(db);
-  if (!preferencesFromDb(db, owner, shopId).autoDraft) return;
+  const settings = preferencesFromDb(db, owner, shopId);
+  if (!settings.autoDraft) return;
+  const row = db.prepare("SELECT payload FROM store_feedback WHERE shop=? AND visit=?").get(shopId, feedbackId);
+  if (!row || !autoDraftApplies(settings, JSON.parse(String(row.payload)))) return;
   const task = findOrCreateB2Task(db, owner, shopId, feedbackId);
   if (task.revision !== 1 || task.automation || task.draftVersion || task.run || task.decision || task.manuallyRepliedAt) return;
   task.automation = { attempts: 0, nextAt: Date.now() };
@@ -31,12 +35,30 @@ export interface B2Claim {
   runId: string;
 }
 
+/** 运行中的批次按租约检测取消，HTTP 请求与执行器在不同进程时也能停止模型调用。 */
+export function holdsB2Draft(claim: B2Claim): boolean {
+  return withShopDb(db => !!db.prepare(`SELECT 1 FROM b2_reply_tasks WHERE id=? AND owner=? AND shop=?
+    AND json_extract(payload,'$.run.id')=?`).get(claim.task.id, claim.owner, claim.task.shopId, claim.runId));
+}
+
 /** 自动任务超出次数、缺少配置或审校失败后留给商家手动重试。 */
 function stop(task: B2Task, message: string): void {
   task.run = null;
   task.automation = null;
   task.runError = message;
   task.messages.push({ id: randomUUID(), role: "assistant", kind: "error", content: message, createdAt: new Date().toISOString() });
+}
+
+/** 自动范围不控制商家已明确勾选的批次；只有仍属于该批次的无稿记录可以被领取。 */
+function eligible(db: DatabaseSync, owner: string, task: B2Task): boolean {
+  if (task.mode !== "feedback" || task.draft || task.decision || task.manuallyRepliedAt) return false;
+  const batchId = task.automation?.batchId;
+  if (batchId) {
+    return task.review.sourceKind !== "rehearsal" && !b2ReviewFlag(task) &&
+      !!db.prepare("SELECT 1 FROM b2_draft_batch_items WHERE batch=? AND task=? AND outcome IS NULL").get(batchId, task.id);
+  }
+  return task.review.sourceKind === "internal_feedback" && !task.draftVersion &&
+    autoDraftApplies(preferencesFromDb(db, owner, task.shopId), task.review);
 }
 
 /** 通过仅包含待调度任务的索引查找，用写事务复核全局和单店并发及过期租约。 */
@@ -60,16 +82,15 @@ export function claimB2Draft(): B2Claim | null {
       const auto = task.automation;
       if (!auto) return null;
       const matches = db.prepare("SELECT 1 FROM shops WHERE owner=? AND id=?").get(owner, task.shopId);
-      if (!matches || task.shopId !== row.shop || task.mode !== "feedback" || task.review.sourceKind !== "internal_feedback" ||
-        task.draftVersion || task.draft || task.decision || task.manuallyRepliedAt || !preferencesFromDb(db, owner, task.shopId).autoDraft) {
+      if (!matches || task.shopId !== row.shop || !eligible(db, owner, task)) {
         task.automation = null;
         task.run = null;
       } else if (auto.attempts >= maxAttempts) {
-        stop(task, "自动起草中断，请手动重试。");
+        stop(task, "起草中断，请手动重试。");
       } else {
         task.run = { id: randomUUID(), startedAt: new Date(now).toISOString() };
         task.runError = null;
-        task.automation = { attempts: auto.attempts + 1, nextAt: now + B2_RUN_LEASE_MS };
+        task.automation = { ...auto, attempts: auto.attempts + 1, nextAt: now + B2_RUN_LEASE_MS };
       }
       touch(task);
       saveTask(db, owner, task);

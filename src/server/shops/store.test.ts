@@ -8,7 +8,7 @@ import { reviewPlatformLinks, reviewPlatformWebUrl } from "@/lib/review-platform
 import { GET as list, POST as register } from "@/app/api/merchant/shops/route";
 import { GET as detail, PUT as update } from "@/app/api/merchant/shops/[id]/route";
 import { createShop, getShop, getShopByCard, listOwnedShops, listPublicShops, saveShop, withShopDb } from "./store";
-import { genericReviewFact, reviewReady } from "../../../test/fixtures/review";
+import { reviewReady } from "../../../test/fixtures/review";
 
 vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
 
@@ -92,9 +92,8 @@ it("A2 可独立开放且不依赖评价事实，两个应用可分别关闭，�
   const video = saveShop("owner", id, { ...draft, status: "active", enabledApps: ["a2"], facts: [] });
   expect(listPublicShops()).toEqual([]);
   expect(listPublicShops("a2").map(shop => shop.merchant.id)).toEqual([id]);
-  expect(() => saveShop("owner", id, { ...video, enabledApps: ["a1", "a2"] })).toThrow(/至少启用一个评价项/);
   expect(() => saveShop("owner", id, { ...video, cards: [] })).toThrow(/入口/);
-  const both = saveShop("owner", id, { ...video, enabledApps: ["a1", "a2"], facts: [genericReviewFact()] });
+  const both = saveShop("owner", id, { ...video, enabledApps: ["a1", "a2"], facts: [] });
   expect(listPublicShops("a1")).toHaveLength(1);
   const review = saveShop("owner", id, { ...both, enabledApps: ["a1"] });
   expect(listPublicShops("a2")).toEqual([]);
@@ -129,7 +128,6 @@ it("配置保存失败或版本冲突不会影响已发布版本", () => {
   expect(() => saveShop("owner", id, { ...created, status: "paused" })).toThrow(/重新载入/);
   expect(() => saveShop("owner", id, { ...active, cards: [{ ...active.cards[0], cardId: "N8D2A1" }] })).toThrow(/不匹配/);
   expect(() => saveShop("wrong", id, active)).toThrow(/找不到/);
-  expect(() => saveShop("owner", id, { ...active, facts: [] })).toThrow(/至少启用一个评价项/);
   expect(() => saveShop("owner", id, { ...active, facts: [{ ...active.facts[0], itemId: "other" }] })).toThrow(/不存在/);
   expect(getShopByCard(active.cards[0].cardId)).toEqual(active);
 });

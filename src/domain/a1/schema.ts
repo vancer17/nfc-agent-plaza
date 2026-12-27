@@ -5,6 +5,7 @@
  * 页面、API 与测试只从这里派生类型，避免复制状态和字段定义。
  */
 import { z } from "zod";
+import { containsContact, experienceDetailsSchema, experienceOptionSchema, photoObservationsSchema } from "../vision/evidence";
 import { countGraphemes, DRAFT_MAX_LENGTH, NOTE_MAX_LENGTH } from "./draft-text";
 
 /** 商户经营品类。 */
@@ -61,6 +62,8 @@ export const REVIEW_PLATFORM = {
   MEITUAN: "meituan",
   /** 抖音生活服务。 */
   DOUYIN: "douyin",
+  /** 小红书地点。 */
+  XIAOHONGSHU: "xiaohongshu",
 } as const;
 
 /** 评价平台稳定标识；内置平台使用预设值，自定义平台使用商户生成的稳定标识。 */
@@ -73,7 +76,7 @@ export const ReviewPlatformSchema = z.string().trim().regex(/^[a-zA-Z0-9_-]{1,40
 export const REVIEW_FEEDBACK_STATUS = {
   /** 顾客确认给门店的反馈草稿，保留历史存储值。 */
   PUBLIC_DRAFT: "public_draft",
-  /** 低分只面向商家的内部反馈。 */
+  /** 保留旧版内部反馈的存储值。 */
   INTERNAL_FEEDBACK: "internal_feedback",
 } as const;
 
@@ -117,6 +120,8 @@ export const ReviewTargetSchema = z.object({
   /** 已知可直达空白写评价页的 App 地址，门店主页仍保留在 appUrl。 */
   reviewAppUrl: z.string().min(1).optional(),
   targetType: z.enum(["store", "review"]).optional(),
+  /** 仅用于解析预览，平台登录页等情况需经营者试打开核对。 */
+  needsConfirmation: z.boolean().optional(),
   /** 经营者核对分店的时间，不代表平台验证或顾客已发布。 */
   verifiedAt: z.iso.datetime().optional(),
 });
@@ -249,8 +254,8 @@ const customerNote = z.string().refine((value) => countGraphemes(value) <= NOTE_
   message: `体验补充最多 ${NOTE_MAX_LENGTH} 字`,
 });
 
-/** A1 草稿请求的输入契约。 */
-export const ReviewDraftRequestSchema = z
+/** multipart 的照片在服务端单独解码校验。JSON 请求必须另有素材。 */
+export const ReviewPhotoRequestSchema = z
   .object({
     /** 请求类型。 */
     type: z.literal("review_draft"),
@@ -261,14 +266,19 @@ export const ReviewDraftRequestSchema = z
       .object({
         /** NFC 卡片短码。 */
         cardId: z.string().regex(/^[A-Z0-9]{6}$/),
-        /** 顾客评分，只允许进入公开表达分支的 3–5 星。 */
-        score: z.number().int().min(3).max(5),
+        /** 全星级共用到店评价起草流程。 */
+        score: z.number().int().min(1).max(5),
         /** 顾客主动选择的体验项目。 */
-        itemId: z.string().min(1).nullable(),
-        /** 顾客主动勾选的标准标签标识。 */
+        itemId: z.string().trim().min(1).nullable(),
+        /** 顾客确认、尚未匹配门店项目的照片候选名称，不传原图。 */
+        photoItemName: z.string().trim().min(1).max(80).optional(),
+        /** 照片中可见的客观细节，不将图片或识别出的候选感受传给写作模型。 */
+        photoObservations: photoObservationsSchema.optional(),
+        /** 只包含顾客主动选择的回答。 */
+        experienceDetails: experienceDetailsSchema.optional(),
+        /** 顾客主动勾选的体验标签，允许只填原话。 */
         tagIds: z
           .array(z.string().min(1))
-          .min(1)
           .max(3)
           .refine(
             /** 确保顾客提交的标签没有重复项。 */
@@ -285,9 +295,22 @@ export const ReviewDraftRequestSchema = z
         /** 本次生成的版本序号。 */
         variation: z.number().int().min(1).max(3),
       })
-      .strict(),
+      .strict()
+      .refine((input) => !input.photoObservations?.some(containsContact) &&
+        !input.experienceDetails?.some(containsContact) && !(input.photoItemName && containsContact(input.photoItemName)), {
+        message: "请移除识别内容中的联系方式或链接。",
+      })
+      .refine((input) => !input.photoItemName || !input.itemId, {
+        message: "已关联项目时无需提交照片识别名称。",
+      }),
   })
   .strict();
+
+export const ReviewDraftRequestSchema = ReviewPhotoRequestSchema.refine(({ payload: input }) =>
+  Boolean(input.itemId || input.photoItemName || input.tagIds.length ||
+    input.customerNote?.trim() || input.photoObservations?.length || input.experienceDetails?.length), {
+  message: "请添加照片、选择项目或标签，或填写感受。",
+});
 
 /** A1 草稿请求类型。 */
 export type ReviewDraftRequest = z.infer<typeof ReviewDraftRequestSchema>;
@@ -327,12 +350,25 @@ export const ReviewDraftResponseSchema = z.object({
   sourceTagIds: z.array(z.string().min(1)).max(3),
   /** 草稿采用了顾客补充，旧客户端可以省略。 */
   usedCustomerNote: z.boolean().optional(),
+  /** 未点选的感受不作为反馈或评价正文。 */
+  suggestions: z.array(experienceOptionSchema).max(4).optional(),
   /** 本次表达风格。 */
   style: ReviewDraftStyleSchema,
 });
 
 /** 服务端返回的草稿类型。 */
 export type ReviewDraftResponse = z.infer<typeof ReviewDraftResponseSchema>;
+
+/** 素材只有中性话题时，允许模型提供可选的感受，不把空稿当成成功起草。 */
+export const ReviewGenerationResultSchema = z.discriminatedUnion("kind", [
+  ReviewDraftResponseSchema,
+  z.strictObject({
+    kind: z.literal("review_suggestions"), requestId: z.string().uuid(),
+    suggestions: z.array(experienceOptionSchema).min(2).max(4),
+  }),
+]);
+export type ReviewGenerationResult = z.infer<typeof ReviewGenerationResultSchema>;
+export type ReviewSuggestions = Extract<ReviewGenerationResult, { kind: "review_suggestions" }>;
 
 /** 触点事件的入口来源。 */
 export const TAP_SOURCE = {
@@ -373,7 +409,7 @@ export const TapEventSchema = z.object({
 /** 匿名 NFC 触碰事件类型。 */
 export type TapEvent = z.infer<typeof TapEventSchema>;
 
-/** 高分公开草稿或低分内部反馈。 */
+/** 保留历史演示数据的反馈记录。 */
 export const ReviewFeedbackSchema = z.object({
   /** 反馈稳定标识。 */
   feedbackId: z.string().uuid(),
@@ -383,11 +419,11 @@ export const ReviewFeedbackSchema = z.object({
   merchantId: z.string().min(1),
   /** 顾客评分。 */
   score: z.number().int().min(1).max(5),
-  /** 高分时顾客选择的项目。 */
+  /** 顾客选择的项目。 */
   itemId: z.string().nullable(),
   /** 顾客选择的标准体验标签。 */
   tagIds: z.array(z.string()),
-  /** 高分草稿或低分内部文字。 */
+  /** 顾客确认的反馈内容。 */
   text: z.string().min(1),
   /** 公开草稿或内部反馈状态。 */
   status: ReviewFeedbackStatusSchema,

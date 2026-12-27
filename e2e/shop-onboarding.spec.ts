@@ -162,19 +162,19 @@ test("同一门店分别开通评价和出片，独立顾客确认评论并保�
     await customer.getByRole("button", { name: "面条有嚼劲", exact: true }).click();
     await mockNextDraft(customer, "这碗面嚼着挺合我意。");
     const generateRequest = customer.waitForRequest("**/api/generate");
-    await customer.getByRole("button", { name: "AI 整理反馈" }).click();
+    await customer.getByRole("button", { name: "AI 帮我写评价" }).click();
     const materials = (await generateRequest).postDataJSON().payload;
     expect(materials.itemId).toBe(dish.id);
     expect(materials.tagIds).toEqual([active.facts.find((fact) => fact.label === "面条有嚼劲")?.id]);
     expect(JSON.stringify(materials)).not.toMatch(/后厨|操作台|卫生/);
-    const editor = customer.getByRole("textbox", { name: "可编辑反馈草稿" });
+    const editor = customer.getByRole("textbox", { name: "可编辑评价草稿" });
     await expect(editor).toBeVisible();
     await expect(editor).toHaveValue("这碗面嚼着挺合我意。");
     const finalText = "葱油拌面的面条有嚼劲。";
     await editor.fill(finalText);
     const saved = customer.waitForResponse(/** 仅等待本次确认的反馈入库，排除同点位访问上报。 */
       response => response.url().endsWith("/api/shop-visits/" + code) && response.request().postDataJSON()?.feedback?.text === finalText);
-    await customer.getByRole("button", { name: "确认发送给商家" }).click();
+    await customer.getByRole("button", { name: "仅发送给商家" }).click();
     expect((await saved).status()).toBe(200);
     await expect(customer.getByRole("heading", { name: "反馈已送达" })).toBeVisible();
     const feedback = await page.context().newPage();

@@ -217,7 +217,7 @@ test("浏览目录、切换门店不计访问，打开入口只计入对应点�
   const visit = page.waitForResponse((r) => r.url().endsWith("/api/shop-visits/" + shop.cards[1].cardId) && r.ok());
   await location.getByRole("link", { name: /临窗桌台/ }).click();
   await visit;
-  await expect(page.getByRole("heading", { name: "这次到店感受怎么样？" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "这次体验怎么样？" })).toBeVisible();
   await page.goto(countsUrl);
   await expect(first.getByRole("cell").last()).toHaveText("0");
   await expect(second.getByRole("cell").last()).toHaveText("1");
@@ -241,7 +241,7 @@ test("登记和启停决定公开目录与旧点位链接的可用性", async ({
     await expect(title).toBeVisible();
     const href = "/t/" + enabled.cards[0].cardId + "/experience";
     await guest.locator(`a[href="${href}"]`).click();
-    await expect(guest.getByRole("heading", { name: "这次到店感受怎么样？" })).toBeVisible();
+    await expect(guest.getByRole("heading", { name: "这次体验怎么样？" })).toBeVisible();
     await saveStore(page, { ...enabled, status: "paused" });
     await guest.reload();
     await expect(guest.getByRole("button", { name: "5 星" })).toHaveCount(0);
@@ -260,19 +260,19 @@ test("顾客反馈在摘要和详情保留原文，门店与类型筛选可切�
     await guest.goto("/t/" + shop.cards[0].cardId + "/experience");
     await guest.getByRole("button", { name: "2 星" }).click();
     await guest.getByRole("textbox").fill(comment);
-    await guest.getByRole("button", { name: "发送给商家" }).click();
+    await guest.getByRole("button", { name: "仅发送给商家", exact: true }).click();
     await expect(guest.getByRole("heading", { name: "反馈已送达" })).toBeVisible();
     await expect(guest.locator('a[href*="/merchant"]')).toHaveCount(0);
   } finally { await guest.close(); }
 
   await page.goto("/merchant?shop=" + shop.merchant.id);
   await expect(page.getByRole("link", { name: "打开经营诊断" })).toHaveAttribute("href", "/agents/operation-diagnosis?shop=" + shop.merchant.id);
-  const metric = page.getByRole("region", { name: "经营指标" }).getByRole("article").filter({ hasText: "内部反馈" });
+  const metric = page.getByRole("region", { name: "经营指标" }).getByRole("article").filter({ hasText: "顾客原文" });
   await expect(metric.locator("strong")).toHaveText("1");
   await page.getByRole("link", { name: "查看全部反馈" }).click();
   await expect(page.getByLabel("门店范围")).toHaveValue(shop.merchant.id);
   const filters = page.getByRole("navigation", { name: "按反馈类型筛选" });
-  await filters.getByRole("link", { name: /内部反馈/ }).click();
+  await filters.getByRole("link", { name: /顾客原文/ }).click();
   const internal = (url: URL) => url.pathname === "/merchant/reviews" && url.searchParams.get("type") === "internal" && url.searchParams.get("shop") === shop.merchant.id;
   await expect(page).toHaveURL(internal);
   await page.reload();
@@ -897,8 +897,8 @@ test("从工作台完成评价后，店名和返回入口都恢复原经营范�
       && req.method() === "POST" && !!req.postDataJSON()?.progress);
     await page.getByRole("button", { name: "2 星", exact: true }).click();
     expect((await progress).postDataJSON().progress.source).toBe("directory");
-    await page.getByPlaceholder(/例如：结账时/).fill("排队时间有点长，希望能有提醒。");
-    await page.getByRole("button", { name: "发送给商家" }).click();
+    await page.getByLabel("补充感受", { exact: true }).fill("排队时间有点长，希望能有提醒。");
+    await page.getByRole("button", { name: "仅发送给商家", exact: true }).click();
     await expect(page.getByRole("heading", { name: "反馈已送达" })).toBeVisible();
     const back = page.getByRole("link", { name: "返回工作台", exact: true });
     const brand = page.getByRole("region", { name: "当前点位" }).getByRole("link").filter({ hasText: merchant.name });
@@ -1175,7 +1175,7 @@ test("短栏目共用页底时，点击、后退和直达链接都高亮目标�
   await expect(current).toHaveText("本店项目");
 });
 
-test("评价回复角标只计待确认草稿，选择采用后反馈入口与历史同步",
+test("评价回复角标只计待审核草稿，行内采用后反馈入口与历史同步",
   /** 使用真实门店和内部反馈，手工保存草稿使审核过程独立于模型响应。 */
   async ({ page }): Promise<void> => {
     const shop = await registerStore(page, "回复审核");
@@ -1206,24 +1206,26 @@ test("评价回复角标只计待确认草稿，选择采用后反馈入口与�
     await page.goto(feedbackPath);
     const nav = page.getByRole("navigation", { name: "工作台导航" });
     const record = page.getByRole("article").filter({ hasText: selected });
-    await expect(nav.getByRole("status", { name: "3 条回复待确认" })).toBeVisible();
+    await expect(nav.getByRole("status", { name: "3 条回复待审核" })).toBeVisible();
     await expect(record.getByRole("link", { name: "确认回复" })).toBeVisible();
     await expect(page.getByRole("article").filter({ hasText: untouched }).getByRole("link", { name: "起草回复" })).toBeVisible();
     await nav.getByRole("link", { name: "评价回复", exact: true }).click();
-    await expect(page.getByRole("button", { name: "待确认 4" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "待处理 4" })).toBeVisible();
     const sensitive = page.getByRole("article").filter({ hasText: verify });
     await expect(sensitive).toContainText("需核实");
+    await expect(sensitive.getByRole("button", { name: "去核实" })).toBeVisible();
     await expect(sensitive.getByRole("checkbox")).toHaveCount(0);
-    await record.getByRole("checkbox").check();
-    await page.getByRole("button", { name: /采用所选/ }).click();
-    await expect(nav.getByRole("status", { name: "2 条回复待确认" })).toBeVisible();
+    await record.getByRole("button", { name: "采用", exact: true }).click();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(nav.getByRole("status", { name: "2 条回复待审核" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "待处理 3" })).toBeVisible();
     await expect(record).toHaveCount(0);
     await page.getByRole("button", { name: "历史记录" }).click();
-    await expect(record).toContainText("已采纳");
+    await expect(record).toContainText("已采用");
     await page.goto(feedbackPath);
     await page.setViewportSize({ width: 390, height: 844 });
     await page.getByRole("button", { name: "打开工作台导航" }).click();
-    await expect(nav.getByRole("status", { name: "2 条回复待确认" })).toBeVisible();
+    await expect(nav.getByRole("status", { name: "2 条回复待审核" })).toBeVisible();
     await page.keyboard.press("Escape");
     await record.getByRole("link", { name: "查看回复" }).click();
     await expect(page.getByRole("dialog", { name: "反馈详情" })).toContainText(selected);

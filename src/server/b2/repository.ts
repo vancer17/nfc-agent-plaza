@@ -6,12 +6,16 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
-  B2_PAGE_SIZE, b2CanBatch, b2CreateTaskSchema, b2GenerationResultSchema, b2ReviewSchema,
-  b2SavePreferencesSchema, b2SendMessageSchema, b2TaskPatchSchema, EMPTY_B2_FACTS, EMPTY_B2_PREFERENCES,
-  type B2GenerationResult, type B2Preferences, type B2Review, type B2Task, type B2Workspace,
+  B2_PAGE_SIZE, b2CanBatch, b2ContentFlag, b2CreateTaskSchema, b2GenerationResultSchema, b2ReviewSchema,
+  b2SavePreferencesSchema, b2SendMessageSchema, b2Status, b2TaskPatchSchema, EMPTY_B2_FACTS, EMPTY_B2_PREFERENCES,
+  type B2Filters, type B2ImportRow, type B2GenerationResult, type B2Preferences, type B2Review, type B2Task, type B2Workspace,
 } from "@/domain/b2/schema";
 import type { ShopConfig } from "@/domain/shops";
-import type { StoreFeedback } from "@/server/shops/activity";
+import { activeBatchProgress, ensureBatchTable, syncBatchOutcome } from "./batch-progress";
+import { autoDraftApplies, ensurePreferenceTable } from "./preferences";
+import {
+  asReview, b2FeedbackFrom, hasB2FeedbackTable, saveImportedReviews, workspaceFilter, type B2ImportResult,
+} from "./review-source";
 import { transaction, withShopDb } from "@/server/shops/database";
 import { ShopError } from "@/server/shops/http";
 import { listOwnedShops, requireOwnedShop } from "@/server/shops/store";
@@ -30,30 +34,26 @@ export function ensureB2Tables(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS b2_tasks_owner_shop ON b2_reply_tasks(owner,shop,updated DESC);
     CREATE INDEX IF NOT EXISTS b2_auto_due ON b2_reply_tasks(json_extract(payload,'$.automation.nextAt'))
       WHERE json_extract(payload,'$.automation.nextAt') IS NOT NULL;
-    CREATE TABLE IF NOT EXISTS b2_reply_preferences (
-    shop TEXT PRIMARY KEY REFERENCES shops(id), owner TEXT NOT NULL, version INTEGER NOT NULL, payload TEXT NOT NULL);`);
+    CREATE TABLE IF NOT EXISTS b2_platform_reviews (
+      id TEXT PRIMARY KEY, owner TEXT NOT NULL, shop TEXT NOT NULL REFERENCES shops(id),
+      source_key TEXT NOT NULL, payload TEXT NOT NULL, imported TEXT NOT NULL, UNIQUE(owner,shop,source_key));
+    CREATE INDEX IF NOT EXISTS b2_platform_shop ON b2_platform_reviews(shop,imported DESC);`);
+  ensurePreferenceTable(db);
+  ensureBatchTable(db);
 }
-
-/** 操作尚未产生访问记录的新门店时，允许反馈表还未建立。 */
-export function hasB2FeedbackTable(db: DatabaseSync): boolean {
-  return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='store_feedback'").get();
-}
-
-/** 反馈队列和经营概览共用授权来源，首个参数必须为当前经营者。 */
-export const B2_FEEDBACK_FROM = `FROM store_feedback f JOIN shops s ON s.id=f.shop
-  LEFT JOIN b2_reply_tasks t ON t.owner=s.owner AND t.shop=f.shop AND t.source_key='feedback:'||f.visit
-    AND json_extract(t.payload,'$.mode')='feedback'
-    AND json_extract(t.payload,'$.shopId')=f.shop AND json_extract(t.payload,'$.review.shopId')=f.shop
-    AND json_extract(t.payload,'$.review.id')=f.visit AND json_extract(t.payload,'$.review.sourceKind')='internal_feedback'
-    AND json_extract(t.payload,'$.review.score') IN (1,2)
-  WHERE s.owner=? AND json_extract(f.payload,'$.score') IN (1,2)`;
 
 /** 旧确认、复制及处理进度均不代替本次对回复稿的明确决策。 */
 export const B2_HISTORY = `(json_extract(t.payload,'$.manuallyRepliedAt') IS NOT NULL
   OR json_extract(t.payload,'$.decision') IS NOT NULL)`;
 
+/** 导航角标和偏好外待审核数共用同一就绪条件。需人工核实的草稿也要计入。 */
+export const B2_READY = `(t.id IS NOT NULL AND NOT ${B2_HISTORY}
+  AND json_extract(t.payload,'$.run') IS NULL AND json_extract(t.payload,'$.automation') IS NULL
+  AND COALESCE(json_extract(t.payload,'$.runError'),'')=''
+  AND length(trim(json_extract(t.payload,'$.draft')))>0)`;
+
 /** 打开门店库的短连接，所有 B2 接口共用建表逻辑。 */
-function withB2Db<T>(run: (db: DatabaseSync) => T): T {
+export function withB2Db<T>(run: (db: DatabaseSync) => T): T {
   return withShopDb(/** 由门店库统一回收连接。 */ (db: DatabaseSync): T => {
     ensureB2Tables(db);
     return run(db);
@@ -61,11 +61,12 @@ function withB2Db<T>(run: (db: DatabaseSync) => T): T {
 }
 
 /** 在持有写锁的事务中替换当前门店真实任务，拒绝错店或越权写入。 */
-export function saveTask(db: DatabaseSync, owner: string, task: B2Task): void {
+export function saveTask(db: DatabaseSync, owner: string, task: B2Task, generated = false): void {
   const result = db.prepare(`UPDATE b2_reply_tasks SET payload=?,updated=?
     WHERE id=? AND owner=? AND shop=? AND source_key=?`)
     .run(JSON.stringify(task), task.updatedAt, task.id, owner, task.shopId, "feedback:" + task.review.id);
   if (!result.changes) throw new ShopError(404, "找不到可处理的评价任务。");
+  syncBatchOutcome(db, task, generated);
 }
 
 /** 旧版人工回复仅在正文未改时保留时间，可补全当时快照；旧版文案确认不推断为采纳。 */
@@ -81,7 +82,7 @@ export function storedTask(payload: string): B2Task {
 
 /** 每个按 ID 的操作都复核门店归属和来源，历史预演即使持有直接链接也不可读取。 */
 function taskRow(db: DatabaseSync, owner: string, id: string): B2Task {
-  const row = hasB2FeedbackTable(db) && db.prepare(`SELECT t.payload ${B2_FEEDBACK_FROM} AND t.id=?`).get(owner, id);
+  const row = db.prepare(`SELECT t.payload ${b2FeedbackFrom(db)} AND t.id=?`).get(owner, id);
   if (!row) throw new ShopError(404, "找不到可处理的评价任务。");
   return storedTask(String(row.payload));
 }
@@ -108,15 +109,15 @@ function clearAnalysis(task: B2Task): void {
 }
 
 /** 人工编辑和主动停止均使排队、重试以及迟到的结果失效。 */
-function stopRun(task: B2Task): void {
+export function stopRun(task: B2Task): void {
   task.run = null;
   task.runError = null;
   task.automation = null;
 }
 
 /** 自动任务过期由后台任务负责恢复，普通读取不能消费其重试次数。 */
-export function isExpiredB2Run(task: B2Task): boolean {
-  return !!task.run && !task.automation && Date.now() - Date.parse(task.run.startedAt) >= B2_RUN_LEASE_MS;
+export function isExpiredB2Run(task: B2Task, now = Date.now()): boolean {
+  return !!task.run && !task.automation && now - Date.parse(task.run.startedAt) >= B2_RUN_LEASE_MS;
 }
 
 /** 读取时恢复过期的手工运行；保留商家输入，不伪造模型正文。 */
@@ -138,14 +139,9 @@ export function preferencesFromDb(db: DatabaseSync, owner: string, shopId: strin
   return row ? { ...defaults, ...JSON.parse(String(row.payload)) as B2Preferences, version: Number(row.version) } : defaults;
 }
 
-/** 反馈编号和门店来自数据表，旧版快照中没有编号也能按访问记录准确关联。 */
-function asReview(shopId: string, visit: string, payload: string): B2Review {
-  const feedback = JSON.parse(payload) as StoreFeedback;
-  return {
-    id: visit, shopId, shopName: feedback.shopName,
-    sourceKind: "internal_feedback", sourceLabel: "店内内部反馈", text: feedback.text,
-    score: feedback.score, submitted: feedback.submitted, pointLabel: feedback.pointLabel, itemName: feedback.itemName,
-  };
+/** 每次导入整批提交，任意分店或编号冲突都不会留下半批记录。 */
+export function importB2Reviews(owner: string, shopId: string, rows: B2ImportRow[]): B2ImportResult {
+  return withB2Db(db => transaction(db, () => saveImportedReviews(db, owner, shopId, rows)));
 }
 
 /** 单独查询偏好也必须先验证经营范围。 */
@@ -165,10 +161,16 @@ export function saveB2Preferences(owner: string, input: unknown): B2Preferences 
       const next: B2Preferences = {
         voice: parsed.voice, policy: parsed.policy ?? prior.policy, contact: parsed.contact ?? prior.contact,
         examples: parsed.examples, autoDraft: parsed.autoDraft ?? prior.autoDraft, version: prior.version + 1,
+        autoScores: parsed.autoScores?.toSorted((a, b) => a - b) ?? prior.autoScores,
+        autoComplaints: parsed.autoComplaints ?? prior.autoComplaints,
       };
+      if (next.autoDraft && !next.autoScores?.length && !next.autoComplaints) {
+        throw new ShopError(422, "请至少选择一项自动起草范围，或关闭自动起草。");
+      }
       const writingChanged = prior.voice !== next.voice || prior.policy !== next.policy || prior.contact !== next.contact
         || JSON.stringify(prior.examples) !== JSON.stringify(next.examples);
-      if (!writingChanged && next.autoDraft === prior.autoDraft) return prior;
+      if (!writingChanged && next.autoDraft === prior.autoDraft && next.autoComplaints === prior.autoComplaints
+        && JSON.stringify(next.autoScores) === JSON.stringify(prior.autoScores)) return prior;
       db.prepare(`INSERT INTO b2_reply_preferences(shop,owner,version,payload) VALUES(?,?,?,?)
         ON CONFLICT(shop) DO UPDATE SET owner=excluded.owner,version=excluded.version,payload=excluded.payload`)
         .run(parsed.shopId, owner, next.version, JSON.stringify(next));
@@ -181,8 +183,10 @@ export function saveB2Preferences(owner: string, input: unknown): B2Preferences 
           OR json_array_length(payload,'$.questions') > 0)))`).all(owner, parsed.shopId, Number(writingChanged));
       for (const row of affected) {
         const task = storedTask(String(row.payload));
+        if (!writingChanged && (task.automation?.batchId || autoDraftApplies(next, task.review))) continue;
         const wasRunning = Boolean(task.run);
-        if (task.automation || wasRunning) stopRun(task);
+        // 显式批量起草独立于自动开关。尚未执行的条目在领取时使用最新的写作偏好。
+        if (wasRunning || (task.automation && !task.automation.batchId)) stopRun(task);
         if (wasRunning) task.runError = "门店回复设置已更新，请按新设置重新生成。";
         if (writingChanged) {
           clearAnalysis(task);
@@ -195,9 +199,36 @@ export function saveB2Preferences(owner: string, input: unknown): B2Preferences 
     }));
 }
 
-/** 按原始提交时间分页，先联查真实任务再筛选，避免超过旧上限的任务显示为未起草。 */
+/** 按审核优先级排序时只提取必要字段，不把全店任务的消息历史传回应用。相同优先级沿用原有的稳定顺序。 */
+function pendingOrder(db: DatabaseSync, now: number): string {
+  db.function("b2_flag", { deterministic: true }, (text, draft) => Number(!!b2ContentFlag(String(text), String(draft ?? ""))));
+  db.function("b2_expired", { deterministic: true }, started => Number(now - Date.parse(String(started)) >= B2_RUN_LEASE_MS));
+  return `CASE
+    WHEN json_extract(t.payload,'$.analysis.needsHuman')=1 OR json_array_length(t.payload,'$.questions')>0
+      OR b2_flag(json_extract(f.payload,'$.text'), json_extract(t.payload,'$.draft')) THEN 0
+    WHEN ${B2_READY} THEN 1
+    WHEN json_extract(t.payload,'$.automation') IS NOT NULL THEN 3
+    WHEN json_extract(t.payload,'$.run') IS NOT NULL THEN CASE WHEN b2_expired(json_extract(t.payload,'$.run.startedAt')) THEN 2 ELSE 3 END
+    WHEN COALESCE(json_extract(t.payload,'$.runError'),'')<>'' THEN 2
+    ELSE 4 END, `;
+}
+
+/** 在同一个数据库快照内确定偏好和范围。投诉单独开通时以已存在的任务为准，不重跑投诉匹配或补建任务。 */
+function workspaceScope(scope: B2Filters["scope"], scores: number[] | null) {
+  const bindings: Record<string, string> = {};
+  if (!scope || scores === null) return { pending: scope === "outside" ? "0" : `NOT ${B2_HISTORY}`, outside: "0", bindings };
+  // 无评分用 0 参与范围取反，保证范围外的无评分草稿不会被 SQL 的 NULL 语义遗漏。
+  const included = scores.length ? "COALESCE(json_extract(f.payload,'$.score'),0) IN (SELECT value FROM json_each(:scores))"
+    : "t.id IS NOT NULL";
+  if (scores.length) bindings.scores = JSON.stringify(scores);
+  const outside = `NOT (${included}) AND ${B2_READY}`;
+  const pending = scope === "outside" ? outside : `NOT ${B2_HISTORY} AND (${included})`;
+  return { pending, outside, bindings };
+}
+
+/** 先按当前门店、范围、任务状态筛选排序再分页。历史记录始终独立于自动起草偏好。 */
 export function getB2Workspace(
-  owner: string, shopId?: string | null, page = 1, tab: "pending" | "history" = "pending",
+  owner: string, shopId?: string | null, page = 1, tab: "pending" | "history" = "pending", filters: B2Filters = {},
 ): B2Workspace {
   const shops = listOwnedShops(owner).map(/** 仅返回切换门店需要的字段。 */ ({ merchant }: ShopConfig) =>
     ({ id: merchant.id, name: merchant.name, categoryLabel: merchant.categoryLabel }));
@@ -212,32 +243,57 @@ export function getB2Workspace(
   return withB2Db(/** 关联当前页的门店设置与回复任务。 */ (db: DatabaseSync): B2Workspace =>
     transaction(db, /** 计数、分页和过期运行恢复使用同一快照。 */ (): B2Workspace => {
       workspace.preferences = preferencesFromDb(db, owner, id);
-      if (!hasB2FeedbackTable(db)) return workspace;
-      const source = B2_FEEDBACK_FROM + " AND f.shop=?";
-      const counts = db.prepare(`SELECT COUNT(*) AS n, COUNT(*) FILTER (WHERE ${B2_HISTORY}) AS history ${source}`).get(owner, id);
+      workspace.effectiveScores = workspace.preferences.autoDraft === false ? null :
+        workspace.preferences.autoScores ?? EMPTY_B2_PREFERENCES.autoScores!;
+      workspace.activeBatches = activeBatchProgress(db, owner, id);
+      const { clause, values } = workspaceFilter(db, filters);
+      const source = b2FeedbackFrom(db) + " AND f.shop=?" + clause;
+      const { pending, outside, bindings } = workspaceScope(tab === "pending" ? filters.scope : undefined, workspace.effectiveScores);
+      const counts = db.prepare(`SELECT COUNT(*) FILTER (WHERE ${pending}) AS pending,
+        COUNT(*) FILTER (WHERE ${outside}) AS outside, COUNT(*) FILTER (WHERE ${B2_HISTORY}) AS history ${source}`)
+        .get(bindings, owner, id, ...values);
       workspace.historyCount = Number(counts?.history ?? 0);
-      workspace.pendingCount = Number(counts?.n ?? 0) - workspace.historyCount;
-      workspace.total = tab === "history" ? workspace.historyCount : workspace.pendingCount;
+      workspace.pendingCount = Number(counts?.pending ?? 0);
+      workspace.outsideReadyCount = filters.status && filters.status !== "ready" ? 0 : Number(counts?.outside ?? 0);
+      const now = Date.now();
+      let filter = tab === "history" ? B2_HISTORY : pending;
+      if (filters.status) {
+        /** 分页前复用界面状态，超时的手动任务可直接在「起草失败」中找到。 */
+        db.function("b2_status", { deterministic: true }, payload => {
+          const task = payload ? storedTask(String(payload)) : undefined;
+          const status = b2Status(task);
+          return task && status === "running" && isExpiredB2Run(task, now) ? "failed" : status;
+        });
+        filter += " AND b2_status(t.payload)=?";
+        values.push(filters.status);
+        workspace.total = Number(db.prepare(`SELECT COUNT(*) AS n ${source} AND ${filter}`).get(bindings, owner, id, ...values)?.n);
+      } else workspace.total = tab === "history" ? workspace.historyCount : workspace.pendingCount;
       workspace.page = Math.max(1, Math.min(page, Math.ceil(workspace.total / B2_PAGE_SIZE)));
-      const filter = tab === "history" ? B2_HISTORY : "NOT " + B2_HISTORY;
-      const rows = db.prepare(`SELECT f.visit,f.payload,t.payload AS task ${source} AND ${filter}
-        ORDER BY json_extract(f.payload,'$.submitted') DESC, f.rowid DESC LIMIT ? OFFSET ?`)
-        .all(owner, id, B2_PAGE_SIZE, (workspace.page - 1) * B2_PAGE_SIZE);
+      const order = tab === "pending" ? pendingOrder(db, now) : "";
+      const rows = db.prepare(`SELECT f.visit,f.payload,f.kind,t.payload AS task ${source} AND ${filter}
+        ORDER BY ${order}f.received DESC, f.ordinal DESC, f.visit DESC LIMIT ? OFFSET ?`)
+        .all(bindings, owner, id, ...values, B2_PAGE_SIZE, (workspace.page - 1) * B2_PAGE_SIZE);
       for (const row of rows) {
-        workspace.feedbacks.push(asReview(id, String(row.visit), String(row.payload)));
+        workspace.feedbacks.push(asReview(id, String(row.visit), String(row.payload), String(row.kind)));
         if (row.task) workspace.tasks.push(recoverExpired(db, owner, storedTask(String(row.task))));
       }
       return workspace;
     }));
 }
 
-/** 已有写事务中按访问号创建或复用本店低分反馈任务，避免人工与自动起草各建一份。 */
-export function findOrCreateB2Task(db: DatabaseSync, owner: string, shopId: string, feedbackId: string): B2Task {
-  const row = hasB2FeedbackTable(db) && db.prepare(`SELECT f.payload,t.payload AS task ${B2_FEEDBACK_FROM}
+/** 已有写事务中按访问号创建或复用本店反馈任务，避免人工与自动起草各建一份。 */
+export function findOrCreateB2Task(db: DatabaseSync, owner: string, shopId: string, feedbackId: string, expectNew = false): B2Task {
+  const row = db.prepare(`SELECT f.payload,f.kind,t.payload AS task ${b2FeedbackFrom(db)}
     AND f.shop=? AND f.visit=?`).get(owner, shopId, feedbackId);
-  if (!row) throw new ShopError(404, "找不到本店可处理的内部反馈。");
+  if (!row) {
+    const conflict = db.prepare("SELECT 1 FROM b2_reply_tasks WHERE owner=? AND shop=? AND source_key=?")
+      .get(owner, shopId, "feedback:" + feedbackId);
+    if (conflict) throw new ShopError(409, "回复任务与原反馈不匹配，请核对门店记录。");
+    throw new ShopError(404, "找不到本店可处理的内部反馈或平台评价。");
+  }
+  if (row.task && expectNew) throw new ShopError(409, "评价已开始处理，请刷新后重新选择。");
   if (row.task) return recoverExpired(db, owner, storedTask(String(row.task)));
-  const review = asReview(shopId, feedbackId, String(row.payload));
+  const review = asReview(shopId, feedbackId, String(row.payload), String(row.kind));
   const now = new Date().toISOString();
   const task: B2Task = {
     id: randomUUID(), shopId, mode: "feedback", title: review.text.replace(/\s+/gu, " ").slice(0, 36),
@@ -289,7 +345,7 @@ export function reviewB2Tasks(owner: string, input: unknown): B2Task[] {
           if (!task.decision) throw new ShopError(409, "当前任务没有可以撤销的决定。");
           task.decision = null;
         } else {
-          if (task.decision) throw new ShopError(409, "此反馈已有决定，请先移回待确认。");
+          if (task.decision) throw new ShopError(409, "此反馈已有决定，请先移回待处理。");
           if (scope === "batch" && !b2CanBatch(task)) throw new ShopError(409, "存在需单独核实或尚未就绪的回复，请重新选择。");
           if (action === "adopt" && !task.draft.trim()) throw new ShopError(409, "请先准备完整的回复正文。");
           task.decision = { kind: action, at, draftVersion: task.draftVersion, draft: task.draft };
@@ -408,7 +464,7 @@ export function finishB2Run(owner: string, id: string, runId: string, output: B2
       task.decision = null;
       revokeApproval(task);
       touch(task);
-      saveTask(db, owner, task);
+      saveTask(db, owner, task, true);
       return task;
     }));
 }
@@ -436,16 +492,16 @@ export function getB2GenerationContext(owner: string, task: B2Task): Omit<B2Gene
     if (current.shopId !== task.shopId) throw new ShopError(404, "找不到本店可处理的评价任务。");
     if (current.run?.id !== task.run?.id) throw new ShopError(409, "回复任务已有更新，请重新核对。");
     const preferences = preferencesFromDb(db, owner, task.shopId);
-    const relatedFeedback = hasB2FeedbackTable(db) ? db.prepare(`SELECT visit,payload FROM store_feedback
-      WHERE shop=? AND visit<>? AND json_extract(payload,'$.score') IN (1,2)
+    const relatedFeedback = current.review.sourceKind === "internal_feedback" && hasB2FeedbackTable(db) ? db.prepare(`SELECT visit,payload FROM store_feedback
+      WHERE shop=? AND visit<>? AND json_extract(payload,'$.score') IN (1,2,3,4,5)
       ORDER BY json_extract(payload,'$.submitted') DESC, rowid DESC LIMIT 30`)
       .all(task.shopId, current.review.id).map(/** 按当前门店和底层访问号还原反馈。 */ (row): B2Review =>
-        asReview(task.shopId, String(row.visit), String(row.payload))) : [];
-    const acceptedReplies = db.prepare(`SELECT t.payload ${B2_FEEDBACK_FROM} AND t.shop=? AND t.id<>?
+        asReview(task.shopId, String(row.visit), String(row.payload), "internal_feedback")) : [];
+    const acceptedReplies = db.prepare(`SELECT t.payload ${b2FeedbackFrom(db)} AND t.shop=? AND t.id<>? AND f.kind=?
       AND (json_extract(t.payload,'$.manuallyRepliedAt') IS NOT NULL
         OR (json_extract(t.payload,'$.approvedVersion')=json_extract(t.payload,'$.draftVersion')
           AND json_extract(t.payload,'$.draftVersion')>0)) ORDER BY t.updated DESC LIMIT 8`)
-      .all(owner, task.shopId, current.id).map(/** 登记实际回复的任务只能使用当时的快照。 */ (row) => {
+      .all(owner, task.shopId, current.id, current.review.sourceKind).map(/** 登记实际回复的任务只能使用当时的快照。 */ (row) => {
         const accepted = storedTask(String(row.payload));
         return { reviewText: accepted.review.text, reply: accepted.manuallyRepliedAt ? accepted.repliedDraft ?? "" : accepted.draft };
       }).filter(/** 缺失历史正文时不回退到当前稿。 */ (item): boolean => !!item.reply.trim());

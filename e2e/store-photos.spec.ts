@@ -148,12 +148,12 @@ test("门店照片按店铺、对象与公开范围展示，顾客可独立完�
     const modelReply = "来吃葱油拌面，感觉服务挺亲切。";
     await mockNextDraft(guest, modelReply);
     const generated = guest.waitForResponse((r) => r.url().endsWith("/api/generate"));
-    await guest.getByRole("button", { name: "AI 整理反馈" }).click();
+    await guest.getByRole("button", { name: "AI 帮我写评价" }).click();
     const request = (await generated).request().postData()!;
     expect(request).not.toMatch(/照片|shop-photos|photo_/);
-    const draft = await guest.getByRole("textbox", { name: "可编辑反馈草稿" }).inputValue();
+    const draft = await guest.getByRole("textbox", { name: "可编辑评价草稿" }).inputValue();
     expect(draft).toBe(modelReply);
-    await guest.getByRole("button", { name: "确认发送给商家" }).click();
+    await guest.getByRole("button", { name: "仅发送给商家" }).click();
     await expect(guest.getByRole("heading", { name: "反馈已送达" })).toBeVisible();
 
     await page.getByRole("button", { name: "管理葱油拌面" }).click();

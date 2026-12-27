@@ -1,5 +1,6 @@
 /** 单店经营事实及其明细。诊断和看板共用同一分组、时间窗与首次答案口径。 */
 import "server-only";
+import { feedbackKind } from "@/domain/a1/feedback-kind";
 import { trafficEvidence } from "./traffic";
 import { shopDataRoot, withShopDb } from "@/server/shops/store";
 import { createHash } from "node:crypto";
@@ -60,23 +61,25 @@ function collect(shop: ShopConfig, window: B1Window): Map<string, Group> {
     contribute(group("visit-hour." + hour, "time", hour + " 时至 " + hour + " 时 59 分的点位访问次数", "次", "查看时段分布", "visits"), row, visit.count);
   }
 
-  const low = group("internal", "feedback", "低分内部反馈", "条", "查看内部反馈");
-  const publicDraft = group("confirmed", "feedback", "顾客已确认的评价草稿", "条", "查看已确认草稿");
+  const original = group("internal", "feedback", "顾客原文", "条", "查看内部反馈");
+  const assisted = group("confirmed", "feedback", "顾客已确认的评价草稿", "条", "查看已确认草稿");
+  const submitted = group("submitted", "feedback", "发送给商家的反馈", "条", "查看全部反馈");
   for (const feedback of feedbacks) {
     const row: EvidenceRow = { source: "feedback", record: feedback };
-    if (feedback.score < 3) {
-      contribute(low, row);
+    contribute(submitted, row);
+    if (feedbackKind(feedback) === "original") {
+      contribute(original, row);
       const label = points.get(feedback.cardId) ?? feedback.pointLabel;
-      contribute(group("internal-point." + feedback.cardId, "feedback", "从" + label + "提交的低分内部反馈", "条", "查看该点位的内部反馈", "internal"), row);
+      contribute(group("internal-point." + feedback.cardId, "feedback", "从" + label + "提交的顾客原文", "条", "查看该点位的内部反馈", "internal"), row);
     } else {
-      contribute(publicDraft, row);
-      const seen = new Set<string>();
-      for (const fact of feedback.facts) {
-        const id = "tag." + snapshotKey(fact.id, fact.dimension, fact.label);
-        if (seen.has(id)) continue;
-        seen.add(id);
-        contribute(group(id, "tag", "已确认草稿中勾选「" + fact.label + "」的记录", "条", "查看所选事实", "confirmed"), row);
-      }
+      contribute(assisted, row);
+    }
+    const seen = new Set<string>();
+    for (const fact of feedback.facts) {
+      const id = "tag." + snapshotKey(fact.id, fact.dimension, fact.label);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      contribute(group(id, "tag", "反馈中勾选「" + fact.label + "」的记录", "条", "查看所选事实", "submitted"), row);
     }
   }
 

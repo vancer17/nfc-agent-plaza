@@ -1,32 +1,39 @@
-/* 评价平台的解析和核对区共用工作台抽屉，分店长名称、地址与操作均可换行。 */
-.form, .preview, .row, .destination {
+/* 经营侧评价平台先选平台再核对分店，窄屏保留试打开和确认按钮的触控面积。 */
+.list, .row, .form, .preview {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: .7rem;
   min-width: 0;
-  overflow-wrap: anywhere;
-  font-size: .88rem;
   line-height: 1.55;
+  font-size: .88rem;
+  overflow-wrap: anywhere;
 }
+.row { gap: .25rem; padding: 1rem 0; }
+.row:first-child { padding-top: 0; }
+.row + .row, .more { border-top: 1px solid var(--line); }
+.title, .actions, .more { display: flex; align-items: center; }
+.title, .more { justify-content: space-between; gap: .75rem; }
+.title > button { flex: none; min-width: 4.25rem; justify-content: center; }
+.actions { flex-wrap: wrap; gap: .25rem 1.25rem; }
+.actions > [role=status] { order: 1; }
+.summary, .local { color: #475569; font-size: .84rem; }
+.more { padding-top: .9rem; font-weight: 600; color: var(--accent-deep); cursor: pointer; }
+.form { gap: .8rem; }
+.form > button, .preview > button { justify-self: start; }
+.form textarea[aria-invalid=true] { border-color: #b42318; }
 .preview {
+  gap: .55rem;
+  padding: 1rem;
   background: #f8f9fc;
   border: 1px solid var(--line);
   border-radius: .75rem;
-  padding: 1rem;
 }
-.preview > button { justify-self: start; }
-.row { border-top: 1px solid var(--line); padding-top: 1rem; gap: .4rem; }
-.destination { gap: .2rem; }
-.destination small { font-size: .8rem; color: var(--muted); }
+.local { border-top: 1px solid var(--line); padding-top: .65rem; }
 .error { color: #a13428; font-size: .85rem; }
-.actions { display: flex; align-items: center; flex-wrap: wrap; gap: .25rem 1rem; }
-.actions > button { min-height: 2.5rem; }
-.actions > [role=status] { order: 1; }
 @media (max-width: 480px) {
   .preview { padding: .75rem; }
   .preview > button { width: 100%; }
-  .actions { justify-content: space-between; gap: .2rem .65rem; }
+  .actions { gap: .2rem 1.15rem; }
 }
 @media (pointer: coarse) {
-  .actions > button { min-height: 2.75rem; }
+  .list button, .form button { min-height: 2.75rem; }
 }

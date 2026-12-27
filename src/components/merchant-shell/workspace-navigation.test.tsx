@@ -20,7 +20,7 @@ vi.mock("next/navigation", () => ({
 }));
 
 describe("商家工作台入口", () => {
-  it("待确认角标跟随当前门店切换，只在非零时展示，审核后及时更新",
+  it("待审核角标跟随当前门店切换，只在非零时展示，审核后及时更新",
     /** 断言晚到的旧请求不会覆盖后来选中的门店。 */
     async (): Promise<void> => {
       const old = Promise.withResolvers<Response>();
@@ -35,7 +35,7 @@ describe("商家工作台入口", () => {
         expect(request.mock.calls[0][0]).toBe("/api/b2/pending-count?shop=first");
         route.search = "shop=second";
         view.rerender(<WorkspaceNavigation />);
-        expect(await screen.findByRole("status", { name: "2 条回复待确认" })).toHaveTextContent("2");
+        expect(await screen.findByRole("status", { name: "2 条回复待审核" })).toHaveTextContent("2");
         expect(request.mock.calls[1][0]).toBe("/api/b2/pending-count?shop=second");
         await act(/** 旧范围返回数据应被忽略。 */ async (): Promise<void> => {
           old.resolve(Response.json({ count: 9 }));

@@ -1,5 +1,6 @@
 /** B2 评价回复的任务、对话与门店偏好契约；仅接收真实反馈，保留历史任务结构。 */
 import { z } from "zod";
+import type { FeedbackKind } from "@/domain/a1/feedback-kind";
 const key = z.string().trim().min(1).max(120);
 const note = z.string().trim().max(4000);
 const revision = z.number().int().positive();
@@ -21,6 +22,9 @@ export type B2Facts = z.infer<typeof b2FactsSchema>;
 export const b2PreferencesInputSchema = z.object({
   /** 旧设置或旧客户端省略时沿用已保存的选择，未设置时仅自动处理新增反馈。 */
   autoDraft: z.boolean().optional(),
+  autoScores: z.array(z.number().int().min(1).max(5)).max(5)
+    .refine(scores => new Set(scores).size === scores.length).optional(),
+  autoComplaints: z.boolean().optional(),
   voice: z.string().trim().max(1200),
   policy: z.string().trim().max(4000),
   contact: z.string().trim().max(300),
@@ -28,11 +32,44 @@ export const b2PreferencesInputSchema = z.object({
 }).strict();
 export type B2PreferencesInput = z.infer<typeof b2PreferencesInputSchema>;
 export interface B2Preferences extends B2PreferencesInput { version: number; }
+/** 只保存商家确认的真实原评，平台门店和原评编号均保留为字符串。 */
+export const b2PlatformSchema = z.enum(["dianping", "meituan", "douyin", "xiaohongshu"]);
+export const b2ImportRowSchema = z.object({
+  platform: b2PlatformSchema,
+  platformShopId: z.string().trim().min(1).max(160).optional(),
+  platformReviewId: z.string().trim().min(1).max(160).optional(),
+  rowKey: z.string().trim().min(1).max(160).optional(),
+  originalUrl: z.url({ protocol: /^https$/ }).max(2048).optional(),
+  text: z.string().trim().min(1).max(4000),
+  score: z.number().int().min(1).max(5).nullable(),
+  submitted: z.string().max(64).refine(value => Number.isFinite(Date.parse(value))).nullish(),
+}).strict();
+export type B2ImportRow = z.infer<typeof b2ImportRowSchema>;
+/** 单星级与逗号分隔的多选参数共用同一组合法值，none 只表示无评分。 */
+const filterScore = z.enum(["1", "2", "3", "4", "5", "none"]);
+const filterScores = z.string().refine(value => {
+  const scores = value.split(",");
+  return scores.length <= filterScore.options.length && new Set(scores).size === scores.length &&
+    scores.every(score => filterScore.safeParse(score).success);
+});
+/** 待处理页可跟随本店偏好、查看范围外待审核稿、指定星级或定位一次导入。旧客户端不传范围时仍返回全部。 */
+export const b2FiltersSchema = z.object({
+  scope: z.enum(["auto", "outside"]).optional(),
+  importId: z.uuid().optional(),
+  source: z.union([b2PlatformSchema, z.literal("internal_feedback")]).optional(),
+  score: filterScore.optional(),
+  /** 主动清空时没有匹配项，省略筛选参数仍表示全部。 */
+  scores: z.union([z.literal("empty"), filterScores]).optional(),
+  status: z.enum(["pending", "queued", "running", "failed", "ready", "adopted", "skipped", "replied"]).optional(),
+  days: z.enum(["1", "7", "30"]).optional(),
+  priority: z.literal("attention").optional(),
+}).strict().refine(({ scope, importId, score, scores }) => [scope, importId, score, scores].filter(Boolean).length <= 1);
+export type B2Filters = z.infer<typeof b2FiltersSchema>;
 /** 原文是顾客陈述或预演材料，不自动成为已核实事件事实。 */
-export interface B2Review {
+export interface B2Review extends Partial<Pick<B2ImportRow, "platform" | "platformShopId" | "platformReviewId" | "originalUrl">> {
   id: string; shopId: string; shopName: string;
-  sourceKind: "internal_feedback" | "rehearsal";
-  sourceLabel: string; text: string; score: number | null;
+  sourceKind: "internal_feedback" | "platform_review" | "rehearsal";
+  sourceLabel: string; text: string; score: number | null; contentKind?: FeedbackKind;
   submitted: string | null; pointLabel: string; itemName: string | null;
 }
 /** 内部分析只保存简明结果和依据，正式回复独立编辑。 */
@@ -70,8 +107,8 @@ export interface B2Task {
   copiedDraftVersion?: number | null; repliedDraftVersion?: number | null; repliedDraft?: string;
   /** 审核决定对应当时的正文，独立于复制、实际回复和业务进展。 */
   decision?: { kind: "adopt" | "skip"; at: string; draftVersion: number; draft: string } | null;
-  /** 持久化自动任务，领取后 nextAt 为可恢复时间，取消和终态均清空。 */
-  automation?: { attempts: number; nextAt: number } | null;
+  /** 后台起草租约。有 batchId 表示商家主动请求，旧任务或未指定批次时遵循自动起草偏好。 */
+  automation?: { attempts: number; nextAt: number; batchId?: string } | null;
   /** 本轮确有必要的短说明；旧版助手审计自述不会自动映射到此字段。 */
   replyNote?: string;
   analysis: B2Analysis | null; questions: string[]; messages: B2Message[]; revision: number;
@@ -82,10 +119,16 @@ export interface B2ShopOption { id: string; name: string; categoryLabel: string;
 /** 按当前门店反馈分页，任务与反馈按稳定标识关联。 */
 export interface B2Workspace {
   page: number; total: number; pendingCount: number; historyCount: number;
+  /** null 表示关闭自动起草时展示全部，空数组表示仅显示已经有回复任务的评价。 */
+  effectiveScores?: number[] | null;
+  /** 同一时间等筛选条件下，默认星级范围以外已有可审核草稿的评价。 */
+  outsideReadyCount?: number;
   shops: B2ShopOption[]; currentShop: B2ShopOption | null; feedbacks: B2Review[];
   tasks: B2Task[]; preferences: B2Preferences;
+  /** 独立于当前页筛选，刷新后仍能查看或停止本店未完成的批次。 */
+  activeBatches?: B2BatchProgress[];
 }
-/** 前台手动起草仅允许引用真实内部反馈。 */
+/** 前台手动起草仅接受来自授权门店的真实反馈或平台原评编号。 */
 export const b2CreateTaskSchema = z.object({ shopId: key, mode: z.literal("feedback"), feedbackId: key }).strict();
 export type B2CreateTaskInput = z.infer<typeof b2CreateTaskSchema>;
 /** 所有修改带上当前任务版本；服务器拒绝覆盖较新的商家编辑。 */
@@ -108,11 +151,35 @@ export const b2SavePreferencesSchema = b2PreferencesInputSchema.partial({ policy
   shopId: key, version: z.number().int().nonnegative(),
 }).strict();
 /** 未设置偏好时采用简洁自然的默认语气，业务规则保持空值。 */
-export const EMPTY_B2_PREFERENCES: B2Preferences = { autoDraft: true, voice: "", policy: "", contact: "", examples: [], version: 0 };
+export const EMPTY_B2_PREFERENCES: B2Preferences = {
+  autoDraft: true, autoScores: [1, 2], autoComplaints: false, voice: "", policy: "", contact: "", examples: [], version: 0,
+};
 export const EMPTY_B2_FACTS: B2Facts = { verifiedFacts: "", authorizedActions: "", completedActions: "" };
 
 /** 选择不得跨页，每项携带商家核对过的任务及草稿版本。 */
 export const B2_PAGE_SIZE = 20;
+/** 尚无任务时只提交原评编号。已有任务必须带上商家实际看到的版本。 */
+const b2BatchItemSchema = z.object({
+  feedbackId: key,
+  task: z.object({ id: key, revision, draftVersion: z.number().int().nonnegative() }).strict().optional(),
+}).strict();
+export type B2BatchItem = z.infer<typeof b2BatchItemSchema>;
+export const b2BatchQuerySchema = z.object({ shopId: key, batchId: z.uuid() }).strict();
+export const b2BatchSchema = z.discriminatedUnion("action", [
+  z.object({
+    shopId: key, action: z.enum(["draft", "skip"]),
+    items: z.array(b2BatchItemSchema).min(1).max(B2_PAGE_SIZE)
+      .refine(items => new Set(items.map(item => item.feedbackId)).size === items.length),
+  }).strict(),
+  b2BatchQuerySchema.extend({ action: z.literal("cancel") }),
+]);
+export type B2BatchInput = z.infer<typeof b2BatchSchema>;
+/** 完成数按批次内真实执行结果统计。人工接管、已修改或已重试的稿件不能随旧批次重跑。 */
+export interface B2BatchProgress {
+  batchId: string; total: number; queued: number; running: number; ready: number; failed: number; cancelled: number;
+  retryItems?: B2BatchItem[];
+}
+
 /** 详情允许单独处理需核实反馈，批量操作由服务端重新校验资格。 */
 export const b2ReviewSchema = z.object({
   shopId: key,
@@ -137,19 +204,34 @@ export function b2Status(task?: B2Task): B2Status {
   return task.draft.trim() ? "ready" : "pending";
 }
 
-/** 用确定性规则兜底识别敏感原文与承诺，模型的核实标记可以追加限制。 */
-export function b2ReviewFlag(task: B2Task): string {
-  const text = (task.review.text + " " + task.draft).normalize("NFKC").replace(/\s+/gu, "");
+/** 无论是否已起草，重点关注、自动排队和批量审核使用相同的风险规则。 */
+export function b2ContentFlag(original: string, draft = ""): string {
+  const text = (original + " " + draft).normalize("NFKC").replace(/\s+/gu, "");
   if (/重复(?:收费|扣|支付|付款)|多扣|多收|扣.{0,5}(?:两|二|2|多)(?:次|笔|遍|份)|(?:两|二|2)笔(?:款|扣|钱|支付)|(?:扫|收|付|支付).{0,4}(?:两|二|2)次|退(?:钱|款|费)|赔偿|赔付|索赔|补偿|免单/u.test(text)) return "需核实款项";
   if (/安全|食物中毒|过敏|腹泻|拉肚子|呕吐|上吐下泻|吃出|变质|发霉|过期|异物|虫子|蟑螂|老鼠|受伤|摔伤|烫伤|划伤|流血|急诊|送医|住院/u.test(text)) return "需核实安全问题";
   if (/威胁|辱骂|骂人|打人|动手|冲突|歧视|骚扰|报警|报案|起诉|人身攻击|恐吓|暴力|殴打/u.test(text)) return "需核实纠纷";
-  if (/保证|承诺|赠送|送券|优惠券|一定会|绝不再|已(?:经)?.{0,8}(?:调查|核实|查明|处罚|整改|培训|处理完|联系您|联系你|解决)|经(?:过)?核实/u.test(task.draft)) return "需核实承诺";
-  if (task.analysis?.needsHuman || task.questions?.length) return "需人工核实";
+  if (/保证|承诺|赠送|送券|优惠券|一定会|绝不再|已(?:经)?.{0,8}(?:调查|核实|查明|处罚|整改|培训|处理完|联系您|联系你|解决)|经(?:过)?核实/u.test(draft)) return "需核实承诺";
   return "";
+}
+
+/** 审校标记可在本地规则基础上追加人工核实要求。 */
+export function b2ReviewFlag(task: B2Task): string {
+  return b2ContentFlag(task.review.text, task.draft) || (task.analysis?.needsHuman || task.questions?.length ? "需人工核实" : "");
 }
 
 /** 只对非敏感、有完整待确认稿的真实任务开放批量审核。 */
 export function b2CanBatch(task: B2Task): boolean {
-  return task.mode === "feedback" && task.review.sourceKind === "internal_feedback" &&
+  return task.mode === "feedback" && (task.review.sourceKind === "internal_feedback" || task.review.sourceKind === "platform_review") &&
     b2Status(task) === "ready" && !b2ReviewFlag(task);
+}
+
+/** 起草与采用分别选取符合条件的记录。无稿跳过也需要核对敏感内容，星级不参与资格判断。 */
+export function b2BatchState(review: B2Review, task?: B2Task): "draft" | "adopt" | "blocked" {
+  if (review.sourceKind === "rehearsal" || b2ContentFlag(review.text)) return "blocked";
+  if (!task) return "draft";
+  if (task.mode !== "feedback" || task.shopId !== review.shopId || task.review.id !== review.id ||
+      task.review.sourceKind !== review.sourceKind || b2ReviewFlag(task)) return "blocked";
+  const status = b2Status(task);
+  if (status === "ready") return "adopt";
+  return !task.draft.trim() && (status === "pending" || status === "failed") ? "draft" : "blocked";
 }

@@ -1,7 +1,7 @@
 /**
  * A1 状态机单元测试。
  *
- * 验证评分分流、标签上限以及反馈编辑与提交。
+ * 验证统一评分流程、标签上限以及反馈编辑与提交。
  */
 import { describe, expect, it } from "vitest";
 import {
@@ -12,21 +12,10 @@ import {
 } from "./flow-state";
 
 describe("A1 流程状态机" /** 验证顾客评分和草稿确认的关键转换。 */, () => {
-  it("将 1–2 星直接路由到内部反馈" /** 验证低分不进入 AI 整理步骤。 */, () => {
-    const state = reduceA1Flow(createInitialA1FlowState(), {
-      type: "SELECT_RATING",
-      rating: 2,
-    });
-    expect(state.screen).toBe(A1_SCREEN.PRIVATE_FEEDBACK);
-    expect(state.rating).toBe(2);
-  });
-
-  it("将 3–5 星路由到项目与标签步骤" /** 验证高分进入结构化事实选择。 */, () => {
-    const state = reduceA1Flow(createInitialA1FlowState(), {
-      type: "SELECT_RATING",
-      rating: 4,
-    });
+  it.each([1, 2, 3, 4, 5])("%i 星都可填写原话和选择项目", (rating) => {
+    const state = reduceA1Flow(createInitialA1FlowState(), { type: "SELECT_RATING", rating });
     expect(state.screen).toBe(A1_SCREEN.DETAILS);
+    expect(state.rating).toBe(rating);
   });
 
   it("最多允许选择三个标签" /** 验证第四个标签会被状态机拒绝。 */, () => {
@@ -43,22 +32,57 @@ describe("A1 流程状态机" /** 验证顾客评分和草稿确认的关键转�
     expect(state.notice).toContain("最多选择 3 个");
   });
 
-  it("同一次体验可先补充原话再选项目，重新评分或开始新体验会清空原话", () => {
+  it("同一体验更换项目和评分保留原话，重置时清空", () => {
     const details = reduceA1Flow(createInitialA1FlowState(), { type: "SELECT_RATING", rating: 4 });
     const noted = reduceA1Flow(details, { type: "EDIT_NOTE", text: "配菜吃起来脆脆的。" });
     const selected = reduceA1Flow(noted, { type: "SELECT_ITEM", itemId: "beef_noodle" });
     expect(selected.customerNote).toBe(noted.customerNote);
-    expect(reduceA1Flow(selected, { type: "BACK_TO_RATING" }).customerNote).toBe("");
+    expect(reduceA1Flow(selected, { type: "BACK_TO_RATING" }).customerNote).toBe(noted.customerNote);
     expect(reduceA1Flow(selected, { type: "RESET" }).customerNote).toBe("");
-    expect(reduceA1Flow(selected, { type: "SELECT_RATING", rating: 2 }).customerNote).toBe("");
+    expect(reduceA1Flow(selected, { type: "SELECT_RATING", rating: 2 }).customerNote).toBe(noted.customerNote);
   });
 
-  it("粘贴长原话和编辑长草稿时，都保留前 200 个完整字素", () => {
+  it("保留原话的 2000 个完整字素，整理稿上限为 200", () => {
     const family = "👨‍👩‍👧‍👦";
     const expected = "面".repeat(199) + family;
     const state = createInitialA1FlowState();
-    expect(reduceA1Flow(state, { type: "EDIT_NOTE", text: expected + "呀" }).customerNote).toBe(expected);
+    const original = "面".repeat(1999) + family;
+    expect(reduceA1Flow(state, { type: "EDIT_NOTE", text: original + "呀" }).customerNote).toBe(original);
     expect(reduceA1Flow(state, { type: "EDIT_TEXT", text: expected + "呀" }).editableText).toBe(expected);
+  });
+
+  it("无标签的原话不需要先生成草稿才能提交", () => {
+    const rated = reduceA1Flow(createInitialA1FlowState(), { type: "SELECT_RATING", rating: 1 });
+    const original = reduceA1Flow(rated, { type: "EDIT_NOTE", text: " 等位太久 " });
+    expect(reduceA1Flow(original, { type: "CONFIRM" })).toMatchObject({
+      screen: A1_SCREEN.SUBMITTED, editableText: "等位太久", draft: null,
+    });
+  });
+
+  it("流式片段不写入可编辑稿，取消和失败后仍能用原话重试", () => {
+    const rated = reduceA1Flow(createInitialA1FlowState(), { type: "SELECT_RATING", rating: 2 });
+    const original = reduceA1Flow(rated, { type: "EDIT_NOTE", text: "等了快半小时" });
+    const started = reduceA1Flow(original, { type: "GENERATE_START" });
+    const preview = reduceA1Flow(started, { type: "PREVIEW_DRAFT", text: "等了快" });
+    expect(preview).toMatchObject({ busy: true, preview: "等了快", draft: null, editableText: "" });
+    expect(reduceA1Flow(preview, { type: "CONFIRM" })).toBe(preview);
+    expect(reduceA1Flow(preview, { type: "GENERATE_ERROR", message: "请重试" })).toEqual({
+      ...original, error: "请重试",
+    });
+    const cancelled = reduceA1Flow(preview, { type: "CANCEL_GENERATION" });
+    expect(cancelled).toEqual(original);
+    expect(reduceA1Flow(cancelled, { type: "PREVIEW_DRAFT", text: "迟到的片段" })).toBe(cancelled);
+  });
+
+  it("快捷感受不会自动成为原话，改变图片、评分或文字后清除旧候选", () => {
+    const selected = reduceA1Flow(createInitialA1FlowState(), { type: "SELECT_RATING", rating: 3 });
+    const generating = reduceA1Flow(selected, { type: "GENERATE_START" });
+    const suggestionSet = { kind: "review_suggestions" as const, requestId: crypto.randomUUID(), suggestions: ["太长", "太短"] };
+    const suggested = reduceA1Flow(generating, { type: "SUGGEST_EXPERIENCE", suggestionSet });
+    expect(suggested).toEqual({ ...selected, suggestionSet });
+    expect(reduceA1Flow(suggested, { type: "CHANGE_PHOTO" }).suggestionSet).toBeNull();
+    expect(reduceA1Flow(suggested, { type: "SELECT_RATING", rating: 5 }).suggestionSet).toBeNull();
+    expect(reduceA1Flow(suggested, { type: "EDIT_NOTE", text: "方便打理" }).suggestionSet).toBeNull();
   });
 
   it("编辑反馈后仍需确认，提交成功才展示最终文字", /** 保留顾客最后修改的版本。 */ (): void => {
@@ -88,7 +112,7 @@ describe("A1 流程状态机" /** 验证顾客评分和草稿确认的关键转�
     expect(reduceA1Flow(confirmed, { type: "RESET" })).toEqual(createInitialA1FlowState());
   });
 
-  it("缺少草稿时不能进入送达页", /** 拦截无效的确认操作。 */ (): void => {
+  it("缺少原话和草稿时不能进入送达页", /** 拦截无效的确认操作。 */ (): void => {
     const state = reduceA1Flow(createInitialA1FlowState(), { type: "CONFIRM" });
     expect(state.screen).toBe(A1_SCREEN.RATING);
     expect(state.notice).toContain("不为空");

@@ -5,6 +5,7 @@ import type { ReviewTarget } from "@/domain/a1/schema";
 import type { ShopConfig } from "@/domain/shops";
 import { reviewPlatformLinks, reviewPlatformWebUrl } from "@/lib/review-platforms";
 import * as visits from "@/lib/store-visit";
+import * as clipboard from "@/lib/clipboard";
 import { ExperienceFlow } from "./experience-flow";
 
 const shop: ShopConfig = {
@@ -52,36 +53,42 @@ function start(facts: ShopConfig["facts"]): void {
   fireEvent.click(screen.getByRole("button", { name: "4 星" }));
 }
 
-/** 仅专属标签场景须先选项目，且不会展示无法评价的项目。 */
-it("仅展示有可选标签的项目，取消选择后回到项目选择", (): void => {
+/** 所有项目均可评价，选中项目后显示其专属标签。 */
+it("保留无标签的项目，取消选择后清理专属标签", (): void => {
   start(shop.facts);
-  expect(screen.getByText(/请先选择一个项目/)).toBeVisible();
+  expect(screen.getByRole("textbox", { name: "补充感受" })).toBeVisible();
   expect(screen.queryByText(/至少 1 个/)).toBeNull();
-  expect(screen.queryByRole("button", { name: /剪发/ })).toBeNull();
+  expect(screen.getByRole("button", { name: /剪发/ })).toBeVisible();
   const item = screen.getByRole("button", { name: /护理/ });
   fireEvent.click(item);
   fireEvent.click(screen.getByRole("button", { name: "细致" }));
-  expect(screen.getByRole("button", { name: "AI 整理反馈" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "AI 帮我写评价" })).toBeEnabled();
   fireEvent.click(item);
-  expect(screen.queryByRole("button", { name: "AI 整理反馈" })).toBeNull();
+  expect(screen.getByRole("button", { name: "AI 帮我写评价" })).toBeDisabled();
 });
 
 /** 全店标签允许顾客直接选择或与项目专属标签同时使用。 */
 it("全店可评时可跳过项目，选择项目后同名标签只出现一次", (): void => {
   start([...shop.facts, { id: "g", itemId: null, enabled: true, label: "细致", dimension: "" }]);
   fireEvent.click(screen.getByRole("button", { name: "细致" }));
-  expect(screen.getByRole("button", { name: "AI 整理反馈" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "AI 帮我写评价" })).toBeEnabled();
   expect(screen.getByRole("button", { name: /剪发/ })).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: /护理/ }));
-  expect(screen.getAllByRole("button", { name: "细致" })).toHaveLength(1);
+  expect(screen.getByRole("button", { name: "细致" })).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(screen.getByRole("button", { name: /剪发/ }));
+  expect(screen.getByRole("button", { name: "细致" })).toHaveAttribute("aria-pressed", "true");
 });
 
-/** 失效配置只提供返回操作。 */
+/** 无论标签是否配置，顾客都可直接输入自己的体验。 */
 it("无任何标签时不要求顾客勾选", (): void => {
   start([]);
-  expect(screen.getByRole("status")).toHaveTextContent("暂无可选");
-  fireEvent.click(screen.getByRole("button", { name: "返回修改评分" }));
-  expect(screen.getByRole("button", { name: "4 星" })).toBeVisible();
+  const field = screen.getByRole("textbox", { name: "补充感受" });
+  const text = "没等多久，体验不错。";
+  fireEvent.change(field, { target: { value: text } });
+  expect(screen.getByRole("button", { name: "仅发送给商家" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "AI 帮我写评价" })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "3 星" }));
+  expect(screen.getByRole("textbox", { name: "补充感受" })).toHaveValue(text);
 });
 
 /** 顾客选项目时展示所属项目指定图，标记失效时与门店主页同样回退。 */
@@ -112,7 +119,7 @@ it("评价服务未配置时保留原话与选项，并在原页面提供明确�
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({
     code:"model_not_configured", error:"评价生成暂未开通，请联系门店。",
   }, {status:503})));
-  fireEvent.click(screen.getByRole("button", {name:"AI 整理反馈"}));
+  fireEvent.click(screen.getByRole("button", {name:"AI 帮我写评价"}));
   expect(await screen.findByRole("alert")).toHaveTextContent("暂未开通");
   expect(screen.getByRole("textbox")).toHaveValue("体验细致");
   expect(screen.getByRole("button",{name:"重新生成"})).toBeEnabled();
@@ -138,15 +145,14 @@ it("单平台在评分前直接可用，所有评分都能继续打开", /** 跳
   expect(save).not.toHaveBeenCalled();
   for (const stars of [1, 2, 3, 4, 5]) {
     fireEvent.click(screen.getByRole("button", { name: stars + " 星" }));
-    expect(entry).toBeVisible();
-    expect(entry).toBeEnabled();
-    fireEvent.click(screen.getByRole("button", { name: "返回修改评分" }));
+    expect(screen.getByRole("button", { name: "去大众点评写评价" })).toBeEnabled();
+    expect(screen.getByRole("textbox", { name: "补充感受" })).toBeVisible();
   }
   expect(note).toHaveBeenCalledTimes(1);
   expect(save).not.toHaveBeenCalled();
 });
 
-it("多平台按实际落点命名，关闭后恢复焦点和原有反馈", /** 面板可在低分私密反馈期间打开。 */ async (): Promise<void> => {
+it("多平台按实际落点命名，关闭后恢复焦点和原有反馈", /** 顾客只复制原文，关闭后保留原有输入。 */ async (): Promise<void> => {
   const dialog = HTMLDialogElement.prototype;
   const { showModal, close } = dialog;
   dialog.showModal = /** 模拟原生弹窗打开。 */ function (): void { this.open = true; };
@@ -155,19 +161,21 @@ it("多平台按实际落点命名，关闭后恢复焦点和原有反馈", /** 
     const note = vi.spyOn(visits, "noteReviewLaunch").mockImplementation(vi.fn());
     showPlatforms(dianping, douyin, { id: "old", platform: "old", displayName: "旧平台", webUrl: "https://example.com/shop" });
     fireEvent.click(screen.getByRole("button", { name: "1 星" }));
-    const input = screen.getByRole("textbox", { name: /具体反馈/ });
+    const input = screen.getByRole("textbox", { name: "补充感受" });
     fireEvent.change(input, { target: { value: "排队时间有点长" } });
-    const trigger = screen.getByRole("button", { name: "选择评价平台" });
+    const copy = vi.spyOn(clipboard, "copyText").mockResolvedValue(true);
+    const trigger = screen.getByRole("button", { name: "复制原文并前往评价平台" });
     fireEvent.click(trigger);
     const sheet = within(screen.getByRole("dialog", { name: "选择评价平台" }));
-    expect(sheet.getByRole("button", { name: "去大众点评写评价" })).toBeVisible();
-    expect(sheet.getByRole("button", { name: "打开旧平台" })).toBeVisible();
+    expect(sheet.getByRole("button", { name: "复制原文并去大众点评写评价" })).toBeVisible();
+    expect(sheet.getByRole("button", { name: "复制原文并打开旧平台" })).toBeVisible();
     expect(note).not.toHaveBeenCalled();
-    fireEvent.click(sheet.getByRole("button", { name: "打开抖音门店" }));
-    expect(sheet.getByRole("link", { name: "打开网页版" })).toHaveAttribute("href", douyin.webUrl);
+    fireEvent.click(sheet.getByRole("button", { name: "复制原文并打开抖音门店" }));
+    expect(await sheet.findByRole("link", { name: "打开网页版" })).toHaveAttribute("href", douyin.webUrl);
     expect(note).toHaveBeenCalledExactlyOnceWith(shop.cards[0].cardId, "douyin");
     fireEvent.click(sheet.getByRole("button", { name: "关闭平台选择" }));
     await waitFor(/** 浏览器后退事件异步关闭面板。 */ (): void => { expect(screen.queryByRole("dialog")).toBeNull(); });
+    expect(copy).toHaveBeenCalledExactlyOnceWith("排队时间有点长", true);
     expect(trigger).toHaveFocus();
     expect(input).toHaveValue("排队时间有点长");
   } finally {
@@ -175,25 +183,27 @@ it("多平台按实际落点命名，关闭后恢复焦点和原有反馈", /** 
   }
 });
 
-it("低分反馈直接送达商家，提交后仍可进入平台", /** 低分不调用 AI，也不向平台传递顾客输入。 */ async (): Promise<void> => {
+it.each([1, 2, 3, 4, 5])("%i 星原话可直接送达商家，提交后仍可进入平台", async (score): Promise<void> => {
   const save = vi.spyOn(visits, "sendVisit").mockResolvedValue();
   showPlatforms(douyin);
-  fireEvent.click(screen.getByRole("button", { name: "2 星" }));
-  fireEvent.change(screen.getByRole("textbox"), { target: { value: "希望增加收银人员" } });
-  fireEvent.click(screen.getByRole("button", { name: "发送给商家" }));
+  fireEvent.click(screen.getByRole("button", { name: score + " 星" }));
+  const text = "希望增加收银人员。".repeat(50);
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: text } });
+  expect(screen.getByRole("button", { name: "复制原文并打开抖音门店" })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "仅发送给商家" }));
   expect(await screen.findByRole("heading", { name: "反馈已送达" })).toBeVisible();
   expect(save).toHaveBeenCalledExactlyOnceWith(shop.cards[0].cardId, {
-    score: 2, itemId: null, tagIds: [], text: "希望增加收银人员",
-  });
+    score, itemId: null, tagIds: [], text, contentKind: "original",
+  }, expect.any(String));
   expect(fetch).not.toHaveBeenCalledWith("/api/generate", expect.anything());
   expect(screen.getByRole("button", { name: "打开抖音门店" })).toBeEnabled();
 });
 
-it("AI 整理后仅向商家提交最终文本，保存失败仍可编辑重试", /** 独立平台入口不接收草稿或确认结果。 */ async (): Promise<void> => {
+it("平台确认复制当前稿，原文不被覆盖，单独发商家失败仍可重试", async (): Promise<void> => {
   const save = vi.spyOn(visits, "sendVisit").mockRejectedValueOnce(new Error("请稍后重试")).mockResolvedValue();
   const note = vi.spyOn(visits, "noteReviewLaunch").mockImplementation(vi.fn());
   showPlatforms(dianping);
-  fireEvent.click(screen.getByRole("button", { name: "4 星" }));
+  fireEvent.click(screen.getByRole("button", { name: "2 星" }));
   fireEvent.click(screen.getByRole("button", { name: /护理/ }));
   fireEvent.click(screen.getByRole("button", { name: "细致" }));
   vi.stubGlobal("fetch", vi.fn(/** 以请求编号模拟真实的 AI 整理响应。 */ async (url: string, init: RequestInit): Promise<Response> => {
@@ -203,23 +213,126 @@ it("AI 整理后仅向商家提交最终文本，保存失败仍可编辑重试"
       kind: "review_draft", text: "护理很细致。", sourceItemId: "a", sourceTagIds: ["a1"], style: "natural", fallback: false,
     });
   }));
-  fireEvent.click(screen.getByRole("button", { name: "AI 整理反馈" }));
-  const editor = await screen.findByRole("textbox", { name: "可编辑反馈草稿" });
-  const text = "护理过程细致。";
+  const original = "护理确实细致，但等了很久。";
+  fireEvent.change(screen.getByRole("textbox", { name: "补充感受" }), { target: { value: original } });
+  fireEvent.click(screen.getByRole("button", { name: "AI 帮我写评价" }));
+  const editor = await screen.findByRole("textbox", { name: "可编辑评价草稿" });
+  const text = "护理过程细致，但等位太久。";
   fireEvent.change(editor, { target: { value: text } });
-  fireEvent.click(screen.getByRole("button", { name: "去大众点评写评价" }));
+  const copy = vi.spyOn(clipboard, "copyText").mockResolvedValue(true);
+  expect(note).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "复制并去大众点评写评价" }));
+  await waitFor(() => expect(note).toHaveBeenCalledExactlyOnceWith(shop.cards[0].cardId, "dianping"));
+  expect(copy).toHaveBeenCalledExactlyOnceWith(text, true);
+  expect(save).not.toHaveBeenCalled();
+  note.mockClear();
+  fireEvent.click(screen.getByRole("button", { name: "修改素材" }));
+  expect(screen.getByRole("textbox", { name: "补充感受" })).toHaveValue(original);
+  fireEvent.click(screen.getByRole("button", { name: "复制原文" }));
+  expect(await screen.findByText("原文已复制")).toBeVisible();
+  expect(copy).toHaveBeenCalledWith(original);
+  expect(note).not.toHaveBeenCalled();
+  const launch = screen.getByRole("button", { name: "复制原文并去大众点评写评价" });
+  copy.mockResolvedValueOnce(false);
+  fireEvent.click(launch);
+  expect(await screen.findByLabelText("手动复制评价")).toHaveValue(original);
+  expect(note).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "直接打开大众点评" })).toBeEnabled();
+  fireEvent.click(launch);
+  expect(await screen.findByRole("img", { name: /直链二维码/ })).toBeVisible();
+  expect(copy).toHaveBeenLastCalledWith(original, true);
   expect(screen.getByRole("link", { name: "打开网页版" })).toHaveAttribute("href", dianping.webUrl);
   expect(note).toHaveBeenCalledExactlyOnceWith(shop.cards[0].cardId, "dianping");
   expect(save).not.toHaveBeenCalled();
-  const submit = screen.getByRole("button", { name: "确认发送给商家" });
+  fireEvent.click(screen.getByRole("button", { name: "查看评价草稿" }));
+  const submit = screen.getByRole("button", { name: "仅发送给商家" });
   fireEvent.click(submit);
   expect(await screen.findByRole("alert")).toHaveTextContent("请稍后重试");
-  expect(editor).toHaveValue(text);
+  expect(screen.getByRole("textbox", { name: "可编辑评价草稿" })).toHaveValue(text);
   fireEvent.click(submit);
   expect(await screen.findByRole("heading", { name: "反馈已送达" })).toBeVisible();
-  expect(save).toHaveBeenLastCalledWith(shop.cards[0].cardId, { score: 4, itemId: "a", tagIds: ["a1"], text }, expect.any(String));
+  expect(save).toHaveBeenLastCalledWith(shop.cards[0].cardId, { score: 2, itemId: "a", tagIds: ["a1"], text, contentKind: "assisted" }, expect.any(String));
   expect(screen.queryByRole("button", { name: /复制/ })).toBeNull();
   expect(screen.getByRole("button", { name: "去大众点评写评价" })).toBeEnabled();
   fireEvent.click(screen.getByText("查看反馈内容"));
   expect(screen.getByText(text)).toBeVisible();
+});
+
+it("先选项目再评分，点选感受直接成稿，无需二次请求即可前往所有平台", async () => {
+  const save = vi.spyOn(visits, "sendVisit").mockResolvedValue();
+  const launch = vi.spyOn(visits, "noteReviewLaunch").mockImplementation(vi.fn());
+  const copy = vi.spyOn(clipboard, "copyText").mockResolvedValue(true);
+  showPlatforms(dianping, douyin);
+  const generate = screen.getByRole("button", { name: "AI 帮我写评价" });
+  fireEvent.click(screen.getByRole("button", { name: /剪发/ }));
+  expect(generate).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "1 星" }));
+  expect(generate).toBeEnabled();
+  const api = vi.fn(async (url: string, init: RequestInit): Promise<Response> => {
+    if (url !== "/api/generate") return new Response();
+    const { requestId } = JSON.parse(String(init.body));
+    return Response.json({
+      kind: "review_suggestions", requestId, suggestions: ["剪得太短", "长短合适"],
+    });
+  });
+  vi.stubGlobal("fetch", api);
+  fireEvent.click(generate);
+  const options = await screen.findByRole("region", { name: "补充真实感受" });
+  expect(screen.queryByLabelText("可编辑评价草稿")).toBeNull();
+  expect(screen.getByRole("textbox", { name: "补充感受" })).toHaveValue("");
+  fireEvent.click(within(options).getByRole("button", { name: "剪得太短" }));
+  const editor = await screen.findByLabelText("可编辑评价草稿");
+  const calls = api.mock.calls.filter(([url]) => url === "/api/generate");
+  expect(calls).toHaveLength(1);
+  expect(editor).toHaveValue("剪得太短");
+  expect(screen.queryByText("长短合适")).toBeNull();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByRole("button", { name: "复制并去大众点评写评价" })).toBeEnabled();
+  const platform = screen.getByRole("button", { name: "复制并打开抖音门店" });
+  const text = "这次头发剪得太短了，不好扎起来。";
+  fireEvent.change(editor, { target: { value: text } });
+  fireEvent.click(screen.getByRole("button", { name: "仅复制" }));
+  expect(await screen.findByText("评价已复制")).toBeVisible();
+  expect(copy).toHaveBeenCalledExactlyOnceWith(text);
+  expect(launch).not.toHaveBeenCalled();
+  fireEvent.click(platform);
+  await waitFor(() => expect(launch).toHaveBeenCalledExactlyOnceWith(shop.cards[0].cardId, "douyin"));
+  expect(copy).toHaveBeenLastCalledWith(text, true);
+  expect(save).not.toHaveBeenCalled();
+});
+
+it("流式换稿过程不可复制或发送，取消后保留顾客手改内容", async () => {
+  showPlatforms(dianping);
+  fireEvent.click(screen.getByRole("button", { name: "3 星" }));
+  fireEvent.change(screen.getByLabelText("补充感受"), { target: { value: "剪完有点短" } });
+  const api = vi.fn(async (url: string, init: RequestInit): Promise<Response> => {
+    if (url !== "/api/generate") return new Response();
+    const { requestId, payload } = JSON.parse(String(init.body));
+    if (payload.variation === 1) return Response.json({
+      requestId, kind: "review_draft", text: "这次头发剪完有点短。", style: "natural",
+      sourceItemId: null, sourceTagIds: [], fallback: false,
+    });
+    const body = new ReadableStream({
+      start(stream) {
+        const frame = { type: "preview", text: "这次来剪头发" };
+        stream.enqueue(new TextEncoder().encode(JSON.stringify(frame) + "\n"));
+      },
+    });
+    return new Response(body, { headers: { "Content-Type": "application/x-ndjson" } });
+  });
+  vi.stubGlobal("fetch", api);
+  fireEvent.click(screen.getByRole("button", { name: "AI 帮我写评价" }));
+  const editor = await screen.findByLabelText("可编辑评价草稿");
+  const text = "这次剪完比我想的短了些。";
+  fireEvent.change(editor, { target: { value: text } });
+  fireEvent.click(screen.getByRole("button", { name: "换一版" }));
+  fireEvent.click(screen.getByRole("button", { name: "生成并替换" }));
+  await waitFor(() => expect(editor).toHaveValue("这次来剪头发"));
+  expect(editor).toHaveAttribute("readonly");
+  expect(screen.getByRole("button", { name: "复制并去大众点评写评价" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "仅发送给商家" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "取消生成" }));
+  expect(editor).toHaveValue(text);
+  expect(editor).not.toHaveAttribute("readonly");
+  expect(screen.queryByRole("alert")).toBeNull();
 });

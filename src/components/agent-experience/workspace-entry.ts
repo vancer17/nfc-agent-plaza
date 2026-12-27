@@ -24,5 +24,10 @@ export async function readWorkspaceEntry(app: ShopApp, query: WorkspaceQuery) {
     }
   }
   const shops = stores ? stores.filter(store => isShopAppOpen(store, app)).map(publicShop) : listPublicShops(app);
-  return { card, shop, job, shops, overviewHref: workspaceOverviewHref(shop) };
+  // 只在工作台按点位体验评价时比较保存数和公开数。配置详情不传给顾客组件。
+  const reviewTargetCounts = app === "a1" && card && stores
+    ? new Map(stores.map(/** 经营总览筛选与实际体验的门店可能不同。 */ ({ merchant }) =>
+      [merchant.id, merchant.reviewTargets.length] as const))
+    : undefined;
+  return { card, shop, job, shops, reviewTargetCounts, overviewHref: workspaceOverviewHref(shop) };
 }

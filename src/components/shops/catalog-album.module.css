@@ -117,10 +117,8 @@
 .objectAlbum .gallery { padding: 0; }
 .objectAlbum :is(.message, .alert) { margin-inline: 0; }
 .objectAlbum h2 { font-size: .98rem; }
-.tagHeader, .template { display: flex; align-items: center; justify-content: space-between; gap: .7rem; flex-wrap: wrap; }
-.template { align-items: end; }
-.template label { flex: 1 1 11rem; }
-.template small { flex-basis: 100%; color: var(--muted); }
+.tagHeader { display: flex; align-items: center; justify-content: space-between; gap: .7rem; flex-wrap: wrap; }
+.itemActions { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: .6rem; }
 .dropZone {
   display: flex;
   flex-direction: column;

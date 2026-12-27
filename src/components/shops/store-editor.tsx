@@ -4,7 +4,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState, type ReactElement } from "react";
 import { ChevronRight } from "lucide-react";
-import { isShopAppOpen, memberPreferenceSchema, reviewTargetIssue, shopConfigSchema, type ShopConfig } from "@/domain/shops";
+import { memberPreferenceSchema, reviewTargetIssue, shopConfigSchema, type ShopConfig } from "@/domain/shops";
 import { useUnsavedGuard } from "@/components/merchant-shell/use-unsaved-guard";
 import { EntryEditor, type EntryEditorHandle } from "./entry-editor";
 import { EvaluationEditor, labelIssue, StoreTagEditor } from "./evaluation-editor";
@@ -134,10 +134,6 @@ export function StoreEditor({ id, draftKey }: { id: string; draftKey: string }):
     }
     if (next.memberPreference && !memberPreferenceSchema.safeParse(next.memberPreference).success) {
       entries.current?.editPreference();
-      return false;
-    }
-    if (isShopAppOpen(next, "a1") && !next.facts.some(/** 全店或项目专属标签均可。 */ fact => fact.enabled)) {
-      setTagMessage("开放到店评价前，请启用至少一个全店标签或项目专属标签。");
       return false;
     }
     return true;

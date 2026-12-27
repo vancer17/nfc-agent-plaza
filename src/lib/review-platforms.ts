@@ -13,6 +13,9 @@ export function reviewPlatformLinks(platform: string, poiId: string, poiIdEncryp
       targetType: "review",
     };
   }
+  if (platform === "xiaohongshu" && /^[A-Za-z0-9_-]{1,80}$/u.test(poiId)) {
+    return { appUrl: "xhsdiscover://poi/" + poiId, targetType: "store" };
+  }
   if (!/^[1-9]\d{0,24}$/u.test(poiId)) return {};
   if (platform === "douyin") return { appUrl: "snssdk1128://poi/detail?id=" + poiId, targetType: "store" };
   if (platform === "meituan" && poiIdEncrypt && /^[A-Za-z0-9_-]{1,256}$/u.test(poiIdEncrypt)) {
@@ -31,10 +34,13 @@ export function reviewPlatformLinks(platform: string, poiId: string, poiIdEncryp
 }
 
 /** 不保存原分享者的追踪参数或原始分享文案，网页版与 App 必须指向同一门店。 */
-export function reviewPlatformWebUrl(platform: string, poiId: string, poiIdEncrypt?: string): string {
+export function reviewPlatformWebUrl(
+  platform: string, poiId: string, poiIdEncrypt?: string, variant?: "shopshare" | "shop",
+): string {
   const { appUrl } = reviewPlatformLinks(platform, poiId, poiIdEncrypt);
   if (!appUrl) return "";
-  if (platform === "dianping") return "https://m.dianping.com/shopinfo/" + poiId;
+  if (platform === "dianping") return "https://m.dianping.com/" + (variant ?? "shopinfo") + "/" + poiId;
+  if (platform === "xiaohongshu") return "https://www.xiaohongshu.com/apps/sns-poi/detail/" + poiId;
   if (platform === "douyin") return "https://aweme.snssdk.com/falcon/poi_mwa/poi_detail?poi_id=" + poiId;
   return "https://w.dianping.com/cube/evoke/meituan.html?url=" + encodeURIComponent(appUrl);
 }
@@ -50,7 +56,7 @@ function safeAppUrl(value: string): boolean {
 export function validReviewLinks(target: ReviewTarget): boolean {
   const { platform, poiId, appUrl, reviewAppUrl, targetType, webUrl } = target;
   if (!poiId) {
-    if (targetType || reviewAppUrl || target.verifiedAt || target.storeAddress || target.storeName) return false;
+    if (targetType || reviewAppUrl || target.verifiedAt || target.storeAddress || target.storeName || target.needsConfirmation) return false;
     if (!appUrl || appUrl === "dianping://" || appUrl === "imeituan://") return true;
     if (!safeAppUrl(appUrl)) return false;
     if (platform === "dianping") return appUrl.startsWith("dianping://");
@@ -61,6 +67,9 @@ export function validReviewLinks(target: ReviewTarget): boolean {
   if (!appUrl || !URL.canParse(appUrl)) return false;
   const encrypted = new URL(appUrl).searchParams.get("poiIdEncrypt") ?? undefined;
   const expected = reviewPlatformLinks(platform, poiId, encrypted);
+  // 点评不同业态的网页路由不可互换。仅允许相同 UUID 对应的三种规范地址。
+  const variant = webUrl.startsWith("https://m.dianping.com/shopshare/") ? "shopshare"
+    : webUrl.startsWith("https://m.dianping.com/shop/") ? "shop" : undefined;
   return appUrl === expected.appUrl && reviewAppUrl === expected.reviewAppUrl && targetType === expected.targetType &&
-    webUrl === reviewPlatformWebUrl(platform, poiId, encrypted);
+    webUrl === reviewPlatformWebUrl(platform, poiId, encrypted, variant);
 }

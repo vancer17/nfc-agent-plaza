@@ -3,7 +3,6 @@
 
 import { useEffect, useId, useRef, useState, type ChangeEvent, type ReactElement } from "react";
 import { ArrowDown, ArrowUp, ChevronDown, Plus, Trash2 } from "lucide-react";
-import { orderedReviewTemplates, type ReviewTemplate, type ReviewTemplateFact } from "@/config/review-templates";
 import { shopTagOptions, type ShopConfig, type ShopFact } from "@/domain/shops";
 import { createAnonymousId } from "@/lib/anonymous-id";
 import styles from "./stores.module.css";
@@ -20,8 +19,6 @@ interface TagFieldsProps {
 /** 修改选定范围的标签，保留其他范围的顺序和同名标签。 */
 export function TagFields({ shop, itemId, onChange, invalid }: TagFieldsProps): ReactElement {
   const [opened, setOpened] = useState<string | null>(null);
-  const [templateId, setTemplateId] = useState("");
-  const [imported, setImported] = useState("");
   const labelField = useRef<HTMLInputElement>(null);
   const dimensionList = useId();
   const facts: ShopFact[] = [];
@@ -34,11 +31,6 @@ export function TagFields({ shop, itemId, onChange, invalid }: TagFieldsProps): 
     /** 仅展示未被项目专属标签覆盖的全店标签。 */
     (option): boolean => option.itemId === null,
   ) : [];
-  const templates = orderedReviewTemplates(shop.merchant.category);
-  const selectedTemplate = templates.find(
-    /** 按显式选择的模板编号取导入内容。 */
-    (template: ReviewTemplate): boolean => template.id === templateId,
-  );
   const expanded = invalid ?? opened;
 
   useEffect(
@@ -60,23 +52,6 @@ export function TagFields({ shop, itemId, onChange, invalid }: TagFieldsProps): 
     const id = createAnonymousId();
     setOpened(id);
     onChange([...shop.facts, { id, itemId, dimension, label: "", enabled: true }]);
-  }
-
-  /** 只导入缺少的全店标签，不覆盖已经停用的同名项。 */
-  function importTemplate(): void {
-    if (!selectedTemplate) return;
-    const labels = new Set<string>();
-    for (const fact of facts) labels.add(fact.label.trim());
-    const added = selectedTemplate.facts.filter(
-      /** 忽略已有标签。 */
-      (fact: ReviewTemplateFact): boolean => !labels.has(fact.label),
-    ).map(
-      /** 为导入的模板行分配门店标签编号。 */
-      (fact: ReviewTemplateFact): ShopFact => ({ ...fact, id: createAnonymousId(), itemId, enabled: true }),
-    );
-    if (added.length) onChange([...shop.facts, ...added]);
-    setImported(added.length ? `已添加 ${added.length} 个标签` : "所选模板中的标签已存在");
-    setTemplateId("");
   }
 
   /** 交换本范围相邻标签的展示顺序。 */
@@ -135,16 +110,6 @@ export function TagFields({ shop, itemId, onChange, invalid }: TagFieldsProps): 
   }
 
   return <section className={itemId ? styles.section : styles.stack}>
-    {!itemId && <div className={layout.template}>
-      <label className={styles.field}>评价模板（可选）<select value={templateId}
-        onChange={/** 更换待导入模板。 */ (event: ChangeEvent<HTMLSelectElement>): void => { setTemplateId(event.target.value); setImported(""); }}>
-        <option value="">选择评价模板</option>
-        {templates.map(/** 按所属行业推荐顺序展示。 */ (template: ReviewTemplate): ReactElement =>
-          <option key={template.id} value={template.id}>{template.name}</option>)}
-      </select></label>
-      <button type="button" className="b-button-secondary" disabled={!selectedTemplate} onClick={importTemplate}>导入模板</button>
-      {imported && <small role="status">{imported}</small>}
-    </div>}
     <div className={layout.tagHeader}>
       <h3>{itemId ? "专属标签" : "评价标签"} <span className={layout.count}>({facts.length})</span></h3>
       <button type="button" className="b-button-secondary" onClick={/** 添加独立标签。 */ (): void => add()}><Plus size={15} />添加标签</button>

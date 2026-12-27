@@ -79,4 +79,3 @@ export function withShopDb<T>(run: (db: DatabaseSync) => T): T {
     return run(db);
   } finally { db.close(); }
 }
-

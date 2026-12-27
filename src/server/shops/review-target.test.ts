@@ -12,10 +12,14 @@ import { resolveReviewTarget } from "./review-target";
 import { createShop, getShop } from "./store";
 
 const signal = new AbortController().signal;
-const dianping = "https://m.dianping.com/shopinfo/TestShop1";
-const douyin = "https://aweme.snssdk.com/falcon/poi_mwa/poi_detail?poi_id=7234567891234567891";
-const app = "imeituan://www.meituan.com/mrn?mrn_biz=meishi&mrn_entry=food-poi&mrn_component=food-poi&poiId=123456&poiIdEncrypt=Ab_c-12";
+// 真实分享只保留公开门店编号和路径结构，使用替代短码、加密参数及分店资料。
+const dianping = "https://m.dianping.com/shopinfo/G2QTATAh44CGxaZz";
+const shopshare = "https://m.dianping.com/shopshare/k1cupqAs0IeSWp7O";
+const douyin = "https://aweme.snssdk.com/falcon/poi_mwa/poi_detail?poi_id=7439963516029405220";
+const app = "imeituan://www.meituan.com/mrn?mrn_biz=meishi&mrn_entry=food-poi&mrn_component=food-poi&poiId=1465187488&poiIdEncrypt=Ab_c-12";
 const meituan = "https://w.dianping.com/cube/evoke/meituan.html?url=" + encodeURIComponent(app);
+const xiaohongshu = "https://www.xiaohongshu.com/apps/sns-poi/detail/42304B30524C4C593247";
+const xhsApp = "xhsdiscover://poi/42304B30524C4C593247";
 
 let localAddress = "127.0.0.1";
 vi.mock("node:dns", /** 在真实 TLS 建连路径中模拟平台域名被解析到内网。 */ () => ({
@@ -37,9 +41,9 @@ it("点评分享仅提取分店信息，去除来源参数，登录重定向必�
   const target = await resolveReviewTarget("【测试餐厅】 ★★★★☆ 4.4 ¥61/人 城南商圈 湘菜 试验路1号（右侧）\n" +
     dianping + "?msource=app&user=secret", signal);
   expect(target).toMatchObject({
-    platform: "dianping", displayName: "大众点评", poiId: "TestShop1", targetType: "review",
+    platform: "dianping", displayName: "大众点评", poiId: "G2QTATAh44CGxaZz", targetType: "review", needsConfirmation: true,
     storeName: "测试餐厅", storeAddress: "试验路1号（右侧）", webUrl: dianping,
-    appUrl: "dianping://shopinfo?shopuuid=TestShop1", reviewAppUrl: "dianping://addreview?shopuuid=TestShop1",
+    appUrl: "dianping://shopinfo?shopuuid=G2QTATAh44CGxaZz", reviewAppUrl: "dianping://addreview?shopuuid=G2QTATAh44CGxaZz",
   });
   expect(target.verifiedAt).toBeUndefined();
   expect(inspect.mock.calls[0][0].href).toBe(dianping);
@@ -51,6 +55,31 @@ it("点评分享仅提取分店信息，去除来源参数，登录重定向必�
   await expect(resolveReviewTarget(dianping, signal)).rejects.toMatchObject({ status: 422 });
 });
 
+it("点评 shopshare 和 shop 保留原路径，同店短信登录只返回待核对候选，不访问登录页", async (): Promise<void> => {
+  const shop = shopshare.replace("/shopshare/", "/shop/");
+  const login = "https://mlogin.dianping.com/mlogin/smslogin?redir=" + encodeURIComponent(shop);
+  const inspect = vi.spyOn(links, "inspectReviewLink").mockResolvedValue(login);
+  for (const url of [shopshare, shop]) {
+    const result = await resolveReviewTarget(url + "?utm_source=test", signal);
+    expect(result).toMatchObject({
+      webUrl: url, poiId: "k1cupqAs0IeSWp7O", needsConfirmation: true,
+      appUrl: "dianping://shopinfo?shopuuid=k1cupqAs0IeSWp7O",
+    });
+    expect(result.verifiedAt).toBeUndefined();
+    expect(reviewTargetIssue(result)).toBeNull();
+  }
+  expect(inspect.mock.calls.map(/** 比较实际请求路径。 */ ([url]): string => url.href)).toEqual([shopshare, shop]);
+  for (const redirect of [
+    login + "2", login + "&redir=other", login.replace("mlogin.dianping.com", "mlogin.dianping.com.example"),
+    login.replace("smslogin", "other"), login.replace("https:", "http:"), login.replace("k1cupqAs0IeSWp7O", "other"),
+  ]) {
+    inspect.mockResolvedValueOnce(redirect);
+    await expect(resolveReviewTarget(shopshare, signal)).rejects.toMatchObject({ status: 422 });
+  }
+  inspect.mockResolvedValueOnce("/shopinfo/error?title=missing");
+  await expect(resolveReviewTarget(shopshare.replace("shopshare", "shopinfo"), signal)).rejects.toThrow("未找到该门店");
+});
+
 it("美团旧短链先升级 HTTPS，保留餐饮入口但去掉电话、追踪和额外指令", async (): Promise<void> => {
   const inspect = vi.spyOn(links, "inspectReviewLink").mockResolvedValueOnce(
     meituan + encodeURIComponent("&redirect=https://outside.test") + "&utm_term=secret",
@@ -59,11 +88,11 @@ it("美团旧短链先升级 HTTPS，保留餐饮入口但去掉电话、追踪�
     "【测试餐厅】快来试试这家餐厅吧！ 【地址：测试区试验路1号】【电话：不应保留】@美团 http://dpurl.cn/aBc12?ref=secret", signal,
   );
   expect(target).toMatchObject({
-    platform: "meituan", poiId: "123456", targetType: "review", appUrl: app, webUrl: meituan,
+    platform: "meituan", poiId: "1465187488", targetType: "review", appUrl: app, webUrl: meituan,
     storeName: "测试餐厅", storeAddress: "测试区试验路1号",
   });
   expect(target.reviewAppUrl).toBe("imeituan://www.meituan.com/mrn?mrn_biz=group&mrn_entry=review-edit-page" +
-    "&mrn_component=review-edit-page&shopId=123456&refertype=164&referid=123456&bu_type=food");
+    "&mrn_component=review-edit-page&shopId=1465187488&refertype=164&referid=1465187488&bu_type=food");
   expect(JSON.stringify(target)).not.toMatch(/secret|电话|不应保留|outside/u);
   expect(inspect.mock.calls[0][0].href).toBe("https://dpurl.cn/aBc12");
   expect(inspect.mock.calls[1][0].href).toBe(meituan);
@@ -77,16 +106,59 @@ it("抖音地点长编号保留全部数字，裸链接不推测名称和地址"
     "4- 测试餐厅·总店，人均 ¥61，湘菜，戳链接查看地点详情 https://v.douyin.com/a-b_cD/ 2@4.com :4pm", signal,
   );
   expect(target).toMatchObject({
-    platform: "douyin", poiId: "7234567891234567891", appUrl: "snssdk1128://poi/detail?id=7234567891234567891",
+    platform: "douyin", poiId: "7439963516029405220", appUrl: "snssdk1128://poi/detail?id=7439963516029405220",
     targetType: "store", storeName: "测试餐厅·总店", webUrl: douyin,
   });
   expect(inspect.mock.calls[1][0].href).toBe(douyin);
   expect(reviewTargetIssue(target)).toBeNull();
-  for (const url of [meituan, dianping, douyin]) {
+  for (const url of [meituan, dianping, douyin, shopshare, xiaohongshu]) {
     const bare = await resolveReviewTarget(url, signal);
     expect(bare.storeName).toBeUndefined();
     expect(bare.storeAddress).toBeUndefined();
     expect(bare.webUrl).toBe(url);
+  }
+});
+
+it("小红书地点分享保留店名状态和分店地址，短链及原生地点入口均重建为同一地点", async (): Promise<void> => {
+  const inspect = vi.spyOn(links, "inspectReviewLink").mockResolvedValue(undefined)
+    .mockResolvedValueOnce(xiaohongshu + "?rnName=test&xhsshare=secret&page_instance=private");
+  const result = await resolveReviewTarget(
+    "【测试餐厅·总店(暂停营业)·5.0分】 湘菜 | 城南 | ¥55/人 测试路1号2层226-1 小红书，你的生活兴趣社区 " +
+    "https://xhslink.com/m/testCode?share_user=secret 复制后查看", signal,
+  );
+  expect(result).toMatchObject({
+    platform: "xiaohongshu", poiId: "42304B30524C4C593247", targetType: "store", webUrl: xiaohongshu, appUrl: xhsApp,
+    storeName: "测试餐厅·总店(暂停营业)", storeAddress: "测试路1号2层226-1",
+  });
+  expect(JSON.stringify(result)).not.toMatch(/secret|private|share_user|xhsshare|page_instance/u);
+  expect(result.reviewAppUrl).toBeUndefined();
+  expect(result.verifiedAt).toBeUndefined();
+  expect(reviewTargetIssue(result)).toBeNull();
+  expect(inspect.mock.calls[0][0].href).toBe("https://xhslink.com/m/testCode");
+  expect(inspect.mock.calls[1][0].href).toBe(xiaohongshu);
+  const native = await resolveReviewTarget(xhsApp, signal);
+  expect(native).toMatchObject({ webUrl: xiaohongshu, appUrl: xhsApp, targetType: "store" });
+  expect(inspect.mock.calls[2][0].href).toBe(xiaohongshu);
+});
+
+it("小红书仅在同平台两个短链域间转接，拒绝循环、跨平台以及笔记、主页和商品", async (): Promise<void> => {
+  const inspect = vi.spyOn(links, "inspectReviewLink").mockResolvedValue(undefined);
+  const short = "https://xhslink.com/m/testCode";
+  const cn = "https://xhslink.cn/a/other";
+  inspect.mockResolvedValueOnce(cn + "?share=private").mockResolvedValueOnce(xiaohongshu);
+  expect((await resolveReviewTarget(short, signal)).webUrl).toBe(xiaohongshu);
+  expect(inspect.mock.calls[1][0].href).toBe(cn);
+  inspect.mockClear().mockResolvedValueOnce(cn).mockResolvedValueOnce(short);
+  await expect(resolveReviewTarget(short, signal)).rejects.toThrow("重定向异常");
+  expect(inspect).toHaveBeenCalledTimes(2);
+  for (const redirect of [
+    "https://www.xiaohongshu.com/explore/123?poi_id=other", "https://www.xiaohongshu.com/discovery/item/123",
+    "https://www.xiaohongshu.com/user/profile/123", "https://www.xiaohongshu.com/goods-detail/123",
+    "https://xhslink.cn.evil.test/m/123", "https://v.douyin.com/short/", douyin, "xhsdiscover://user/123",
+  ]) {
+    inspect.mockClear().mockResolvedValueOnce(redirect);
+    await expect(resolveReviewTarget(short, signal)).rejects.toMatchObject({ status: 422 });
+    expect(inspect).toHaveBeenCalledTimes(1);
   }
 });
 
@@ -97,6 +169,9 @@ it("多链接、仿冒域、用户资料、非餐饮美团和歧义参数在联�
     "https://user@dpurl.cn/abc", "https://dpurl.cn:123/abc", "http://v.douyin.com/a", "https://v.douyin.com/abc/d",
     "https://www.dianping.com/member/123", douyin + "&poi_id=123", meituan.replace("meishi", "hotel"),
     meituan.replace("imeituan", "javascript"), meituan.replace("poiIdEncrypt", "other"),
+    xhsApp + "?redirect=other", xhsApp + "/extra", xhsApp + "#fragment", "xhsdiscover://poi/" + "a".repeat(81),
+    "xhsdiscover://poi/../123", "xhsdiscover://user/123", "https://www.xiaohongshu.com/explore/123",
+    "https://www.xiaohongshu.com/user/profile/123?poi_id=abc", "https://www.xiaohongshu.com/apps/sns-poi/detail/",
   ]) await expect(resolveReviewTarget(url, signal)).rejects.toMatchObject({ status: 422 });
   expect(inspect).not.toHaveBeenCalled();
 });

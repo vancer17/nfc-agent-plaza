@@ -24,47 +24,39 @@
 /* 长列表共用工作台顶栏下方空间，操作结果与撤销始终留在同一处。 */
 .reviewActions { position: sticky; top: 65px; z-index: 5; background: var(--surface); }
 .reviewActions:empty { display: none; }
-.row :is(input, button) { scroll-margin-top: 12rem; }
 @media (max-height: 460px) {
   .reviewActions { position: static; }
 }
 .tabs { padding: 0 1.2rem; gap: 1.5rem; border-bottom: 1px solid var(--line); }
 .tabs button { min-height: 3.1rem; border-bottom: 2px solid transparent; color: #536480; font-weight: 550; font-size: .9rem; }
 .tabs button[aria-pressed=true] { color: var(--accent-deep); border-color: var(--accent); font-weight: 650; }
-.tabs .refresh { display: inline-flex; align-items: center; gap: .35rem; margin-left: auto; font-size: .82rem; }
+.listTools { display: flex; align-items: center; gap: .75rem; margin-left: auto; }
+.listTools button { color: var(--accent-deep); font-size: .84rem; }
+.listTools .refresh { display: grid; place-items: center; width: 2.5rem; color: #52637c; margin-right: -.65rem; }
+.listTools .refresh:hover { color: var(--accent-deep); }
 .toolbar { background: #f6f8fc; padding: .55rem 1.1rem .55rem .55rem; flex-wrap: wrap; }
-.selectAll, .square, .indicator { display: inline-flex; align-items: center; font-size: .83rem; }
+.selection, .batchButtons, .batch, .batchResult, .scoreHead { display: flex; align-items: center; gap: .65rem; }
+.selection { margin-right: auto; }
+.batchButtons { gap: .45rem; }
+.batchButtons button { white-space: nowrap; }
+.progressPanel { scroll-margin-top: 65px; }
+.batch { padding: .3rem 1.2rem; border-bottom: 1px solid var(--line); font-size: .82rem; }
+.batchResult { flex-wrap: wrap; flex: 1; gap: .25rem .75rem; color: #435778; }
+.batchResult progress { width: min(100%, 7rem); height: .4rem; accent-color: var(--accent-deep); }
+.closeBatch { padding: .5rem; min-height: 2.35rem; color: var(--muted); }
+.scoreHead { justify-content: space-between; font-size: .86rem; font-weight: 550; }
+.selectAll, .square { display: inline-flex; align-items: center; font-size: .83rem; }
 .selectAll, .square { cursor: pointer; }
-.square, .indicator { width: 2.5rem; justify-content: center; }
-.square { min-height: 2.4rem; }
-.square input, .preference input { width: 1rem; height: 1rem; margin: 0; accent-color: var(--accent-deep); }
-.indicator { min-height: 1.5rem; color: #965510; }
-.count, .pagination, .pending { font-size: .79rem; color: var(--muted); }
-.toolbar .secondary { margin-left: auto; }
-.row {
-  display: grid;
-  grid-template-columns: 2.5rem minmax(0,1fr);
-  padding: 1rem .85rem 1rem .55rem;
-  border-top: 1px solid var(--line);
-  align-items: start;
-}
-.reviewActions:empty + .row { border-top: 0; }
-.row[data-history=true] { grid-template-columns: minmax(0,1fr); padding-left: 1.25rem; }
-.row[data-selected=true] { background: #f0f5ff; }
-.row > .square { margin-top: -.45rem; }
-.body { min-width: 0; overflow-wrap: anywhere; }
+.square { width: 2.5rem; justify-content: center; min-height: 2.4rem; }
+.square:has(:disabled), .square input:disabled { cursor: not-allowed; }
+.square input, .preference > label input { width: 1rem; height: 1rem; margin: 0; accent-color: var(--accent-deep); }
+.count, .pagination { font-size: .79rem; color: var(--muted); }
 .meta { flex-wrap: wrap; min-height: 1.5rem; gap: .25rem .7rem; line-height: 1.5; color: var(--muted); font-size: .79rem; }
-.body .meta { position: relative; padding-right: 2.4rem; }
 .rating { display: inline-flex; align-items: center; gap: .22rem; color: #965510; font-weight: 650; white-space: nowrap; }
 .rating svg { fill: #edab46; stroke: #d68a19; }
-.more { position: absolute; top: -.45rem; right: 0; display: grid; place-items: center; width: 2.4rem; height: 2.4rem; border-radius: .5rem; }
-.more:hover, .more:focus-visible { background: #ecf1fa; color: var(--accent-deep); }
-.originalText { font-size: .95rem; color: var(--ink); line-height: 1.7; font-weight: 550; padding: .32rem .6rem .36rem 0; white-space: pre-wrap; }
-.reply { display: flex; align-items: baseline; gap: .5rem; line-height: 1.75; color: #52647e; font-size: .89rem; padding-right: .5rem; }
-.reply span { flex: none; color: var(--accent-deep); font-size: .78rem; font-weight: 550; }
-.reply p, .snapshot, .replyNote, .disclosureBody p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.snapshot, .replyNote, .disclosureBody p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .flag { color: #945111; background: #fff3df; border-radius: .35rem; padding: .12rem .42rem; }
-.pending[data-error=true] { color: #ad3d36; }
+.failed { color: #ad3d36; }
 .done, .receipt, .toast { color: #08735a; }
 .receipt { padding: .45rem 1.15rem; justify-content: space-between; border-top: 1px solid var(--line); font-size: .85rem; }
 .receipt span { overflow-wrap: anywhere; }
@@ -98,8 +90,8 @@
 .draftHead { justify-content: space-between; flex-wrap: wrap; }
 .draftHead h3 { display: inline-flex; align-items: center; gap: .4rem; }
 .draftHead small, .preference small, .field small, .replyNote { color: var(--muted); font-size: .79rem; line-height: 1.6; }
-.field > span, .preference label { font-size: .88rem; font-weight: 550; }
-.preference label { display: inline-flex; align-items: center; gap: .55rem; min-height: 2.6rem; }
+.field > span, .preference > label { font-size: .88rem; font-weight: 550; }
+.preference > label { display: inline-flex; align-items: center; gap: .55rem; min-height: 2.6rem; }
 .field :is(textarea,select), .draft textarea, .composer {
   width: 100%;
   min-width: 0;
@@ -138,23 +130,75 @@
 @media (max-width: 600px) {
   .scope { width: 100%; }
   .shopSelect, .shopSelect select { flex: 1; max-width: 100%; }
-  .tabs { gap: 1rem; padding-inline: .85rem; }
+  .tabs { gap: .8rem; padding-inline: .85rem; }
   .tabs button { font-size: .85rem; }
-  .toolbar { gap: .35rem; padding: .4rem .55rem .4rem .12rem; }
-  .toolbar button, .decisions button { padding-inline: .55rem; font-size: .81rem; }
-  .wide, .count { display: none; }
-  .row { padding: .85rem .5rem .85rem .12rem; }
-  .row[data-history=true] { padding-left: .85rem; }
+  .listTools { gap: .25rem; }
+  .receipt { padding: .35rem .85rem; gap: .5rem; flex-wrap: wrap; }
+  .toolbar { gap: .15rem; padding: 0 .55rem .5rem .12rem; }
+  .selection { width: 100%; justify-content: space-between; padding-right: .25rem; }
+  .batchButtons { width: 100%; padding-left: .43rem; gap: .35rem; flex-wrap: wrap; }
+  .toolbar button { flex: 1; padding-inline: .2rem; font-size: clamp(.73rem, 3.6vw, .81rem); }
+  .decisions button { padding-inline: .55rem; font-size: .81rem; }
+  .batch { padding-inline: .85rem .55rem; gap: .4rem; }
+  .batchResult progress { width: 90%; }
   .meta { gap: .3rem .5rem; }
-  .reply { display: block; padding-right: .2rem; }
-  .reply p { display: inline; }
-  .reply span { margin-right: .5rem; }
   .draft textarea, .field :is(select,textarea), .composer textarea { font-size: 1rem; }
 }
 @media (pointer: coarse) {
   .page :is(button,summary), .square { min-height: 2.75rem; }
-  .row { grid-template-columns: 2.75rem minmax(0,1fr); }
-  .more, .square, .indicator { width: 2.75rem; }
-  .more { right: -.25rem; }
-  .more, .row > .square { margin-top: -.15rem; }
+  .square { width: 2.75rem; }
+}
+.filters {
+  container-type: inline-size;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .35rem .9rem;
+  padding: .7rem 1.2rem;
+  border-bottom: 1px solid var(--line);
+}
+.filters select, .filters strong, .filters button {
+  color: #425572;
+  background: var(--surface);
+  min-height: 2.4rem;
+  font-size: .83rem;
+  min-width: 0;
+}
+.filters > [role=group] { width: 24rem; max-width: 100%; }
+.filters > span { color: var(--muted); font-size: .82rem; }
+.filters select {
+  margin-left: auto;
+  padding: .4rem .5rem;
+  border: 1px solid var(--line);
+  border-radius: .55rem;
+}
+.filters button { color: var(--accent-deep); min-width: 2.75rem; }
+.filters strong { display: inline-flex; align-items: center; font-weight: 600; }
+.shortCount { display: none; }
+.scope .primary { white-space: nowrap; min-height: 2.55rem; }
+@container (max-width: 46rem) {
+  .filters > [role=group] { width: 100%; }
+}
+@container (max-width: 22rem) {
+  .fullCount { display: none; }
+  .shortCount { display: inline; }
+}
+@media (max-width: 600px) {
+  .scope { flex-wrap: wrap; }
+  .shopSelect { flex-basis: 100%; }
+  .scope > button { flex: 1; justify-content: center; }
+  .filters { padding: .65rem .85rem; gap: .35rem .7rem; }
+  .filters select { padding-inline: .35rem; }
+  .shopSelect select { width: 0; }
+}
+@media (max-width: 380px) {
+  .tabs { gap: .55rem; padding-inline: .65rem; }
+  .tabs button { font-size: .8rem; }
+  .filters { padding: .5rem .65rem; gap: .35rem; }
+  .filters select { font-size: .79rem; }
+  .toolbar button { font-size: .72rem; }
+}
+@media (pointer: coarse) {
+  .filters select, .filters button, .shopSelect { min-height: 2.75rem; }
+  .listTools .refresh { width: 2.75rem; }
 }

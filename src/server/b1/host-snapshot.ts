@@ -16,7 +16,7 @@ const metricGuide: readonly [string, string][] = [
   ["entry_activity", "北京时间按日、小时、点位汇总的匿名点位访问次数。同一访问号去重；一次入口打开可来自碰卡、扫码或链接。不能据此确定独立人数、物理客流或成交。"],
   ["zone_occupancy_5m", trafficNote+"按 camera_id、revision 和 zone_id 区分区域。面向经营者使用 camera_name 和 zone_label。累计人分钟为人秒和除以 60，平均人数为人秒和除以有效秒和，有人率为有人秒和除以有效秒和。valid_seconds 为零时人数未知。已过期的区间缺行代表未采集。"],
   ["entrance_flow_5m", "以 camera_name 显示机位。每个机位每五分钟双向过线人次。uncertain 是方向未确认的事件数，不作客流人次。若有未确认事件且没有已确认进出，不得判断进出人数。存在未确认事件时不作趋势比较。仅可比较同机位同修订、两期同时段都有完整有效观测的区间。"+trafficNote],
-  ["feedback_activity", "按反馈提交的北京时间日期及点位汇总已提交记录。低分是店内反馈，高分是确认评价草稿。没有平台发表、平台评分或顾客总体满意度观测。"],
+  ["feedback_activity", "按反馈提交的北京时间日期及点位汇总已提交记录。按顾客原文和已确认的整理稿区分店内反馈。没有平台发表、平台评分或顾客总体满意度观测。"],
   ["member_activity", "按首次入会的北京时间日期和点位汇总匿名会员卡张数；reported_weekly_cards 是选择过“每周”这一频次选项的会员卡张数，单位为张；0 张表示没有人选择该选项。所有会员每周的到访次数及实际复访次数均未知。"],
   ["task_activity", "按任务开始日、入口和来源汇总主动启动的评价任务及其中已提交的任务。任务开始前的访问和开始记录缺失的历史反馈不计入此漏斗。"],
   ["merchant_measures", "经营者按范围填报的同期数值，日期为 UTC 的左闭右开窗口。区分商家估算与按记录填报。不同比较批次可能覆盖同一日期，不得跨批次累加。没有记录代表未提供。没有自动接入 POS、真实客流、完整营业额或毛利。"],
@@ -138,7 +138,9 @@ export function fillShopSnapshot(source: DatabaseSync, target: DatabaseSync, roo
   aggregate("feedback_activity", ["store_feedback","store_visits"], ["local_date","point_label","score","feedback_type","submissions"], `
     SELECT date(json_extract(f.payload,'$.submitted'),'+8 hours') local_date, v.point point_label,
       CAST(json_extract(f.payload,'$.score') AS INTEGER) score,
-      CASE WHEN json_extract(f.payload,'$.score')<3 THEN '低分内部反馈' ELSE '已确认的评价草稿' END feedback_type,
+      CASE COALESCE(json_extract(f.payload,'$.contentKind'),
+        CASE WHEN json_extract(f.payload,'$.score')<3 THEN 'original' ELSE 'assisted' END)
+        WHEN 'original' THEN '顾客原文' ELSE '已确认的评价草稿' END feedback_type,
       COUNT(*) submissions FROM store_feedback f JOIN store_visits v ON f.visit=v.id AND f.shop=v.shop
       WHERE f.shop=? GROUP BY 1,2,3,4`, "submissions", "不包含反馈正文和访问身份。");
   aggregate("member_activity", ["a3_members"], ["local_date","point_label","new_member_cards","reported_weekly_cards"], `

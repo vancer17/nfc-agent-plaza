@@ -6,6 +6,7 @@ const androidPackages = new Map([
   ["dianping", "com.dianping.v1"],
   ["meituan", "com.sankuai.meituan"],
   ["douyin", "com.ss.android.ugc.aweme"],
+  ["xiaohongshu", "com.xingin.xhs"],
 ]);
 
 /** Chrome 找不到应用时回到本页，不跳转商店或覆盖正在编辑的反馈。 */
@@ -19,6 +20,7 @@ function shopAppUrl(target: ReviewTarget): string | undefined {
 /** 按实际落点命名，避免把商户主页标为写评价页。 */
 export function reviewLaunchLabel(target: ReviewTarget): string {
   if (target.targetType === "review" && target.reviewAppUrl) return "去" + target.displayName + "写评价";
+  if (target.platform === "xiaohongshu" && target.poiId) return "打开小红书地点";
   return "打开" + target.displayName + (target.poiId ? "门店" : "");
 }
 

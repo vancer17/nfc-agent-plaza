@@ -96,12 +96,15 @@ it("真实反馈使用底层稳定ID，重复进入同一反馈复用任务，�
   expect(getB2Workspace("owner").tasks).toHaveLength(1);
 });
 
-it("不能把高分已确认草稿或另一家门店反馈当成当前门店的内部评价", () => {
+it("高分顾客主动提交内容也可起草，另一家门店的反馈仍然隔离", () => {
   const { store, feedbackId } = feedbackTask();
   const positive = randomUUID();
   recordVisit(store.cards[0].cardId, positive, { score: 5, text: "这次分量很足。", itemId: null, tagIds: [store.facts.find(item => item.enabled)!.id] });
-  expect(getB2Workspace("owner").feedbacks).toHaveLength(1);
-  expect(() => createB2Task("owner", { shopId: store.merchant.id, mode: "feedback", feedbackId: positive })).toThrow(/内部反馈/);
+  expect(getB2Workspace("owner").feedbacks).toHaveLength(2);
+  const high = createB2Task("owner", { shopId: store.merchant.id, mode: "feedback", feedbackId: positive });
+  expect(high.review.score).toBe(5);
+  expect(high.automation).toBeNull();
+  expect(generated(high).draft).not.toBe("");
   const another = shop("owner", "另一家店");
   expect(() => createB2Task("owner", { shopId: another.merchant.id, mode: "feedback", feedbackId })).toThrow(/内部反馈/);
 });
@@ -425,11 +428,12 @@ it("同店低分反馈先关联任务再分页，超过 200 条的旧任务、�
     for (let index = 1; index <= 200; index++) anotherTask(store, "排队时间过长 " + index);
     const id = store.merchant.id;
     const page = getB2Workspace("owner", id, 11);
-    expect(page).toMatchObject({ total: 201, page: 11, historyCount: 0, tasks: [{ id: original.id }] });
-    expect(page.feedbacks[0].id).toBe(original.review.id);
+    expect(page).toMatchObject({ total: 201, page: 11, historyCount: 0, tasks: [{ review: { text: "排队时间过长 1" } }] });
     const first = getB2Workspace("owner", id);
     expect(first.feedbacks).toHaveLength(B2_PAGE_SIZE);
-    expect(first.tasks[0].review.text).toBe("排队时间过长 200");
+    expect(first.feedbacks[0].id).toBe(original.review.id);
+    expect(first.tasks[0].id).toBe(original.id);
+    expect(first.tasks[1].review.text).toBe("排队时间过长 200");
     const related = getB2GenerationContext("owner", original).relatedFeedback;
     expect(related).toHaveLength(30);
     expect(related.at(-1)?.text).toBe("排队时间过长 171");
@@ -443,6 +447,28 @@ it("同店低分反馈先关联任务再分页，超过 200 条的旧任务、�
     expect(pending.feedbacks[0].text).toBe("还没开门。");
     expect(pending.tasks).toHaveLength(B2_PAGE_SIZE - 1);
   });
+
+it("人工核实、可审核、失败、生成和待起草按优先级排列，过期手动任务按失败处理", () => {
+  vi.useFakeTimers();
+  const { store, task } = feedbackTask();
+  const start = (entry: B2Task) => beginB2Run("owner", entry.id, { revision: entry.revision, message: "起草回复" });
+  const expired = start(task);
+  vi.setSystemTime(Date.now() + B2_RUN_LEASE_MS);
+  const manual = anotherTask(store, "应核实的问题");
+  const run = start(manual);
+  finishB2Run("owner", manual.id, run.run!.id, { ...result(), questions: ["具体日期是否属实？"] });
+  const normal = generated(anotherTask(store, "已经收到。"));
+  const failed = start(anotherTask(store, "起草失败。"));
+  failB2Run("owner", failed.id, failed.run!.id, "生成失败。");
+  const running = start(anotherTask(store, "起草中。"));
+  const queued = anotherTask(store, "排队中。");
+  const blocked = anotherTask(store, "怀疑重复扣款。");
+  const blank = anotherTask(store, "等待手动起草。");
+  patchB2Task("owner", blank.id, { action: "cancel_run", revision: blank.revision });
+  const page = getB2Workspace("owner", task.shopId, 1, "pending", { scope: "auto" });
+  expect(page.tasks.map(t => t.id)).toEqual([blocked, manual, normal, failed, expired, queued, running, blank].map(t => t.id));
+  expect(page.tasks.map(b2Status)).toEqual(["queued", "ready", "ready", "failed", "failed", "queued", "running", "pending"]);
+});
 
 it("修改事实或偏好不能消除模型核实标记，只有成功改写后重新判断",
   /** 旧版补问和显式核实标记都应保护未重写的草稿。 */ (): void => {

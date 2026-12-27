@@ -7,7 +7,6 @@
 import { useEffect, useRef, useState, type ReactElement, type RefObject } from "react";
 import { Plus } from "lucide-react";
 import { EditorDrawer } from "@/components/merchant-shell/editor-drawer";
-import { REVIEW_PLATFORM_PRESETS, type ReviewPlatformPreset } from "@/config/review-platforms";
 import type { Merchant, ReviewTarget } from "@/domain/a1/schema";
 import { memberPreferenceSchema, reviewTargetIssue, SHOP_ENTRY_LIMITS, type MemberPreference } from "@/domain/shops";
 import { createAnonymousId } from "@/lib/anonymous-id";
@@ -41,7 +40,7 @@ function useSettingsFields(initial: FieldIssue | null): SettingsFields {
   const [focus, setFocus] = useState(initial?.field);
   useEffect(/** 等待新增输入框挂载后聚焦。 */ () => {
     if (!focus) return;
-    const input = Array.from(fields.current?.querySelectorAll<HTMLInputElement | HTMLButtonElement>("input, button[name]") ?? [])
+    const input = Array.from(fields.current?.querySelectorAll("input") ?? [])
       .find(/** 匹配稳定字段名。 */ field => field.name === focus);
     input?.focus();
   }, [focus, issue]);
@@ -61,7 +60,7 @@ function useSettingsFields(initial: FieldIssue | null): SettingsFields {
   return { fields, issue, report, clear };
 }
 
-const { minPreferenceOptions, maxPreferenceOptions, maxPlatforms, maxAppUrlLength } = SHOP_ENTRY_LIMITS;
+const { minPreferenceOptions, maxPreferenceOptions, maxAppUrlLength } = SHOP_ENTRY_LIMITS;
 
 /** 按顾客最终看到的去空格文案定位偏好题不合规的具体字段。 */
 function preferenceIssue(value: MemberPreference): FieldIssue {
@@ -147,57 +146,41 @@ export function PreferenceDrawer({ initial, onApply, onDismiss, validateOnOpen }
   </EditorDrawer>;
 }
 
-/** 定位不符合门店分享协议的第一条评价地址。 */
-function platformIssue(targets: ReviewTarget[]): FieldIssue | null {
+/** 绑定分店时使用整店草稿，恢复已解绑的平台时可沿用正式版本的标识。 */
+type PlatformProps = Omit<SettingsProps<ReviewTarget[]>, "initial"> & {
+  merchant: Merchant;
+  savedTargets?: ReviewTarget[];
+};
+
+/** 仅旧版已配置的其他平台可手动编辑，保存校验失败时直接定位到相应字段。 */
+function legacyIssue(targets: ReviewTarget[]): FieldIssue | null {
   for (const target of targets) {
+    if (supportsBinding(target.platform)) continue;
     const issue = reviewTargetIssue(target);
-    if (issue) {
-      const field = supportsBinding(target.platform) && (target.poiId || issue.field !== "webUrl") ? "rebind" : issue.field;
-      return { field: target.platform + "-" + field, message: issue.message };
-    }
+    if (issue) return { field: target.platform + "-" + issue.field, message: issue.message };
   }
-  if (targets.length > maxPlatforms) return { field: "", message: "最多可配置 " + maxPlatforms + " 个评价平台。" };
   return null;
 }
 
-const presetIds = new Set(REVIEW_PLATFORM_PRESETS.map(/** 自定义平台单独显示名称和应用地址。 */ preset => preset.id));
-
-/** 绑定分店时使用整店草稿中的名称和地址，应用时只回传平台配置。 */
-type PlatformProps = Omit<SettingsProps<ReviewTarget[]>, "initial"> & { merchant: Merchant };
-
-/** 管理分享绑定与手动链接。待核对的分店不能随其他平台一起提交。 */
-export function PlatformDrawer({ merchant, onApply, onDismiss, validateOnOpen }: PlatformProps): ReactElement {
+/** 四个平台逐一绑定。旧平台单独维护，未应用的输入不会被新绑定覆盖。 */
+export function PlatformDrawer({ merchant, savedTargets, onApply, onDismiss, validateOnOpen }: PlatformProps): ReactElement {
   const initial = merchant.reviewTargets;
+  const firstError = validateOnOpen && initial.find(/** 沿用整店保存的第一条错误。 */ target => reviewTargetIssue(target));
+  const [more, setMore] = useState(Boolean(firstError && !supportsBinding(firstError.platform)));
+  const hasMore = initial.some(/** 只向已有配置的经营者展示历史入口。 */ target => !supportsBinding(target.platform));
+
+  if (more) return <LegacyPlatforms initial={initial} validateOnOpen={validateOnOpen} onDismiss={onDismiss} onApply={onApply} />;
+  return <ReviewBindings merchant={merchant} savedTargets={savedTargets} invalidPlatform={firstError ? firstError.platform : undefined}
+    onMore={hasMore ? /** 打开旧版平台编辑。 */ () => setMore(true) : undefined} onDismiss={onDismiss} onApply={onApply} />;
+}
+
+/** 保留 Google 等原有网页与自定义协议，不新增未适配的平台。 */
+function LegacyPlatforms({ initial, onApply, onDismiss, validateOnOpen }: SettingsProps<ReviewTarget[]>): ReactElement {
   const [draft, setDraft] = useState(initial);
-  const [pending, setPending] = useState(false);
-  const { fields, issue, report, clear } = useSettingsFields(validateOnOpen ? platformIssue(initial) : null);
+  const { fields, issue, report, clear } = useSettingsFields(validateOnOpen ? legacyIssue(initial) : null);
   const dirty = JSON.stringify(initial) !== JSON.stringify(draft);
-  const atLimit = draft.length >= maxPlatforms;
 
-  /** 已有预设保留平台标识和顺序，仅首次填写时创建记录。 */
-  function updatePreset(preset: ReviewPlatformPreset, url: string): void {
-    const index = draft.findIndex(/** 按平台标识找到原配置。 */ entry => entry.platform === preset.id);
-    const original = initial.find(/** 仅在恢复原网页时复用旧的应用地址。 */ entry => entry.platform === preset.id);
-    const appUrl = original?.webUrl === url.trim() ? original.appUrl : undefined;
-    if (!url.trim()) {
-      if (index !== -1) setDraft(draft.toSpliced(index, 1));
-    } else if (index !== -1) {
-      setDraft(draft.with(index, { ...draft[index], webUrl: url, appUrl }));
-    } else {
-      setDraft([...draft, { id: original?.id ?? createAnonymousId(), platform: preset.id,
-        displayName: preset.name, webUrl: url, appUrl }]);
-    }
-    clear();
-  }
-
-  /** 新平台只写入局部表单，等待用户填完名称和地址。 */
-  function addPlatform(): void {
-    const platform = "custom-" + createAnonymousId().slice(0, 24);
-    setDraft([...draft, { id: createAnonymousId(), platform, displayName: "", webUrl: "" }]);
-    clear(platform + "-displayName");
-  }
-
-  /** 更新自定义平台的可编辑字段，不允许修改业务标识。 */
+  /** 更新历史记录的可编辑字段，不允许修改业务标识。 */
   function update(index: number, patch: Partial<Pick<ReviewTarget, "displayName" | "webUrl" | "appUrl">>): void {
     const next = { ...draft[index], ...patch };
     if (patch.webUrl !== undefined) {
@@ -210,65 +193,47 @@ export function PlatformDrawer({ merchant, onApply, onDismiss, validateOnOpen }:
     clear();
   }
 
-  /** 校验 HTTPS 网页和可选应用地址后，一次性提交平台列表。 */
+  /** 只规范化历史平台，完整保留四个平台的门店标识和已核对分店。 */
   function apply(): void {
-    const next = draft.map(/** 保留原标识并规范化文本。 */ target => ({
+    const next = draft.map(/** 去掉手动填写的首尾空格。 */ target => supportsBinding(target.platform) ? target : {
       ...target, displayName: target.displayName.trim(), webUrl: target.webUrl.trim(), appUrl: target.appUrl?.trim() || undefined,
-    }));
-    const error = platformIssue(next);
+    });
+    const error = legacyIssue(next);
     if (error) return report(error);
     if (!dirty) return onDismiss();
     onApply(next);
   }
 
-  return <EditorDrawer title="第三方评价平台" onDismiss={onDismiss} dirty={dirty || pending}
-    error={issue?.message} onApply={pending ? undefined : apply} cancelLabel="取消">
+  return <EditorDrawer title="更多平台" onDismiss={onDismiss} dirty={dirty} error={issue?.message} onApply={apply}>
     <div className={layout.fields} ref={fields}>
-      <ReviewBindings merchant={merchant} targets={draft} invalidField={issue?.field}
-        onPendingChange={/** 解析和核对期间暂时隐藏整店应用入口。 */ editing => { clear(); setPending(editing); }}
-        onChange={/** 仅在绑定确认、移除或修改旧链接后回写局部表单。 */ next => { setDraft(next); clear(); }} />
-      {!pending && <div className={layout.custom}>
-        <h3>其他平台</h3>
-        {REVIEW_PLATFORM_PRESETS.map(/** 仅为手动平台提供网页输入。 */ preset => {
-          if (supportsBinding(preset.id)) return null;
-          const current = draft.find(/** 定位预设的已填值。 */ entry => entry.platform === preset.id);
-          const field = preset.id + "-webUrl";
-          return <label key={preset.id} className={styles.field}>{preset.name}门店链接
-            <input name={field} type="url" placeholder="https://" value={current?.webUrl ?? ""} disabled={atLimit && !current}
-              aria-invalid={issue?.field === field}
-              onChange={/** 同步该预设的本地地址。 */ event => updatePreset(preset, event.target.value)} />
-          </label>;
-        })}
-        {draft.map(/** 自定义平台保留独立可选的 App 跳转地址。 */ (target, index) => {
-          if (presetIds.has(target.platform)) return null;
-          const prefix = target.platform + "-";
-          return <div key={target.id} className={layout.custom}>
-            <label className={styles.field}>平台名称
-              <input name={prefix + "displayName"} value={target.displayName} maxLength={40} placeholder="例如品牌官网"
-                aria-invalid={issue?.field === prefix + "displayName"}
-                onChange={/** 更新名称。 */ event => update(index, { displayName: event.target.value })} />
-            </label>
-            <label className={styles.field}>评价页面链接
-              <input name={prefix + "webUrl"} type="url" placeholder="https://" value={target.webUrl}
-                aria-invalid={issue?.field === prefix + "webUrl"}
-                onChange={/** 更新网页地址。 */ event => update(index, { webUrl: event.target.value })} />
-            </label>
-            <label className={styles.field}>App 跳转地址（选填）
-              <input name={prefix + "appUrl"} maxLength={maxAppUrlLength} placeholder="brand://review" value={target.appUrl ?? ""}
-                aria-invalid={issue?.field === prefix + "appUrl"}
-                onChange={/** 更新可选原生地址。 */ event => update(index, { appUrl: event.target.value || undefined })} />
-            </label>
-            <button type="button" className={styles.subtleDanger}
-              onClick={/** 移除局部平台，取消抽屉可恢复。 */ () => {
-                setDraft(draft.toSpliced(index, 1));
-                clear();
-              }}>移除自定义平台</button>
-          </div>;
-        })}
-        <button type="button" className="b-button-secondary" disabled={atLimit}
-          onClick={addPlatform}><Plus size={15} aria-hidden="true" />添加自定义评价平台</button>
-        {atLimit && <small className={layout.note}>最多可配置 {maxPlatforms} 个评价平台。</small>}
-      </div>}
+      {draft.every(/** 其余均在四个平台列表中管理。 */ target => supportsBinding(target.platform)) &&
+        <p className={layout.note}>已移除其他平台。取消可恢复。</p>}
+      {draft.map(/** 仅列出旧版已配置的平台。 */ (target, index) => {
+        if (supportsBinding(target.platform)) return null;
+        const prefix = target.platform + "-";
+        return <div key={target.id} className={layout.custom}>
+          <label className={styles.field}>平台名称
+            <input name={prefix + "displayName"} value={target.displayName} maxLength={40}
+              aria-invalid={issue?.field === prefix + "displayName"}
+              onChange={/** 更新名称。 */ event => update(index, { displayName: event.target.value })} />
+          </label>
+          <label className={styles.field}>评价页面链接
+            <input name={prefix + "webUrl"} type="url" placeholder="https://" value={target.webUrl}
+              aria-invalid={issue?.field === prefix + "webUrl"}
+              onChange={/** 更新网页地址。 */ event => update(index, { webUrl: event.target.value })} />
+          </label>
+          <label className={styles.field}>App 跳转地址（选填）
+            <input name={prefix + "appUrl"} maxLength={maxAppUrlLength} placeholder="brand://review" value={target.appUrl ?? ""}
+              aria-invalid={issue?.field === prefix + "appUrl"}
+              onChange={/** 更新可选原生地址。 */ event => update(index, { appUrl: event.target.value || undefined })} />
+          </label>
+          <button type="button" className={styles.subtleDanger} aria-label={"移除" + target.displayName}
+            onClick={/** 仅移除局部记录，取消抽屉可恢复。 */ () => {
+              setDraft(draft.toSpliced(index, 1));
+              clear();
+            }}>移除平台</button>
+        </div>;
+      })}
     </div>
   </EditorDrawer>;
 }

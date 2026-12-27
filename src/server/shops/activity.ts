@@ -3,12 +3,14 @@ import { enqueueB2Draft } from "@/server/b2/queue";
 import type { A1Progress } from "@/domain/a1/task";
 import { initializeA1Funnel, recordA1Progress } from "./a1-funnel";
 import type { DatabaseSync } from "node:sqlite";
-import { countGraphemes, DRAFT_MAX_LENGTH } from "@/domain/a1/draft-text";
+import { feedbackKind, type FeedbackKind } from "@/domain/a1/feedback-kind";
+import { countGraphemes, DRAFT_MAX_LENGTH, NOTE_MAX_LENGTH } from "@/domain/a1/draft-text";
 import { isShopAppOpen, reviewSelectionKey, shopTagOptions, type ShopConfig } from "@/domain/shops";
 import { ShopError } from "./http";
 import { findShopByCard, withShopDb } from "./store";
 
 export interface FeedbackInput {
+  contentKind?: FeedbackKind;
   score: number;
   text: string;
   itemId: string | null;
@@ -78,7 +80,7 @@ export function recordVisit(cardId: string, visitId: string, input?: FeedbackInp
         const prior = db.prepare("SELECT payload FROM store_feedback WHERE visit=?").get(visitId);
         if (prior) {
           const old = JSON.parse(String(prior.payload)) as StoreFeedback;
-          if (old.score !== input.score || old.text !== input.text.trim() || old.itemId !== input.itemId ||
+          if (feedbackKind(old) !== feedbackKind(input) || old.score !== input.score || old.text !== input.text.trim() || old.itemId !== input.itemId ||
             JSON.stringify(old.tagIds) !== JSON.stringify(input.tagIds))
             throw new ShopError(409,"这次反馈已经提交。");
         } else {
@@ -87,17 +89,18 @@ export function recordVisit(cardId: string, visitId: string, input?: FeedbackInp
           const options = shopTagOptions(shop,input.itemId);
           if ((input.itemId && !item) || input.tagIds.some(id => !options.some(o=>o.tagId===id)))
             throw new ShopError(409,"门店选项已更新，请重新选择。");
-          if (input.score >= 3 ? (input.tagIds.length === 0 || countGraphemes(input.text) > DRAFT_MAX_LENGTH) :
-            (input.text.length < 3 || input.text.length > 2000 || input.tagIds.length || input.itemId))
+          const contentKind = feedbackKind(input);
+          const limit = contentKind === "original" ? NOTE_MAX_LENGTH : DRAFT_MAX_LENGTH;
+          if (!input.text.trim() || countGraphemes(input.text.trim()) > limit)
             throw new ShopError(422,"评分或反馈内容无效。");
           const facts = input.tagIds.map(id => {
             const fact = shop.facts.find(f => f.id===id && f.itemId===input.itemId) ?? shop.facts.find(f => f.id===id && f.itemId===null);
             return {id,dimension:fact?.dimension ?? "",label:options.find(o=>o.tagId===id)!.label};
           });
-          const payload: StoreFeedback = {...input,feedbackId:visitId,text:input.text.trim(),shopId:shop.merchant.id,shopName:shop.merchant.name,
+          const payload: StoreFeedback = {...input,contentKind,feedbackId:visitId,text:input.text.trim(),shopId:shop.merchant.id,shopName:shop.merchant.name,
             pointLabel:card.pointLabel,itemName:item?.name ?? null,facts,submitted:new Date().toISOString()};
           db.prepare("INSERT INTO store_feedback(visit,shop,payload) VALUES(?,?,?)").run(visitId,shop.merchant.id,JSON.stringify(payload));
-          if (payload.score < 3) enqueueB2Draft(db, payload.shopId, payload.feedbackId);
+          enqueueB2Draft(db, payload.shopId, payload.feedbackId);
         }
       }
       db.exec("COMMIT");

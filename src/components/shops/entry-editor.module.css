@@ -37,6 +37,7 @@
 .panel button:disabled { opacity: .48; cursor: not-allowed; }
 .note, .state { font-size: .8rem; font-weight: 400; line-height: 1.55; color: var(--muted); overflow-wrap: anywhere; }
 .state[data-state="已开放"] { color: #067347; }
+.platformNotice { flex-basis: 100%; color: #88570b; font-size: .82rem; line-height: 1.55; }
 .state[data-state="待保存"], .state[data-state="待开启"], .state[data-state="待关闭"], .state[data-state="待发布"] { color: #88570b; }
 .fields, .custom, .options, .share { display: grid; gap: 1rem; min-width: 0; }
 .fields > button { justify-self: start; }
@@ -44,6 +45,7 @@
 .options { gap: .6rem; }
 .option, .copyLine { display: grid; gap: .8rem; align-items: center; grid-template-columns: minmax(0,1fr) auto; }
 .custom { border-top: 1px solid var(--line); padding-top: 1rem; }
+.custom:first-child { border-top: 0; padding-top: 0; }
 .qr { width: min(100%, 11.25rem); height: auto; justify-self: center; }
 .warning { background: #fff4e1; color: #845509; padding: .65rem .8rem; border-radius: .5rem; font-size: .83rem; }
 .address {

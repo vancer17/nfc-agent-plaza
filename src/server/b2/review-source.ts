@@ -1,0 +1,158 @@
+/** 真实店内反馈与商家导入的原评分开保存，工作台统一分页。 */
+import "server-only";
+import { createHash, randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { feedbackKind } from "@/domain/a1/feedback-kind";
+import { REVIEW_PLATFORM_PRESETS } from "@/config/review-platforms";
+import { originalReviewLink } from "@/lib/platform-review-link";
+import {
+  b2ImportRowSchema, type B2Filters, type B2ImportRow, type B2Review,
+} from "@/domain/b2/schema";
+import { ShopError } from "@/server/shops/http";
+import type { StoreFeedback } from "@/server/shops/activity";
+import type { ShopConfig } from "@/domain/shops";
+import { needsAttention } from "./preferences";
+
+/** 新注册的门店可能从未发生顾客到店访问。 */
+export function hasB2FeedbackTable(db: DatabaseSync): boolean {
+  return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='store_feedback'").get();
+}
+
+/** 关联经营者、门店、来源、原文和星级，拦截错配快照。店内没有记录时也允许管理平台评价。 */
+export function b2FeedbackFrom(db: DatabaseSync): string {
+  const internal = hasB2FeedbackTable(db) ? `
+    SELECT visit,shop,payload,rowid AS ordinal,'internal_feedback' AS kind,NULL AS importer,
+      json_extract(payload,'$.submitted') AS received FROM store_feedback
+      WHERE json_extract(payload,'$.score') IN (1,2,3,4,5)
+    UNION ALL` : "";
+  return `FROM (${internal}
+    SELECT id AS visit,shop,payload,rowid AS ordinal,'platform_review' AS kind,owner AS importer,
+      COALESCE(json_extract(payload,'$.submitted'),imported) AS received FROM b2_platform_reviews
+  ) f JOIN shops s ON s.id=f.shop
+  LEFT JOIN b2_reply_tasks t ON t.owner=s.owner AND t.shop=f.shop AND t.source_key='feedback:'||f.visit
+  WHERE s.owner=? AND (f.importer IS NULL OR f.importer=s.owner)
+    AND (t.id IS NULL OR (json_extract(t.payload,'$.mode')='feedback'
+      AND json_extract(t.payload,'$.shopId')=f.shop AND json_extract(t.payload,'$.review.shopId')=f.shop
+      AND json_extract(t.payload,'$.review.id')=f.visit AND json_extract(t.payload,'$.review.sourceKind')=f.kind
+      AND json_extract(t.payload,'$.review.score') IS json_extract(f.payload,'$.score')
+      AND json_extract(t.payload,'$.review.text')=json_extract(f.payload,'$.text')
+      AND (f.kind='internal_feedback' OR (
+        json_extract(t.payload,'$.review.platform')=json_extract(f.payload,'$.platform')
+        AND json_extract(t.payload,'$.review.platformShopId') IS json_extract(f.payload,'$.platformShopId')
+        AND json_extract(t.payload,'$.review.platformReviewId') IS json_extract(f.payload,'$.platformReviewId')
+        AND json_extract(t.payload,'$.review.originalUrl') IS json_extract(f.payload,'$.originalUrl')))))`;
+}
+
+/** 在同一个 SQL 谓词中处理工作台两页的共同条件，计数与详情使用相同的门店权限。 */
+export function workspaceFilter(db: DatabaseSync, filters: B2Filters): { clause: string; values: (number | string)[] } {
+  const values: (number | string)[] = [];
+  let clause = "";
+  if (filters.importId) {
+    clause += " AND f.kind='platform_review' AND json_extract(f.payload,'$.importId')=?";
+    values.push(filters.importId);
+  }
+  if (filters.source === "internal_feedback") clause += " AND f.kind='internal_feedback'";
+  else if (filters.source) {
+    clause += " AND f.kind='platform_review' AND json_extract(f.payload,'$.platform')=?";
+    values.push(filters.source);
+  }
+  const scores = filters.scores ?? filters.score;
+  if (scores === "empty") clause += " AND 0";
+  else if (scores) {
+    // 统一旧版单选和多选。保留数值星级，用 none 区分无评分，分页前合并匹配。
+    clause += " AND COALESCE(json_extract(f.payload,'$.score'),'none') IN (SELECT value FROM json_each(?))";
+    values.push(JSON.stringify(scores.split(",").map(score => score === "none" ? score : Number(score))));
+  }
+  if (filters.days) {
+    clause += " AND julianday(f.received) >= julianday(?)";
+    values.push(new Date(Date.now() - Number(filters.days) * 86_400_000).toISOString());
+  }
+  if (filters.priority) {
+    db.function("b2_attention", { deterministic: true }, (text, draft) => Number(needsAttention(String(text), String(draft ?? ""))));
+    clause += ` AND (json_extract(f.payload,'$.score') <= 2 OR b2_attention(json_extract(f.payload,'$.text'), json_extract(t.payload,'$.draft'))
+      OR json_extract(t.payload,'$.analysis.needsHuman')=1 OR json_array_length(t.payload,'$.questions')>0)`;
+  }
+  return { clause, values };
+}
+
+/** 店内反馈编号来自底层访问号，旧记录没有快照编号时也能关联。 */
+export function asReview(shopId: string, visit: string, payload: string, kind: string): B2Review {
+  if (kind === "platform_review") {
+    const review = JSON.parse(payload) as B2Review & { importId?: string };
+    delete review.importId;
+    return review;
+  }
+  const feedback = JSON.parse(payload) as StoreFeedback;
+  return {
+    id: visit, shopId, shopName: feedback.shopName,
+    sourceKind: "internal_feedback", sourceLabel: "店内反馈", text: feedback.text, contentKind: feedbackKind(feedback),
+    score: feedback.score, submitted: feedback.submitted, pointLabel: feedback.pointLabel, itemName: feedback.itemName,
+  };
+}
+
+/** 平台原评不会创建到店访问或自动起草任务，手动登记和同表重试可重复提交。 */
+export interface B2ImportResult { added: number; duplicates: number; feedbackId?: string; importId?: string; }
+
+/** 绑定编号和外部链接由导入接口解析，入库时再次在写锁下核对分店。 */
+export function saveImportedReviews(
+  db: DatabaseSync, owner: string, shopId: string, input: B2ImportRow[],
+): B2ImportResult {
+  const shop = db.prepare("SELECT config FROM shops WHERE owner=? AND id=?").get(owner, shopId);
+  if (!shop) throw new ShopError(404, "找不到可管理的门店。");
+  const { merchant } = JSON.parse(String(shop.config)) as ShopConfig;
+  const rows = b2ImportRowSchema.array().min(1).max(5000).parse(input);
+  const result: B2ImportResult = { added: 0, duplicates: 0 };
+  const imported = new Date().toISOString();
+  const read = db.prepare("SELECT id,payload FROM b2_platform_reviews WHERE owner=? AND shop=? AND source_key=?");
+  const write = db.prepare("INSERT INTO b2_platform_reviews(id,owner,shop,source_key,payload,imported) VALUES(?,?,?,?,?,?)");
+  const branches = new Map<string, string>();
+  for (const target of merchant.reviewTargets ?? []) {
+    if (target.poiId) branches.set(target.platform, target.poiId);
+  }
+  /** 先统一核对本批次的分店，避免缺少门店编号的行因顺序不同而无法去重。 */
+  for (const { platform, platformShopId } of rows) {
+    if (!platformShopId) continue;
+    if (branches.has(platform) && branches.get(platform) !== platformShopId) {
+      throw new ShopError(422, "平台门店编号不一致，请先核对当前分店。");
+    }
+    branches.set(platform, platformShopId);
+  }
+  for (const row of rows) {
+    const { platform, originalUrl, text, score } = row;
+    const link = originalUrl ? originalReviewLink(originalUrl) : undefined;
+    if (originalUrl && (!link || link.platform !== platform || link.originalUrl !== originalUrl ||
+      (link.platformReviewId && row.platformReviewId && link.platformReviewId !== row.platformReviewId))) {
+      throw new ShopError(422, "原评价链接与当前平台、编号不匹配。");
+    }
+    const platformShopId = branches.get(platform);
+    const platformReviewId = link?.platformReviewId ?? row.platformReviewId;
+    const submitted = row.submitted ? new Date(row.submitted).toISOString() : null;
+    /** 原视频、笔记下可有不同评论，不能把内容链接当作一条评论的唯一编号。 */
+    const identity = platformReviewId ? ["id", platformReviewId] :
+      row.rowKey ? ["row", row.rowKey] : ["manual", originalUrl, submitted, score, text];
+    const key = createHash("sha256").update(JSON.stringify([platform, platformShopId, ...identity])).digest("hex");
+    const prior = read.get(owner, shopId, key);
+    if (prior) {
+      const saved = JSON.parse(String(prior.payload)) as B2Review;
+      if (saved.text !== text || (score !== null && saved.score !== null && saved.score !== score) ||
+        (saved.originalUrl && originalUrl && !link?.platformReviewId && saved.originalUrl !== originalUrl)) {
+        throw new ShopError(409, "相同平台编号的评价内容有差异，请核对原评后再导入。");
+      }
+      result.duplicates++;
+      if (rows.length === 1) result.feedbackId = String(prior.id);
+      continue;
+    }
+    const id = "platform:" + randomUUID();
+    const review: B2Review = {
+      id, shopId, shopName: merchant.name, sourceKind: "platform_review",
+      sourceLabel: REVIEW_PLATFORM_PRESETS.find(option => option.id === platform)!.name,
+      platform, platformShopId, platformReviewId, originalUrl, score, text, submitted, itemName: null, pointLabel: "",
+    };
+    // 在第一条新增时才分配导入编号。即使同一毫秒并发导入，也不会将重复项或其他批次带入回执。
+    result.importId ??= randomUUID();
+    write.run(id, owner, shopId, key, JSON.stringify({ ...review, importId: result.importId }), imported);
+    result.added++;
+    if (rows.length === 1) result.feedbackId = id;
+  }
+  return result;
+}

@@ -11,6 +11,7 @@ import { recordVisit } from "@/server/shops/activity";
 import { createShop, saveShop } from "@/server/shops/store";
 import { reviewReady } from "../../../test/fixtures/review";
 import { B2GenerationError, generateB2Reply } from "./generate";
+import { applyB2Batch, getB2BatchProgress } from "./batch";
 import { claimB2Draft, releaseB2Draft } from "./queue";
 import {
   B2_RUN_LEASE_MS, finishB2Run, getB2Task, getB2Workspace, patchB2Task, saveB2Preferences,
@@ -54,7 +55,7 @@ it("无工作台访问也能起草，顾客重试及高分评价不会重复调�
   submit(store, visit);
   submit(store, visit);
   recordVisit(store.cards[0].cardId, randomUUID(), {
-    score: 3, text: "座位舒适。", tagIds: [store.facts.find(fact => fact.enabled)!.id], itemId: null,
+    score: 5, text: "座位舒适。", tagIds: [store.facts.find(fact => fact.enabled)!.id], itemId: null,
   });
   expect(await advanceB2Draft()).toBe(true);
   submit(store, visit);
@@ -85,6 +86,23 @@ it("关闭期间的首次提交和再次开启后的重发均不会被补跑", a
   submit(store);
   expect(await advanceB2Draft()).toBe(true);
   expect(generateB2Reply).toHaveBeenCalledTimes(1);
+});
+
+it("商家取消批次后主动中止仍在进行的模型请求，不保留错误也不重试", async () => {
+  const store = shop(), shopId = store.merchant.id, feedbackId = randomUUID();
+  recordVisit(store.cards[0].cardId, feedbackId, { score: 5, text: "态度很好。", itemId: null, tagIds: [] });
+  const { batchId } = applyB2Batch("owner", { shopId, action: "draft", items: [{ feedbackId }] });
+  vi.mocked(generateB2Reply).mockImplementationOnce(({ signal }) => new Promise((_, reject) => {
+    signal!.addEventListener("abort", () => reject(new B2GenerationError("cancelled")), { once: true });
+  }));
+  const pending = advanceB2Draft();
+  expect(getB2BatchProgress("owner", { shopId, batchId }).running).toBe(1);
+  applyB2Batch("owner", { shopId, action: "cancel", batchId });
+  await vi.advanceTimersByTimeAsync(1600);
+  expect(await pending).toBe(true);
+  expect(vi.mocked(generateB2Reply).mock.calls[0][0].signal?.aborted).toBe(true);
+  expect(getB2Workspace("owner", shopId).tasks[0]).toMatchObject({ runError: null, run: null, automation: null });
+  expect(await advanceB2Draft()).toBe(false);
 });
 
 it("不同执行器共享并发上限，同店串行，超时重领后拒绝旧租约", () => {

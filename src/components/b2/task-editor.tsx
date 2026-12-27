@@ -3,6 +3,8 @@
 
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactElement } from "react";
 import { ArrowUp, CheckCheck, ChevronDown, Copy, History, LoaderCircle, MessageCircle, RotateCcw, Save, Sparkles, Square, Star } from "lucide-react";
+import { copyText } from "@/lib/clipboard";
+import { ReplyLaunch } from "./reply-launch";
 import { EditorDrawer } from "@/components/merchant-shell/editor-drawer";
 import { LEGACY_B2_DRAFT_REQUEST, b2ReviewFlag, type B2ReviewInput, type B2HandlingStatus, type B2Task, type B2TaskPatch } from "@/domain/b2/schema";
 import { B2ApiError, b2Request, b2Time } from "./api";
@@ -34,22 +36,6 @@ function writeBuffer(key: string, base: string, value: string): void {
     else sessionStorage.setItem(key, JSON.stringify({ base, value }));
   } catch { /* 浏览器禁用存储时仍保留当前组件的编辑内容。 */ }
 }
-/** 非 HTTPS 局域网也可复制；剪贴板写入始终先于任何网络请求。 */
-async function copyText(text: string): Promise<void> {
-  if (window.isSecureContext && navigator.clipboard?.writeText) {
-    try { await navigator.clipboard.writeText(text); return; } catch { /* 继续尝试用户手势下的本地复制。 */ }
-  }
-  const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  const field = document.createElement("textarea");
-  field.value = text; field.readOnly = true; field.setAttribute("aria-hidden", "true");
-  field.style.cssText = "position:fixed;top:0;left:-9999px;opacity:0;font-size:16px";
-  (previous?.closest("dialog") ?? document.body).appendChild(field); field.select(); field.setSelectionRange(0, text.length);
-  let copied = false;
-  try { copied = document.execCommand("copy"); }
-  finally { field.remove(); previous?.focus({ preventScroll: true }); }
-  if (!copied) throw new Error("浏览器未允许复制，请选中回复正文后手动复制。");
-}
-
 /** 任务切换时独立保存组件状态，旧请求不能写入新任务的编辑框。 */
 export function TaskEditor(props: TaskEditorProps): ReactElement {
   return <TaskEditorSession key={props.task.id} {...props} />;
@@ -222,12 +208,12 @@ function TaskEditorSession({ task, onTask, autoGenerate = false, onDismiss, onRe
   }
 
   /** 本地复制完成后再保存同一份正文；后续输入和新版草稿均不会被回执覆盖。 */
-  async function copyDraft(): Promise<void> {
+  async function copyDraft(beforeLaunch = false): Promise<boolean> {
     const value = archived ? snapshot : localDraft.current, needsSave = !archived && value.trim() !== current.current.draft;
-    if (!value.trim() || copyingRef.current) return;
+    if (!value.trim() || copyingRef.current) return false;
     copyingRef.current = true; setCopying(true); setError("");
     try {
-      await copyText(value);
+      if (!await copyText(value, beforeLaunch)) throw new Error("浏览器未允许复制，请选中回复正文后手动复制。");
       if (live.current) setNotice("已复制回复");
       void enqueue(async () => {
         // 剪贴板授权可能耗时；继续输入后不能为登记旧快照而回写旧正文。
@@ -245,8 +231,10 @@ function TaskEditorSession({ task, onTask, autoGenerate = false, onDismiss, onRe
           await patch({ action: "copied", draftVersion: current.current.draftVersion });
         }
       }).catch(() => { if (live.current) setNotice("已复制回复，保存记录暂未同步。"); });
+      return live.current && (archived || localDraft.current === value);
     } catch (failure) {
       if (live.current) setError(failure instanceof Error ? failure.message : "复制未完成，请手动复制正文。");
+      return false;
     } finally { copyingRef.current = false; if (live.current) setCopying(false); }
   }
   /** 当前输入立即写入浏览器暂存。 */
@@ -303,12 +291,15 @@ function TaskEditorSession({ task, onTask, autoGenerate = false, onDismiss, onRe
   const content = <>
     <section className={styles.original} aria-label="顾客反馈原文">
       <div className={styles.meta}>
-        {task.review.score !== null && <span className={styles.rating}><Star size={13} aria-hidden="true" />{task.review.score} 星</span>}
+        {task.review.score !== null ? <span className={styles.rating}><Star size={13} aria-hidden="true" />{task.review.score} 星</span>
+          : <span>无评分</span>}
+        <span>{task.review.sourceKind === "platform_review" ? task.review.sourceLabel :
+          task.review.contentKind === "assisted" ? "店内反馈 · 顾客确认稿" : "店内反馈"}</span>
         <span>{task.review.pointLabel || task.review.shopName}</span>
         {task.review.itemName && <span>{task.review.itemName}</span>}
         {task.review.submitted && <time dateTime={task.review.submitted}>{b2Time(task.review.submitted)}</time>}
         {flag && <span className={styles.flag}>{flag}</span>}
-        {archived && <span className={styles.done}>{task.manuallyRepliedAt ? "已人工回复" : skip ? "无需回复" : "已采纳"}</span>}
+        {archived && <span className={styles.done}>{task.manuallyRepliedAt ? "已人工回复" : skip ? "无需回复" : "已采用"}</span>}
         {task.handlingStatus !== "pending" && <span>{task.handlingStatus === "resolved" ? "已登记解决" : "处理中"}</span>}
       </div>
       <blockquote>{task.review.text}</blockquote>
@@ -336,6 +327,8 @@ function TaskEditorSession({ task, onTask, autoGenerate = false, onDismiss, onRe
           onClick={/** 剪贴板操作独立于审核。 */ (): void => { void copyDraft(); }}>
           <Copy size={14} aria-hidden="true" />复制回复</button>
       </div>
+      {task.review.sourceKind === "platform_review" && !task.manuallyRepliedAt &&
+        <ReplyLaunch review={task.review} copy={() => copyDraft(true)} disabled={!(archived ? snapshot : draft.trim()) || copying} />}
     </section>}
     {!archived && !generating && task.replyNote?.trim() && <p className={styles.replyNote}>{task.replyNote}</p>}
     {saveError && <div className={styles.notice + " " + styles.error} role="alert">
@@ -425,7 +418,7 @@ function TaskEditorSession({ task, onTask, autoGenerate = false, onDismiss, onRe
   if (!onDismiss) return content;
   const controls = !task.manuallyRepliedAt && <div className={styles.decisions}>
     {archived ? <button type="button" className={styles.secondary} disabled={disabled}
-      onClick={/** 将历史决定恢复为待确认。 */ (): void => review("reopen")}>移回待确认</button> : <>
+      onClick={/** 将历史决定恢复为待处理。 */ (): void => review("reopen")}>移回待处理</button> : <>
       <button type="button" className={styles.secondary} disabled={editingBlocked}
         onClick={/** 无稿也允许单条跳过。 */ (): void => review("skip")}>无需回复</button>
       <button type="button" className={styles.primary} disabled={disabled || !draft.trim()}

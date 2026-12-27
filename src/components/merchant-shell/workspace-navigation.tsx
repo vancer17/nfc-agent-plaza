@@ -57,7 +57,7 @@ function DashboardNavigation({ pathname, ...props }: LinksProps) {
   return <NavigationLinks pathname={pathname} shop={shop} all={all} {...props} />;
 }
 
-/** 待确认角标按当前可见的导航及经营范围读取。失败时隐藏，切换经营范围时取消旧请求。 */
+/** 待审核角标按当前可见的导航及经营范围读取。失败时隐藏，切换经营范围时取消旧请求。 */
 function PendingReplies({ query, drawer }: { query: string; drawer: boolean }): ReactElement | null {
   const [count, setCount] = useState(0);
   useEffect(/** 抽屉按打开时加载，桌面导航只在可见时请求。 */ () => {
@@ -93,7 +93,7 @@ function PendingReplies({ query, drawer }: { query: string; drawer: boolean }): 
     };
   }, [query, drawer]);
   if (!count) return null;
-  return <span role="status" aria-label={count + " 条回复待确认"} title={count + " 条回复待确认"}
+  return <span role="status" aria-label={count + " 条回复待审核"} title={count + " 条回复待审核"}
     className="ml-auto inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-blue-600 px-1.5 text-xs font-semibold text-white">
     {count > 99 ? "99+" : count}
   </span>;
@@ -127,7 +127,7 @@ function NavigationLinks({ pathname, shop: candidate, all, onSelect, overviewOnl
         <section key={group.label} aria-label={group.label}>
           <p className="b-nav-group-label">{group.label}</p>
           <ul>
-            {group.items.map(/** 仅评价回复入口读取待确认数量。 */ ({ href, label, icon: Icon }) => (
+            {group.items.map(/** 仅评价回复入口读取待审核数量。 */ ({ href, label, icon: Icon }) => (
               <li key={href}>
                 <Link
                   href={scopedHref(href)}

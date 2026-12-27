@@ -132,6 +132,7 @@ export function EntryEditor({ shop, saved, onChange, onEditTags, uploading, onUp
   const addPoint = useRef<HTMLButtonElement>(null);
   const rows = pointRows(saved.cards, shop.cards);
   const full = shop.cards.length >= SHOP_ENTRY_LIMITS.maxPoints;
+  const platformsChanged = JSON.stringify(shop.merchant.reviewTargets) !== JSON.stringify(saved.merchant.reviewTargets);
 
   useImperativeHandle(ref, /** 仅向保存校验公开具体的纠错入口。 */ () => ({
     /** 查找需要补全名称的点位并进入编辑。 */
@@ -216,6 +217,8 @@ export function EntryEditor({ shop, saved, onChange, onEditTags, uploading, onUp
             {app.id === "a3" && <button type="button" className={styles.textAction} aria-haspopup="dialog"
               onClick={/** 进入入会偏好设置。 */ () => setEditing({ kind: "preference", validate: false })}>偏好问题</button>}
           </div>
+          {app.id === "a1" && platformsChanged &&
+            <p role="status" className={layout.platformNotice}>评价平台已更新，保存门店后生效。</p>}
         </div>;
       })}
     </section>
@@ -260,7 +263,7 @@ export function EntryEditor({ shop, saved, onChange, onEditTags, uploading, onUp
     {editing?.kind === "preference" && <PreferenceDrawer initial={shop.memberPreference ?? DEFAULT_MEMBER_PREFERENCE}
       validateOnOpen={editing.validate} onDismiss={dismiss}
       onApply={/** 偏好题独立于碰入会的开放状态。 */ memberPreference => apply({ memberPreference })} />}
-    {editing?.kind === "platforms" && <PlatformDrawer merchant={shop.merchant}
+    {editing?.kind === "platforms" && <PlatformDrawer merchant={shop.merchant} savedTargets={saved.merchant.reviewTargets}
       validateOnOpen={editing.validate} onDismiss={dismiss}
       onApply={/** 保留门店的其他资料。 */ reviewTargets => apply({ merchant: { ...shop.merchant, reviewTargets } })} />}
   </div>;

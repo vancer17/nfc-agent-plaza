@@ -19,7 +19,7 @@ export function B1FunnelPanel({ evidence, openDetailsInNewTab=false }: { evidenc
   ];
   return <section className={styles.funnel} aria-label="到店评价任务">
     <h3>到店评价任务</h3>
-    <p>自 {diagnosisTimeFormat.format(new Date(funnel.since))} 起统计。选择评分后开始，确认评价草稿或提交内部反馈后完成。</p>
+    <p>自 {diagnosisTimeFormat.format(new Date(funnel.since))} 起统计。选择评分后开始，发送给商家后完成。平台点击单独统计。</p>
     <table className={styles.points}><thead><tr><th>周期</th><th>开始</th><th>已完成</th><th>完成率</th></tr></thead><tbody>
       {periods.map(({ name, data, href }) => <tr key={name}>
         <th scope="row">{name} · {coverageName(data.coverage)}</th>

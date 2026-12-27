@@ -52,7 +52,7 @@ function fill(name: string, value: string): void {
   fireEvent.change(screen.getByLabelText(name), { target: { value } });
 }
 
-/** 确保项目清单只有单一入口，标签导入集中于应用设置。 */
+/** 确保项目清单只有单一入口，全店标签集中于应用设置。 */
 it("空项目列表没有重复的全店标签卡片", (): void => {
   const change = mount();
   expect(screen.getByRole("heading", { name: /本店项目/ })).toBeVisible();
@@ -65,13 +65,14 @@ it("空项目列表没有重复的全店标签卡片", (): void => {
   expect(change).not.toHaveBeenCalled();
 });
 
-/** 旧标签不因导入模板启用或重建。 */
-it("全店模板需显式导入并应用，同名停用标签及专属标签均保留", (): void => {
+/** 手工维护标签不会启用或重建旧标签。 */
+it("不提供行业模板，手动添加维度时停用及专属标签均保留", (): void => {
   const change = vi.fn<(shop: ShopConfig) => void>();
   render(<StoreTagEditor shop={original} onChange={change} onDismiss={vi.fn()} />);
-  fill("评价模板（可选）", "restaurant-general");
-  click("导入模板");
-  expect(screen.getByText("口味满意")).toBeVisible();
+  expect(screen.queryByText("导入模板")).toBeNull();
+  click("添加标签");
+  fill("标签内容", "等位");
+  fill("统计维度（选填）", "效率");
   expect(change).not.toHaveBeenCalled();
   click("应用到草稿");
   const next = change.mock.calls[0][0];

@@ -1,0 +1,80 @@
+/* 经营端与顾客端共享的图片选择与候选确认。 */
+.stack { display: grid; min-width: 0; grid-template-columns: minmax(0,1fr); gap: .65rem; text-align: left; }
+.controls { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem; }
+.tool {
+  min-width: 0; min-height: 2.7rem; display: inline-flex; align-items: center; justify-content: center; gap: .4rem;
+  border: 1px solid #d5dce6; padding: .55rem .85rem; border-radius: .7rem; cursor: pointer;
+  font-size: .89rem; line-height: 1.45; color: #344054; font-weight: 500; background: #fff; overflow-wrap: anywhere;
+}
+.tool svg { flex: none; }
+.tool[aria-pressed=true], .tool:hover:not(:disabled) { border-color: var(--accent); color: var(--accent-deep); background: #eff5ff; }
+.tool:disabled { opacity: .55; cursor: not-allowed; }
+.note, .error { overflow-wrap: anywhere; color: #586781; font-size: .84rem; line-height: 1.65; text-align: left; }
+.error { color: #a13428; }
+.preview { display: flex; align-items: center; gap: .75rem; font-size: .84rem; }
+.preview img { width: 4rem; height: 4rem; border-radius: .55rem; object-fit: contain; background: #eef2f8; }
+.preview span { flex: 1; min-width: 0; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.preview button { display: grid; place-items: center; width: 2.7rem; height: 2.7rem; }
+.album { display: grid; grid-template-columns: repeat(auto-fill,minmax(4.3rem,1fr)); gap: .4rem; max-height: 15rem; overflow-y: auto; padding: .2rem; }
+.album button { padding: .15rem; border: 2px solid transparent; border-radius: .5rem; }
+.album button[aria-pressed=true] { border-color: var(--accent); }
+.album img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: .3rem; }
+.item, .dimension { align-items: center; display: grid; gap: .5rem; grid-template-columns: 1.3rem minmax(0,1fr); }
+.item { grid-template-columns: 1.3rem minmax(0,1fr) minmax(6rem,25%); background: #f7f9fd; border-radius: .65rem; padding: .8rem; }
+.item > label:last-child { grid-column: 2 / -1; }
+.item input[type=checkbox], .dimension input[type=checkbox] { width: 1.08rem; height: 1.08rem; accent-color: var(--accent); }
+@media (max-width: 400px) {
+  .item { grid-template-columns: 1.3rem minmax(0,1fr); padding: .55rem; }
+  .item > label { grid-column: 2; }
+}
+
+/* 评价输入框内独立一行，换图选项和校验提示不挤占字数或输入区域。 */
+.experience {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: .4rem;
+  align-items: center;
+  container-type: inline-size;
+}
+.count {
+  grid-area: 1 / 2;
+  color: #64748b;
+  font-size: .75rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.experience .controls, .attachment {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .4rem;
+  align-items: center;
+}
+.experience .controls[hidden] { display: none; }
+.attachment + .controls, .experience .error { grid-column: 1 / -1; }
+.experience .tool, .changePhoto, .removePhoto {
+  min-width: 44px;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .4rem;
+  border-radius: .7rem;
+  font-size: .875rem;
+  font-weight: 500;
+  color: var(--accent-deep);
+}
+.experience .tool {
+  padding: .4rem .75rem;
+  border: 0;
+  background: #eef4ff;
+}
+.experience .tool:hover:not(:disabled) { background: #dfeaff; }
+.changePhoto img { width: 40px; height: 40px; border-radius: .55rem; object-fit: cover; }
+.removePhoto { color: #586781; }
+.removePhoto:hover:not(:disabled) { background: #f1f5f9; }
+@container (max-width: 15rem) {
+  .experience .tool { padding-inline: .45rem; gap: .25rem; }
+}
+@container (max-width: 13.5rem) {
+  .experience .tool span { display: none; }
+}

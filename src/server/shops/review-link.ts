@@ -16,6 +16,12 @@ export const REVIEW_HOST = {
   DOUYIN_SHORT: "v.douyin.com",
   /** 抖音地点详情。 */
   DOUYIN: "aweme.snssdk.com",
+  /** 小红书分享短链。 */
+  XHS_SHORT: "xhslink.com",
+  /** 小红书国内短链。 */
+  XHS_SHORT_CN: "xhslink.cn",
+  /** 小红书地点详情。 */
+  XHS: "www.xiaohongshu.com",
 } as const;
 const hosts = new Set<string>(Object.values(REVIEW_HOST));
 
@@ -60,9 +66,13 @@ export function inspectReviewLink(url: URL, signal: AbortSignal): Promise<string
       if (statusCode === 200) resolve(undefined);
       else if (headers.location && statusCode && [301, 302, 303, 307, 308].includes(statusCode)) resolve(headers.location);
       else if (statusCode === 404 || statusCode === 410) reject(new ShopError(422, "门店链接已失效，请重新分享。"));
+      else if (statusCode === 429) reject(new ShopError(429, "平台请求过于频繁，请稍后重试。"));
+      else if (statusCode === 401 || statusCode === 403) reject(new ShopError(502, "平台限制了访问，请在 App 内重新分享门店。"));
       else reject(new ShopError(502, "平台暂时无法访问，请稍后重试。"));
     }).once("error", /** 不暴露网络错误中的原始链接及请求细节。 */ (): void => {
-      reject(new ShopError(signal.aborted ? 504 : 502, "暂时无法访问评价平台，请稍后重试。"));
+      reject(signal.aborted
+        ? new ShopError(504, "解析门店链接超时，请稍后重试。")
+        : new ShopError(502, "暂时无法访问评价平台，请稍后重试。"));
     });
   });
 }
