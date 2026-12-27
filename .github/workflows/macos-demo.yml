@@ -1,4 +1,4 @@
-# 只在独立打包分支和手动触发的干净 Apple Silicon 主机上生成无凭证制品。
+# 只在独立打包分支和手动触发的干净 Mac 主机上生成无凭证制品。
 name: macOS 演示版
 on:
   workflow_dispatch:
@@ -53,5 +53,20 @@ jobs:
           name: Agent-Plaza-arm64-template
           path: build/output/
           compression-level: 0
+          retention-days: 2
+          if-no-files-found: error
+  menu:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: 通用菜单交叉编译及安装钩子、钥匙串验证
+        run: bash scripts/macos/verify-menu.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Agent-Plaza-menu
+          path: ${{ runner.temp }}/menu.tar.gz
           retention-days: 2
           if-no-files-found: error

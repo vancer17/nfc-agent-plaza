@@ -273,3 +273,12 @@ next-env.d.ts
 *.sqlite-journal
 *.sqlite3-journal
 *.db-journal
+
+# 私有演示安装器及本机签名材料
+*.pkg
+*.pkg.*
+*.dmg
+*.p12
+*.mobileprovision
+*.keychain-db
+bootstrap.env

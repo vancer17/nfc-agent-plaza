@@ -97,7 +97,7 @@ async function main() {
   const media = mediaEnvironment(resources, root, config.media);
   let lanUrl = "";
   if (config.lanEnabled) {
-    try { lanUrl = await startLan(root, address(config.lanAddress), port); }
+    try { lanUrl = (await startLan(root, address(config.lanAddress), port)).origin; }
     catch { console.warn("手机访问未能启动，请检查局域网与端口 3190。"); }
   }
   const ai = Boolean(process.env.ALIBABA_API_KEY);
@@ -115,7 +115,7 @@ async function main() {
   save(state, { pid: process.pid, lanUrl: lanUrl || undefined, lanEnabled: config.lanEnabled,
     capabilities: { text: ai, vision: ai, reply: ai, video: !!media.A2_LIANJING_BASE_URL,
       diagnosis: !!media.QWENPAW_DATA_API_TOKEN, replay: existsSync(join(resources, "bin/uv")) } });
-  await import("../../server.js");
+  await import(new URL("../../server.js", import.meta.url).href);
 }
 
 try { await main(); }

@@ -58,15 +58,16 @@ function certificate(dir, host) {
 export function publicPath(path) {
   if (!/^\/[A-Za-z0-9_./~-]*$/u.test(path) || path.includes("//") || path.split("/").includes("..")) return false;
   return /^\/(?:s|t|images|a2|_next\/static|api\/(?:a2|a3|stores|shop-map|shop-photos|shop-visits|vision))\//u.test(path) ||
-    /^\/(?:agents\/(?:experience-assistant|tap-video|tap-member)|api\/generate|favicon.ico)$/u.test(path);
+    /^\/(?:agents\/(?:experience-assistant|tap-video|tap-member)|api\/generate|favicon\.ico)$/u.test(path);
 }
 
 /** 转发白名单内的顾客数据流，不携带管理会话、转发头或内部路由标头。
  * @param {string} home 数据根目录 @param {string} ip 选定网卡 @param {number} port 本机工作台
- * @returns {Promise<string>} 顾客入口 */
-export async function startLan(home, ip, port) {
-  const host = ip + ":3190";
-  const origin = "https://" + host;
+ * @param {number} [listenPort] 测试使用临时端口
+ * @returns {Promise<{server:import("node:https").Server,origin:string}>} 顾客入口与服务句柄 */
+export async function startLan(home, ip, port, listenPort = 3190) {
+  let host = "";
+  let origin = "";
   const server = createServer(certificate(join(home, "lan"), ip),
     /** 每个连接都核对服务地址和提交来源。 */ (req, res) => {
       const path = req.url?.split("?")[0] || "";
@@ -96,7 +97,11 @@ export async function startLan(home, ip, port) {
       res.on("close", /** 顾客取消生成时中止上游。 */ () => target.destroy());
       req.pipe(target);
     });
-  server.listen(3190, ip);
+  server.listen(listenPort, ip);
   await once(server, "listening");
-  return origin;
+  const endpoint = server.address();
+  if (!endpoint || typeof endpoint === "string") throw new Error("手机服务启动失败");
+  host = ip + ":" + endpoint.port;
+  origin = "https://" + host;
+  return { server, origin };
 }
