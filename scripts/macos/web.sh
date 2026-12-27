@@ -9,6 +9,11 @@ cp -R .next/standalone/.next/. "$web/.next/"
 cp -R .next/standalone/node_modules/. "$web/node_modules/"
 cp -R .next/static "$web/.next/"
 cp -R public "$web/"
+# Snowflake SDK 会携带其他平台的二进制。独立安装器只使用 Darwin arm64 插件。
+binaries="$web/node_modules/snowflake-sdk/dist/lib/minicore/binaries"
+if [[ "$(uname -sm)" = 'Darwin arm64' && -d "$binaries" ]]; then
+  find "$binaries" -type f -name '*.node' ! -name '*.darwin-arm64.node' -delete
+fi
 for name in yaml zod playwright-core; do
   rm -rf "$web/node_modules/$name"
   cp -R "node_modules/$name" "$web/node_modules/"

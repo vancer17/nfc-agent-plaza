@@ -108,7 +108,7 @@ async function main() {
   Object.assign(process.env, {
     HOME, USER: USER || "", LOGNAME: LOGNAME || "", LANG: LANG || "en_US.UTF-8",
     PATH, TMPDIR: TMPDIR || "/tmp", NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1",
-    HOSTNAME: "127.0.0.1", PORT: String(port), CUSTOMER_PUBLIC_ORIGIN: lanUrl,
+    PLAZA_MACOS_DEMO: "1", HOSTNAME: "127.0.0.1", PORT: String(port), CUSTOMER_PUBLIC_ORIGIN: lanUrl,
     ALIBABA_API_KEY: ALIBABA_API_KEY || "", B1_BAIDU_MAP_AK: B1_BAIDU_MAP_AK || "",
     SHOP_DATA_DIR: join(data, "shop-data"), A2_DATA_DIR: join(data, "a2-data"),
     A2_CUTOUT_RUNTIME: join(root, "cutout"), ...media,

@@ -331,6 +331,7 @@ export function getServerRuntimeConfig() {
       visionSnapshotPort: envPort("MONITOR_VISION_SNAPSHOT_PORT", file.monitor.vision.snapshotPort),
     },
     identity: {
+      macDemo: env("PLAZA_MACOS_DEMO") === "1",
       demoMerchantOwner: env("DEMO_MERCHANT_OWNER") ?? file.security.demoMerchantOwner ?? null,
       demoContentOwner: env("DEMO_CONTENT_OWNER") ?? file.security.demoContentOwner ?? null,
       anonymousSessionTtlHours: envInteger(

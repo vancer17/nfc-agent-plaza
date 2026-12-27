@@ -2,6 +2,7 @@ import { headers } from "next/headers";
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { ArrowLeft } from "lucide-react";
+import { getServerRuntimeConfig } from "@/config/runtime";
 import { getSessionInfo } from "@/server/merchant-context";
 import { PlazaBrand } from "@/components/merchant-shell/top-navigation";
 import { LoginForm } from "@/components/auth/login-form";
@@ -25,7 +26,7 @@ export default async function LoginPage({ searchParams }: { searchParams: Promis
       </div>
     </header>
     <main className={styles.stage}>
-      <LoginForm setup={setup} canSetup={canSetup} next={next} expired={query.expired === "1"} />
+      <LoginForm macDemo={getServerRuntimeConfig().identity.macDemo} setup={setup} canSetup={canSetup} next={next} expired={query.expired === "1"} />
     </main>
   </div>;
 }

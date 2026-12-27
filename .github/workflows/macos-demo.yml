@@ -50,10 +50,12 @@ jobs:
           node --test scripts/macos/*.test.mjs
           npm run build
       - name: 生成无凭证安装模板
+        id: package
         run: bash scripts/macos/package.sh
       - name: 在临时 Mac 上装配样例并验证安装、重启、升级及离线扩展
         run: bash scripts/macos/verify-install.sh
       - name: 仅保留原始无凭证模板与摘要
+        if: "!cancelled() && steps.package.outcome == 'success'"
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: Agent-Plaza-arm64-template

@@ -9,6 +9,8 @@ resources="${1:?请提供 Contents/Resources 绝对路径}"
 engine="$resources/media/openchatcut"
 commit=72ddb3300cda4ed31cbd0bccbfc94fb29b8cffca
 temp=$(mktemp -d)
+# macOS 的 /var 指向 /private/var。npm 与打包器必须使用同一个实际项目路径。
+temp=$(cd "$temp" && pwd -P)
 trap 'rm -r "$temp"' EXIT
 mkdir -p "$resources/media"
 [[ ! -e "$engine" && ! -e "$resources/media/chromium" ]]
@@ -33,10 +35,10 @@ mkdir "$temp/stage"
 git -C "$temp/source" archive "$commit" -- cli remotion src server shared config assets/fonts assets/luts \
   assets/branding assets/model-capabilities assets/templates assets/icons.svg assets/thumbnails \
   'tsconfig*.json' 'LICENSE*' package.json package-lock.json | tar -x -C "$temp/stage"
-npm ci --prefix "$temp/stage" --no-audit --no-fund --ignore-scripts
 # 预编译渲染网页，运行时复制到任务目录。安装在 /Applications 后无需写入应用包。
 (
-  cd "$temp/stage"
+  cd -P "$temp/stage"
+  npm ci --no-audit --no-fund --ignore-scripts
   node --input-type=module -e 'import { prebuildServeBundle } from "./remotion/serve-bundle.mjs"; await prebuildServeBundle(process.cwd()+"/plaza-render")'
 )
 # Web 只执行 CLI 和渲染器，不装桌面 IDE、本地语音模型或 Copilot 等无消费者的大型模块。

@@ -89,6 +89,12 @@ describe("经营端身份", () => {
     expect(screen.getByLabelText("用户名")).toHaveValue(user.username);
   });
 
+  it("Mac 演示版在本机创建首个账号时不提示接管已有数据", () => {
+    render(<LoginForm {...login} macDemo setup canSetup />);
+    expect(screen.getByText(/演示数据保存在这台 Mac/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "创建账号" })).toBeEnabled();
+  });
+
   it.each(["setup", "register", "recover"])("%s 需要确认保存恢复码才能继续", async mode => {
     const request = vi.fn().mockResolvedValue(Response.json({ user, recoveryCode: "SAVE-ME" }));
     vi.stubGlobal("fetch", request);

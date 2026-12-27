@@ -4,6 +4,19 @@
 
 视频剪辑、预览、H.264 导出和经营报告排版使用应用包内的 FFmpeg、ffprobe、Chromium 与 OpenChatCut。首次运行无需另装浏览器或编辑器。渲染使用预编译网页，各任务的素材链接放在各自的临时目录。进程结束后由内核释放对应作品锁。
 
+## 可选的人物和商品抠像
+
+只有剪辑台的背景替换需要这项扩展。请退出应用，在 Apple Silicon Mac 的原生终端用演示账号安装。先准备 Xcode 命令行工具和 ARM 版 [Homebrew](https://brew.sh/zh-cn/)。若尚未安装命令行工具，先运行 `xcode-select --install` 并等待安装结束。
+
+```sh
+brew install opencv@4 onnxruntime
+bash "/Applications/Agent Plaza.app/Contents/Resources/web/scripts/macos/cutout.sh"
+```
+
+脚本使用应用自带的 uv 准备独立的 Python 3.12，使用 [OpenCV 4](https://formulae.brew.sh/formula/opencv@4) 和 [ONNX Runtime](https://formulae.brew.sh/formula/onnxruntime) 编译本机工具。首次安装需要联网，从 GitHub、PyPI 和 Hugging Face 下载依赖与模型。版本、模型摘要及许可见[抠像说明](../../scripts/a2-cutout/README.md)。安装完成后保留 cuttingfloor 源码及许可证。请保留这两个 Homebrew 库，供本机工具在运行时加载。
+
+脚本用合成视频分别检查人物和商品模型。自检成功后，扩展位于 `~/Library/Application Support/Agent Plaza/cutout`。重新打开应用即可离线使用。商品抠像的内存峰值可接近 6 GiB，建议先用短片测试。若升级系统库后需要重装，请退出应用、移走原 `cutout` 目录，再执行安装命令。卸载扩展也只需在退出应用后移走该目录，门店和素材仍保留。
+
 ## 连接外部服务
 
 首次启动使用空的服务配置。通过菜单栏打开用户私有的 `settings.json`，只修改其中的 `media` 对象，保存后重启。此文件含账号时必须仅当前用户可读写，不随应用包、门店快照或日志对外分发。独立连镜和经营资料服务可以分别配置，未使用的字段保留初始值。

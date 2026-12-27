@@ -15,8 +15,8 @@ const descriptions = {
   recover: "重设密码后，其他设备将退出登录。",
 };
 
-export function LoginForm({ setup, canSetup, next, expired }: {
-  setup: boolean; canSetup: boolean; next: string; expired: boolean;
+export function LoginForm({ setup, canSetup, next, expired, macDemo = false }: {
+  setup: boolean; canSetup: boolean; next: string; expired: boolean; macDemo?: boolean;
 }) {
   const [mode, setMode] = useState<Mode>(setup ? "register" : "login");
   const [error, setError] = useState("");
@@ -71,9 +71,12 @@ export function LoginForm({ setup, canSetup, next, expired }: {
     <button className="b-button-secondary mt-5 w-full" type="button" onClick={() => window.location.reload()}>已完成初始化，刷新页面</button>
   </section>;
 
+  const setupHelp = macDemo ? "门店和演示数据保存在这台 Mac 上。创建账号后即可添加门店。" :
+    "已有门店、监控配置和历史客流数据将归入此账号。其他设备可使用同一账号登录。";
+  const setupAction = macDemo ? "创建账号" : "创建账号并绑定门店";
   return <section className={styles.panel}>
     <h1>{setup ? "创建首个账号" : titles[mode]}</h1>
-    <p className={styles.help}>{setup ? "已有门店、监控配置和历史客流数据将归入此账号。其他设备可使用同一账号登录。" : descriptions[mode]}</p>
+    <p className={styles.help}>{setup ? setupHelp : descriptions[mode]}</p>
     {expired && mode === "login" && <p className={styles.notice} role="status">登录已失效，请重新登录。</p>}
     <form key={mode} method="post" className={styles.form} onSubmit={submit} aria-busy={busy}>
       {mode === "register" && <label className={styles.field}>显示名称
@@ -94,7 +97,7 @@ export function LoginForm({ setup, canSetup, next, expired }: {
       </div>
       {error && <p className={styles.error} role="alert">{error}</p>}
       <button type="submit" disabled={busy} className="b-button-primary">
-        {busy ? "正在提交…" : setup ? "创建账号并绑定门店" : actions[mode]}
+        {busy ? "正在提交…" : setup ? setupAction : actions[mode]}
       </button>
     </form>
     {!setup && <div className={styles.footer}>

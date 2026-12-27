@@ -73,9 +73,14 @@ download birefnet-lite.onnx models/birefnet-lite.onnx
 # 一段无人物的合成视频。退出码 3 表示模型完成推理但未找到主体，属正常结果。
 ffmpeg -v error -nostdin -f lavfi -i color=s=128x128:r=30 -frames:v 2 -c:v libx264 build/input.mp4
 for subject in people product; do
+  status=0
   bin/python3 -I "$scripts/a2-cutout/render.py" --runtime "$stage" --subject "$subject" \
-    --source build/input.mp4 --output "build/$subject.mp4" --color '#ffffff' --start 0 --frames 2 ||
-    [[ $? = 3 ]] || fail "前景模型自检失败 $subject"
+    --source build/input.mp4 --output "build/$subject.mp4" --color '#ffffff' --start 0 --frames 2 \
+    2>build/render.log || status=$?
+  if [[ $status != 0 && $status != 3 ]]; then
+    cat build/render.log >&2
+    fail "前景模型自检失败 $subject"
+  fi
 done
 rm -rf build
 bin/python3 -I -c 'import os, sys; os.rename(os.getcwd(), sys.argv[1])' "$runtime"

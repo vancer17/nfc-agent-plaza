@@ -138,12 +138,15 @@ try {
   await run(true, /** 验证初始数据、单实例锁、管理权限与 FFmpeg 实际上传。 */ async () => {
     maintenance("serve", true);
     maintenance("reset", true);
-    await (await request("/login", 200)).body?.cancel();
+    assert.match(await (await request("/login", 200)).text(), /演示数据保存在这台 Mac/);
     await (await request(shops, 401)).body?.cancel();
     await authenticate("register");
     assert.equal((await (await request(shops, 200)).json()).shops.length, 0, "新安装应为零门店");
     const result = await (await request(shops, 201, { name: "演示门店", category: "other" })).json();
     id = result.shop.merchant.id;
+    const workspace = await (await request("/api/b2/workspace?tab=history", 200)).json();
+    assert.equal(workspace.currentShop.id, id);
+    assert.deepEqual([workspace.historyCount, workspace.pendingCount, workspace.tasks.length], [0, 0, 0]);
     const form = new FormData();
     form.set("file", new Blob([await readFile(join(cwd, "public/a2/beef.webp"))], { type: "image/webp" }), "sample.webp");
     photo = (await (await request(shops + "/" + id + "/photos", 201, form)).json()).photo.id;
