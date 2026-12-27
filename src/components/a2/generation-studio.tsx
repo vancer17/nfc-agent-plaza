@@ -42,6 +42,11 @@ function inProgress(job: A2GenerationJob) {
   return ["queued", "planning", "rendering", "finalizing"].includes(job.status);
 }
 
+/** 区分原任务可恢复的暂停与已经确认的生成失败。 */
+function statusLabel(job: A2GenerationJob): string {
+  return job.canResume ? "出片已暂停" : labels[job.status];
+}
+
 /** 保留 HTTP 状态，匿名会话结束时停止重试而不是继续重连旧任务。 */
 class GenerationRequestError extends Error {
   constructor(public readonly status: number, message: string) { super(message); }
@@ -51,8 +56,13 @@ function sessionExpired(error: unknown): boolean {
   return error instanceof GenerationRequestError && error.status === 401;
 }
 
+/** 读取分镜和任务 API 响应。只有明确拒绝的新建请求才能提示尚未建单。 */
 async function readJson<T>(response: Response): Promise<T> {
   const data = await response.json().catch(() => null);
+  if (response.status === 503 && data?.code === "generation_not_ready") {
+    throw new GenerationRequestError(response.status,
+      (typeof data.error === "string" ? data.error : "短片生成暂时不可用。") + "尚未创建任务，已保留你的创作内容。");
+  }
   if (!response.ok || !data) throw new GenerationRequestError(response.status, data?.error || "暂时无法获取出片任务，请稍后重试。");
   return data as T;
 }
@@ -240,23 +250,28 @@ export function GenerationStudio({ surface, cardId, merchantId, merchantName, in
     </div>
     {listError ? <p className={shared.error} role="alert">{listError} <button className={shared.button} type="button"
       onClick={() => setAttempt(n => n + 1)}>重新读取</button></p> : !catalog && <p role="status" className={styles.hint}>正在读取素材和生成记录…</p>}
-    {error && <p role="alert" className={shared.error}>{error}</p>}
+    {error && active && <p role="alert" className={shared.error}>{error}</p>}
     {catalog && !active && <div hidden={tab !== "create"}>
       <GenerationForm merchantId={merchantId} merchantName={merchantName} assets={assets} photos={catalog.merchantPhotos} logos={catalog.logos}
-        retryJob={retryJob} busy={busy} onUpload={onUpload} onStart={start}/>
+        retryJob={retryJob} busy={busy} submitError={error} onUpload={onUpload} onStart={start}/>
     </div>}
     {tab === "create" && active && <article className={styles.result}>
       <div className={styles.resultHeading}>
         <div><small className={styles.hint}>{dateOf(active)} · {merchantName}{referenceLabel(active)}</small>
           <h2 role="status">{inProgress(active) ? <LoaderCircle className={styles.spinner} size={20}/> :
-            active.status === "succeeded" ? <Check size={20}/> : <Film size={20}/>} {labels[active.status]}</h2></div>
+            active.status === "succeeded" ? <Check size={20}/> : <Film size={20}/>} {statusLabel(active)}</h2></div>
         <button type="button" className={shared.button} disabled={busy} onClick={() => show(null)}>
-          <Plus size={16}/>{active.status === "failed" ? "调整后再拍" : "创作另一条"}</button>
+          <Plus size={16}/>{active.status === "failed" && !active.canResume ? "调整后再拍" : "创作另一条"}</button>
       </div>
       {active.status !== "failed" && <JobSteps job={active}/>}
-      {inProgress(active) && <p className={styles.hint}>可以离开此页，稍后从「我的成片」查看进度。</p>}
+      {inProgress(active) && <p className={styles.hint}>{active.error ?
+        active.error + "系统会自动重试。" : "可以离开此页，稍后从「我的成片」查看进度。"}</p>}
       {pollError && <p className={shared.notice} role="status">{pollError}</p>}
       {active.status === "failed" && <><p className={shared.error} role="alert">{active.error || "生成任务未完成，可调整拍摄想法后再试。"}</p>
+        {active.canResume && <button type="button" className={shared.primary} disabled={busy}
+          onClick={/** 恢复原任务，不新建项目。 */ (): void => {
+            void send("/api/a2/generations/" + active.id + "?cardId=" + encodeURIComponent(cardId), {resume:true});
+          }}>继续原任务</button>}
         {active.canRecoverOutput && <button type="button" className={shared.primary} disabled={busy}
           onClick={() => void send("/api/a2/generations/" + active.id + "?cardId=" + encodeURIComponent(cardId), {retryOutput:true})}><Download size={16}/>重新取回成片</button>}</>}
       <div className={active.status === "succeeded" && active.asset ? styles.delivery : undefined}>
@@ -281,7 +296,7 @@ export function GenerationStudio({ surface, cardId, merchantId, merchantName, in
         <button type="button" className={shared.button} onClick={() => show(null)}><ArrowLeft size={15}/>去创作第一条</button></div> :
         <ul className={styles.recordList}>{catalog.jobs.map(job => <li key={job.id}>
           <div className={styles.recordText}><strong>{job.autoCreative ? "AI 自由发挥" : job.intent.split("\n").filter(Boolean).at(-1) || "到店短片"}</strong>
-            <small>{dateOf(job)} · {labels[job.status]}{referenceLabel(job)}</small></div>
+            <small>{dateOf(job)} · {statusLabel(job)}{referenceLabel(job)}</small></div>
           <div className={shared.actions}><button className={shared.button} type="button" disabled={busy} onClick={() => show(job.id)}>
             {job.status === "succeeded" ? "查看成片" : "查看任务"}<ChevronRight size={14}/></button>
             {job.status === "succeeded" && <EditorLink surface={surface} basePath={basePath} returnShop={returnShop} job={job} cardId={cardId} works={works}/>}</div>

@@ -5,12 +5,12 @@
 
 http://127.0.0.1:8781 {
 	bind 127.0.0.1
-	@map {
+	@b1 {
 		method POST
-		path /api/b1/map-tools
+		path /api/b1/map-tools /api/b1/store-tools
 	}
-	handle @map {
-		reverse_proxy 127.0.0.1:3000 {
+	handle @b1 {
+		reverse_proxy 127.0.0.1:{$B1_WEB_PORT:3000} {
 			flush_interval -1
 		}
 	}

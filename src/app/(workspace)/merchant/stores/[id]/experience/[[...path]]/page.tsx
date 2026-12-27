@@ -8,6 +8,7 @@ import { ExperienceFlow } from "@/components/a1/experience-flow";
 import { VideoStudio } from "@/components/a2/video-studio";
 import { MemberFlow } from "@/components/a3/member-flow";
 import { AgentExperienceLayout } from "@/components/agent-experience/agent-experience-layout";
+import { ReviewSetupHint } from "@/components/agent-experience/review-setup-hint";
 import { merchantDestination, merchantExperienceHref } from "@/components/agent-experience/merchant-experience";
 import { readSource, type StudioSearch } from "@/components/c1/navigation";
 import { NewProject } from "@/components/c1/new-project";
@@ -16,7 +17,7 @@ import { ProjectPage } from "@/components/c1/project-page";
 import { workspaceAppHref, workspaceOverviewHref } from "@/components/merchant-shell/navigation-items";
 import { Storefront } from "@/components/shops/storefront";
 import { isShopAppOpen, publicShop, SHOP_APPLICATIONS } from "@/domain/shops";
-import { resolveMerchantContext } from "@/server/merchant-context";
+import { requireWorkspace } from "@/server/auth/page";
 import { ShopError } from "@/server/shops/http";
 import { getShopStorefrontEntry, requireOwnedShop } from "@/server/shops/store";
 import styles from "@/components/agent-experience/experience.module.css";
@@ -25,7 +26,7 @@ export const metadata = { title: "工作台体验 · AI 超市", robots: { index
 type Props = { params: Promise<{ id: string; path?: string[] }>; searchParams: Promise<StudioSearch> };
 
 async function ownedShop(id: string) {
-  const { owner } = resolveMerchantContext(await headers());
+  const { owner } = requireWorkspace(await headers(), "/merchant/stores/" + encodeURIComponent(id) + "/experience");
   try {
     return requireOwnedShop(owner, id);
   } catch (error) {
@@ -92,7 +93,11 @@ export default async function MerchantExperience({ params, searchParams }: Props
       break;
     case "service":
       if (app === "a1") {
-        content = <ExperienceFlow card={card} shop={visible} customer taskSource="directory" />;
+        content = <>
+          <ReviewSetupHint shopId={shop.merchant.id} savedCount={shop.merchant.reviewTargets.length}
+            visibleCount={visible.merchant.reviewTargets.length} />
+          <ExperienceFlow card={card} shop={visible} customer taskSource="directory" />
+        </>;
       } else if (app === "a2") {
         content = <VideoStudio surface="tap" cardId={code} merchantName={name} merchantId={id}
           basePath={basePath} initialJobId={source.job} />;

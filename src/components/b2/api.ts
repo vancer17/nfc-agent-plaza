@@ -10,7 +10,7 @@ export class B2ApiError extends Error {
 export async function b2Request<T>(url: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(url, {
     ...init, cache: "no-store", credentials: "same-origin",
-    headers: { "Content-Type": "application/json", ...init.headers },
+    headers: init.body instanceof FormData ? init.headers : { "Content-Type": "application/json", ...init.headers },
   });
   const body = await response.json().catch(() => null) as { error?: string; task?: B2Task } | null;
   if (!response.ok) throw new B2ApiError(body?.error || "暂时未能完成操作，请稍后重试。", response.status, body?.task);

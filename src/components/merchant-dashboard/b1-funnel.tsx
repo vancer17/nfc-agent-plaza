@@ -19,14 +19,14 @@ export function B1FunnelPanel({ evidence, openDetailsInNewTab=false }: { evidenc
   ];
   return <section className={styles.funnel} aria-label="到店评价任务">
     <h3>到店评价任务</h3>
-    <p>北京时间 {diagnosisTimeFormat.format(new Date(funnel.since))} 起采集。选择评分时计为开始，服务端保存草稿确认或内部反馈时计为完成。</p>
+    <p>自 {diagnosisTimeFormat.format(new Date(funnel.since))} 起统计。选择评分后开始，发送给商家后完成。平台点击单独统计。</p>
     <table className={styles.points}><thead><tr><th>周期</th><th>开始</th><th>已完成</th><th>完成率</th></tr></thead><tbody>
       {periods.map(({ name, data, href }) => <tr key={name}>
         <th scope="row">{name} · {coverageName(data.coverage)}</th>
         <td data-label="开始">{data.coverage === "none" ? "—" : data.started}</td>
         <td data-label="已完成">{data.coverage === "none" ? "—" : data.completed}</td>
         <td data-label="完成率">{data.coverage === "none" ? "—" :
-          <Link className={styles.pointCount} href={href} {...detailLink}>{data.rate === null ? "暂无分母" : data.rate + "%"}</Link>}</td>
+          <Link className={styles.pointCount} href={href} {...detailLink}>{data.rate === null ? "暂无评价任务" : data.rate + "%"}</Link>}</td>
       </tr>)}</tbody></table>
     {funnel.current.started > 0 && <p>{funnel.current.pending} 次尚在 {funnel.idleMinutes} 分钟观察期内；
       {funnel.current.idle} 次超过观察时长且尚未提交。</p>}

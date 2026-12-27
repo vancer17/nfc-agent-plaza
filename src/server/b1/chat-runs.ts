@@ -1,10 +1,11 @@
+import { currentRunScope, groupBindingKey, groupDatasource, runContext } from "./group-scope";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import type { ShopConfig } from "@/domain/shops";
 import type { HistoryExchange } from "@/domain/b1/history";
-import { requireOwnedShop,withShopDb } from "@/server/shops/store";
+import { withShopDb } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
 import { chatSchema,chatWithHost,hostRequest,DispatchUncertain,type HostCheckpoint,type Input } from "./host-chat";
 import { type ChatEvent,type PendingClarification } from "./host-chat-events";
@@ -61,11 +62,14 @@ export async function acceptChatRun(raw:unknown,owner:string,shop:ShopConfig,req
   const parsed=chatSchema.safeParse(raw);
   if(!parsed.success) throw new ShopError(422,"请检查经营问题、附件和时间范围。");
   const input=parsed.data, shopId=shop.merchant.id;
+  const key=groupBindingKey(owner);
+  if(key && (file || input.draftId || input.workspaceFileIds || input.supplement || input.map || input.location || input.photo || input.review || input.attachmentsOnly))
+    throw new ShopError(422,"所有门店仅支持经营数据问答，请切回单店使用资料。");
   if(input.photo && !file || input.review && (!file || input.photo)) throw new ShopError(422,"请选择本次需要分析的文件。");
   if(!input.sessionId && (input.answers || input.selections || input.skip || input.clarificationId)) throw new ShopError(422,"请在原会话中回答追问。");
   if(input.skip && (file || input.workspaceFileIds?.length || input.supplement || input.map)) throw new ShopError(422,"请提交资料或跳过追问。");
   const asOf=input.asOf===undefined?undefined:validAsOf(input.asOf).toISOString();
-  const period=validPeriod(input.period??null), datasource=hostDatasource(shop);
+  const period=validPeriod(input.period??null), datasource=key ? groupDatasource(key) : hostDatasource(shop);
   const bytes=file?Buffer.from(await file.arrayBuffer()):null;
   const serialized=JSON.stringify(input);
   const digest=createHash("sha256").update(JSON.stringify([serialized,file?.name,file?.type])).update(bytes??"").digest("hex");
@@ -96,7 +100,7 @@ export async function acceptChatRun(raw:unknown,owner:string,shop:ShopConfig,req
     db.prepare("INSERT INTO b1_history_turns(session,lease,native,reply_to,visible) VALUES(?,?,'',?,?)")
       .run(thread.id,thread.lease,thread.pending?.id??null,JSON.stringify(exchange));
     if(!input.sessionId) nameSession=reserveTitle(db,thread.id);
-    append(db,runId,{type:"progress",text:"已收到问题，正在准备本轮分析"},"accepted");
+    append(db,runId,{type:"progress",kind:"stage",text:"已收到问题，正在准备本轮分析"},"accepted");
     return view(owned(db,owner,shopId,runId));
   }));
   if(nameSession) setImmediate(()=>startNaming(result.sessionId,"diagnosis",input.message));
@@ -244,22 +248,25 @@ async function execute(id:string) {
     if(history && history.lease!==row.lease) {
       const ex=JSON.parse(String(history.visible)) as HistoryExchange, q=ex.clarification;
       if(q) event({type:"clarification",questionId:q.id,text:ex.answer,questions:q.questions,choices:q.choices??[],descriptions:q.descriptions,multiSelect:q.multiSelect??[],expiresAt:q.expiresAt});
-      else if(ex.turnId && !ex.error) event({type:"done",text:ex.answer,turnId:ex.turnId});
+      else if(ex.turnId && !ex.error) event({type:"done",text:ex.answer,turnId:ex.turnId,...(ex.archiveWarning?{archiveWarning:ex.archiveWarning}:{})});
       else {
         const pending=history.pending?JSON.parse(String(history.pending)) as PendingClarification:null;
         const stopped=ex.error==="本次分析已停止。" || ex.error==="已停止本轮诊断。";
-        event({type:"error",text:ex.error??"本轮未完成。",...(row.status==="stopping" && stopped?{code:"user_stopped"}:{}),
+        event({type:"error",text:ex.error??"本轮未完成。",...(ex.answer?{partialText:ex.answer}:{}),...(row.status==="stopping" && stopped?{code:"user_stopped"}:{}),
           ...(pending && (!pending.expiresAt || Date.parse(pending.expiresAt)>Date.now())?{retryClarificationId:pending.id}:{})});
       }
       return;
     }
     thread=withShopDb(db=>threadFor(db,row));
-    const shop=requireOwnedShop(row.owner,row.shop);
+    const {shop,group}=runContext(row.owner,row.shop);
+    const datasource=group ? groupDatasource(group.bindingKey) : hostDatasource(shop);
+    if (!withShopDb(db=>db.prepare("SELECT 1 FROM b1_host_sessions WHERE id=? AND datasource=?").get(row.session,datasource)))
+      throw new ShopError(409,"经营数据源已变更，请重新发起分析。");
     if(saved?.promptHash && !saved.native) {
       let found:string|null=null;
-      try {found=await findNative(thread,saved.promptHash,hostDatasource(shop));} catch { /* 稍后按同一指纹继续对账 */ }
+      try {found=await findNative(thread,saved.promptHash,datasource);} catch { /* 稍后按同一指纹继续对账 */ }
       if(!found) {
-        event({type:"progress",text:"正在核对已提交的分析请求"},"reconcile");
+        event({type:"progress",kind:"stage",text:"正在核对已提交的分析请求"},"reconcile");
         if(Date.now()-Number(row.attempt_ms??now)<120000) {retry();return;}
         throw new ShopError(503,"暂未能确认原分析请求的执行结果。已保留本轮记录，请核对后再继续。");
       }
@@ -271,10 +278,10 @@ async function execute(id:string) {
       await delay(500);await checkStop();
     }
     controller.signal.throwIfAborted();
-    event({type:"progress",text:saved?"正在恢复本轮分析进度":"正在准备门店数据与本轮资料"},saved?"recovery":"preparing");
+    event({type:"progress",kind:"stage",text:saved?"正在恢复本轮分析进度":"正在准备门店数据与本轮资料"},saved?"recovery":"preparing");
     const file=row.bytes?new File([new Uint8Array(row.bytes)],row.file_name??"附件",{type:row.file_type??""}):undefined;
     const response=await chatWithHost(input,row.owner,shop,controller.signal,file,{
-      runId:id,requestId:row.request_id,createdAt:row.created_at,thread,resume:saved,event,
+      runId:id,requestId:row.request_id,createdAt:row.created_at,thread,resume:saved,event,group,
       upstream:(upstream)=>{
         if(!withShopDb(db=>db.prepare("UPDATE b1_host_sessions SET upstream=? WHERE id=? AND lease=?").run(upstream,row.session,row.lease)).changes)
           throw new Error("session removed");
@@ -339,6 +346,7 @@ export function runEvents(owner:string,shop:string,id:string,after:number,signal
         out.enqueue(encoder.encode(": connected\n\n"));
         while(!closed.aborted) {
           const page=withShopDb(db=>{
+            if (!currentRunScope(db,owner)) return {state:null,events:[]};
             const state=db.prepare("SELECT status FROM b1_chat_runs WHERE id=? AND owner=? AND shop=?").get(id,owner,shop);
             const events=db.prepare("SELECT seq,payload FROM b1_chat_run_events WHERE run=? AND seq>? ORDER BY seq LIMIT 128").all(id,cursor);
             return {state,events};

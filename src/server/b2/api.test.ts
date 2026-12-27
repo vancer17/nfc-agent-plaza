@@ -7,13 +7,17 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { B2GenerationResult, B2Task } from "@/domain/b2/schema";
 import { GET as workspace } from "@/app/api/b2/workspace/route";
 import { POST as create } from "@/app/api/b2/tasks/route";
+import { POST as review } from "@/app/api/b2/review/route";
 import { GET as detail, PATCH as patch } from "@/app/api/b2/tasks/[id]/route";
 import { POST as send } from "@/app/api/b2/tasks/[id]/messages/route";
 import { PUT as preferences } from "@/app/api/b2/preferences/route";
 import { recordVisit } from "@/server/shops/activity";
+import { reviewReady } from "../../../test/fixtures/review";
 
 import { createShop, saveShop } from "@/server/shops/store";
 import { RequestError } from "@/server/request";
+
+vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
 
 const generate = vi.hoisted(() => vi.fn());
 vi.mock("@/server/b2/generate", async original => ({
@@ -47,7 +51,7 @@ beforeEach(async () => {
   vi.stubEnv("SHOP_DATA_DIR", directory);
   generate.mockReset();
   const initial = createShop(owner, { name: "小城饭馆", category: "restaurant" });
-  const shop = saveShop(owner, initial.merchant.id, { ...initial, status: "active", enabledApps: ["a1"] });
+  const shop = saveShop(owner, initial.merchant.id, reviewReady({ ...initial, status: "active", enabledApps: ["a1"] }));
   shopId = shop.merchant.id;
   const feedbackId = randomUUID();
   recordVisit(shop.cards[0].cardId, feedbackId, { text: "菜味道不错，但等了四十分钟。", score: 2, itemId: null, tagIds: [] });
@@ -142,4 +146,90 @@ it("可展示的超时状态保持准确HTTP码，取消后的结果不覆盖人
   const late = await pending;
   expect(late.status).toBe(409);
   expect((await late.json()).task.draft).toBe("商家的最新编辑。");
+});
+
+it("真实接口拒绝场景预演、旧确认写入和无效分页，不生成虚构任务",
+  /** 历史预演入口关闭后，查询和命令不能绕过来源约束。 */ async (): Promise<void> => {
+    const scenario = { shopId, mode: "rehearsal", scenario: { score: 1, text: "虚构的评价" } };
+    expect((await create(request("/tasks", scenario))).status).toBe(422);
+    expect((await patch(request("/tasks/" + task.id,
+      { action: "confirm", revision: task.revision, draftVersion: 1 }), context())).status).toBe(422);
+    for (const query of ["mode=rehearsal", "page=0", "page=1.5", "page=9007199254740992", "tab=unknown"]) {
+      expect((await workspace(request("/workspace?" + query))).status).toBe(422);
+    }
+    expect(await (await workspace(request("/workspace?shop=" + shopId))).json()).toMatchObject({
+      page: 1, total: 1, pendingCount: 1, historyCount: 0, tasks: [{ id: task.id }], preferences: { autoDraft: true },
+    });
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+it("审核接口核验经营范围、请求来源与两种版本，撤销后保留完整稿件且不会发起生成",
+  /** 真实审核在服务端分流至历史页，审核决定不构成回复或解决。 */ async (): Promise<void> => {
+    const saved = await patch(request("/tasks/" + task.id,
+      { action: "save_draft", revision: task.revision, draft: "抱歉让您久等了。" }), context());
+    const { task: current }: { task: B2Task } = await saved.json();
+    const item = { id: current.id, revision: current.revision, draftVersion: current.draftVersion };
+    const body = { shopId, action: "adopt", scope: "batch", items: [item] };
+    expect((await review(request("/review", body, { cookie, origin: "https://other.test" }))).status).toBe(403);
+    expect((await review(request("/review", { ...body, shopId: "other" }))).status).toBe(404);
+    expect((await review(request("/review", { ...body, items: [item, item] }))).status).toBe(422);
+    expect((await review(request("/review", { ...body, items: [{ ...item, draftVersion: 0 }] }))).status).toBe(409);
+    vi.stubEnv("DEMO_MERCHANT_OWNER", "unrelated");
+    expect((await review(request("/review", body))).status).toBe(404);
+    vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
+    const accepted = await review(request("/review", body));
+    expect(accepted.status).toBe(200);
+    expect(accepted.headers.get("cache-control")).toContain("no-store");
+    const { tasks }: { tasks: B2Task[] } = await accepted.json();
+    expect(tasks).toMatchObject([{ decision: { kind: "adopt", draft: current.draft, draftVersion: current.draftVersion },
+      handlingStatus: "pending", manuallyRepliedAt: null, automation: null }]);
+    expect((await review(request("/review", body))).status).toBe(409);
+    expect(await (await workspace(request("/workspace?shop=" + shopId + "&tab=pending"))).json()).toMatchObject({
+      feedbacks: [], tasks: [], total: 0, historyCount: 1, pendingCount: 0,
+    });
+    expect(await (await workspace(request("/workspace?shop=" + shopId + "&tab=history"))).json()).toMatchObject({
+      feedbacks: [{ id: current.review.id }], tasks: [{ id: current.id }], total: 1,
+    });
+    const undo = await review(request("/review", {
+      ...body, action: "reopen", items: [{ ...item, revision: tasks[0].revision }],
+    }));
+    expect(await undo.json()).toMatchObject({ tasks: [{ decision: null, draft: current.draft }] });
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+it("关闭自动起草会取消当前队列，旧客户端省略开关也不会重新启用",
+  /** 验证偏好接口与当前任务租约的联动。 */ async (): Promise<void> => {
+    const settings = { shopId, version: 0, voice: "", examples: [] };
+    const off = await preferences(request("/preferences", { ...settings, autoDraft: false }));
+    expect(await off.json()).toMatchObject({ preferences: { autoDraft: false, version: 1 } });
+    expect(await (await detail(request("/tasks/" + task.id), context())).json()).toMatchObject({
+      task: { id: task.id, automation: null, run: null, messages: [] },
+    });
+    const oldClient = await preferences(request("/preferences", { ...settings, version: 1, voice: "自然" }));
+    expect(await oldClient.json()).toMatchObject({ preferences: { autoDraft: false, version: 2 } });
+    expect((await preferences(request("/preferences", { ...settings, autoDraft: true }))).status).toBe(409);
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+it("工作区仅接受可识别的来源和筛选值，组合筛选应用于整个队列", async () => {
+  const path = "/workspace?shop=" + shopId;
+  const filtered = await workspace(request(path + "&score=2&source=internal_feedback&priority=attention&status=queued&days=7"));
+  expect(await filtered.json()).toMatchObject({ total: 1, feedbacks: [{ score: 2 }] });
+  const multiple = await workspace(request(path + "&scores=5%2C2%2Cnone&source=internal_feedback&status=queued&days=7"));
+  expect(await multiple.json()).toMatchObject({ total: 1, feedbacks: [{ score: 2 }] });
+  expect(await (await workspace(request(path + "&scores=1,3,none"))).json()).toMatchObject({ total: 0, feedbacks: [] });
+  expect(await (await workspace(request(path + "&scores=empty"))).json()).toMatchObject({ total: 0, feedbacks: [] });
+  const hidden = await workspace(request(path + "&source=xiaohongshu"));
+  expect(await hidden.json()).toMatchObject({ total: 0, feedbacks: [] });
+  expect(await (await workspace(request(path + "&scope=auto"))).json())
+    .toMatchObject({ total: 1, effectiveScores: [1, 2, 3], outsideReadyCount: 0 });
+  expect(await (await workspace(request(path + "&scope=outside"))).json()).toMatchObject({ total: 0 });
+  for (const invalid of ["source=rehearsal", "score=6", "days=-1", "status=unknown", "priority=0", "scope=any",
+    "scope=auto&score=1", "scope=auto&scope=outside", "importId=1", "scope=auto&importId=" + randomUUID(),
+    "score=2&importId=" + randomUUID(), "scores=", "scores=1,2,6", "scores=0", "scores=none,none", "scores=2,2",
+    "scores=1,,2", "scores=3,", "scores=4,%205", "scores=3&scores=4", "scores=1,2&score=2", "scores=2&scope=auto",
+    "scores=empty,none", "scores=1,empty", "scores=empty&scope=auto", "score=empty",
+    "scores=1,none&scope=outside", "scores=1,3&importId=" + randomUUID()]) {
+    expect((await workspace(request(path + "&" + invalid))).status).toBe(422);
+  }
 });

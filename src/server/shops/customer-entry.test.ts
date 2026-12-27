@@ -8,6 +8,7 @@ import { memberAtPoint, readMemberRecords } from "@/server/a3/members";
 import { getShopStorefrontEntry, getStorefrontShop } from "./customer-entry";
 import { createShop, getShop, getShopByCard, saveShop, withShopDb } from "./store";
 import { readActivity, recordVisit } from "./activity";
+import { reviewReady } from "../../../test/fixtures/review";
 
 let directory: string;
 beforeEach(() => {
@@ -37,9 +38,9 @@ it("每店的线上入口独立且持久，解析不会改变管理配置或实�
 it("更名和更换实体点位不会更换线上入口，管理保存不能接管或伪造线上卡", () => {
   const draft = createShop("owner", { name: "原门店", category: "restaurant" });
   const { card } = getShopStorefrontEntry(draft.merchant.id)!;
-  const active = saveShop("owner", draft.merchant.id, { ...draft, status: "active", enabledApps: ["a1"],
+  const active = saveShop("owner", draft.merchant.id, reviewReady({ ...draft, status: "active", enabledApps: ["a1"],
     merchant: { ...draft.merchant, name: "更名门店" },
-    cards: [{ ...draft.cards[0], pointId: randomUUID(), cardId: "", pointLabel: "新前台" }] });
+    cards: [{ ...draft.cards[0], pointId: randomUUID(), cardId: "", pointLabel: "新前台" }] }));
   expect(getShopStorefrontEntry(draft.merchant.id)?.card).toEqual(card);
   expect(getShopStorefrontEntry(draft.merchant.id)?.shop.merchant.name).toBe("更名门店");
   expect(getShopByCard(draft.cards[0].cardId)).toBeNull();
@@ -91,7 +92,7 @@ it("无应用的已发布首页可计访问，线上和实体来源分开且未�
 
 it("A1 来源以服务端入口为准，不能把实体入口伪报成线上", () => {
   const draft = createShop("owner", { name: "来源门店", category: "restaurant" });
-  const shop = saveShop("owner", draft.merchant.id, { ...draft, status: "active", enabledApps: ["a1"] });
+  const shop = saveShop("owner", draft.merchant.id, reviewReady({ ...draft, status: "active", enabledApps: ["a1"] }));
   const entry = getShopStorefrontEntry(shop.merchant.id)!;
   recordVisit(entry.card.cardId, randomUUID(), undefined, undefined, { sequence: 1, step: "details", source: "point" });
   recordVisit(shop.cards[0].cardId, randomUUID(), undefined, undefined, { sequence: 1, step: "details", source: "store_link" });

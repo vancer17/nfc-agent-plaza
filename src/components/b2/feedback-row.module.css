@@ -1,0 +1,51 @@
+/* 仅在批量模式中为复选框留列，正文保持完整，供商家直接审核。 */
+.row {
+  min-width: 0;
+  padding: 1rem 1.25rem;
+  scroll-margin-top: 8rem;
+}
+.row + .row { border-top: 1px solid var(--line); }
+.row[data-batch=true] {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  padding-left: .55rem;
+}
+.row[data-selected=true] { background: #f0f5ff; }
+.row > label { margin-top: -.45rem; }
+.row :is(input,button) { scroll-margin-top: 12rem; }
+.body { min-width: 0; overflow-wrap: anywhere; }
+.state, .state > span, .actions { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem; }
+.state { margin-left: auto; }
+.original { padding-top: .3rem; font-size: .95rem; line-height: 1.7; color: var(--ink); font-weight: 550; }
+.reply {
+  margin-top: .5rem;
+  padding: .62rem .8rem;
+  background: #f4f7fd;
+  border-radius: .55rem;
+  color: #405372;
+  font-size: .9rem;
+  line-height: 1.75;
+}
+.row[data-selected=true] .reply { background: var(--surface); }
+.reply span { color: var(--accent-deep); font-size: .8rem; font-weight: 600; margin-right: .55rem; }
+.reply p { display: inline; }
+.original, .reply p { white-space: pre-wrap; }
+.actions { justify-content: flex-end; gap: .5rem; margin-top: .65rem; }
+.actions button:last-child { min-width: 4.5rem; }
+.notice { color: #435778; font-size: .8rem; margin-right: auto; order: -1; }
+@media (max-width: 600px) {
+  .row { padding: .85rem; }
+  .row[data-batch=true] { padding-left: .12rem; }
+  .reply { padding: .55rem .7rem; }
+  .actions { gap: .4rem; }
+  .actions button { padding-inline: .6rem; }
+  .notice { flex-basis: 100%; }
+}
+@media (max-width: 380px) {
+  .actions button { padding-inline: .4rem; font-size: .81rem; }
+  .actions button:last-child { min-width: 3.8rem; }
+}
+@media (pointer: coarse) {
+  .row > label { margin-top: -.62rem; }
+}

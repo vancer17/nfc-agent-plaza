@@ -12,6 +12,19 @@ export const mapAreaSchema = z
   })
   .strict();
 
+/** 设备坐标反查行政区的请求；坐标由浏览器以 WGS84 传入。 */
+export const mapReverseSchema = z
+  .object({
+    mode: z.literal("reverse"),
+    point: z
+      .object({
+        lat: z.number().min(-90).max(90),
+        lng: z.number().min(-180).max(180),
+      })
+      .strict(),
+  })
+  .strict();
+
 type Area = { province: string; city: string; district: string };
 type Input = Pick<z.infer<typeof mapAreaSchema>, "city" | "district" | "province">;
 

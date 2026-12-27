@@ -12,6 +12,9 @@ import type { ShopPhoto } from "@/domain/shops";
 import { createShop, saveShop, withShopDb } from "./store";
 import { shopIdentity } from "./http";
 import { expireUnlinkedPhotos } from "./photo-files";
+import { reviewReady } from "../../../test/fixtures/review";
+
+vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
 
 beforeAll(() => {
   vi.stubGlobal("localStorage", { clear() {} });
@@ -67,7 +70,7 @@ it.runIf(available)("未保存和仅后台可见的照片不公开；共享链�
 
     let config = saveShop(manager.owner, id, { ...shop, photos: [photo] });
     expect((await publicPhoto(thumb, context)).status).toBe(404);
-    config = saveShop(manager.owner, id, { ...config, status: "active", enabledApps: ["a1"], photos: [{ ...photo, visible: false, category: "kitchen" }] });
+    config = saveShop(manager.owner, id, reviewReady({ ...config, status: "active", enabledApps: ["a1"], photos: [{ ...photo, visible: false, category: "kitchen" }] }));
     expect((await publicPhoto(thumb, context)).status).toBe(404);
     config = saveShop(manager.owner, id, { ...config, photos: [{ ...photo, visible: true, cover: true }] });
     const publicThumb = await publicPhoto(thumb, context);

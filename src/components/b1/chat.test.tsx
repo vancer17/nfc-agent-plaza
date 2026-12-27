@@ -61,7 +61,7 @@ it("回答原生多问题后接续同一门店会话，最终 Markdown 表格与
   fetchMock.mockResolvedValueOnce(response({type:"session",sessionId:"session-1"},
     {type:"delta",text:"正在整理"}, {type:"done",text:"| 时段 | 观察 |\n|---|---|\n| 午市 | 客流记录缺失 |"}));
   const page = render(<DiagnosisChat {...props}/>);
-  fireEvent.click(await screen.findByRole("button",{name:"这段时间为什么生意不好？"}));
+  fireEvent.click(await screen.findByRole("button",{name:"最近的经营情况怎么样？"}));
   await screen.findByRole("textbox",{name:"哪个时段？"});
   fireEvent.click(screen.getByRole("button",{name:"午市"}));
   fireEvent.change(screen.getByRole("textbox",{name:"是否有进店人数记录？"}),{target:{value:"暂不清楚"}});
@@ -85,48 +85,142 @@ it("中途断流从游标接回同一轮，不重发问题，禁用试点的门�
     {type:"delta",text:"部分文字",sequence:2},
     {type:"done",text:"跨断线完整结果",sequence:3}));
   const page=render(<DiagnosisChat {...props}/>);
-  fireEvent.click(await screen.findByRole("button",{name:"这段时间为什么生意不好？"}));
+  fireEvent.click(await screen.findByRole("button",{name:"最近的经营情况怎么样？"}));
   expect(await screen.findByText("跨断线完整结果")).toBeVisible();
   expect(continuation).toHaveBeenCalledWith(2);
   expect(fetchMock).toHaveBeenCalledTimes(1);
   expect(screen.queryByRole("alert")).toBeNull();
   page.unmount();
+  history.replaceState({},"","/agents/operation-diagnosis?shop=another-store");
   render(<DiagnosisChat {...props} shopId="another-store" enabled={false}/>);
-  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(await screen.findByRole("textbox")).toBeDisabled();
   expect(screen.queryByText("部分文字")).toBeNull();
 });
 
-it("原生复选保留选项与自填答案，旧会话产物在受控的历史附件中恢复",async()=>{
+it("未开通诊断时保留会话和新建草稿，不上传、不发问、不自动重连",async()=>{
+  const key="b1:run:v1:"+props.shopId+":new:existing";
+  sessionStorage.setItem(key,JSON.stringify({requestId:"prior",payload:'{"message":"历史草稿"}'}));
+  history.replaceState({},"","?draft=existing");
+  const open=vi.fn(),register=vi.fn(),evidence=vi.fn();
+  const app=render(<SpaceContext.Provider value={{open,register}}>
+    <DiagnosisChat {...props} enabled={false} onOpenEvidence={evidence}/>
+  </SpaceContext.Provider>);
+  expect(await screen.findByRole("heading",{name:"想了解门店的哪些经营情况？"})).toBeVisible();
+  const input=screen.getByRole("textbox",{name:"想分析的经营问题"});
+  expect(input).toBeDisabled();
+  expect(screen.getByRole("button",{name:"发送经营问题"})).toBeDisabled();
+  expect(screen.getByRole("button",{name:"添加文件"})).toBeDisabled();
+  expect(app.container.querySelector('input[type="file"]')).toBeNull();
+  fireEvent.keyDown(input,{key:"Enter"});
+  fireEvent.paste(input,{clipboardData:{files:[new File(["a"],"a.txt")]}});
+  fireEvent.click(screen.getByRole("button",{name:"查看经营依据"}));
+  expect(evidence).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole("button",{name:"新建诊断"}));
+  expect(new URL(location.href).searchParams.get("draft")).not.toBe("existing");
+  expect(sessionStorage.getItem(key)).toContain("历史草稿");
+  expect(fetchMock).not.toHaveBeenCalled();
+  expect(register).not.toHaveBeenCalled();
+});
+
+it("无模型时仍按授权恢复历史，直接查看客流不覆盖前一次会话和统计时段",async()=>{
+  const id="prior",key="b1:last-session:v2:"+props.shopId;
+  histories.set(id,{id,kind:"diagnosis",status:"done",title:"午市",period:"lastWeek",asOf:props.asOf,updatedAt:props.asOf,
+    turns:[{question:"午市",answer:"上周有交易",progress:[]}]});
+  sessionStorage.setItem(key,id);
+  history.replaceState({},"","?period=week#b1-traffic");
+  const changed=vi.fn();
+  const page=render(<DiagnosisChat {...props} enabled={false} onActiveSessionChange={changed}/>);
+  expect(await screen.findByRole("textbox")).toBeDisabled();
+  expect(location.hash).toBe("#b1-traffic");
+  expect(new URL(location.href).searchParams.get("period")).toBe("week");
+  expect(sessionStorage.getItem(key)).toBe(id);
+  expect(changed).not.toHaveBeenCalled();
+  page.unmount();
+  history.replaceState({},"","/agents/operation-diagnosis");
+  render(<DiagnosisChat {...props} enabled={false}/>);
+  await screen.findByText("上周有交易");
+  expect(screen.getByRole("textbox")).toBeDisabled();
+  expect(new URL(location.href).searchParams.get("sessionId")).toBe(id);
+  expect(fetchMock).not.toHaveBeenCalled();
+});
+
+it("首次提问已受理但模型不可用，草稿跟随会话，刷新后可编辑重发",async()=>{
+  fetchMock.mockResolvedValueOnce(response({type:"session",sessionId:"retry-run"},
+    {type:"error",text:"诊断服务暂时不可用，请稍后重试。"}))
+    .mockResolvedValueOnce(response({type:"session",sessionId:"retry-run"},{type:"done",text:"已恢复。"}));
+  const page=render(<DiagnosisChat {...props}/>);
+  fireEvent.change(await screen.findByRole("textbox"),{target:{value:"本周客流"}});
+  fireEvent.click(screen.getByRole("button",{name:"发送经营问题"}));
+  await screen.findByText("诊断服务暂时不可用，请稍后重试。");
+  expect(screen.getByRole("textbox")).toHaveValue("本周客流");
+  page.unmount();
+  render(<DiagnosisChat {...props}/>);
+  expect(await screen.findByRole("textbox")).toHaveValue("本周客流");
+  expect(fetchMock).toHaveBeenCalledOnce();
+  fireEvent.change(screen.getByRole("textbox"),{target:{value:"本周客流怎么样？"}});
+  fireEvent.click(screen.getByRole("button",{name:"发送经营问题"}));
+  await screen.findByText("已恢复。");
+  expect(screen.getByRole("textbox")).toHaveValue("");
+  expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({sessionId:"retry-run",message:"本周客流怎么样？"});
+});
+
+it("推荐问题被拒绝后回填输入区，服务端确认未受理前不重复提问",async()=>{
+  fetchMock.mockResolvedValueOnce(Response.json({error:"暂不可用"},{status:503}))
+    .mockResolvedValueOnce(Response.json({run:null}));
+  render(<DiagnosisChat {...props}/>);
+  const prompt="顾客更愿意在哪些区域停留？";
+  fireEvent.click(await screen.findByRole("button",{name:prompt}));
+  await screen.findByText("诊断服务暂时不可用，请稍后重试。");
+  expect(screen.getByRole("textbox")).toHaveValue(prompt);
+  expect(fetchMock.mock.calls.map(([,options])=>options?.method||"GET")).toEqual(["POST","GET"]);
+});
+
+it("返回带经营依据锚点的历史时保留该面板，恢复指定时段",async()=>{
+  const id="prior",changed=vi.fn(),select=vi.fn();
+  histories.set(id,{id,kind:"diagnosis",status:"done",title:"午市",period:"lastWeek",asOf:props.asOf,updatedAt:props.asOf,
+    turns:[{question:"午市",answer:"上周有交易",progress:[]}]});
+  history.replaceState({},"","?draft=start");
+  render(<DiagnosisChat {...props} onActiveSessionChange={changed} onSelectWindow={select}/>);
+  await screen.findByRole("textbox");
+  history.replaceState({},"","?shop="+props.shopId+"&sessionId="+id+"#b1-traffic");
+  fireEvent(window,new PopStateEvent("popstate"));
+  await screen.findByText("上周有交易");
+  expect(changed).not.toHaveBeenCalled();
+  expect(select).toHaveBeenLastCalledWith("lastWeek",props.asOf);
+  expect(location.hash).toBe("#b1-traffic");
+});
+
+it("原生复选保留选项与自填答案，旧会话文件链接保持原位置",async()=>{
   fetchMock.mockResolvedValueOnce(response({type:"session",sessionId:"native-3"},
     {type:"clarification",text:"请补充观察。",questions:["哪些时段？","还有其他情况吗？"],
       choices:[["午市","晚市"],[]],multiSelect:[true,false]}));
   fetchMock.mockResolvedValueOnce(response({type:"session",sessionId:"native-3"},
     {type:"done",text:"[下载明细](#artifact:data/processed/%E9%97%A8%E5%BA%97.csv) · [结果](#artifact:result.yaml) · [无效引用](#artifact:../config)"}));
   render(<DiagnosisChat {...props}/>);
-  fireEvent.click(await screen.findByRole("button",{name:"这段时间为什么生意不好？"}));
+  fireEvent.click(await screen.findByRole("button",{name:"最近的经营情况怎么样？"}));
   fireEvent.click(await screen.findByRole("checkbox",{name:"午市"}));
   fireEvent.click(screen.getByRole("checkbox",{name:"晚市"}));
   fireEvent.change(screen.getByRole("textbox",{name:"哪些时段？"}),{target:{value:"周末更明显"}});
   fireEvent.change(screen.getByRole("textbox",{name:"还有其他情况吗？"}),{target:{value:"附近施工"}});
   fireEvent.click(screen.getByRole("button",{name:"提交补充信息"}));
   await waitFor(()=>expect(screen.getByRole("textbox",{name:"想分析的经营问题"})).toBeVisible());
-  const history=screen.getByText("历史附件").closest("details")!;
-  expect(history).not.toHaveAttribute("open");
-  fireEvent.click(screen.getByText("历史附件"));
-  expect(within(history).getByRole("link",{name:"结果"})).toHaveAttribute("href",expect.stringContaining("path=result.yaml"));
-  const csv=new URL(within(history).getByRole("link",{name:"下载明细"}).getAttribute("href")!, "http://example.test");
+  expect(screen.queryByText("历史附件")).toBeNull();
+  expect(screen.getByText("结果")).toBeVisible();
+  const csv=new URL(screen.getByRole("link",{name:"下载明细"}).getAttribute("href")!, "http://example.test");
   expect(Object.fromEntries(csv.searchParams)).toEqual({sessionId:"native-3",path:"data/processed/门店.csv"});
+  expect(screen.getByText("无效引用")).toBeVisible();
   expect(screen.queryByRole("link",{name:"无效引用"})).toBeNull();
   expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({
     answers:["周末更明显","附近施工"],selections:[["午市","晚市"],[]]});
 });
 
-it("运行中展示公开阶段，返回最终结论后自动折叠，日期中的单波浪线不加删除线",async()=>{
+it("生成、归档和完成期间仅折叠公开进度，正文保持可见，归档提示独立于正文",async()=>{
   let stream!:ReadableStreamDefaultController<Uint8Array>;
   const frame=(event:DiagnosisEvent)=>stream.enqueue(new TextEncoder().encode("data: "+JSON.stringify(event)+"\n\n"));
-  fetchMock.mockResolvedValue(new Response(new ReadableStream({start(controller){stream=controller;}})));
+  fetchMock.mockResolvedValueOnce(new Response(new ReadableStream({start(controller){stream=controller;}})))
+    .mockResolvedValueOnce(Response.json({report:null}));
   const {container}=render(<DiagnosisChat {...props}/>);
-  fireEvent.click(await screen.findByRole("button",{name:"这段时间为什么生意不好？"}));
+  fireEvent.click(await screen.findByRole("button",{name:"最近的经营情况怎么样？"}));
   await act(async()=>{
     frame({type:"session",sessionId:"s"});
     frame({type:"progress",text:"核对两期已支付订单"});
@@ -134,21 +228,70 @@ it("运行中展示公开阶段，返回最终结论后自动折叠，日期中�
   });
   expect(screen.getByText("核对两期已支付订单").closest("details")).toHaveAttribute("open");
   expect(screen.getAllByText("核对两期已支付订单")).toHaveLength(1);
-  expect(screen.getByText("我将检查两期订单覆盖。").closest("details")).toHaveAttribute("open");
+  const draft=screen.getByText("我将检查两期订单覆盖。");
+  expect(draft.closest("details")).toBeNull();
+  fireEvent.click(screen.getByText("正在分析"));
+  expect(draft).toBeVisible();
+  const archiveWarning="部分附件归档失败，请查看「本次引用资料」。";
   await act(async()=>{
-    frame({type:"done",text:"11-23~11-29 与 11-30~12-06。~~已作废~~"});
+    frame({type:"progress",text:"整理诊断",clearDraft:true});
+    frame({type:"delta",text:"11-23~11-29"});
+  });
+  expect(screen.queryByText("我将检查两期订单覆盖。")).toBeNull();
+  const body=screen.getByText("11-23~11-29").parentElement;
+  await act(async()=>{
+    frame({type:"answer",turnId:"t",text:"11-23~11-29 与 11-30~12-06。~~已作废~~",archiveWarning});
+  });
+  expect(screen.getByText("正在归档文件")).toBeVisible();
+  expect(body).toHaveTextContent("11-23~11-29 与 11-30~12-06。已作废");
+  expect(body).not.toHaveTextContent(archiveWarning);
+  expect(screen.getByText(archiveWarning)).toHaveAttribute("role","status");
+  await act(async()=>{
+    frame({type:"done",text:""});
     stream.close();
   });
   expect(screen.getByText("核对两期已支付订单").closest("details")).not.toHaveAttribute("open");
+  expect(body).toBeVisible();
+  expect(screen.getByText(archiveWarning)).toBeVisible();
   expect(container.querySelectorAll("del")).toHaveLength(1);
   expect(container.querySelector("del")).toHaveTextContent("已作废");
+});
+it("连续工具执行合并为默认折叠组，阶段状态独立保留",async()=>{
+  let stream!:ReadableStreamDefaultController<Uint8Array>;
+  const frame=(event:DiagnosisEvent)=>stream.enqueue(new TextEncoder().encode("data: "+JSON.stringify(event)+"\n\n"));
+  fetchMock.mockResolvedValueOnce(new Response(new ReadableStream({start(controller){stream=controller;}})));
+  render(<DiagnosisChat {...props}/>);
+  fireEvent.click(await screen.findByRole("button",{name:"最近的经营情况怎么样？"}));
+  await act(async()=>{
+    frame({type:"session",sessionId:"grouped"});
+    frame({type:"progress",kind:"stage",text:"经营诊断已开始"});
+    frame({type:"progress",kind:"tool",tool:"execute_sql",text:"正在查询门店数据"});
+    frame({type:"progress",kind:"tool",tool:"Bash",text:"正在核对分析结果"});
+    frame({type:"progress",kind:"tool",tool:"execute_sql",text:"正在查询门店数据"});
+    frame({type:"progress",kind:"stage",text:"正在整理经营报告"});
+    frame({type:"progress",kind:"tool",tool:"Write",text:"正在整理经营报告"});
+  });
+  expect(screen.getByText("经营诊断已开始")).toBeVisible();
+  const first=screen.getByText("已执行 3 个分析步骤").closest("details")!;
+  expect(first).not.toHaveAttribute("open");
+  expect(first).toHaveTextContent("正在查询门店数据");
+  expect(first).toHaveTextContent("正在核对分析结果");
+  const active=screen.getByText("正在执行 1 个分析步骤").closest("details")!;
+  expect(active).not.toHaveAttribute("open");
+  await act(async()=>{
+    frame({type:"done",text:"完整结论"});
+    stream.close();
+  });
+  expect(screen.getByText("分析过程").closest("details")).not.toHaveAttribute("open");
+  expect(screen.getByText("已执行 3 个分析步骤").closest("details")).not.toHaveAttribute("open");
+  expect(screen.getByText("已执行 1 个分析步骤").closest("details")).not.toHaveAttribute("open");
 });
 it("自然语言补数恢复原值，按原生追问继续分析",async()=>{
   fetchMock.mockResolvedValueOnce(response({type:"session",sessionId:"session-3"},
     {type:"clarification",questionId:"call-1",text:"还需要同口径的预约数。",questions:["你能提供哪项？"],choices:[["预约","取消"]]}))
     .mockResolvedValueOnce(response({type:"session",sessionId:"session-3"},{type:"done",text:"预约从 8 笔变成 0 笔。"}));
   const first=render(<DiagnosisChat {...props}/>);
-  fireEvent.click(await screen.findByRole("button",{name:"这段时间为什么生意不好？"}));
+  fireEvent.click(await screen.findByRole("button",{name:"最近的经营情况怎么样？"}));
   fireEvent.click(await screen.findByRole("button",{name:"预约"}));
   fireEvent.change(screen.getByRole("textbox",{name:"你能提供哪项？"}),{target:{value:"上期 8 笔，本期 0 笔，仅限周末"}});
   expect(screen.queryByRole("button",{name:"补充经营数据"})).toBeNull();
@@ -162,7 +305,7 @@ it("网络拒绝保留待答资料，用户可明确跳过同一个追问",async
     .mockResolvedValueOnce(Response.json({error:"待答问题正在就绪"},{status:409}))
     .mockResolvedValueOnce(response({type:"session",sessionId:"retry"},{type:"done",text:"本次没有取得可比订单。"}));
   render(<DiagnosisChat {...props}/>);
-  fireEvent.click(await screen.findByRole("button",{name:"这段时间为什么生意不好？"}));
+  fireEvent.click(await screen.findByRole("button",{name:"最近的经营情况怎么样？"}));
   fireEvent.change(await screen.findByRole("textbox",{name:"有订单吗？"}),{target:{value:"约 18 单"}});
   fireEvent.click(screen.getByRole("button",{name:"提交补充信息"}));
   await screen.findByText("待答问题正在就绪");
@@ -179,7 +322,7 @@ it("多文件引用随追问恢复，发送时保留真实问题和资料 ID",as
   const app=<SpaceContext.Provider value={{open,register:()=>()=>{}}}><DiagnosisChat {...props}/></SpaceContext.Provider>;
   fetchMock.mockResolvedValueOnce(response({type:"session",sessionId:"files"},{type:"clarification",questionId:"c3",text:"有预约表吗？",questions:["有预约表吗？"]}))
     .mockResolvedValueOnce(response({type:"session",sessionId:"files"},{type:"done",text:"已对照两份资料。"}));
-  const first=render(app);fireEvent.click(await screen.findByRole("button",{name:"这段时间为什么生意不好？"}));
+  const first=render(app);fireEvent.click(await screen.findByRole("button",{name:"最近的经营情况怎么样？"}));
   await screen.findByRole("textbox",{name:"有预约表吗？"});fireEvent.click(screen.getByRole("button",{name:"添加文件"}));
   expect(open.mock.calls[0][0]).toMatchObject({mode:"pick",sessionId:"files"});
   act(()=>open.mock.calls[0][0].onChoose!([{id:"a",title:"预约.csv"},{id:"b",title:"变更说明.md"}]));
@@ -189,27 +332,49 @@ it("多文件引用随追问恢复，发送时保留真实问题和资料 ID",as
   fireEvent.click(screen.getByRole("button",{name:"提交补充信息"}));await screen.findByText("已对照两份资料。");
   expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({message:"两份都有，请一起看",clarificationId:"c3",workspaceFileIds:["a","b"],sessionId:"files"});
 });
-it("仅为主动跳过的长回答折叠后续依据；原始首段完整，刷新仍可展开",async()=>{
-  const summary="当前两期都缺少实测客流，现有门店入口记录无法验证进店人数变化。";
+it.each([false,true])("跳过补充后长回答及历史默认完整可见，跨门店=%s",async all=>{
+  const app=all?<DiagnosisChat allScopeKey="owner-set-1" shopName="所有门店" enabled period="week" asOf={props.asOf} location={null}/>:<DiagnosisChat {...props}/>;
+  const title="近期经营核查：目前可读取的记录只有片段式的店内画面观测";
   const evidence="可核对的记录来自匿名入口访问。".repeat(26);
-  const finalText="## 经营结论\n\n"+summary+"\n\n### 记录覆盖\n\n"+evidence;
-  fetchMock.mockResolvedValueOnce(response({type:"session",sessionId:"skip-long"},{type:"clarification",text:"有两期客流吗？",questions:["有两期客流吗？"]}))
-    .mockResolvedValueOnce(response({type:"session",sessionId:"skip-long"},{type:"done",text:finalText}));
-  const first=render(<DiagnosisChat {...props}/>);
-  fireEvent.click(await screen.findByRole("button",{name:"这段时间为什么生意不好？"}));
+  const finalText="**"+title+"**\n\n### 记录覆盖\n\n"+evidence+"\n\n| 时段 | 覆盖 |\n| --- | --- |\n| 周末 | 暂缺 |\n\n- 建议核对同口径记录。";
+  const archiveWarning=all?undefined:"部分附件归档失败，请查看「本次引用资料」。";
+  const prompt=all?"各店本周经营表现如何？":"最近的经营情况怎么样？";
+  fetchMock.mockResolvedValueOnce(response({type:"session",sessionId:"skip-long"},{type:"clarification",questionId:"q",text:"有两期客流吗？",questions:["有两期客流吗？"]}))
+    .mockResolvedValueOnce(response({type:"session",sessionId:"skip-long"},{type:"progress",text:"查阅资料"},{type:"done",text:finalText,archiveWarning}));
+  async function check(){
+    expect(await screen.findByText(title)).toBeVisible();
+    expect(screen.queryByText("展开分析依据")).toBeNull();
+    expect(screen.getByText(evidence)).toBeVisible();
+    expect(screen.getByRole("table")).toHaveTextContent("周末暂缺");
+    expect(screen.getByText("建议核对同口径记录。")).toBeVisible();
+    expect(screen.getByText("查阅资料").closest("details")).not.toHaveAttribute("open");
+    if(archiveWarning)expect(screen.getByText(archiveWarning)).toHaveAttribute("role","status");
+  }
+  const first=render(app);
+  fireEvent.click(await screen.findByRole("button",{name:prompt}));
   fireEvent.click(await screen.findByRole("button",{name:"本次跳过"}));
-  await screen.findByText("展开分析依据"); first.unmount();
+  await check();
+  first.unmount();
+  sessionStorage.clear();
+  histories.set("skip-long",{id:"skip-long",title:prompt,period:"week",asOf:props.asOf,updatedAt:props.asOf,kind:"diagnosis",status:"done",
+    turns:[{question:"本次跳过，按已有资料继续。",answer:finalText,progress:["查阅资料"],skipped:true,archiveWarning}]});
+  render(app);
+  await check();
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+});
+
+it.each([undefined,"可确认两期客流记录均不完整。"])("真实中断保留部分回答并独立显示错误，服务端快照=%s",async partialText=>{
+  const draft="可确认两期客流",error="本次回答中断，请重试。";
+  fetchMock.mockResolvedValueOnce(response({type:"session",sessionId:"partial"},{type:"delta",text:draft},{type:"error",text:error,partialText}));
+  const first=render(<DiagnosisChat {...props}/>);
+  fireEvent.click(await screen.findByRole("button",{name:"最近的经营情况怎么样？"}));
+  expect(await screen.findByRole("alert")).toHaveTextContent(error);
+  expect(screen.getByText(partialText??draft)).toBeVisible();
+  first.unmount();
   render(<DiagnosisChat {...props}/>);
-  expect((await screen.findByText(summary)).closest("details")).toBeNull();
-  const details=screen.getByText("展开分析依据").closest("details")!;
-  expect(details).not.toHaveAttribute("open");
-  fireEvent.click(screen.getByText("展开分析依据"));
-  expect(within(details).getByText(evidence)).toBeVisible();
-  fireEvent.change(screen.getByRole("textbox",{name:"想分析的经营问题"}),{target:{value:"请展示完整结果。"}});
-  fetchMock.mockResolvedValueOnce(response({type:"session",sessionId:"skip-long"},{type:"done",text:finalText}));
-  fireEvent.click(screen.getByRole("button",{name:"发送经营问题"}));
-  await waitFor(()=>expect(screen.getAllByText(summary)).toHaveLength(2));
-  expect(screen.getAllByText("展开分析依据")).toHaveLength(1);
+  expect(await screen.findByRole("alert")).toHaveTextContent(error);
+  expect(screen.getByText(partialText??draft)).toBeVisible();
+  expect(fetchMock).toHaveBeenCalledTimes(1);
 });
 
 it("从历史打开原会话，跨周期切换不取消追问，切换与刷新均保留独立的草稿",async()=>{
@@ -230,7 +395,12 @@ it("从历史打开原会话，跨周期切换不取消追问，切换与刷新�
   expect(await screen.findByRole("textbox",{name:"两期客流是多少？"})).toHaveValue("上期 480 人");
   expect(change).toHaveBeenLastCalledWith("lastWeek",props.asOf);
   expect(new URL(location.href).searchParams.get("sessionId")).toBe("session-a");
+  const before=Date.now();
   fireEvent.click(screen.getByRole("button",{name:"新建诊断"}));
+  const fresh=new URL(location.href).searchParams;
+  expect(fresh.get("period")).toBe("week");
+  expect(Date.parse(fresh.get("asOf")!)).toBeGreaterThanOrEqual(before);
+  expect(change).toHaveBeenLastCalledWith("week",fresh.get("asOf"));
   expect(screen.getByRole("textbox",{name:"想分析的经营问题"})).toHaveValue("");
   expect(fetchMock).not.toHaveBeenCalled();
   fireEvent.click(screen.getByTitle("这周销售额")); await screen.findByText("店主填报 800 元。");
@@ -254,7 +424,7 @@ it("新会话管理与选择资料共用草稿 UUID，移除附件不会更改�
 it("有轮次的正文资料链接按版本读取，内部计划不外露",async()=>{
   fetchMock.mockResolvedValueOnce(response({type:"session",sessionId:"versioned"},{type:"done",turnId:"real-turn",text:"参考[入库明细](#artifact:data/processed/stock.csv) 和[内部计划](#artifact:plan.yaml)。"}))
     .mockResolvedValue(Response.json({report:null}));
-  render(<DiagnosisChat {...props}/>);fireEvent.click(await screen.findByRole("button",{name:"这段时间为什么生意不好？"}));
+  render(<DiagnosisChat {...props}/>);fireEvent.click(await screen.findByRole("button",{name:"最近的经营情况怎么样？"}));
   const link=await screen.findByRole("link",{name:"入库明细"});
   const url=new URL(link.getAttribute("href")!,"http://example.test");
   expect(Object.fromEntries(url.searchParams)).toEqual({id:"fixture",sessionId:"versioned",format:"preview"});
@@ -269,7 +439,7 @@ it("后台退回仍有效的追问时原答复可编辑并再次提交",async()=
       {type:"error",text:"需要重新核对这份资料。",retryClarificationId:"count"}))
     .mockResolvedValueOnce(response({type:"session",sessionId:"retry-accepted"},{type:"done",text:"复核完毕。"}));
   render(<DiagnosisChat {...props}/>);
-  fireEvent.click(await screen.findByRole("button",{name:"这段时间为什么生意不好？"}));
+  fireEvent.click(await screen.findByRole("button",{name:"最近的经营情况怎么样？"}));
   fireEvent.change(await screen.findByRole("textbox",{name:"复核的订单数？"}),{target:{value:"复核了三笔"}});
   fireEvent.click(screen.getByRole("button",{name:"提交补充信息"}));
   await screen.findByText("需要重新核对这份资料。");
@@ -291,4 +461,43 @@ it("恢复带附件的三条消息时仅为真实文字保留气泡，兼容旧�
   expect(within(messages[1]).queryByText(question)).toBeNull();
   const attached=within(messages[2]).getByRole("group",{name:"本条消息的附件"});
   expect(attached.compareDocumentPosition(within(messages[2]).getByText(question))&Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});
+
+it.each([true,false])("跨店追问只提交文字，跳过为 %s，流式事件和本地续读保留同一范围",async skip=>{
+  const requests:string[]=[];
+  const fetchBefore=globalThis.fetch;
+  vi.stubGlobal("fetch",(input:RequestInfo|URL,init?:RequestInit)=>{
+    requests.push(String(input));
+    return fetchBefore(input,init);
+  });
+  fetchMock.mockResolvedValueOnce(response({type:"session",sessionId:"group-7"},
+    {type:"clarification",text:"请补充情况。",questionId:"question-1",questions:["具体分析什么？"],choices:[["评价","客流"]]}))
+    .mockResolvedValueOnce(response({type:"session",sessionId:"group-7"},
+      {type:"done",text:"[各店记录](#b1-data)",turnId:"turn-2"}));
+  const {container}=render(<DiagnosisChat allScopeKey="owner-set-1" shopName="所有门店"
+    enabled period="week" asOf={props.asOf} location={null}/>);
+  const prompt="各店客流有哪些变化？";
+  fireEvent.click(await screen.findByRole("button",{name:prompt}));
+  const input=await screen.findByRole("textbox",{name:"具体分析什么？"});
+  expect(container.querySelector('input[type="file"]')).toBeNull();
+  fireEvent.paste(input,{clipboardData:{files:[new File(["case"],"case.txt")]}});
+  fireEvent.click(screen.getByRole("button",{name:"客流"}));
+  fireEvent.click(screen.getByRole("button",{name:skip?"本次跳过":"提交补充信息"}));
+  expect(await screen.findByRole("link",{name:"各店记录"})).toHaveAttribute("href","#b1-data");
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({message:prompt,period:"week",asOf:props.asOf});
+  const followUp=JSON.parse(String(fetchMock.mock.calls[1][1]?.body));
+  expect(followUp).toEqual({sessionId:"group-7",period:"week",asOf:props.asOf,clarificationId:"question-1",
+    ...(skip?{skip:true,message:"本次跳过，按已有资料继续。"}:{message:"客流",answers:["客流"],selections:[["客流"]]})});
+  for(const request of requests){
+    const url=new URL(request,location.href);
+    expect(url.pathname).toMatch(/^\/api\/merchant\/diagnosis\/chat\/(history|runs(\/run-\d+\/events)?)$/);
+    expect(url.searchParams.get("scopeKey")).toBe("owner-set-1");
+    if(url.pathname.endsWith("/events"))expect(url.searchParams.get("after")).toBe("0");
+  }
+  const params=new URL(location.href).searchParams;
+  expect(params.get("sessionId")).toBe("group-7");
+  expect(params.get("scope")).toBe("all");
+  expect(params.has("shop")).toBe(false);
+  expect(sessionStorage.getItem("b1:last-session:v2:all:owner-set-1")).toBe("group-7");
 });

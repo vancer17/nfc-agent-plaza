@@ -1,3 +1,4 @@
+import { historyDatasource } from "./group-scope";
 /** 私有经营会话目录。读取本店已授权的可见记录不会推进任务或刷新门店分析快照。 */
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
@@ -32,9 +33,6 @@ const hostSelect = `SELECT s.id,s.period,s.as_of,s.upstream,s.pending,s.active,s
   LEFT JOIN b1_history_meta m ON m.session=s.id
   LEFT JOIN b1_session_management g ON g.session=s.id
   WHERE s.owner=? AND s.shop=? AND s.datasource=? AND coalesce(m.status,'legacy')!='empty'`;
-function sourceId(shop:string) {
-  return process.env.B1_HOST_SHOP_ID===shop ? process.env.B1_HOST_DATASOURCE_ID || "" : "";
-}
 function management(row:Management) {
   return {
     ...(row.pinned_at ? {pinnedAt:row.pinned_at} : {}),
@@ -61,7 +59,7 @@ function workbookDetail(row:WorkbookEntry):HistoryDetail {
 export function listHistory(owner:string,shop:string,archived=false):HistoryItem[] {
   return withShopDb(db=>{
     historySchema(db);
-    const source=sourceId(shop);
+    const source=historyDatasource(owner,shop);
     const filter=archived ? "g.archived_at IS NOT NULL" : "g.archived_at IS NULL";
     const hosted=source ? db.prepare(hostSelect+" AND "+filter).all(owner,shop,source) as HostEntry[] : [];
     const files=db.prepare(`SELECT w.id,w.title,w.period,w.as_of,w.updated_at,${fileNameField},${fields} FROM b1_workbook_history w LEFT JOIN b1_session_management g ON g.session=w.id WHERE w.owner=? AND w.shop=? AND g.deleted_at IS NULL AND ${filter}`)
@@ -72,7 +70,7 @@ export function listHistory(owner:string,shop:string,archived=false):HistoryItem
 
 /** 目录正常只读本地索引。首次遇到升级前的记录时，限时补全旧标题，Host 离线也能打开目录。 */
 export async function loadHistory(owner:string,shop:string,requestSignal:AbortSignal,archived=false) {
-  const source=sourceId(shop);
+  const source=historyDatasource(owner,shop);
   if (source && !archived) {
     const missing=withShopDb(db=>{
       historySchema(db);
@@ -128,7 +126,7 @@ function readOwned(db:DatabaseSync,owner:string,shop:string,id:string) {
   const workbook=db.prepare(workbookSelect+" WHERE w.id=? AND w.owner=? AND w.shop=? AND g.deleted_at IS NULL")
     .get(id,owner,shop) as WorkbookEntry|undefined;
   if (workbook) return {workbook};
-  const source=sourceId(shop);
+  const source=historyDatasource(owner,shop);
   const row=source && db.prepare(hostSelect+" AND s.id=?").get(owner,shop,source,id) as HostEntry|undefined;
   if (!row) throw new ShopError(404,"找不到本店的经营会话。");
   return {row};
@@ -223,7 +221,7 @@ export async function historyDetail(owner:string,shop:string,id:string,signal:Ab
   const result:HistoryDetail={...hostItem(row),turns:data.turns};
   const pending:PendingClarification|null = row.pending ? JSON.parse(row.pending) : null;
   if (row.legacy!==0) {
-    const legacy=await readLegacyTurns(row.upstream,sourceId(shop),row.active,pending,stored[0],signal);
+    const legacy=await readLegacyTurns(row.upstream,historyDatasource(owner,shop),row.active,pending,stored[0],signal);
     result.turns.unshift(...legacy.turns);
     result.notice=legacy.notice;
     if (legacy.title && !row.display_title && (!row.title || row.legacy===1)) result.title=legacy.title;

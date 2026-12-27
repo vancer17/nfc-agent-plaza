@@ -4,6 +4,8 @@
  * 解析可分享的筛选参数并渲染 Agent 广场。业务交互全部由客户端
  * AgentMarketplace 承担，页面本身不读取 Demo Store。
  */
+import { headers } from "next/headers";
+import { getSessionInfo } from "@/server/merchant-context";
 import { listPublicShops } from "@/server/shops/store";
 import type { ShopApp } from "@/domain/shops";
 import { AgentMarketplace } from "@/components/agent-market/agent-marketplace";
@@ -29,10 +31,11 @@ function publicSearchTerms(app: ShopApp): string[] {
 /** 渲染 B 端 Agent 广场。 */
 export default async function HomePage({ searchParams }: HomePageProps) {
   const params = await searchParams;
+  const { user } = getSessionInfo(await headers());
   return (
     <main className="b-site">
-      <TopNavigation />
-      <AgentMarketplace
+      <TopNavigation user={user} />
+      <AgentMarketplace guest={!user}
         scenarioTerms={{ a1: publicSearchTerms("a1"), a2: publicSearchTerms("a2"), a3: publicSearchTerms("a3") }}
         initialFilters={{
           query: getSingleParam(params.q),

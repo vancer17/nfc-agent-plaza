@@ -2,6 +2,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { B1MapPoint, B1MapPlace } from "@/domain/b1/map-investigation";
 import { pinToWgs84 } from "@/domain/shop-map";
+import { getServerRuntimeConfig } from "@/config/runtime";
 import { wgs84ToGcj02 } from "../../../../third-party/site-selection/geo";
 import {
   buildUrl,
@@ -155,9 +156,10 @@ const tagSets: Record<string, string[]> = {
 };
 
 export function openStreetMapProvider(): MapProvider {
-  const photon = (process.env.B1_PHOTON_URL || publicPhoton).replace(/\/+$/, "");
+  const maps = getServerRuntimeConfig().maps;
+  const photon = (maps.photonUrl || publicPhoton).replace(/\/+$/, "");
   const foot = (
-    process.env.B1_OSRM_FOOT_URL || (process.env.B1_OSM_DEMO_ROUTING === "1" ? publicFoot : "")
+    maps.osrmFootUrl || (maps.osmDemoRouting ? publicFoot : "")
   ).replace(/\/+$/, "");
   return {
     source,

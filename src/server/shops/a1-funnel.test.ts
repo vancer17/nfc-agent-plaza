@@ -9,6 +9,7 @@ import { readB1Evidence } from "@/server/b1/evidence";
 import { initializeA1Funnel, readA1FunnelRows } from "./a1-funnel";
 import { recordVisit } from "./activity";
 import { createShop, saveShop, withShopDb } from "./store";
+import { reviewReady } from "../../../test/fixtures/review";
 
 let directory: string;
 function time(value: string) { vi.setSystemTime(new Date("2026-12-07T" + value + ":00.000Z")); }
@@ -26,7 +27,7 @@ afterEach(() => {
 });
 function create(name: string) {
   const draft = createShop(name, { name, category:"restaurant" });
-  return saveShop(name, draft.merchant.id, { ...draft, enabledApps:["a1"], status:"active" });
+  return saveShop(name, draft.merchant.id, reviewReady({ ...draft, enabledApps:["a1"], status:"active" }));
 }
 
 it("页面访问未评分不进入分母，重试只计一次；延迟的旧步骤和跨门店不会污染统计", () => {
@@ -73,7 +74,7 @@ it("采集前的成功反馈不回填任务，失败的提交不关闭任务，�
   const id = randomUUID();
   recordVisit(card,randomUUID(),{ score:1,tagIds:[],itemId:null,text:"仅有历史提交" });
   recordVisit(card,id,undefined,undefined,{ sequence:1,step:"private_feedback",source:"point" });
-  expect(() => recordVisit(card,id,{ score:2,tagIds:[],itemId:null,text:"短" })).toThrow();
+  expect(() => recordVisit(card,id,{ score:2,tagIds:[],itemId:null,text:"   " })).toThrow();
   time("02:00");
   const funnel = readB1Evidence(shop).funnel!;
   expect(funnel.current).toMatchObject({ started:1, completed:0, sources:{ point:1 }, lastSteps:{private_feedback:1} });

@@ -10,6 +10,7 @@ import { GET as index } from "@/app/api/a2/projects/route";
 import { GET as detail } from "@/app/api/a2/projects/[id]/route";
 import { identity } from "@/server/a2/http";
 import { listProjects, projectContext } from "./projects";
+import { reviewReady } from "../../../test/fixtures/review";
 
 let dir: string, shop: ShopConfig, other: ShopConfig;
 function open(name: string) {
@@ -49,7 +50,7 @@ describe("C1 工程入口", () => {
   });
   it("点位停开后列表及详情同时收回，重新开通恢复旧工程", () => {
     const film = save("first", shop);
-    const paused = saveShop("operator", shop.merchant.id, { ...shop, enabledApps: ["a1"] });
+    const paused = saveShop("operator", shop.merchant.id, reviewReady({ ...shop, enabledApps: ["a1"] }));
     expect(listProjects("first", null).projects).toHaveLength(0);
     expect(() => listProjects("first", film.cardId)).toThrow(/未开放/);
     expect(() => projectContext("first", film.id)).toThrow(/未开放/);

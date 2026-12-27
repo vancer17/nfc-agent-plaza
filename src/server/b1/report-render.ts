@@ -2,6 +2,7 @@
 import { chromium } from "playwright-core";
 import { Document, HeadingLevel, ImageRun, Packer, Paragraph, Table, TableCell, TableRow, TextRun, WidthType } from "docx";
 import { ShopError } from "@/server/shops/http";
+import { getServerRuntimeConfig } from "@/config/runtime";
 
 export const reportCsp = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-ancestors 'self'";
 
@@ -23,7 +24,7 @@ type WordBlock = Paragraph | Table;
 
 export async function renderReport(html: string, format: "pdf" | "docx", signal: AbortSignal): Promise<Buffer> {
   const browser = await chromium.launch({
-    executablePath: process.env.B1_REPORT_CHROMIUM || "/usr/bin/chromium",
+    executablePath: getServerRuntimeConfig().storage.b1ReportChromium,
     chromiumSandbox: true, headless: true, timeout: 15000,
   });
   const close = () => { void browser.close().catch(() => {}); };

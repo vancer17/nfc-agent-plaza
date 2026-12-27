@@ -11,6 +11,10 @@ import { createShop,withShopDb } from "@/server/shops/store";
 import { getWorkspaceItem,saveWorkspaceUpload } from "./workspace-store";
 import { historyDetail } from "./history";
 import { findRun } from "./chat-runs";
+import { guardChatEvents } from "./chat-events-http";
+import * as shopHttp from "@/server/shops/http";
+
+vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
 
 const cookie="7".repeat(64),owner=createHash("sha256").update(cookie).digest("hex");
 let dir:string,shop:string,posts:number,stops:number,body:string;
@@ -65,6 +69,22 @@ beforeEach(()=>{
   });
 });
 afterEach(()=>{vi.unstubAllGlobals();vi.unstubAllEnvs();rmSync(dir,{recursive:true,force:true});});
+
+it("设备退出后，既有诊断流不会继续向该设备发送结果", async () => {
+  const clock = vi.spyOn(Date, "now").mockReturnValue(5000);
+  const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+  const writer = writable.getWriter();
+  const response = guardChatEvents(req("/events"), new Response(readable));
+  const reader = response.body!.getReader();
+  const first = reader.read();
+  await writer.write(new Uint8Array([1]));
+  expect((await first).value).toEqual(new Uint8Array([1]));
+  clock.mockReturnValue(7000);
+  vi.spyOn(shopHttp, "shopIdentity").mockImplementation(() => { throw new shopHttp.ShopError(401, "已退出"); });
+  const next = reader.read();
+  await writer.write(new Uint8Array([2]));
+  expect((await next).done).toBe(true);
+});
 
 it("慢 Host 在 202 后启动；断开订阅继续执行，按序回放；重复提交和同措辞的下一轮可区分",async()=>{
   let release!:()=>void;
@@ -161,4 +181,93 @@ it("等待追问后可在原会话补充，恢复原生游标且历史保留两�
   await finish(run.sessionId);
   expect(reply.runId).not.toBe(run.runId);expect(posts).toBe(1);expect(answered).toBe(1);
   expect(withShopDb(db=>db.prepare("SELECT count(*) n FROM b1_history_turns WHERE session=?").get(run.sessionId)?.n)).toBe(3);
+});
+
+it("跨店受理、恢复、历史和事件仅使用服务端确认的门店集合，撤权或成员变化后拒绝旧请求", async () => {
+  const {groupPageScope} = await import("./group-scope");
+  const {GET: history, PATCH: manage} = await import("@/app/api/merchant/diagnosis/chat/history/route");
+  const {GET: lookup, POST: submit} = await import("@/app/api/merchant/diagnosis/chat/runs/route");
+  const {GET: events} = await import("@/app/api/merchant/diagnosis/chat/runs/[runId]/events/route");
+  const other = createShop(owner,{name:"第二家",category:"hotel"}).merchant.id;
+  createShop("other-merchant",{name:"无关门店",category:"hotel"});
+  const stores = [{id:shop},{id:other}];
+  const {clientKey} = groupPageScope(owner,stores);
+  vi.stubEnv("B1_HOST_BINDINGS",JSON.stringify({groups:{[clientKey]:{
+    datasourceId:"group",dataFile:join(dir,"group.sqlite"),
+  }}}));
+  expect(groupPageScope(owner,stores.reverse())).toEqual({clientKey,chatEnabled:true});
+  const path = "/runs?scopeKey="+clientKey;
+  const input = {message:"比较各门店本周客流"};
+  for(const query of ["", "?scopeKey=missing", "?scopeKey="+clientKey+"&shop="+other, "?scopeKey="+clientKey+"&scopeKey="+clientKey]) {
+    expect((await submit(req("/runs"+query,"POST",input))).status).toBeGreaterThanOrEqual(400);
+  }
+  expect((await submit(req(path,"POST",{...input,draftId:randomUUID()}))).status).toBe(422);
+  const sources:string[]=[];
+  native=async (url,init)=>{
+    if(["/api/console/chat","/api/sessions"].includes(url.pathname)) sources.push(JSON.parse(String(init.body)).datasource_id);
+    return undefined;
+  };
+  const requestId=crypto.randomUUID();
+  const result=await submit(req(path,"POST",input,requestId));
+  expect(result.status).toBe(202);
+  const run=await result.json();
+  const response=await events(req(path),{params:Promise.resolve({runId:run.runId})});
+  expect(await response.text()).toContain('"type":"done"');
+  expect(sources).toEqual(["group","group"]);
+  expect(body).toContain("范围共 2 家");
+  expect(body).toContain("b1_store");
+  expect(body).not.toContain("zone_occupancy_5m");
+  expect(await (await lookup(req(path+"&requestId="+requestId))).json()).toMatchObject({run:{status:"done",runId:run.runId}});
+  const detail=path+"&sessionId="+run.sessionId;
+  expect((await history(req(detail))).status).toBe(200);
+  expect((await manage(req(path,"PATCH",{sessionId:run.sessionId,action:"pin"}))).status).toBe(200);
+  for(const id of [shop,other]) {
+    expect(findRun(owner,id,"session",run.sessionId)).toBeNull();
+    await expect(historyDetail(owner,id,run.sessionId,new AbortController().signal)).rejects.toMatchObject({status:404});
+  }
+  expect((await eventsGET(req("/events"),runCtx(run.runId))).status).toBe(404);
+  expect((await POST(req("/runs","POST",{...input,sessionId:run.sessionId}),ctx())).status).toBe(404);
+  createShop(owner,{name:"新增门店",category:"hotel"});
+  expect((await history(req(detail))).status).toBe(409);
+  expect((await lookup(req(detail))).status).toBe(409);
+  expect((await submit(req(path,"POST",input))).status).toBe(409);
+  expect(posts).toBe(1);
+});
+
+it("动态开店后原地址失效，新集合可自动沿用经营者专用数据源，绝不混入外店或前一次会话",async()=>{
+  const {ownerGroupKey}=await import("./group-snapshot");
+  const {groupPageScope}=await import("./group-scope");
+  const {POST:submit}=await import("@/app/api/merchant/diagnosis/chat/runs/route");
+  const {GET:events}=await import("@/app/api/merchant/diagnosis/chat/runs/[runId]/events/route");
+  const {GET:history}=await import("@/app/api/merchant/diagnosis/chat/history/route");
+  const {DatabaseSync}=await import("node:sqlite");
+  const file=join(dir,"dynamic.sqlite");
+  vi.stubEnv("B1_HOST_BINDINGS",JSON.stringify({groups:{[ownerGroupKey(owner)]:{datasourceId:"owner-source",dataFile:file}}}));
+  const stores=[{id:shop}];
+  const requestId=crypto.randomUUID();
+  async function ask(){
+    const scope=groupPageScope(owner,stores);
+    expect(scope.chatEnabled).toBe(true);
+    const url="/runs?scopeKey="+scope.clientKey;
+    const answer=await submit(req(url,"POST",{message:"客流数据",asOf:"2026-04-21T04:58:59.000Z"},requestId));
+    expect(answer.status).toBe(202);
+    const run=await answer.json();
+    const result=await events(req(url),{params:Promise.resolve({runId:run.runId})});
+    expect(await result.text()).toContain('"type":"done"');
+    expect(body).toContain("b1_store");
+    return {url,id:run.sessionId};
+  }
+  const first=await ask();
+  const other=createShop(owner,{name:"分店",category:"hotel"}).merchant.id;
+  stores.push({id:other});
+  createShop("different",{name:"不可见",category:"hotel"});
+  expect((await history(req(first.url))).status).toBe(409);
+  const next=await ask();
+  expect(next.id).not.toEqual(first.id);
+  expect((await history(req(next.url+"&sessionId="+first.id))).status).toBe(404);
+  const snapshot=new DatabaseSync(file,{readOnly:true});
+  try{
+    const ids=snapshot.prepare("SELECT shop_id FROM store_profile ORDER BY shop_id").all().map(x=>x.shop_id);
+    expect(ids).toEqual([shop,other].sort());
+  }finally{snapshot.close();}
 });

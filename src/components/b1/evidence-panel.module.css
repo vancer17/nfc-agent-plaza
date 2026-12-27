@@ -54,3 +54,45 @@
   .table th button { min-height:1.8rem; }
   .table td::before { content:attr(data-period); font-size:.72rem; color:var(--muted); margin-right:.4rem; }
 }
+/* 客流按区域与出入口分别列出。窄栏时将区域名置于指标上方，保持各列对齐。 */
+.traffic { width:100%; table-layout:fixed; border-collapse:collapse; font-size:.84rem; }
+.traffic caption { padding:1.15rem 0 .55rem; font-size:.92rem; text-align:left; font-weight:650; }
+.traffic :is(th,td) { padding:.65rem .4rem; text-align:right; overflow-wrap:anywhere; font-variant-numeric:tabular-nums; }
+.traffic thead th { background:var(--canvas); color:var(--muted); font-weight:500; font-size:.77rem; }
+.traffic tbody tr { border-bottom:1px solid var(--line); }
+.traffic th:first-child { text-align:left; width:30%; font-weight:550; }
+.traffic thead tr:has(> :nth-child(4)) th:nth-child(2) { width:29%; }
+.traffic small { display:block; color:var(--muted); font-size:.74rem; margin:.2rem 0 0; }
+.traffic .unavailable,.warning { color:#85521b; font-size:.8rem; }
+.warning { margin:.75rem 0 0; }
+.trends { padding:.6rem 0; font-size:.84rem; }
+.trends summary { width:fit-content; cursor:pointer; color:var(--accent-deep); padding:.4rem 0; }
+.trends caption { text-align:left; padding-bottom:.5rem; overflow-wrap:anywhere; }
+.trends select { display:block; width:100%; max-width:22rem; min-width:0; background:var(--surface); padding:.45rem; border:1px solid var(--line); border-radius:.4rem; color:var(--ink); margin:.35rem 0; }
+@container (max-width:28rem) {
+  .traffic,.traffic tbody { display:block; }
+  .traffic caption { display:block; }
+  .traffic thead { position:absolute; width:1px; height:1px; clip-path:inset(50%); overflow:hidden; }
+  .traffic tbody tr { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.3rem; padding:.6rem 0; }
+  .traffic:has(thead th:nth-child(4)) tbody tr { grid-template-columns:minmax(0,1.25fr) repeat(2,minmax(0,1fr)); }
+  .traffic tbody th:first-child { width:auto; grid-column:1/-1; padding:0; }
+  .traffic tbody td { text-align:left; grid-row:2; padding:0; }
+  .traffic td:first-of-type { grid-column:1; }
+  .traffic td.unavailable { grid-column:1/-1; }
+  .traffic td[data-period]::before { content:attr(data-period); display:block; font-size:.72rem; color:var(--muted); margin-bottom:.15rem; }
+}
+@container (min-width:44rem) {
+  .window dl { grid-template-columns:max-content auto max-content auto; justify-content:start; }
+  .window dd:first-of-type { margin-inline-end:1.5rem; }
+  .sources { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); column-gap:2rem; }
+  .sources li > button { height:100%; padding:1.1rem .5rem; }
+  .sourceText strong,.traffic { font-size:.92rem; }
+  .sourceText small { font-size:.82rem; }
+  .traffic :is(th,td) { padding:.8rem 1rem; }
+}
+
+.storeTitle { display:flex; align-items:center; flex-wrap:wrap; gap:.25rem .75rem; }
+.storeTitle h3 { font-size:.92rem; font-weight:650; overflow-wrap:anywhere; }
+.sourceText { min-width:0; overflow-wrap:anywhere; }
+.pages { display:flex; justify-content:center; align-items:center; gap:1rem; margin-top:.6rem; color:var(--muted); font-size:.82rem; }
+.pages button { padding:.45rem; color:var(--accent-deep); }

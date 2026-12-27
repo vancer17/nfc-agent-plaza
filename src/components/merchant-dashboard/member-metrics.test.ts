@@ -6,6 +6,11 @@ import { memberDetails, memberMetrics, memberUrl, weekStartInShanghai } from "./
 import { pointActivity } from "./point-activity";
 
 const source = { shopId: "shop-1", cardId: "ABC123", pointLabel: "一楼桌台" };
+const store: ShopConfig = {
+  merchant: { id: source.shopId, name: "测试门店", category: "restaurant", categoryLabel: "餐饮",
+    address: "", description: "", businessHours: "", reviewTargets: [] },
+  status: "active", enabledApps: ["a3"], a2SamplePack: null, version: 1, items: [], cards: [], facts: [], photos: [],
+};
 const choice = (id: string, label: string) => ({ id, label, tag: label });
 function card(id: string, joinedAt: string, preference = "菜品口味"): MemberRecord {
   const first = { frequency: choice("weekly", "平均每周至少一次"), preference: choice("taste", preference), ruleVersion: "test-v1" };
@@ -41,10 +46,17 @@ describe("匿名会员经营统计", () => {
     expect(memberUrl("s1", { memberScope: "point", point: "ABC123" })).toBe("/merchant?shop=s1&memberScope=point&point=ABC123#member-records");
   });
 
-  it("移除的点位仅有开卡记录时也能追溯，访问数与开卡数分别累计", () => {
-    const shops = [{ merchant: { id: "shop-1", name: "测试门店" }, cards: [] }] as unknown as ShopConfig[];
+  it("旧桌台沿用通用点位类型，点位名与累计数仍按卡号归属", /** 旧数据无需迁移。 */ () => {
+    const shop: ShopConfig = { ...store, cards: [{ merchantId: source.shopId, pointId: "table", cardId: source.cardId,
+      pointType: "table", pointLabel: source.pointLabel }] };
+    expect(pointActivity([shop], [{ ...source, count: 3 }], [source])).toMatchObject([
+      { id: source.cardId, type: "具体区域", label: source.pointLabel, count: 3, members: 1, removed: false },
+    ]);
+  });
+
+  it("移除的点位仅有开卡记录时也能追溯，访问数与开卡数分别累计", /** 删除点位不影响历史统计。 */ () => {
     const visits = [{ ...source, cardId: "QWERTY", pointLabel: "前台", count: 3 }];
-    const rows = pointActivity(shops, visits, [source, source]);
+    const rows = pointActivity([store], visits, [source, source]);
     expect(rows).toMatchObject([
       { id: "QWERTY", label: "前台", count: 3, members: 0, removed: true },
       { id: "ABC123", label: "一楼桌台", count: 0, members: 2, removed: true },

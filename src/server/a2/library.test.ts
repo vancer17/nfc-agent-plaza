@@ -7,6 +7,7 @@ import { deleteRecord, insertAsset, listLibrary, ownedAsset, removeAsset, saveRe
 import { createShop, saveShop } from "@/server/shops/store";
 import type { ShopConfig } from "@/domain/shops";
 import { identity, sameOrigin } from "./http";
+import { reviewReady } from "../../../test/fixtures/review";
 
 let dir = "";
 let shop: ShopConfig;
@@ -41,7 +42,7 @@ describe("顾客私有资料库", () => {
   });
   it("关闭一路应用立即阻止该卡读取或保存，重新开通可恢复原所有者作品", () => {
     const saved = saveRecord("one", base);
-    const disabled = saveShop("manager", shop.merchant.id, { ...shop, enabledApps: ["a1"] });
+    const disabled = saveShop("manager", shop.merchant.id, reviewReady({ ...shop, enabledApps: ["a1"] }));
     expect(() => listLibrary("one", base.cardId)).toThrow(/未开放/);
     expect(() => saveRecord("one", { ...base, id: saved.id, version: 1 })).toThrow(/未开放/);
     expect(() => listLibrary("one", "N8D2A1")).toThrow(/未开放/);

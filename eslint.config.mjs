@@ -14,6 +14,8 @@ const eslintConfig = defineConfig([
   globalIgnores([
     // Default ignores of eslint-config-next:
     ".next/**",
+    // 监控分析使用独立的 Python 环境，跳过其中的第三方脚本。
+    ".venv/**",
     "out/**",
     "build/**",
     "playwright-report/**",

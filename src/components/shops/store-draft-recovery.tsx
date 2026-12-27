@@ -1,4 +1,5 @@
-import { POINT_TYPE_LABELS, SHOP_APPLICATIONS, type ShopConfig } from "@/domain/shops";
+/** 提供整店恢复或跨版本差异核对，所有旧值仅来自同一经营范围。 */
+import { pointTypeLabel, SHOP_APPLICATIONS, type ShopConfig, type ShopPhoto } from "@/domain/shops";
 import type { StoreDraft } from "./store-draft";
 import styles from "./stores.module.css";
 import layout from "./directory-editor.module.css";
@@ -7,6 +8,18 @@ import layout from "./directory-editor.module.css";
 function summary(shop: ShopConfig) {
   const { merchant, cards, items, photos, facts } = shop;
   const pin = merchant.mapPin;
+  const projects = new Map(items.map(/** 按项目编号核对主图归属。 */ (item) => [item.id, item]));
+
+  /** 对比指定主图、裁剪参数和公开范围，保留同名照片的顺序。 */
+  function photoSummary(photo: ShopPhoto, index: number): string {
+    const item = photo.itemId ? projects.get(photo.itemId) : undefined;
+    const view = photo.coverView;
+    const crop = view?.fit === "cover" ? `裁剪 ${view.zoom}×（${Math.round(view.x * 100)}%, ${Math.round(view.y * 100)}%）` : "";
+    return [item?.name, photo.caption || "照片 " + (index + 1), photo.cover ? "封面" : "",
+      item?.mainPhotoId === photo.id ? "主图" : "", crop, photo.visible ? "公开" : "私有", photo.a2Enabled ? (photo.a2Role === "logo" ? "片尾品牌标识" : "出片参考") : "",
+    ].filter(Boolean).join(" · ");
+  }
+
   return {
     门店名称: merchant.name,
     地址: merchant.address,
@@ -14,12 +27,12 @@ function summary(shop: ShopConfig) {
     营业时间: merchant.businessHours,
     门店简介: merchant.description,
     开通应用: shop.enabledApps.map(app => SHOP_APPLICATIONS[app].name).join("、"),
-    出片样片: shop.a2SamplePack ? "面馆插画" : "",
+    入会偏好: shop.memberPreference ? [shop.memberPreference.question, ...shop.memberPreference.options.map(/** 保留选项顺序。 */ option => option.label)].join(" · ") : "",
     评价平台: merchant.reviewTargets.map(t => t.displayName + " " + t.webUrl).join("\n"),
-    点位: cards.map(c => POINT_TYPE_LABELS[c.pointType] + " · " + c.pointLabel).join("\n"),
-    评价对象: items.map(i => i.name + " " + i.description).join("\n"),
-    评价选项: facts.map(f => [f.dimension, f.label, f.enabled ? "开启" : "关闭"].join(" · ")).join("\n"),
-    照片: photos.map((p, i) => [p.caption || "照片 " + (i + 1), p.cover ? "封面" : "", p.visible ? "公开" : "私有"].filter(Boolean).join(" · ")).join("\n"),
+    点位: cards.map(c => pointTypeLabel(c.pointType) + " · " + c.pointLabel).join("\n"),
+    本店项目: items.map(i => i.name + " " + i.description).join("\n"),
+    评价标签: facts.map(f => [f.dimension, f.label, f.enabled ? "开启" : "关闭"].join(" · ")).join("\n"),
+    照片: photos.map(photoSummary).join("\n"),
   };
 }
 

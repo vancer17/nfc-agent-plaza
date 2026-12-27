@@ -2,21 +2,22 @@
 "use client";
 
 import { useCallback, useContext, useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
-import { FileSpreadsheet, FolderOpen } from "lucide-react";
+import { Database, FileSpreadsheet, FolderOpen } from "lucide-react";
 import type { HistoryDetail, HistoryItem } from "@/domain/b1/history";
 import type { B1Period } from "@/domain/b1/evidence";
 import { cachedThread, chatStorageKey, Conversation, type ConversationProps, type Thread } from "./conversation";
 import { HistoryButton, SessionNavigation, type HistoryAction } from "./session-navigation";
 import { WorkbookResult } from "./workbook-analysis";
 import {SpaceContext,filesLocation} from "./space-context";
+import {chatEndpoint,chatRequest,diagnosisStorage,writeDiagnosisScope} from "./diagnosis-scope";
 import styles from "./chat.module.css";
 
 export interface DiagnosisChatHandle {
   openSession:(session:string|HistoryDetail)=>void;
-  newDiagnosis:(period:B1Period,asOf:string)=>void;
 }
-interface Props extends ConversationProps {
+type Props = ConversationProps & {
   chatRef?:Ref<DiagnosisChatHandle>;
+  onOpenWorkbook?():void;
   onSelectWindow?:(period:B1Period,asOf:string)=>void;
   onActiveSessionChange?:(id:string|undefined)=>void;
 }
@@ -29,6 +30,7 @@ interface Selection {
   detail?:HistoryDetail;
   id?:string;
 }
+const changedScope="可查看的门店已变更，请刷新页面。";
 function latestKey(shop:string){return "b1:last-session:v2:"+shop;}
 function readLast(shop:string) {
   try {return sessionStorage.getItem(latestKey(shop));}catch{return null;}
@@ -36,19 +38,39 @@ function readLast(shop:string) {
 function storeLast(shop:string,value:string){
   try{sessionStorage.setItem(latestKey(shop),value);}catch{/* URL 仍提供恢复入口。 */}
 }
+type DraftWindow = {draft:string;period:B1Period;asOf:string};
+function draftWindowKey(storage:string){return "b1:last-draft:v1:"+storage;}
+function readDraftWindow(storage:string){
+  try{
+    const saved=JSON.parse(sessionStorage.getItem(draftWindowKey(storage))||"null") as DraftWindow|null;
+    if(saved && /^[a-z0-9-]{1,80}$/.test(saved.draft) && (saved.period==="week"||saved.period==="lastWeek") &&
+      Number.isFinite(Date.parse(saved.asOf))){
+      // 空草稿每次回到页面时取最新统计时刻，只有未发出的内容或请求需要恢复旧窗口。
+      const prefix=storage+":new:"+saved.draft;
+      const key="b1:composer:v2:"+prefix+":message";
+      if(sessionStorage.getItem(key) || sessionStorage.getItem(key+":uploads") || sessionStorage.getItem("b1:run:v1:"+prefix))return saved;
+    }
+  }catch{/* 无法读取历史草稿时创建新诊断。 */}
+}
 function newDraftId(){
   return Array.from(crypto.getRandomValues(new Uint32Array(3)),n=>n.toString(36)).join("-");
 }
 /** 将门店、周期和会话写入地址，按用户操作决定新建或替换历史记录。 */
-function updateAddress(shop:string,period:B1Period,asOf:string,id:string|undefined,push:boolean,draft?:string): void {
+function updateAddress(storage:string,shopId:string|undefined,period:B1Period,asOf:string,id:string|undefined,push:boolean,draft?:string,remember=true): void {
   const url=new URL(window.location.href);
-  url.searchParams.set("shop",shop);url.searchParams.set("period",period);url.searchParams.set("asOf",asOf);
+  writeDiagnosisScope(url,shopId);url.searchParams.set("period",period);url.searchParams.set("asOf",asOf);
   if(draft&&!id)url.searchParams.set("draft",draft);else url.searchParams.delete("draft");
   if(push)url.hash="";
   if(id)url.searchParams.set("sessionId",id);else url.searchParams.delete("sessionId");
   // 交给 App Router 同步新的查询参数，避免拷贝其内部历史标记后侧栏仍沿用旧范围。
   if (url.href !== window.location.href) window.history[push ? "pushState" : "replaceState"](null, "", url);
-  storeLast(shop,id||"new");
+  if(remember){
+    storeLast(storage,id||"new");
+    try{
+      if(draft&&!id)sessionStorage.setItem(draftWindowKey(storage),JSON.stringify({draft,period,asOf}));
+      else sessionStorage.removeItem(draftWindowKey(storage));
+    }catch{/* 地址内仍包含本次草稿和统计周期。 */}
+  }
 }
 function historyEntry(item:HistoryItem,all:HistoryItem[]){
   return [item,...all.filter(row=>row.id!==item.id)].sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt));
@@ -56,7 +78,8 @@ function historyEntry(item:HistoryItem,all:HistoryItem[]){
 export function DiagnosisChat(props:Props) {
   const {shopId,period,asOf,chatRef,onActiveSessionChange,onSelectWindow,onNewTopic,onOpenWorkbook}=props;
   const space=useContext(SpaceContext);
-  const url="/api/merchant/shops/"+encodeURIComponent(shopId)+"/diagnosis/chat/history";
+  const storage=diagnosisStorage(props);
+  const url=chatEndpoint(props,"history");
   const [items,setItems]=useState<HistoryItem[]>([]);
   const [archiveView,setArchiveView]=useState(false);
   const archiveRef=useRef(false);
@@ -82,16 +105,16 @@ export function DiagnosisChat(props:Props) {
     selectedRef.current=next;setSelected(next);setUnavailable(false);setError("");setLoading(false);setInitializing(false);
     if(!initial)callbacks.current.onActiveSessionChange?.(next.id);
     callbacks.current.onSelectWindow?.(next.period,next.asOf);
-    updateAddress(shopId,next.period,next.asOf,next.id,push,next.draft);
-  },[shopId]);
+    updateAddress(storage,shopId,next.period,next.asOf,next.id,push,next.draft);
+  },[storage,shopId]);
   const refreshList=useCallback(async()=>{
     const current=selectedRef.current;
     const includeArchive=archiveRef.current || Boolean(current.detail?.archivedAt || (current.id&&latestManagement.current.get(current.id)?.archivedAt));
     const generation=++listVersion.current;setListing(true);
     try{
       async function read(archived:boolean){
-        const res=await fetch(archived?url+"?archived=true":url,{cache:"no-store"});
-        if(!res.ok)throw new Error();
+        const res=await fetch(archived?chatRequest(url,{archived:"true"}):url,{cache:"no-store"});
+        if(!res.ok)throw new Error(res.status===409?changedScope:undefined);
         const data=await res.json() as {sessions:HistoryItem[]};
         if(!Array.isArray(data.sessions))throw new Error();
         return data.sessions.filter(row=>!deletedIds.current.has(row.id));
@@ -106,8 +129,9 @@ export function DiagnosisChat(props:Props) {
         setListError("");
       }
       return active;
-    }catch{
-      if(alive.current && generation===listVersion.current)setListError("暂时无法读取历史会话。");
+    }catch(error){
+      if(alive.current && generation===listVersion.current)setListError(
+        error instanceof Error && error.message===changedScope?changedScope:"暂时无法读取历史会话。");
       return [];
     }finally{if(alive.current && generation===listVersion.current)setListing(false);}
   },[url]);
@@ -124,8 +148,8 @@ export function DiagnosisChat(props:Props) {
     try{
       let detail:HistoryDetail;
       if(typeof target==="string"){
-        const res=await fetch(url+"?"+new URLSearchParams({sessionId:target}),{cache:"no-store",signal:controller.signal});
-        if(!res.ok)throw new Error(res.status===404?"这条会话不存在，或不属于当前门店。":"未能读取这条会话，请重试。");
+        const res=await fetch(chatRequest(url,{sessionId:target}),{cache:"no-store",signal:controller.signal});
+        if(!res.ok)throw new Error(res.status===409?changedScope:res.status===404?"这条会话不存在，或不属于当前门店范围。":"未能读取这条会话，请重试。");
         detail=(await res.json() as {session:HistoryDetail}).session;
       }else detail=target;
       if(!detail?.id || !Array.isArray(detail.turns))throw new Error("这条会话暂时无法读取。");
@@ -137,7 +161,7 @@ export function DiagnosisChat(props:Props) {
       let turns=detail.turns;
       // 经过服务端授权后，旧会话可取回本标签页留下的前台消息。
       if(detail.status==="legacy"){
-        const cache=cachedThread(chatStorageKey(shopId,detail.period));
+        const cache=cachedThread(chatStorageKey(storage,detail.period));
         if(cache?.sessionId===detail.id && cache.asOf===detail.asOf && cache.turns.length>turns.length)turns=cache.turns;
       }
       setItems(old=>historyEntry(detail,old));
@@ -149,14 +173,16 @@ export function DiagnosisChat(props:Props) {
         if(initial){setUnavailable(true);setInitializing(false);}
       }
     }finally{if(alive.current&&seq===version.current){setLoading(false);if(wasGenerating)void refreshList();}}
-  },[choose,refreshList,shopId,url,switchArchive]);
+  },[choose,refreshList,storage,url,switchArchive]);
   const start=useCallback((nextPeriod:B1Period,nextAsOf:string,push=true,draft=newDraftId(),initial=false)=>{
     if(archiveRef.current)switchArchive(false);
     detailRequest.current?.abort();const seq=++version.current;
     callbacks.current.onNewTopic?.();
     choose({key:seq,draft,period:nextPeriod,asOf:nextAsOf,thread:{asOf:nextAsOf,turns:[]}},push,initial);
   },[choose,switchArchive]);
-  useImperativeHandle(chatRef,()=>({openSession:target=>void select(target),newDiagnosis:start}),[select,start]);
+  // 旧链接、历史和草稿各自恢复原窗口，只有新建诊断才从当前时间开始。
+  const newCurrent=useCallback((push=true)=>start("week",new Date().toISOString(),push),[start]);
+  useImperativeHandle(chatRef,()=>({openSession:target=>void select(target)}),[select]);
   useEffect(()=>{
     alive.current=true;
     const initial=selectedRef.current,seq=version.current;
@@ -164,50 +190,58 @@ export function DiagnosisChat(props:Props) {
     const entries=Promise.resolve().then(()=>ended?[]:refreshList());
     const params=new URL(window.location.href).searchParams;
     const explicit=params.get("sessionId");
-    const last=readLast(shopId);
-    const legacy=cachedThread(chatStorageKey(shopId,initial.period));
-    const candidate=explicit || (!params.has("asOf")&&last!=="new"?last:null) ||
-      (last===null&&legacy?.asOf===initial.asOf?legacy.sessionId:null);
+    const last=readLast(storage);
+    const legacy=cachedThread(chatStorageKey(storage,initial.period));
+    // 单独打开经营依据时按链接的时段查看，不自动套用上一次对话的日期。
+    const directPanel=window.location.hash.startsWith("#b1-");
+    const restoreRecent=!directPanel&&!params.has("period")&&!params.has("asOf");
+    const candidate=explicit || (restoreRecent && last!=="new"?last:null) ||
+      (!directPanel&&last===null&&legacy?.asOf===initial.asOf?legacy.sessionId:null);
+    const saved=!explicit && restoreRecent && last==="new"?readDraftWindow(storage):undefined;
     const blankDraft=params.get("draft");
     if(!explicit && blankDraft && /^[a-z0-9-]{1,80}$/.test(blankDraft)){
       void Promise.resolve().then(()=>{if(!ended)start(initial.period,initial.asOf,false,blankDraft,true);});
+    }else if(saved){
+      void Promise.resolve().then(()=>{if(!ended)start(saved.period,saved.asOf,false,saved.draft,true);});
     }else if(candidate)void Promise.resolve().then(()=>{if(!ended)void select(candidate,false,true);});
     else void entries.then(rows=>{
       if(ended || seq!==version.current || connection.current)return;
-      if(!last&&!params.has("period")&&!params.has("asOf")&&rows.length)void select(rows[0].id,false,true);
-      else {updateAddress(shopId,initial.period,initial.asOf,undefined,false,initial.draft);setInitializing(false);}
+      if(!last&&restoreRecent&&rows.length)void select(rows[0].id,false,true);
+      else {updateAddress(storage,shopId,initial.period,initial.asOf,undefined,false,initial.draft,!directPanel);setInitializing(false);}
     });
     const pop=()=>{
       const address=new URL(window.location.href);
-      if(address.searchParams.get("shop")!==shopId)return;
+      if(shopId?address.searchParams.get("shop")!==shopId:address.searchParams.get("scope")!=="all")return;
       const id=address.searchParams.get("sessionId"), current=selectedRef.current;
       const draft=address.searchParams.get("draft")||undefined;
       if(id ? id===current.id : !current.id&&draft===current.draft)return;
-      if(id)void select(id,false);else start(address.searchParams.get("period")==="lastWeek"?"lastWeek":"week",address.searchParams.get("asOf")||initial.asOf,false,draft);
+      // 浏览器返回带经营依据的历史页时，异步恢复会话不能关闭刚打开的面板。
+      const withPanel=address.hash.startsWith("#b1-");
+      if(id)void select(id,false,withPanel);
+      else start(address.searchParams.get("period")==="lastWeek"?"lastWeek":"week",address.searchParams.get("asOf")||initial.asOf,false,draft,withPanel);
     };
     window.addEventListener("popstate",pop);
     return ()=>{ended=true;alive.current=false;detailRequest.current?.abort();window.removeEventListener("popstate",pop);};
-  },[shopId,refreshList,select,start]);
+  },[shopId,storage,refreshList,select,start]);
 
   const removeLocal=useCallback((id:string)=>{
     deletedIds.current.add(id);latestManagement.current.delete(id);
     ++listVersion.current;setListing(false);
     if(selectedRef.current.id===id){
       connection.current?.abort();connection.current=null;
-      const current=selectedRef.current;
-      start(current.period,current.asOf,false);
+      newCurrent(false);
     }
     setItems(rows=>rows.filter(row=>row.id!==id));
     // 历史和正文从服务端读取，标签页草稿、附件及旧版会话快照也随删除清理。
     try{
-      const prefix="b1:composer:v2:"+shopId+":"+id+":";
+      const prefix="b1:composer:v2:"+storage+":"+id+":";
       for(let index=sessionStorage.length-1;index>=0;index--){
         const key=sessionStorage.key(index);
-        if(key==="b1:run:v1:"+shopId+":"+id || key?.startsWith(prefix) || (key?.startsWith("b1:chat:v1:"+shopId+":") && cachedThread(key)?.sessionId===id))sessionStorage.removeItem(key);
+        if(key==="b1:run:v1:"+storage+":"+id || key?.startsWith(prefix) || (key?.startsWith("b1:chat:v1:"+storage+":") && cachedThread(key)?.sessionId===id))sessionStorage.removeItem(key);
       }
-      if(readLast(shopId)===id)storeLast(shopId,"new");
+      if(readLast(storage)===id)storeLast(storage,"new");
     }catch{/* 禁用标签页存储时只需更新当前页面。 */}
-  },[shopId,start]);
+  },[storage,newCurrent]);
 
   const applyItem=useCallback((item:HistoryItem)=>{
     if(deletedIds.current.has(item.id))return;
@@ -222,7 +256,7 @@ export function DiagnosisChat(props:Props) {
 
   async function manage(item:HistoryItem,action:HistoryAction,title?:string){
     const removing=action==="delete";
-    const res=await fetch(removing?url+"?"+new URLSearchParams({sessionId:item.id}):url,removing?
+    const res=await fetch(removing?chatRequest(url,{sessionId:item.id}):url,removing?
       {method:"DELETE",cache:"no-store"}:
       {method:"PATCH",cache:"no-store",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionId:item.id,action,title})});
     if(!alive.current)return;
@@ -244,14 +278,14 @@ export function DiagnosisChat(props:Props) {
   }
   useEffect(()=>{
     if(typeof window.BroadcastChannel!=="function")return;
-    const channel=new BroadcastChannel("b1:history:"+shopId);historyChannel.current=channel;
+    const channel=new BroadcastChannel("b1:history:"+storage);historyChannel.current=channel;
     channel.onmessage=({data})=>{
       if(typeof data?.removed==="string")removeLocal(data.removed);
       if(typeof data?.updated==="string"){
         // 其他标签页只播报 ID；会话名称和归属仍取自已授权的接口。
         if(data.updated===selectedRef.current.id){
           const id=data.updated;
-          void fetch(url+"?"+new URLSearchParams({sessionId:id}),{cache:"no-store"}).then(async res=>{
+          void fetch(chatRequest(url,{sessionId:id}),{cache:"no-store"}).then(async res=>{
             if(!alive.current)return;
             if(res.status===404){removeLocal(id);return;}
             if(res.ok){const {session}=await res.json() as {session:HistoryDetail};if(session.id===id)applyItem(session);}
@@ -261,7 +295,7 @@ export function DiagnosisChat(props:Props) {
       }
     };
     return ()=>{channel.close();historyChannel.current=null;};
-  },[shopId,refreshList,removeLocal,applyItem,url]);
+  },[storage,refreshList,removeLocal,applyItem,url]);
 
   // 标题独立于分析生成。只在当前页面持有待命名记录时刷新，获取终态后即停止。
   const pendingTitle=items.some(row=>row.titlePending && (Boolean(row.archivedAt)===archiveView||row.id===selected.id));
@@ -285,7 +319,7 @@ export function DiagnosisChat(props:Props) {
     if(current.id!==id){
       ++version.current;
       const next={...current,id};selectedRef.current=next;setSelected(next);
-      updateAddress(shopId,current.period,current.asOf,id,false);
+      updateAddress(storage,shopId,current.period,current.asOf,id,false);
     }
     if(current.id===id && current.detail && current.detail.status!==status){
       const next={...current,detail:{...current.detail,status}};
@@ -303,22 +337,27 @@ export function DiagnosisChat(props:Props) {
   const record=selected.detail;
   const currentItem=items.find(item=>item.id===selected.id)||record;
   const title=currentItem?.title;
-  const newCurrent=()=>start(selected.period,selected.asOf);
-  return <SessionNavigation items={items} active={selected.id} loading={listing} error={listError}
+  return <SessionNavigation allShops={!shopId} items={items} active={selected.id} loading={listing} error={listError}
     archived={archiveView} onArchiveView={switchArchive} onManage={manage}
-    onSelect={id=>{if(id!==selected.id || error)void select(id);}} onNew={newCurrent} onRetry={()=>void refreshList()}>
+    onSelect={id=>{if(id!==selected.id || error)void select(id);}} onNew={()=>newCurrent()} onRetry={()=>void refreshList()}>
     {(toggle,visible)=>{
-      const header=<header className={styles.header}><HistoryButton onClick={toggle} expanded={visible}/>
+      const header=<header className={styles.header}>
+        <HistoryButton onClick={toggle} expanded={visible}/>
         <div className={styles.chatTitle}><strong>{title || "经营分析助手"}</strong>
-          <span>{props.shopName} · {record?.kind==="workbook"?(record.workbook?.fileName||"仅分析上传的工作表"):selected.period==="week"?"本周同期":"上个完整周"}{currentItem?.archivedAt&&" · 已归档"}</span></div>
-        {space&&<button type="button" className={styles.headerTool} aria-haspopup="dialog" onClick={()=>space.open({mode:"browse",...filesLocation(shopId,"new:"+(selected.draft||selected.period+":"+selected.asOf),selected.id)})}><FolderOpen size={15}/>资料空间</button>}</header>;
-      if(initializing||(loading&&!selected.id)||unavailable)return <section className={styles.card} aria-label="经营诊断对话">{header}
-        <div className={styles.statusNote}>{initializing||loading?<p role="status">正在打开会话…</p>:<><p role="alert">{error}</p><button onClick={newCurrent}>新建诊断</button></>}</div></section>;
-      if(record?.kind==="workbook"&&record.workbook)return <section className={styles.card} aria-label="单表查询">
+          <span>{props.shopName}{currentItem?.archivedAt&&" · 已归档"}</span></div>
+        {!initializing&&!shopId&&props.onOpenEvidence&&<button type="button" className={styles.headerTool} aria-label="经营依据" title="经营依据" aria-haspopup="dialog" onClick={props.onOpenEvidence}>
+          <Database size={15}/><span>经营依据</span></button>}
+        {!initializing&&shopId&&onOpenWorkbook&&<button type="button" className={styles.headerTool} aria-label="分析报表" title="分析报表" aria-haspopup="dialog" onClick={onOpenWorkbook}>
+          <FileSpreadsheet size={15}/><span>分析报表</span></button>}
+        {!initializing&&shopId&&space&&<button type="button" className={styles.headerTool} aria-label="资料空间" title="资料空间" aria-haspopup="dialog" onClick={()=>space.open({mode:"browse",...filesLocation(shopId,"new:"+(selected.draft||selected.period+":"+selected.asOf),selected.id)})}>
+          <FolderOpen size={15}/><span>资料空间</span></button>}</header>;
+      if(initializing||unavailable)return <section className={styles.card} aria-label="经营诊断">{header}
+        <div className={styles.statusNote}>{initializing||loading?<p role="status">正在加载…</p>:<><p role="alert">{error}</p>
+          <button onClick={()=>newCurrent()}>新建诊断</button></>}</div></section>;
+      if(shopId&&record?.kind==="workbook"&&record.workbook)return <section className={styles.card} aria-label="报表分析结果">
         {header}<div className={styles.transcript}><article className={styles.exchange}><div className={styles.user}>{record.workbook.question}</div>
-        <div className={styles.author}><FileSpreadsheet size={15}/>只分析这张表 · {record.workbook.fileName}</div>
-        <WorkbookResult fileName={record.workbook.fileName} report={record.workbook.report}/></article></div>
-        {onOpenWorkbook&&<div className={styles.runningBar}><button type="button" onClick={onOpenWorkbook}>发起新的单表查询</button></div>}</section>;
+        {error&&<p role="alert">{error}</p>}
+        <WorkbookResult fileName={record.workbook.fileName} report={record.workbook.report}/></article></div></section>;
       return <Conversation key={selected.key} {...props} period={selected.period} asOf={selected.asOf} initial={selected.thread}
         draftKey={"new:"+(selected.draft||selected.period+":"+selected.asOf)} connectionRef={connection}
         mode={record?.status==="running"||record?.status==="expired"?record.status:undefined}

@@ -1,4 +1,5 @@
-.launch, .dialog button {
+/* 取景画框随容器缩放，不改变门店封面或项目主图的比例。 */
+.launch, .head button, .foot button, .tabs button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -8,8 +9,7 @@
   font-weight: 600;
   cursor: pointer;
 }
-.launch, .row > button { color: var(--accent-deep); }
-.launch { justify-self: start; }
+.launch { color: var(--accent-deep); justify-self: start; }
 .dialog {
   position: fixed;
   inset: 0;
@@ -33,23 +33,28 @@ html:has(.dialog[open]) { overflow: hidden; scrollbar-gutter: stable; }
 .head { border-bottom: 1px solid var(--line); }
 .head h2 { font-size: 1.1rem; font-weight: 700; }
 .head button { width: 44px; margin-right: -.6rem; }
-.body { display: grid; gap: .75rem; padding: 1rem 1.5rem; overflow: auto; overscroll-behavior: contain; font-size: .86rem; }
-.row small, .hint { font-size: .8rem; line-height: 1.65; color: var(--muted); }
+.body { display: grid; grid-template-columns: minmax(0, 1fr); gap: .75rem; padding: 1rem 1.5rem; overflow: auto; overscroll-behavior: contain; font-size: .86rem; }
 .row input { width: 0; flex: 1; height: 44px; accent-color: var(--accent); }
 .row > span:last-child { font-variant-numeric: tabular-nums; }
 .tabs { display: flex; align-items: center; gap: .2rem; border-radius: .7rem; padding: .2rem; background: var(--canvas); }
 .tabs button { flex: 1 0 auto; border-radius: .5rem; padding: 0 .8rem; color: var(--muted); }
 .tabs button[aria-pressed=true] { background: white; color: var(--accent-deep); box-shadow: 0 1px 4px #2d446a21; }
-.area { min-width: 0; }
-.window { max-width: 100%; aspect-ratio: 16 / 9; margin-inline: auto; overflow: hidden; border-radius: .9rem; }
-.stage { position: relative; container: storefront / inline-size; aspect-ratio: 16 / 9; transform-origin: top left; }
+.stage {
+  position: relative; isolation: isolate; container: storefront / inline-size;
+  width: min(100%, 90dvh); margin-inline: auto; aspect-ratio: 16 / 9; overflow: hidden; border-radius: .9rem;
+}
+.stage[data-item=true] { width: min(100%, 30rem, 77dvh); aspect-ratio: 3 / 2; }
 .warning { color: #935a03; }
-.foot { border-top: 1px solid var(--line); padding-bottom: max(.55rem, env(safe-area-inset-bottom)); }
-.foot button:first-child { margin-right: auto; color: var(--muted); }
+.foot { justify-content: flex-end; border-top: 1px solid var(--line); padding-bottom: max(.55rem, env(safe-area-inset-bottom)); }
+.foot button { min-width: 5rem; }
 .foot button:disabled { opacity: .55; cursor: default; }
 @media (max-width: 640px) {
   .dialog { border-radius: .9rem .9rem 0 0; margin: auto 0 0; }
   .head, .foot, .body { padding-inline: 1rem; }
-  .tabs button, .foot button:not(:first-child) { padding-inline: .65rem; }
+  .tabs button, .foot button { padding-inline: .65rem; }
   .body { gap: .55rem; }
+}
+@media (max-width: 360px) {
+  .foot { gap: .35rem; padding-inline: .75rem; }
+  .foot button { padding-inline: .5rem; }
 }

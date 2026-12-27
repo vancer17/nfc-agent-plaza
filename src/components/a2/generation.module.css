@@ -133,6 +133,7 @@
   .previewImage { width: 5.7rem; }
   .previewCaption { display: none; }
   .submit { position: sticky; bottom: .45rem; z-index: 2; justify-content: flex-end; gap: .3rem; box-shadow: 0 .3rem 1.5rem #223d701a; }
+  .submit[data-error="true"] { position: static; scroll-margin-bottom: .5rem; }
   .submit > p, .submit > div { width: 100%; }
   .submit > div { display: grid; grid-template-columns: 1fr 1.35fr; }
   .submit button { padding-inline: .25rem; }

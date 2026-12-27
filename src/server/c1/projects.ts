@@ -4,7 +4,8 @@ import { A2Error } from "@/server/a2/http";
 import { assetView, recordView, type AssetRow, type RecordRow } from "@/server/a2/library";
 import { withGenerationLibrary } from "@/server/a2/generation-store";
 import { currentA2Entry, historicalStoreCards, recordA2Entry } from "@/server/a2/entry-scope";
-import { listPublicShops } from "@/server/shops/store";
+import { isShopAppOpen } from "@/domain/shops";
+import { listOwnedShops, listPublicShops } from "@/server/shops/store";
 
 type ProjectRow = RecordRow & { sourceJobId: string | null };
 
@@ -18,8 +19,9 @@ function projectView(row: ProjectRow): C1Project {
   return { ...recordView(row), sourceJobId: row.sourceJobId };
 }
 
-export function listProjects(owner: string, cardId: string | null): C1ProjectIndex {
-  const shops = listPublicShops("a2");
+export function listProjects(owner: string, cardId: string | null, merchantOwner?: string): C1ProjectIndex {
+  const shops = merchantOwner === undefined ? listPublicShops("a2")
+    : listOwnedShops(merchantOwner).filter(shop => isShopAppOpen(shop, "a2"));
   const cards = shops.flatMap(shop => shop.cards.map(point => ({
     cardId: point.cardId, name: shop.merchant.name + " · " + point.pointLabel,
   })));

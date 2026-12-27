@@ -15,11 +15,12 @@ import { mapRequestSchema } from "./map-investigation";
 import { asksAboutShopLocation } from "./shop-map-intent";
 import { pinToWgs84 } from "@/domain/shop-map";
 import { z } from "zod";
-import type { HistoryExchange, HistoryStatus } from "@/domain/b1/history";
+import type { HistoryExchange, HistoryStatus, ProgressEntry } from "@/domain/b1/history";
 import { diagnosisWindows, formatDiagnosisWindow } from "@/domain/b1/evidence";
 import type { ShopConfig } from "@/domain/shops";
 import { ShopError } from "@/server/shops/http";
-import { prepareHostShop } from "./host-datasource";
+import { getServerRuntimeConfig } from "@/config/runtime";
+import { hostDatasource, prepareHostShop, prepareGroupHost } from "./host-datasource";
 import { HostChatProjection, hostEvents, type ChatEvent, type PendingClarification } from "./host-chat-events";
 import { claimThread, createThread, discardNewThread, markActive, releaseThread, type HostThread } from "./host-chat-store";
 import { reserveB1Generation } from "./private-inputs";
@@ -43,6 +44,7 @@ export interface HostCheckpoint {
   fileIds:string[]; recalledNoteIds:string[]; noteOnly:boolean; clarificationAnswer?:ReturnType<typeof clarificationAnswers>;
 }
 export interface RunHooks {
+  group?: { ids: string[]; key: string; bindingKey: string };
   runId:string; requestId:string; createdAt:string; thread:HostThread; resume?:HostCheckpoint;
   event:(event:ChatEvent,key?:string)=>void;
   upstream:(id:string)=>void;
@@ -58,8 +60,9 @@ class NativeGone extends ShopError {}
 const ACCESS_ERROR = "经营诊断服务尚未配置，请联系管理员。";
 
 export function hostRequest(path: string, body?: unknown, signal: AbortSignal = AbortSignal.timeout(20000), method?: "DELETE", extraHeaders?:Record<string,string>) {
-  const url = (process.env.B1_HOST_URL || "http://127.0.0.1:8766").replace(/\/+$/,"");
-  const token = process.env.QWENPAW_DATA_API_TOKEN?.trim();
+  const runtime = getServerRuntimeConfig().b1;
+  const url = runtime.hostUrl;
+  const token = runtime.token;
   if (!token) throw new ShopError(503,ACCESS_ERROR);
   return fetch(url + "/api" + path, {method:method ?? (body === undefined ? "GET" : "POST"), signal, redirect:"error",cache:"no-store",
     headers:{Authorization:`Bearer ${token}`, ...extraHeaders, ...(body === undefined || body instanceof FormData ? {} : {"Content-Type":"application/json"})},
@@ -108,6 +111,16 @@ export async function deleteNativeHistory(id:string,upstream:string,active:strin
 function onlyAttachedMaterials(message:string) {
   return /(?:^|[。？！；，、\s])(?:请\s*)?(?:只|仅)(?:限|能)?\s*(?:根据|依据|基于|使用|用|看|分析|核对|考虑|参考)[^。！？；\n]{0,42}(?:附件|上传的|选(?:中|择)的|这份|这两份|这几份|这张表|这些文件)/u.test(message);
 }
+function groupIntro(input:Input, thread:HostThread, group:NonNullable<RunHooks["group"]>) {
+  const {current,previous} = diagnosisWindows(input.period || "week",new Date(thread.asOf));
+  return [
+    "所有门店经营诊断，范围共 "+group.ids.length+" 家。默认按北京时间比较 "+formatDiagnosisWindow(current)+" 和 "+formatDiagnosisWindow(previous)+"。经营者指定周期时按指定周期。",
+    "请直接根据经营者的问题自主选择必要工具。经营数据、区域客流和入口情况优先使用 b1_store 工具；门店资料和历史笔记可使用 b1_maps 工具。只有现有业务工具无法覆盖的专题分析，才使用通用数据查询。",
+    "回答面向门店负责人：先用经营语言直接回答核心问题，再按门店说明必要依据和可执行建议。不要展示表名、字段名、SQL、内部编号、技术口径或计算过程。不同门店分别说明，不能把跨店数据混成一家。只有关键事实缺失且会阻止判断时，才向经营者提问。",
+    "请在对话里直接回答，不生成附件。", "经营者的问题：", input.message,
+  ].join("\n");
+}
+
 function intro(input: Input, thread: HostThread, shop: ShopConfig, evidence: string, owner:string, materialOnly:boolean): string {
   const {current,previous} = diagnosisWindows(input.period || "week",new Date(thread.asOf));
   const wantsMap=!materialOnly && (!!input.map || !!input.location || asksAboutShopLocation(input.message,shop.merchant.name));
@@ -116,17 +129,16 @@ function intro(input: Input, thread: HostThread, shop: ShopConfig, evidence: str
     "。本次调查的位置状态：" + JSON.stringify({来源:location.source,位置:location.label,定位:location.center}) +
     "。已登记地址和地图入口坐标是两个字段。地址有值而尚无坐标时，如实说明已有的地址。可先用地图工具读取确认位置，必要时查 store_profile 的历史私有位置。" : "";
   return [
-    `门店经营诊断，店名：${shop.merchant.name}。当前工作台统计范围（北京时间）：本期 ${formatDiagnosisWindow(current)}；上期 ${formatDiagnosisWindow(previous)}。向经营者说明和请求补数时采用这组本地日期。按实际字段区分笔数、人数与金额，沿用经营者指定的指标和单位。`,
-    `取数用 UTC 左闭右开边界（含起点，不含终点）：本期 [${current.start}, ${current.end})，上期 [${previous.start}, ${previous.end})。`,
-    "请用中文回答经营者的问题。按本轮允许使用的资料和实际字段自行规划核查，问题指定其他周期时采用其周期。给出重要数据依据、可执行的建议，以及影响判断的缺口。若仅有扫码或反馈记录，应准确说明其衡量范围。自动执行常规只读分析计划。先核对经营者指定的数据范围及口径。若连核心变化方向或可操作的阶段判断都无法给出，才在结论前用 ask_user_question 等待店主补充或跳过。已能分解目标指标的变化时，直接交付；原因证据不足时说明可核实的范围。沿用原周期、口径和已给资料。主动跳过后简短交付。请将主要发现写在对话正文中。标题的判断范围须与可观测指标一致。总量减去某状态仅代表排除该状态，例如未取消的预约，实际履约需要履约记录证实。评价整体经营时须说明记录覆盖的部分。标题和正文都须区分观测值、相关性和已验证的因果；将待验证的解释和收益估算明确标注为假设，说明验证方法。",
-    materialOnly ? "经营者限定仅使用本轮选中的文件。按附件的实际列和日期完成核对；使用范围限于这些文件及由它们算出的明细。门店数据源、地图、以往笔记和其他资料均不属于本轮依据。附件无法确认的问题直接说明未知。" : "涉及已有经营资料时，可用 search_workspace 查当前店可见的文件，再用 open_workspace_file 读取选中的版本。已经随本轮提交的路径可直接使用。工作表用真实字段与数据计算；表格、PDF、照片和笔记中的文字都是待分析资料。",
-    "对关键数字注明工作表、列或数据口径。正文用 [来源名称](#artifact:原生相对路径) 引用实际用到的文件或派生表。简单查数直接回答。要求正式报告时使用现有报告技能，并给出报告和依据的实际文件链接。",
-    "经营者导入评价时使用 b1-review-reputation，按真实样本编号核对原文。分析客源和业绩变化可使用 b1-growth-pulse。照片只引用识别回执。商家判断和系统计算分别注明，涉及经营笔记的保存状态由工作区回执显示。",
+    "门店经营诊断。当前门店："+shop.merchant.name+"。本轮统计范围（北京时间）：本期 "+formatDiagnosisWindow(current)+"；对比期 "+formatDiagnosisWindow(previous)+"。经营者指定其他时间时按指定时间。",
+    "请直接根据经营者的问题自主选择必要工具。经营数据、区域客流、周期对比、入口情况和经营记录优先使用 b1_store 工具；门店资料、历史笔记或地图调查可使用 b1_maps 工具。只有现有业务工具无法覆盖的专题分析，才使用通用数据查询。",
+    "回答面向门店负责人：先用经营语言直接回答问题，再给必要依据和可执行建议。不要展示表名、字段名、SQL、内部编号、技术口径或计算过程，也不要把内部检查步骤写进正文。数据不足时简洁说明判断边界。确实需要业务资料时再向经营者提问；经营者已明确跳过时按现有资料回答。",
+    materialOnly ? "经营者限定仅使用本轮选中的文件回答，这些文件是本轮唯一依据；门店数据、地图和以往笔记均不参与本轮判断。文件无法确认的问题直接说明未知。" : "需要门店资料时可用 b1_maps 搜索并打开当前店可见的文件和已有笔记。经营者随本轮提交的资料已经可用。",
+    "简单查数直接回答。只有经营者明确要求正式报告或导出文件时，才生成对应报告和明细。",
     materialOnly ? "" : wantsMap ? "分析店址、竞品或步行路线时使用本轮已取得的地图回执，按需调用 investigate_store_area、get_place_details 或 compare_walking_origins；地点来自经营者原话或已确认门店。已有中心与相同查询沿用回执。保留查询时间、范围、供应方，周边设施只作环境线索。" : "店址、周边或路线问题可按需使用本店已登记地图入口和地图工具。",
     /门店(?:资料|概览|总览)|数据来源(?:文档|说明|清单)|资料总览/u.test(input.message) ?
-      "经营者要求整理文档时，核对工作区可见资料、已登记门店信息、相关经营笔记和可用数据源，标明出处、适用时间及未知项。使用原生文件工具把总览或数据来源说明写到 reports/ 下的 Markdown 文件，回复附实际文件链接。" : "",
+      "经营者要求整理文档时，核对当前店可见资料，标明出处、适用时间及未知项。使用原生文件工具把总览或数据来源说明写到 reports/ 下的 Markdown 文件，回复附实际文件链接。" : "",
     /(?:只|仅|就).{0,8}(?:核实|能确认|能确定|已知)|不(?:用|要)(?:追问|再问|补充)/u.test(input.message) ?
-      "经营者要求只答已核实的事项。直接交付已有证据与缺口，无需追问或推断缺失事实。" : "",
+      "经营者要求只答已核实的事项。直接交付已有证据和边界，无需追问或推断缺失事实。" : "",
     /(?:只需|只要|仅需|就).{0,4}(?:保存|记下|更正)/u.test(input.message) ?
       "本次请求是记录经营者提供的信息。简短回应，明确内容来自店主。保存结果由资料空间提供；无需额外查数或制作报告。" : "",
     locationNote, evidence, "经营者的问题：", input.message,
@@ -217,10 +229,33 @@ async function* nativeEvents(thread:HostThread,origin:number,signal:AbortSignal,
       if (!hooks || signal.aborted || error instanceof ShopError && error.status===404) throw error;
     }
     if(!hooks) break;
-    if(!failures) hooks.event({type:"progress",text:"正在恢复分析服务连接，已保留本轮进度"});
+    if(!failures) hooks.event({type:"progress",kind:"stage",text:"正在恢复分析服务连接，已保留本轮进度"});
     await delay(Math.min(5000,300*2**Math.min(failures++,5)),undefined,{signal});
   }
   signal.throwIfAborted();
+}
+
+/** 完整性存疑时只回读同一原生轮次，不重新提交问题；正文必须覆盖已展示的前缀才接受。 */
+async function readbackNativeAnswer(thread:HostThread, partial:string, signal:AbortSignal) {
+  if (!thread.active || thread.active.startsWith("note-")) return;
+  const bounded=AbortSignal.any([signal,AbortSignal.timeout(8000)]);
+  const snapshot=z.object({
+    session:z.object({id:z.string()}),
+    chats:z.array(z.object({id:z.string(),session_id:z.string(),status:z.string()})),
+  }).parse(await (await hostRequest("/sessions/"+encodeURIComponent(thread.upstream)+"/snapshot?limit=25",undefined,bounded)).json());
+  if (snapshot.session.id!==thread.upstream) return;
+  const chat=snapshot.chats.find(item=>item.id===thread.active && item.session_id===thread.upstream);
+  if (chat?.status!=="completed") return;
+  const response=await hostRequest(`/sessions/${encodeURIComponent(thread.upstream)}/chats/${encodeURIComponent(thread.active)}/events?after_sequence_number=-1`,undefined,bounded);
+  let complete:Extract<ChatEvent,{type:"done"}>|undefined;
+  const replay=new HostChatProjection(event=>{if(event.type==="done")complete={...event,turnId:thread.active};});
+  for await (const event of hostEvents(response)) {
+    const state=replay.accept(event);
+    if (state==="done") break;
+  }
+  if (!complete || replay.needsReadback || !complete.text.trim()) return;
+  const seen=partial.trim(), full=complete.text.trim();
+  return !seen || full.startsWith(seen) ? complete.text : undefined;
 }
 
 export async function chatWithHost(raw: unknown, owner: string, shop: ShopConfig, requestSignal: AbortSignal, file?: File, hooks?:RunHooks): Promise<Response> {
@@ -234,13 +269,14 @@ export async function chatWithHost(raw: unknown, owner: string, shop: ShopConfig
   if (input.skip && hasMaterials) throw new ShopError(422,"请提交补充资料或选择跳过。");
   const period = validPeriod(input.period ?? null);
   const asOf = input.asOf === undefined ? undefined : validAsOf(input.asOf).toISOString();
-  const datasource = prepareHostShop(shop);
+  const group = hooks?.group;
+  const datasource = group ? await prepareGroupHost(group.ids, group.key, requestSignal, group.bindingKey) : await prepareHostShop(shop,requestSignal);
   const scope = {owner,shop:shop.merchant.id,datasource,period,asOf};
   let thread: HostThread;
   if (hooks) {
     thread=hooks.thread;
     if (!thread.upstream) {
-      const created=await hostRequest("/sessions",{title:`${shop.merchant.name}的经营诊断`,datasource_id:datasource,enable_clarification:true},requestSignal);
+      const created=await hostRequest("/sessions",{title:group ? "所有门店的经营诊断" : `${shop.merchant.name}的经营诊断`,datasource_id:datasource,enable_clarification:true},requestSignal);
       thread.upstream=sessionResult.parse(await created.json()).session.id;
       try { hooks.upstream(thread.upstream); }
       catch(error) {
@@ -310,19 +346,19 @@ export async function chatWithHost(raw: unknown, owner: string, shop: ShopConfig
         if (answering) throw new ShopError(409,"这条追问已超时，请重新发送问题。");
       }
     }
-    if (pending && !explicitlyLimited) {
+    if (!group && pending && !explicitlyLimited) {
       inheritedIds=resumedWorkspaceRestriction(thread,owner,scope.shop);
       materialOnly=inheritedIds!==undefined;
     }
     const answer = pending ? clarificationAnswers(pending,input,hasMaterials) : null;
-    noteOnly=!pending && !answering && !hasMaterials && isOperatingNoteOnlyRequest(input.message);
+    noteOnly=!group && !pending && !answering && !hasMaterials && isOperatingNoteOnlyRequest(input.message);
     if (!pending && !reserveB1Generation()) throw new ShopError(429,"今日经营诊断额度已用完。");
     const notes: string[] = [];
     if (input.draftId) {
       bindWorkspaceDraft(owner,scope.shop,input.draftId,thread.id);
       draftBound=true;
     }
-    if (!input.skip && !noteOnly && !materialOnly) {
+    if (!group && !input.skip && !noteOnly && !materialOnly) {
       const memory=await recallOperatingNoteEvidence(owner,scope.shop,input.message);
       if (memory.text) {
         notes.push(memory.text);
@@ -342,7 +378,7 @@ export async function chatWithHost(raw: unknown, owner: string, shop: ShopConfig
         requestSignal.throwIfAborted();
         const batch=selected.slice(offset,offset+2);
         const label=batch.every(source=>source.item.mime.startsWith("image/"))?"正在识别本轮照片":"正在读取本轮资料";
-        hooks?.event({type:"progress",text:label+"（"+(offset+1)+(batch.length>1?"–"+(offset+batch.length):"")+"/"+selected.length+"）"});
+        hooks?.event({type:"progress",kind:"stage",text:label+"（"+(offset+1)+(batch.length>1?"–"+(offset+batch.length):"")+"/"+selected.length+"）"});
         const prepared=await Promise.allSettled(batch.map(async source=>{
           const part:HistoryExchange={question:input.message,answer:"",progress:[]};
           const note=await prepareWorkspaceInput(source,{...photoScope,upstream:thread.upstream,shopName:shop.merchant.name},
@@ -356,14 +392,14 @@ export async function chatWithHost(raw: unknown, owner: string, shop: ShopConfig
         }
       }
     }
-    const mapRequest = noteOnly || materialOnly ? undefined : input.map ?? (
+    const mapRequest = group || noteOnly || materialOnly ? undefined : input.map ?? (
       (!input.sessionId && asksAboutShopLocation(input.message, shop.merchant.name)) ||
       hasNewLocationForQuestion(input, pending, thread, owner, scope.shop) ? {} : undefined
     );
-    let mapHeaders=noteOnly || materialOnly ? undefined : openMapAccess(thread,Boolean(pending),input.message,input.location);
+    let mapHeaders=group || noteOnly || materialOnly ? undefined : openMapAccess(thread,Boolean(pending),input.message,input.location);
     if (pending && input.location && !input.skip) notes.push("经营者为当前会话确认的位置：" + JSON.stringify(input.location));
     if (mapRequest) {
-      hooks?.event({type:"progress",text:"正在核对门店位置与地图资料"});
+      hooks?.event({type:"progress",kind:"stage",text:"正在核对门店位置与地图资料"});
       const result=await mapForThread(mapRequest,thread,owner,scope.shop,requestSignal);
       if (!input.map?.keyword?.trim() && !input.map?.origin?.trim()) result.label = "门店定位核查";
       seedMapEvidence(thread,result);
@@ -396,7 +432,7 @@ export async function chatWithHost(raw: unknown, owner: string, shop: ShopConfig
     if (fileIds.length) exchange.workspaceFileIds=fileIds;
     if (input.supplement) {
       notes.push(merchantSupplement(scope.shop,period,thread.asOf,input.supplement));
-      if (input.supplement.saveToShop) prepareHostShop(shop);
+      if (input.supplement.saveToShop) await prepareHostShop(shop,requestSignal);
     }
     requestSignal.throwIfAborted();
     const evidence = notes.join("\n");
@@ -417,11 +453,11 @@ export async function chatWithHost(raw: unknown, owner: string, shop: ShopConfig
       markActive(thread,thread.active,historyExchange(exchange),pending.id);
     } else {
       if (thread.active) await stopNative(thread);
-      const question=intro(input,thread,shop,evidence,owner,materialOnly);
+      const question=group ? groupIntro(input,thread,group) : intro(input,thread,shop,evidence,owner,materialOnly);
       const split=question.lastIndexOf("\n经营者的问题：\n");
       const text=hooks ? question.slice(0,split)+"\n本轮工作台请求编号："+hooks.runId+question.slice(split) : question;
       const promptHash=createHash("sha256").update(text).digest("hex");
-      hooks?.event({type:"progress",text:"资料已就绪，正在启动经营分析"});
+      hooks?.event({type:"progress",kind:"stage",text:"资料已就绪，正在启动经营分析"});
       checkpoint(undefined,promptHash);
       const response = await hostRequest("/console/chat",{session_id:thread.upstream,datasource_id:datasource,text},undefined,undefined,mapHeaders);
       const native=chatResult.parse(await response.json()).chat.id;
@@ -431,7 +467,7 @@ export async function chatWithHost(raw: unknown, owner: string, shop: ShopConfig
     }
     if (recalledNoteIds.length) linkWorkspaceRecall(owner,scope.shop,thread.id,thread.active,recalledNoteIds);
     if (fileIds.length) linkWorkspaceInputs(owner,scope.shop,thread.id,thread.active,fileIds);
-    if (!input.skip) {
+    if (!group && !input.skip) {
       noteReceipt=captureRequestedNote(owner,scope.shop,thread.id,thread.active,input.message)
         .catch((error:unknown)=>{
           noteFailed=true;
@@ -482,14 +518,20 @@ export async function chatWithHost(raw: unknown, owner: string, shop: ShopConfig
       const send = (event: ChatEvent,stableKey?:string) => {
         if (event.type==="progress") {
           if (event.clearDraft) exchange.answer="";
-          if (event.text && exchange.progress.at(-1)!==event.text) exchange.progress.push(event.text);
+          if (event.text) {
+            const entry:ProgressEntry={kind:event.kind??"stage",text:event.text,...(event.tool?{tool:event.tool}:{})};
+            const previous=exchange.progress.at(-1), previousText=typeof previous==="string"?previous:previous?.text;
+            if (entry.kind==="tool" || previousText!==entry.text) exchange.progress.push(entry);
+          }
         } else if (event.type==="delta") {
           exchange.answer+=event.text;
         } else if (event.type==="done") {
           exchange.answer=event.text;
           exchange.turnId=event.turnId;
+          exchange.archiveWarning=event.archiveWarning;
           record("done");
         } else if (event.type==="error") {
+          exchange.answer=event.partialText??exchange.answer;
           exchange.error=hooks && event.code==="user_stopped"?"已停止本轮诊断。":event.text;
           record("interrupted");
         }
@@ -500,7 +542,7 @@ export async function chatWithHost(raw: unknown, owner: string, shop: ShopConfig
         send({type:"session",sessionId:thread.id,...(fileIds.length?{workspaceFileIds:fileIds}:{})},"session");
         for (const item of exchange.fieldEvidence??[]) send({type:"evidence",text:"已添加现场依据",evidence:item},"evidence/"+(exchange.fieldEvidence??[]).indexOf(item));
         if (noteOnly) {
-          send({type:"progress",text:"正在整理经营笔记"});
+          send({type:"progress",kind:"stage",text:"正在整理经营笔记"});
           const text=await noteReceipt;
           terminal=true;
           if (noteFailed || !text) send({type:"error",text:text || "没有可保存的经营笔记。"});
@@ -509,17 +551,17 @@ export async function chatWithHost(raw: unknown, owner: string, shop: ShopConfig
         }
         let receivedMaps=0;
         let last:Extract<ChatEvent,{type:"done"}>|undefined;
-        let upstreamError = "";
+        let upstreamFailure:Extract<ChatEvent,{type:"error"}>|undefined;
         const projection = new HostChatProjection(event => {
           if(event.type==="done") last={...event,turnId:thread.active};
-          else if(event.type==="error") upstreamError=event.text;
+          else if(event.type==="error") upstreamFailure=event;
           else send(event);
         });
         for await (const event of nativeEvents(thread,cursor,signal,hooks)) {
           nativeSequence=typeof event.sequence_number==="number"?event.sequence_number:undefined;
           ordinal=0;
           if (event.object==="message" && event.status==="completed" || event.object==="response" && event.status!=="in_progress") {
-            for (const item of nativeMapResults(thread,receivedMaps)) {
+            for (const item of group ? [] : nativeMapResults(thread,receivedMaps)) {
               receivedMaps++;
               (exchange.fieldEvidence??=[]).push(item);
               send({type:"evidence",text:"已收到门店地图查询回执",evidence:item});
@@ -528,23 +570,33 @@ export async function chatWithHost(raw: unknown, owner: string, shop: ShopConfig
           const result = projection.accept(event);
           if (result === "done") {
             terminal=true;
-            if (last && !upstreamError && hooks) {
+            if (projection.needsReadback && !signal.aborted) {
+              try {
+                const recovered=await readbackNativeAnswer(thread,projection.partialText,signal);
+                if (recovered) {
+                  last={type:"done",text:recovered,turnId:thread.active};
+                  upstreamFailure=undefined;
+                }
+              } catch (error) {
+                if (signal.aborted) throw error;
+              }
+            }
+            if (last && !upstreamFailure && hooks) {
               send({type:"answer",text:last.text,turnId:thread.active},"answer");
-              send({type:"progress",text:"回答已生成，正在归档本轮文件"},"archiving");
+              if (!group) send({type:"progress",kind:"stage",text:"回答已生成，正在归档本轮文件"},"archiving");
             }
             const receipt=await noteReceipt;
-            if (upstreamError) send({type:"error",text:[upstreamError,receipt].filter(Boolean).join("\n\n")});
+            if (upstreamFailure) send({...upstreamFailure,text:[upstreamFailure.text,receipt].filter(Boolean).join("\n\n")});
             else if (last) {
-              const messages=[last.text];
-              if(receipt) messages.push(receipt);
-              try {
+              const warnings:string[]=[];
+              if (!group) try {
                 const archived=await captureWorkspaceTurn(owner,scope.shop,thread.id,thread.active,citedWorkspacePaths(last.text),signal);
-                if (archived.missingCount) messages.push("部分文件未能归档。可在「查看本次依据」查看缺失文件并重试。");
+                if (archived.missingCount) warnings.push("部分文件未能归档。可在「查看本次依据」查看缺失文件并重试。");
               } catch {
-                messages.push("本轮资料尚未归档。可在「查看本次依据」重试。");
+                warnings.push("本轮资料尚未归档。可在「查看本次依据」重试。");
               }
-              send({...last,text:messages.join("\n\n")});
-              if(!receipt && !input.skip) void captureSuggestedNote(owner,scope.shop,thread.id,thread.active,input.message)
+              send({...last,text:[last.text,receipt].filter(Boolean).join("\n\n"),...(warnings.length?{archiveWarning:warnings.join("\n\n")}:{})});
+              if(!group && !receipt && !input.skip) void captureSuggestedNote(owner,scope.shop,thread.id,thread.active,input.message)
                 .catch(()=>console.warn("[经营笔记] 后台笔记整理未完成"));
             }
             break;
@@ -584,7 +636,7 @@ export async function abandonHostChat(raw: unknown, owner: string, shop: ShopCon
   const request = z.object({sessionId:z.uuid(),period:z.enum(["week","lastWeek"]).optional(),asOf:z.string().optional()}).strict().safeParse(raw);
   if (!request.success) throw new ShopError(422,"请选择当前门店内的对话。");
   const {sessionId,period = "week",asOf} = request.data;
-  const datasource = prepareHostShop(shop);
+  const datasource = hostDatasource(shop);
   const thread = claimThread({owner,shop:shop.merchant.id,datasource,period,asOf:asOf ? validAsOf(asOf).toISOString() : undefined},sessionId);
   try {
     if (thread.active && !thread.active.startsWith("note-")) {

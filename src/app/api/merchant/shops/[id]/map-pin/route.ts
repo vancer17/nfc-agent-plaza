@@ -1,16 +1,17 @@
 /** 单店地图入口的候选搜索、确认与并发校验。保持门店原有配置的权限边界。 */
 import { z } from "zod";
 import { shopMapPinSchema } from "@/domain/shop-map";
-import { mapAreaSchema, resolveMapArea } from "@/server/shops/map-area";
+import { mapAreaSchema, mapReverseSchema, resolveMapArea } from "@/server/shops/map-area";
 import { baiduConversionSchema, convertBaiduCoordinate } from "@/server/shops/baidu-coordinate";
 import { searchMapPin, pinSearchSchema } from "@/server/shops/map-candidates";
+import { reverseSearchArea } from "@/server/shops/map-search-region";
 import { ShopError, readShopJson, sameShopOrigin, shopEndpoint, shopIdentity } from "@/server/shops/http";
 import { requireOwnedShop, saveShop } from "@/server/shops/store";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 type Context = { params: Promise<{ id: string }> };
-const lookupSchema = z.union([pinSearchSchema, baiduConversionSchema, mapAreaSchema]);
+const lookupSchema = z.union([pinSearchSchema, baiduConversionSchema, mapReverseSchema, mapAreaSchema]);
 
 export function POST(request: Request, context: Context): Promise<Response> {
   return shopEndpoint(async () => {
@@ -19,6 +20,9 @@ export function POST(request: Request, context: Context): Promise<Response> {
     const input = lookupSchema.parse(await readShopJson(request));
     if (input.mode === "area") return Response.json(resolveMapArea(input));
     if (input.mode === "convert") return Response.json(await convertBaiduCoordinate(input, request.signal));
+    if (input.mode === "reverse") {
+      return Response.json({ area: await reverseSearchArea(input.point, request.signal) });
+    }
     return Response.json(await searchMapPin(input, request.signal));
   });
 }

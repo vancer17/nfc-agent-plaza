@@ -73,11 +73,11 @@ describe("A1 草稿业务校验", () => {
 describe("A1 草稿输入契约", () => {
   const payload = { cardId: "N8D2A1", score: 4, itemId: null, tagIds: ["restaurant_wait_time"], variation: 1 };
   const base = { type: "review_draft", requestId: evidence.requestId, payload };
-  const note = "👨‍👩‍👧‍👦".repeat(200);
 
-  it("兼容旧请求，原话和旧稿使用相同的字素上限", () => {
+  it("兼容旧请求，原话和旧稿分别按 2000 和 200 字素校验", () => {
     expect(ReviewDraftRequestSchema.safeParse(base).success).toBe(true);
     for (const field of ["customerNote", "previousDraft"]) {
+      const note = "👨‍👩‍👧‍👦".repeat(field === "customerNote" ? 2000 : 200);
       expect(ReviewDraftRequestSchema.safeParse({ ...base, payload: { ...payload, [field]: note } }).success).toBe(true);
       expect(ReviewDraftRequestSchema.safeParse({ ...base, payload: { ...payload, [field]: note + "字" } }).success).toBe(false);
     }

@@ -1,0 +1,149 @@
+# Agent Plaza 非敏感运行策略。部署时复制到 /etc/nfc-agent-plaza/config/plaza.yaml。
+# 私密字段由 secrets/plaza.env、设备来源与 SSH 身份文件分别保管。容器路径由 Compose 统一挂载。
+
+ai:
+  # A1 到店评价模型。API Key 由私密 env 文件提供。
+  a1:
+    baseUrl: https://dashscope.aliyuncs.com/compatible-mode/v1
+    model: qwen-plus
+    timeoutMs: 7500
+  # 连镜分镜与成片供应商。视觉接口默认继承 A1 的百炼兼容端点。
+  a2Generation:
+    visionModel: qwen3-vl-plus
+    videoModel: wan3.0-video
+    videoBaseUrl: https://dashscope.aliyuncs.com
+  # A2 剪辑意图；省略时沿用 A1。
+  a2Edit: {}
+  # B1 经营诊断；省略时沿用 A1。
+  b1: {}
+  # B1 现场照片视觉模型。
+  b1Vision:
+    model: qwen3-vl-plus
+  # B2 评价回复。
+  b2:
+    model: qwen-plus
+
+b1:
+  # 默认经 b1 profile 的 SSH 本地转发访问远端 Host。
+  hostUrl: http://127.0.0.1:18766
+  # 可选 ReMe 记忆服务端口。
+  remePort: 2379
+  # 启用 B1 隧道时同时配置以下两项和对应数据源绑定。
+  #   sshConfig: |
+  #     Host b1-host
+  #       HostName 192.168.10.44
+  #       User codexcli
+  #       Port 22
+  #       IdentityFile /run/secrets/b1-tunnel-identity
+  #       UserKnownHostsFile /run/secrets/b1-known-hosts
+  #       IdentitiesOnly yes
+  #       StrictHostKeyChecking yes
+  #       ExitOnForwardFailure yes
+  #       BatchMode yes
+  #       ServerAliveInterval 12
+  #       ServerAliveCountMax 3
+  #       ConnectTimeout 6
+  #       # 将远端 B1 Host 映射到工作台回环端口。
+  #       LocalForward 127.0.0.1:18766 127.0.0.1:8766
+  #       # 将本机工作台映射到远端回环端口。
+  #       RemoteForward 127.0.0.1:18767 127.0.0.1:3189
+  #   snapshot:
+  #     sockets:
+  #       upload:
+  #         path: /run/plaza-b1/upload.sock
+  #         destination: codexcli@192.168.10.44
+  #         identity: /run/secrets/b1-tunnel-identity
+  #         knownHosts: /run/secrets/b1-known-hosts
+  #         remoteUser: vancer
+  #         receiver: /home/vancer/nfc-agent-plaza-integrations/b1-data/example/receive_snapshot.py
+  #         database: /home/vancer/nfc-agent-plaza-integrations/b1-data/example/store.sqlite
+  #         scope: replace-shop-id
+  #         datasourceId: replace-datasource-id
+  #       group:
+  #         path: /run/plaza-b1/group.sock
+  #         destination: codexcli@192.168.10.44
+  #         identity: /run/secrets/b1-tunnel-identity
+  #         knownHosts: /run/secrets/b1-known-hosts
+  #         remoteUser: vancer
+  #         receiver: /home/vancer/nfc-agent-plaza-integrations/b1-data/example/receive_snapshot.py
+  #         database: /home/vancer/nfc-agent-plaza-integrations/b1-data/example/store.sqlite
+  #         scope: replace-owner-group
+  #         datasourceId: replace-group-datasource-id
+  #         args: [--owner-group]
+
+
+maps:
+  # 未配置国内地图密钥时是否允许 Photon 备用搜索。
+  osmFallback: true
+  # 公开 OSRM 仅用于明确授权的低频演示。
+  osmDemoRouting: false
+
+monitor:
+  # 设备口令、内部路径和 ONVIF 标识保存在独立私有状态中。
+  site:
+    version: 1
+
+    # 当前边缘实例登记的门店标识。
+    shopId: replace-shop-id
+
+    capture:
+      # 仅登记已有小米采流通道。纯 ONVIF / RTSP 门店可填 channels: {}，在工作台添加设备。
+      channels:
+        door:
+          port: 28554
+          mac: "02:00:00:00:00:01"
+          fps: 20
+          label: 入口
+          group: 前场
+          cameraId: door
+          enabled: true
+        area:
+          port: 28555
+          mac: "02:00:00:00:00:02"
+          fps: 20
+          label: 店内
+          group: 卖场
+          cameraId: area
+          enabled: true
+
+    relay:
+      # 回环中继；编码器、网关和分析都从这里分流。
+      address: 127.0.0.1
+      port: 29554
+
+    lanRtsp:
+      enabled: true
+      # 标准设备也使用此直连私网 IPv4。无旧共享时设 enabled: false，cameras: []，可保留 bind。
+      bind: 192.168.50.20
+      port: 8554
+      cameras: [door, area]
+      # 留空时允许绑定地址的直连私网；建议按实际录像机地址缩小。
+      readers:
+        - 192.168.50.0/24
+
+    onvif:
+      enabled: true
+      devices:
+        door:
+          port: 18081
+          name: Agent Plaza Door
+        area:
+          port: 18082
+          name: Agent Plaza Area
+  gateway:
+    # 门户协商媒体网关的本机地址与端口，禁止与站点 YAML 重复声明。
+    host: 127.0.0.1
+    signalingPort: 18889
+    rtspPort: 18554
+    mediaPort: 18189
+    # 现场单机部署只允许本机浏览器读取预览。
+    webrtcLoopback: true
+  vision:
+    # 视觉服务只在本机发布短暂框选快照。
+    snapshotPort: 18555
+
+security:
+  # 顾客匿名素材和会员会话的有效期，允许 1 至 168 小时。
+  anonymousSessionTtlHours: 24
+  # 反向代理部署时填写公开站点来源，例如 https://stores.example.com。
+  customerPublicOrigin: ""

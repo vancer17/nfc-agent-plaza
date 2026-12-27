@@ -1,0 +1,67 @@
+/* 标题和门店选择器使用工作台的字号、色板和控件。给操作区留出固定空间，换分屏不换行。 */
+.heading { flex:none; min-width:0; }
+.heading > header { justify-content:flex-start; flex-wrap:nowrap; }
+.heading h1 { margin-inline-end:auto; flex:none; }
+.heading form { min-width:0; flex-wrap:nowrap; }
+.actions, .actions button, .edit, .modes { display:flex; align-items:center; }
+.actions { flex:none; gap:.35rem; white-space:nowrap; font-size:.875rem; }
+.actions button {
+  justify-content:center; gap:.4rem; padding-inline:.5rem; min-width:2.25rem; height:2.25rem;
+  color:#53647c; border-radius:.5rem; cursor:pointer;
+}
+.actions button:disabled { opacity:.45; cursor:default; }
+.actions button:enabled:hover, .actions button[aria-expanded=true] { background:#eaf0ff; color:var(--accent-deep); }
+.actions svg { width:1.05rem; height:1.05rem; flex:none; stroke-width:1.75; }
+.edit { gap:.25rem; }
+.edit button span, .secondary, .menu .modes { display:none; }
+.actions .save { color:var(--accent-deep); background:#e8efff; }
+.actions .heat { gap:.5rem; }
+.heat i {
+  display:flex; align-items:center; border-radius:1rem; width:1.75rem; height:1rem; padding:2px; background:#8c9bb1;
+}
+.heat i::after { content:""; width:.75rem; height:.75rem; border-radius:50%; background:var(--surface); }
+.heat[aria-pressed=true] i { background:var(--accent); justify-content:end; }
+.actions .heat[aria-pressed=true] { color:var(--accent-deep); }
+.modes { padding:.15rem; border:1px solid var(--line); border-radius:.55rem; background:var(--surface); }
+.modes button { flex:1 0 auto; font-size:.8rem; height:1.75rem; min-width:0; padding-inline:.5rem; }
+.modes button[aria-pressed=true] { color:var(--accent-deep); background:#eaf0ff; font-weight:600; }
+.popup { position:relative; }
+.popup[data-edits-only=true] { display:none; }
+.popup > button { background:var(--surface); border:1px solid #cbd3df; }
+.menu {
+  position:absolute; right:0; top:calc(100% + .4rem); z-index:12;
+  width:13rem; max-height:calc(100dvh - 145px); overflow:auto; overscroll-behavior:contain;
+  padding:.3rem; background:var(--surface); border:1px solid var(--line); border-radius:.65rem;
+  color:var(--ink); box-shadow:0 10px 32px #1528402b;
+}
+.menu > button, .secondary button { justify-content:start; gap:.65rem; padding-inline:.65rem; width:100%; }
+.menu strong { display:block; overflow:hidden; text-overflow:ellipsis; padding:.5rem .65rem; font-size:.8rem; }
+
+@container monitor-page (max-width:970px) {
+  .edit { display:none; }
+  .popup[data-edits-only=true] { display:block; }
+  .secondary { display:block; }
+}
+@container monitor-page (max-width:780px) {
+  .heading > header { flex-wrap:wrap; gap:.5rem; }
+  .heading form { order:1; flex-basis:100%; }
+  .heading form select { max-width:100%; }
+  .actions { gap:.15rem; }
+}
+@container monitor-page (max-width:580px) {
+  .actions > .modes { display:none; }
+  .menu .modes { display:flex; flex-direction:column; margin:.25rem; background:var(--canvas); }
+  .menu .modes button { width:100%; flex:none; justify-content:start; }
+  .actions .heat { gap:.3rem; padding-inline:.3rem; }
+  .actions button { min-width:2rem; }
+  .heading h1 { font-size:1.3rem; }
+}
+@media (max-height:500px) {
+  .heading > header { min-height:0; row-gap:.2rem; }
+  .heading form select { padding-block:.25rem; }
+}
+.menu > a {
+  display:flex; align-items:center; gap:.65rem; padding-inline:.65rem; height:2.25rem;
+  color:#53647c; border-radius:.5rem;
+}
+.menu > a:hover, .menu > a:focus-visible { background:#eaf0ff; color:var(--accent-deep); }

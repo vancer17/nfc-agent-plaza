@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { memberRules, type MemberCard } from "@/domain/a3/member";
 import { MemberFlow } from "./member-flow";
 
-const rules = memberRules("restaurant");
+const rules = memberRules();
 const member: MemberCard = {
   id: "example", revision: 1, firstPointLabel: "临窗桌台",
   joinedAt: "2026-12-08T00:00:00.000Z", updatedAt: "2026-12-08T00:00:00.000Z",

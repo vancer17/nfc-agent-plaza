@@ -1,0 +1,6 @@
+# 监控栈共享 Python 依赖；固定版本供 CI 构建可重复镜像。
+-r vision/requirements.txt
+PyYAML==6.0.5
+defusedxml==0.7.1
+requests==2.34.2
+waitress==3.0.2

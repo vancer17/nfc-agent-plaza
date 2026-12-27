@@ -16,6 +16,8 @@ interface ResponseData {
   suggestions?: Hint[];
   manualSearchOnly?: boolean;
   needsCity?: boolean;
+  provider?: "amap" | "tencent" | "osm";
+  coverageLimited?: boolean;
 }
 export interface SearchStatus {
   state: "idle" | "loading" | "empty" | "error" | "results" | "manual";
@@ -37,6 +39,13 @@ interface Props {
   onInputChange: (query: string) => void;
   onSelect: (candidate: MapPinCandidate) => void;
   onStatus: (status: SearchStatus) => void;
+}
+
+/** 为备用地图的空结果补充数据覆盖说明，避免把未收录误报成确定不存在。 */
+function emptyResultMessage(coverageLimited?: boolean) {
+  return coverageLimited
+    ? "备用地图收录有限，未找到匹配地点，可改搜附近地标或直接在地图上选点。"
+    : undefined;
 }
 
 export function GeoSearchBox({ ref, ...props }: Props) {
@@ -104,7 +113,12 @@ export function GeoSearchBox({ ref, ...props }: Props) {
         return;
       }
       setFallbackResult({ scope, hits: result.candidates });
-      current.current.onStatus({ state: result.candidates.length ? "results" : "empty", query: term });
+      const rows = result.candidates.length > 0;
+      current.current.onStatus({
+        state: rows ? "results" : "empty",
+        query: term,
+        ...(!rows ? { message: emptyResultMessage(result.coverageLimited) } : {}),
+      });
     } catch (error) {
       if (!controller.signal.aborted)
         current.current.onStatus({ state: "error", query: term, message: errorText(error) });
@@ -166,6 +180,9 @@ export function GeoSearchBox({ ref, ...props }: Props) {
           current.current.onStatus({
             state: rows.length ? "results" : mode === "search" ? "empty" : "idle",
             query: term,
+            ...(!rows.length && mode === "search"
+              ? { message: emptyResultMessage(response.coverageLimited) }
+              : {}),
           });
           return rows.map((row) => {
             // Text-only hints navigate to another search. Their layout anchor never becomes a shop pin.

@@ -1,46 +1,39 @@
-/** 经营管理 · NVR 式门店监控。服务端只传可管理门店的名称和 ID，不预取画面或机位。 */
+/** 经营管理 · 门店监控。服务端提供门店范围及隔离后的布局草稿键，不预取画面或机位。 */
+import { createHash } from "node:crypto";
 import { headers } from "next/headers";
 import { notFound } from "next/navigation";
-import Link from "next/link";
-import { Cctv, Store } from "lucide-react";
-import { MerchantPageHeader } from "@/components/merchant-dashboard/page-header";
-import { ShopFilter } from "@/components/merchant-dashboard/shop-filter";
+import { NoStores } from "@/components/merchant-dashboard/store-empty";
+import { MonitorHeading } from "@/components/merchant-monitor/monitor-header";
 import { MonitorConsole } from "@/components/merchant-monitor/monitor-console";
-import { MERCHANT_ROUTES } from "@/components/merchant-shell/navigation-items";
-import { resolveMerchantContext } from "@/server/merchant-context";
+import { resolveShopScope } from "@/domain/shop-scope";
+import { requireWorkspace } from "@/server/auth/page";
 import { listOwnedShops } from "@/server/shops/store";
 import styles from "@/components/merchant-monitor/monitor-console.module.css";
 
 export const metadata = { title: "门店监控 · AI 超市" };
 export const dynamic = "force-dynamic";
 
-/** 单店才建立预览连接，切换门店时销毁旧的界面和媒体会话。 */
-export default async function MonitorPage({ searchParams }: { searchParams: Promise<{ shop?: string | string[] }> }) {
-  const { shop } = await searchParams;
-  const { owner } = resolveMerchantContext(await headers());
+type Query = { shop?: string | string[]; scope?: string | string[]; camera?: string | string[]; edit?: string | string[] };
+
+/** 切换范围时销毁原墙，避免旧播放器或换位草稿被带到另一门店。 */
+export default async function MonitorPage({ searchParams }: { searchParams: Promise<Query> }) {
+  const query = await searchParams;
+  const requestHeaders = await headers();
+  const { owner } = requireWorkspace(requestHeaders, "/merchant/monitor", query);
   const shops = listOwnedShops(owner).map(({ merchant }) => ({ id: merchant.id, name: merchant.name }));
-  if (Array.isArray(shop) || (shop && !shops.some(s => s.id === shop))) notFound();
-  return <div className="b-workspace-page">
-    <MerchantPageHeader title="门店监控">
-      {shops.length > 0 && <ShopFilter action={MERCHANT_ROUTES.MONITOR} shops={shops} selected={shop} />}
-    </MerchantPageHeader>
-    {shop ? <MonitorConsole key={shop} shopId={shop} /> :
-      <section className={styles.prompt}>
-        {shops.length ? <>
-          <Cctv size={32} aria-hidden />
-          <h2>选择门店查看监控</h2>
-          <p>每次仅连接一家门店的摄像头。</p>
-          <div className={styles.choices}>{shops.map(s =>
-            <Link prefetch={false} className="b-button-secondary" key={s.id}
-              href={{ pathname: MERCHANT_ROUTES.MONITOR, query: { shop: s.id } }}>
-              <Store size={15} aria-hidden />{s.name}
-            </Link>)}</div>
-        </> : <>
-          <Store size={32} aria-hidden />
-          <h2>尚未登记门店</h2>
-          <p>登记门店后，即可绑定摄像头并配置视频墙。</p>
-          <Link className="b-button-primary" href={MERCHANT_ROUTES.STORES}>前往门店管理</Link>
-        </>}
-      </section>}
+  const scope = resolveShopScope(query, shops, requestHeaders);
+  if (scope.type === "invalid") notFound();
+  if (scope.type === "none") return <div className="b-workspace-page">
+    <MonitorHeading shops={shops} />
+    <NoStores />
+  </div>;
+  const shopId = scope.type === "single" ? scope.shopId : undefined;
+  // 混合墙属于经营者，单店墙还需按门店隔离。浏览器不接收经营者标识。
+  const draftKey = "monitor-layout:v1:" + createHash("sha256").update(JSON.stringify([owner, shopId ?? null])).digest("hex");
+  const camera = shopId && typeof query.camera === "string" ? query.camera : undefined;
+  const edit = shopId && (query.edit === "tree" || query.edit === "analytics") ? query.edit : undefined;
+  return <div className={styles.page}>
+    <MonitorConsole key={JSON.stringify([draftKey, camera, edit])} draftKey={draftKey} shopId={shopId} shops={shops}
+      initialCamera={camera} initialEdit={edit} />
   </div>;
 }

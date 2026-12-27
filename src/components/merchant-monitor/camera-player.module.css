@@ -1,15 +1,68 @@
-/* 视频随格子等比缩放，停帧后立即遮盖，预览状态不遮挡上方的机位名。 */
-.video,.state { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; background:#101621; pointer-events:none; }
-.live,.state { display:flex; gap:.4rem; align-items:center; color:#f3f6ff; font-size:.77rem; }
-.live { position:absolute; left:.55rem; bottom:.5rem; padding:.22rem .45rem; background:#101522cf; border-radius:.32rem; pointer-events:none; }
-.live::before { content:""; width:.43rem; height:.43rem; border-radius:50%; background:#49de9d; }
-.state { justify-content:center; flex-wrap:wrap; align-content:center; padding-top:1.25rem; background:#171f2c; }
+/* 每路画面等比完整显示。连接中断时用状态层遮住旧帧。 */
+.video, .state, .picture {
+  position:absolute; inset:0; width:100%; height:100%; pointer-events:none;
+}
+.video { object-fit:contain; background:#10161d; }
+.live, .state { display:flex; gap:.4rem; align-items:center; color:#f3f6ff; font-size:.77rem; }
+.live {
+  position:absolute; left:.55rem; bottom:.5rem; padding:.22rem .45rem;
+  background:#101522cf; border-radius:.25rem; pointer-events:none; font-size:.72rem;
+}
+.live::before { content:""; width:.4rem; height:.4rem; border-radius:50%; background:#60dac1; }
+@media (hover:hover) {
+  .live { opacity:0; }
+  *:hover > .live, *:focus-within > .live { opacity:1; }
+}
+.state { justify-content:center; flex-wrap:wrap; align-content:center; background:#171f2c; }
 .state small { order:1; flex-basis:100%; text-align:center; color:#c2cee0; font-size:.72rem; }
-.state button { pointer-events:auto; display:flex; align-items:center; gap:.3rem; padding:.3rem .5rem; background:#33405a; border-radius:.35rem; }
+.state button {
+  position:relative; z-index:3; pointer-events:auto; display:flex; align-items:center; gap:.3rem;
+  padding:.3rem .5rem; background:#33405a; border-radius:.35rem; cursor:pointer;
+}
 .wait { color:#b5c3d7; }
-@media(max-width:640px) {
+
+/* 容器包含等比缩放后的有效视频区域。三层画布和选中描边共享此坐标系。 */
+.picture { container:picture / size; z-index:1; }
+.picture canvas { position:absolute; inset:0; width:100%; height:100%; }
+[data-selected="true"] > .picture::after,
+[data-selected="true"] > .state::after,
+[data-selected="true"] > .video[data-plain] {
+  content:""; position:absolute; inset:0; outline:2px solid #6cb5ff; outline-offset:-2px;
+}
+.stats {
+  position:absolute; top:9px; right:9px; max-width:calc(100% - 18px);
+  display:flex; flex-direction:column; align-items:end; gap:3px;
+  color:#f6f9ff; font-size:12px; line-height:1.4; font-variant-numeric:tabular-nums;
+}
+.counter, .notice { border-radius:4px; padding:4px 8px; background:#0c1421de; max-width:100%; }
+.counter:not([hidden]) { display:flex; align-items:center; gap:5px; }
+.counter:enabled { position:relative; z-index:1; pointer-events:auto; cursor:pointer; color:inherit; }
+.counter:enabled:hover { background:#172b43f5; box-shadow:inset 0 0 0 1px #95bde78a; }
+.counter:disabled { color:inherit; opacity:1; }
+.counter svg { color:#dae6fc; flex:none; }
+.notice { color:#ffe0a5; }
+.notice:empty { display:none; }
+@container picture (min-width:620px) {
+  .stats { font-size:14px; top:12px; right:12px; }
+  .counter, .notice { padding:6px 10px; }
+}
+@container picture (max-width:269px) {
+  .stats { top:5px; right:5px; font-size:11px; max-width:calc(100% - 10px); }
+  .counter, .notice { padding:2px 5px; }
+  .counter svg { width:12px; height:12px; }
+}
+@container picture (max-width:160px) {
+  .counter svg { display:none; }
+  .stats { top:3px; right:3px; max-width:calc(100% - 6px); gap:1px; line-height:1.15; }
+  .counter { padding:1px 4px; }
+  .notice { padding:1px 3px; font-size:10px; }
+}
+@container tile (max-width:320px) {
   .live { font-size:.66rem; bottom:.2rem; left:.2rem; padding:.15rem .3rem; }
   .state { gap:.15rem; font-size:.7rem; }
   .state > svg { display:none; }
   .state small { font-size:.62rem; }
+}
+@container tile (max-width:200px) {
+  .live { display:none; }
 }

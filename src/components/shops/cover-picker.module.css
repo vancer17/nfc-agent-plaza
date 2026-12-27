@@ -1,0 +1,50 @@
+/* 只有门店封面占用独立预览行，项目主图操作位于相册图片角标。 */
+.picker {
+  display: grid;
+  grid-template-columns: clamp(6.5rem, 25%, 10rem) minmax(0,1fr);
+  align-items: center;
+  gap: .8rem 1.1rem;
+  padding: 1.2rem 1.35rem;
+  border-bottom: 1px solid var(--line);
+}
+.frame, .empty {
+  width: 100%;
+  display: grid;
+  position: relative;
+  place-items: center;
+  overflow: hidden;
+  background: #f0f3f8;
+  border-radius: .55rem;
+  aspect-ratio: 16 / 9;
+  min-width: 0;
+}
+.frame[data-kind=item], .empty[data-kind=item] { aspect-ratio: 3 / 2; }
+.empty {
+  align-content: center;
+  gap: .25rem;
+  border: 1px dashed #a5b7d8;
+  font-size: .82rem;
+  font-weight: 600;
+  color: var(--accent-deep);
+  background: #f8faff;
+}
+.empty:hover { border-color: var(--accent); background: #eff3ff; }
+.details { display: grid; min-width: 0; gap: .25rem; }
+.details h3 { font-size: 1rem; font-weight: 650; }
+.tools { display: flex; flex-wrap: wrap; align-items: center; gap: .1rem 1rem; }
+.options { display: grid; align-items: start; grid-template-columns: repeat(auto-fill, minmax(min(9rem, 100%), 1fr)); gap: 1rem .85rem; }
+.option { display: grid; align-content: start; gap: .45rem; text-align: left; min-width: 0; border-radius: .6rem; }
+.option:hover .frame { outline: 2px solid var(--accent); }
+.badge { position: absolute; bottom: .45rem; left: .45rem; border-radius: .25rem; padding: .14rem .45rem; background: #263348ed; color: white; font-size: .72rem; }
+.name { min-width: 0; color: #344054; font-size: .83rem; font-weight: 550; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+@media (max-width: 720px) {
+  .picker { gap: .7rem; padding: 1rem; }
+  .tools { gap: 0 .65rem; }
+  .options { grid-template-columns: repeat(2, minmax(0,1fr)); }
+}
+@media (max-width: 395px) {
+  .picker { grid-template-columns: 40% minmax(0,1fr); gap: .35rem .75rem; }
+  .details { display: contents; }
+  .tools { grid-column: 1 / -1; gap: 0 1rem; }
+  .tools:empty { display: none; }
+}

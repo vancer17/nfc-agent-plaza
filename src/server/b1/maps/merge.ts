@@ -2,13 +2,14 @@
 import { execFile } from "node:child_process";
 import { join } from "node:path";
 import type { B1MapPlace } from "@/domain/b1/map-investigation";
+import { getServerRuntimeConfig } from "@/config/runtime";
 
 async function upstreamPairs(rows: B1MapPlace[], signal?: AbortSignal): Promise<Set<string>> {
   if (rows.length < 2) return new Set();
   const script = join(process.cwd(), "third-party", "site-selection", "poi_candidates.py");
   const output = await new Promise<string>((resolve, reject) => {
     const child = execFile(
-      /* turbopackIgnore: true */ process.env.B1_MAP_PYTHON || "python3",
+      /* turbopackIgnore: true */ getServerRuntimeConfig().storage.b1MapPython,
       ["-I", "-B", script],
       { signal, timeout: 4500, encoding: "utf8", maxBuffer: 128 * 1024 },
       (err, stdout) => (err ? reject(err) : resolve(stdout)),

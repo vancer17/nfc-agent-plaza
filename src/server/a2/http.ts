@@ -1,8 +1,10 @@
 /** 共用内容 API 的请求边界：经营内容使用稳定范围，顾客只保留匿名临时会话。 */
 import { RequestError as A2Error } from "@/server/request";
 import { resolveMerchantContext } from "@/server/merchant-context";
+import { requireOwnedShop } from "@/server/shops/store";
 import { resolveAnonymousSession } from "@/server/anonymous-session";
 import { contentAssetUrls, type ContentScope } from "@/domain/a2/content-scope";
+import { requireContentCard } from "./entry-scope";
 import { withLibrary } from "./library";
 export { RequestError as A2Error, sameOrigin, boundedBody } from "@/server/request";
 
@@ -14,11 +16,15 @@ export function requestedContentScope(request: Request): ContentScope {
   return values[0] === "merchant" ? "merchant" : "customer";
 }
 
-/** 既有演示内容的归属键仅是兼容配置，不是可由浏览器提交的身份。 */
-export function identity(request: Request, create = false): { owner: string; cookie?: string } {
+/** 旧内容库可能使用独立归属键。点位按门店归属核验，作品按内容归属读取。 */
+export function identity(request: Request, create = false): { owner: string; merchantOwner?: string; cookie?: string } {
   if (requestedContentScope(request) === "merchant") {
     const merchant = resolveMerchantContext(request);
-    return { owner: merchant.mode === "demo" ? process.env.DEMO_CONTENT_OWNER?.trim() || merchant.owner : merchant.owner };
+    const query = new URL(request.url).searchParams;
+    const card = query.get("cardId"), shop = query.get("shopId");
+    if (card !== null) requireContentCard(card, merchant.owner);
+    if (shop !== null) requireOwnedShop(merchant.owner, shop);
+    return { owner: merchant.contentOwner, merchantOwner: merchant.owner };
   }
   return withLibrary(db => resolveAnonymousSession(db, request, {
     cookieName: "a2_device", path: "/api/a2", create,

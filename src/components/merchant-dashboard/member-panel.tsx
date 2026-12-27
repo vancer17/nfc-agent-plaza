@@ -1,9 +1,10 @@
 /** 经营总览的匿名会员卡：首次入会与当前偏好分别统计，并可逐条核对。 */
 import Link from "next/link";
-import { ChevronRight, UsersRound } from "lucide-react";
+import { ChevronRight } from "lucide-react";
 import type { MemberRecord } from "@/server/a3/members";
 import type { ShopConfig } from "@/domain/shops";
 import { memberDetails, memberMetrics, memberUrl, type MemberQuery } from "./member-metrics";
+import { EmptyState, ManageEntriesLink } from "./store-empty";
 import styles from "./dashboard.module.css";
 import memberStyles from "./member-panel.module.css";
 
@@ -28,6 +29,7 @@ function CountLink({ count, href, label }: { count: number; href: string; label:
     : <strong>0 张</strong>;
 }
 
+/** 按所选门店展示匿名会员卡，区分新卡首次偏好与全部卡当前偏好。 */
 export function MemberPanel({ shops, selectedShop, records, query, now }: MemberPanelProps) {
   const metrics = memberMetrics(records, now);
   const detail = memberDetails(metrics, query);
@@ -42,14 +44,15 @@ export function MemberPanel({ shops, selectedShop, records, query, now }: Member
     <div className={styles.panelHead}><h2 id="member-panel-heading">会员偏好</h2>
       <span className={memberStyles.period}>本周 · {dayFormat.format(metrics.start)}至{dayFormat.format(now)}</span>
     </div>
-    <p className={memberStyles.caption}>按匿名入会记录统计，不代表去重顾客人数；会话过期后，已提交记录仍保留。</p>
     {records.length > 0 ? <div className={memberStyles.body}>
-      <p className={memberStyles.summary}>本周新增 <CountLink count={metrics.joined.length} href={memberUrl(selectedShop, { memberScope: "joined" })} label="本周新增匿名会员卡" /> 匿名会员卡，
-        其中 <CountLink count={metrics.weekly.length} href={memberUrl(selectedShop, { memberScope: "weekly" })} label="入会时自报每周到店" /> 在入会时选择每周至少来一次。
-        {topPreference && <>这批自报每周到店的记录中，
+      <p className={memberStyles.summary}>本周新开匿名会员卡 <CountLink count={metrics.joined.length} href={memberUrl(selectedShop, { memberScope: "joined" })} label="本周新增匿名会员卡" />
+        {metrics.joined.length > 0 && <>，自报每周至少到店一次的有 <CountLink count={metrics.weekly.length}
+          href={memberUrl(selectedShop, { memberScope: "weekly" })} label="入会时自报每周到店" /></>}
+        {topPreference && <>，其中
           <CountLink count={topPreference[1]} href={memberUrl(selectedShop, { memberScope: "weeklyPreference", preference: topPreference[0] })}
-            label={"入会时自报每周到店并选择" + topPreference[0]} /> 选择「{topPreference[0]}」。</>}
+            label={"入会时自报每周到店并选择" + topPreference[0]} /> 选择「{topPreference[0]}」</>}。
       </p>
+      <p className={memberStyles.caption}>按匿名卡统计，未按顾客去重。</p>
       <div className={memberStyles.distribution}><h3>当前偏好</h3>
         <span className={memberStyles.period}>全部 {records.length} 张卡 · 按最近确认的选择</span></div>
       <ul className={memberStyles.choices}>{metrics.currentPreferences.map(([label, count]) => <li key={label}>
@@ -57,8 +60,9 @@ export function MemberPanel({ shops, selectedShop, records, query, now }: Member
           <span>{label}</span><strong>{count} 张</strong><ChevronRight size={13} aria-hidden="true" />
         </Link>
       </li>)}</ul>
-    </div> : <div className={styles.empty}><UsersRound className={memberStyles.emptyIcon} size={24} aria-hidden="true" />
-      <strong>暂无匿名会员卡</strong><p>顾客在已开放的点位确认加入后，可在这里查看入会来源和偏好。</p></div>}
+    </div> : <EmptyState title="暂无匿名会员卡">
+      {selectedShop && <ManageEntriesLink shopId={selectedShop} label="管理入会入口" />}
+    </EmptyState>}
     {detail && <section id="member-records" aria-labelledby="member-records-title" className={memberStyles.details}>
       <div className={memberStyles.detailHead}><h3 id="member-records-title">会员卡明细</h3>
         <Link href={memberUrl(selectedShop)}>收起明细</Link></div>

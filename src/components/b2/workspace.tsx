@@ -1,252 +1,452 @@
-/** B2 商家回复工作区：任务列表、场景预演与同一条反馈的持续修订。 */
+/** 评价回复的分页反馈队列。服务端提供当前页的真实反馈与任务，审核按版本提交，详情按需加载。 */
 "use client";
 
-import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, ChevronRight, FlaskConical, Inbox, List, LoaderCircle, MessageCircle, Plus, RefreshCw, Settings2, Star, Store } from "lucide-react";
-import type { B2CreateTaskInput, B2Mode, B2Review, B2ShopOption, B2Task, B2Workspace as WorkspaceData } from "@/domain/b2/schema";
+import { useCallback, useEffect, useRef, useState, type ReactElement } from "react";
+import { Inbox, LoaderCircle, Plus, RefreshCw, Settings2, Store } from "lucide-react";
+import {
+  B2_PAGE_SIZE, b2BatchState, b2Status, type B2BatchItem, type B2BatchProgress, type B2Filters,
+  type B2ReviewInput, type B2ShopOption, type B2Task, type B2Workspace as WorkspaceData,
+} from "@/domain/b2/schema";
 import { MerchantPageHeader } from "@/components/merchant-dashboard/page-header";
-import { b2Request, b2Time } from "./api";
+import { b2Request } from "./api";
 import { PreferencesDialog } from "./preferences-dialog";
-import { RehearsalForm } from "./rehearsal-form";
+import { FeedbackRow } from "./feedback-row";
 import { TaskEditor } from "./task-editor";
+import { B2ImportDialog } from "./import-dialog";
+import { ReviewFilters } from "./filters";
+import { keepPageOrder, useListPosition } from "./list-position";
+import { SelectionToolbar } from "./selection-toolbar";
+import { BatchProgress, inProgress, useBatchProgress } from "./batch-progress";
 import styles from "./workspace.module.css";
 
+/** 工作区会随门店切换重新挂载。深链仅在当前门店下打开。 */
 interface WorkspaceProps {
-  shop: B2ShopOption; shops: B2ShopOption[]; initialTaskId?: string; initialFeedbackId?: string; initialMode: B2Mode;
-}
-type ListFilter = "all" | "pending" | "draft" | "resolved";
-interface QueueEntry { review: B2Review; task?: B2Task; }
-
-/** 任务状态用于选择要继续处理的事项，不把生成或复制当成已经解决。 */
-function TaskStatus({ task }: { task?: B2Task }) {
-  if (task?.run) return <span className={styles.status} data-tone="blue">正在生成</span>;
-  if (task?.handlingStatus === "resolved") return <span className={styles.status} data-tone="green">已登记解决</span>;
-  if (task?.manuallyRepliedAt) return <span className={styles.status} data-tone="green">已人工回复</span>;
-  if (task?.draft) return <span className={styles.status} data-tone="blue">已有草稿</span>;
-  return <span className={styles.status}>待处理</span>;
+  shop: B2ShopOption;
+  shops: B2ShopOption[];
+  initialTaskId?: string;
+  initialFeedbackId?: string;
 }
 
-/** 沿用外层工作台导航；页内列表在窄屏可展开，正文保留完整可读宽度。 */
-export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId, initialMode }: WorkspaceProps) {
-  const router = useRouter();
-  const [data, setData] = useState<WorkspaceData | null>(null);
-  const [task, setTask] = useState<B2Task | null>(null);
-  const [autoGenerateId, setAutoGenerateId] = useState<string | null>(null);
-  const [mode, setMode] = useState<B2Mode>(initialMode);
-  const [filter, setFilter] = useState<ListFilter>("all");
-  const [newScenario, setNewScenario] = useState(initialMode === "rehearsal" && !initialTaskId);
-  const [listVisible, setListVisible] = useState(!initialTaskId && !initialFeedbackId && initialMode === "feedback");
-  const [loading, setLoading] = useState(true), [opening, setOpening] = useState(false), [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState(""), [preferencesOpen, setPreferencesOpen] = useState(false);
-  const activeId = useRef<string | null>(null), navigation = useRef(0), live = useRef(true);
-  const initial = useRef({ taskId: initialTaskId, feedbackId: initialFeedbackId, mode: initialMode });
-  const workspaceEndpoint = "/api/b2/workspace?shop=" + encodeURIComponent(shop.id);
+/** 两个分页队列共用同一审核接口。 */
+type Tab = "pending" | "history";
+const FOLLOW: B2Filters = { scope: "auto" };
+type QueueRow = ReturnType<typeof pageItems>[number];
+/** 短期保留本次审核回执。撤销使用服务器返回的版本，不能覆盖其他人的后续修改。 */
+interface Receipt {
+  message: string;
+  importId?: string;
+  undo?: Pick<B2ReviewInput, "scope" | "items">;
+}
 
-  const upsert = useCallback((next: B2Task): void => {
-    if (!live.current || next.shopId !== shop.id) return;
-    setData(previous => {
-      if (!previous) return previous;
-      const old = previous.tasks.find(item => item.id === next.id);
-      if (old && old.revision > next.revision) return previous;
-      const tasks = [next, ...previous.tasks.filter(item => item.id !== next.id)].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-      return { ...previous, tasks };
+/** 以当前已展示的草稿和任务版本为准，避免把后台更新的新稿当成本次选择。 */
+function version({ id, revision, draftVersion }: B2Task): B2ReviewInput["items"][number] {
+  return { id, revision, draftVersion };
+}
+
+/** 以原评而非任务作为选择键。没有回复任务时也允许主动起草或跳过。 */
+function pageItems(data?: WorkspaceData) {
+  const tasks = new Map(data?.tasks.map(task => [task.review.id, task]));
+  return data?.feedbacks.map(review => {
+    const task = tasks.get(review.id);
+    const item: B2BatchItem = { feedbackId: review.id, task: task && version(task) };
+    return { review, task, item, state: b2BatchState(review, task) };
+  }) ?? [];
+}
+
+/** 新起草的草稿必须重新核对，不能沿用原来尚无任务或正在编辑旧稿时的选择。 */
+function matches(selected: Map<string, B2BatchItem>, { feedbackId, task }: B2BatchItem): boolean {
+  const prior = selected.get(feedbackId);
+  return !!prior && prior.task?.id === task?.id && prior.task?.revision === task?.revision &&
+    prior.task?.draftVersion === task?.draftVersion;
+}
+
+/** 根据任务编号恢复详情，或对没有任务的顾客反馈执行幂等创建。 */
+async function readTask(shopId: string, taskId?: string, feedbackId?: string, signal?: AbortSignal): Promise<B2Task> {
+  const result = taskId
+    ? await b2Request<{ task: B2Task }>("/api/b2/tasks/" + encodeURIComponent(taskId), { signal })
+    : await b2Request<{ task: B2Task }>("/api/b2/tasks", {
+      method: "POST", body: JSON.stringify({ shopId, mode: "feedback", feedbackId }), signal,
     });
-    if (activeId.current === next.id) setTask(previous => previous && previous.id === next.id && previous.revision > next.revision ? previous : next);
+  if (result.task.shopId !== shopId || result.task.mode !== "feedback" || result.task.review.sourceKind === "rehearsal") {
+    throw new Error("这条反馈不属于当前门店。");
+  }
+  return result.task;
+}
+
+/** 同步任务深链，关闭详情时将地址恢复为当前门店。 */
+function address(shop: string, task?: string): void {
+  const query = new URLSearchParams({ shop });
+  if (task) query.set("task", task);
+  window.history.replaceState(window.history.state, "", "/agents/review-reply?" + query);
+}
+
+/** 仅发出变化信号，导航自行按当前登录范围读取最新待处理数量。 */
+function notifyTasks(): void {
+  window.dispatchEvent(new Event("b2:tasks-changed"));
+}
+
+/** 列表选择只在当前页生效。主动刷新和后台刷新保留仍可审核且版本未变的选项。 */
+export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: WorkspaceProps): ReactElement {
+  const router = useRouter();
+  const [data, setData] = useState<WorkspaceData>();
+  const [tab, setTab] = useState<Tab>("pending");
+  const [task, setTask] = useState<B2Task>();
+  const [autoGenerate, setAutoGenerate] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [filters, setFilters] = useState<B2Filters>(FOLLOW);
+  const [choosing, setChoosing] = useState<B2Filters>();
+  const applied = useRef<B2Filters>(FOLLOW);
+  const pendingView = useRef({ filters: FOLLOW, page: 1 });
+  const [batchMode, setBatchMode] = useState(false);
+  const [preferences, setPreferences] = useState(false);
+  const [selected, setSelected] = useState(new Map<string, B2BatchItem>());
+  const { batches, remember, forget, recheck, sync, trackInline } = useBatchProgress(shop.id);
+  const [receipt, setReceipt] = useState<Receipt>();
+  const [error, setError] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [refreshing, setRefreshing] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const request = useRef<AbortController | null>(null);
+  const live = useRef(true);
+  const { list, capture } = useListPosition(data);
+  const progressPanel = useRef<HTMLDivElement>(null);
+  const page = data?.page ?? 1;
+  const pages = Math.max(1, Math.ceil((data?.total ?? 0) / B2_PAGE_SIZE));
+  const history = tab === "history";
+  const rows = pageItems(data);
+  const eligible = history ? [] : rows.filter(row => row.state !== "blocked");
+  const checked = eligible.filter(row => matches(selected, row.item));
+  const toDraft = checked.filter(row => row.state === "draft");
+  const toAdopt = checked.flatMap(row => row.state === "adopt" && row.task ? [version(row.task)] : []);
+  const checkAll = checked.length > 0 && checked.length === eligible.length;
+  const blocked = busy || refreshing;
+  const loading = !data && refreshing;
+
+  /** 较迟完成的旧请求不能覆盖切页和审核后的队列。空白末页自动回退。 */
+  const load = useCallback(async (target: Tab, number: number, quiet = false, next = applied.current, preservePosition = true): Promise<void> => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    if (!quiet) setRefreshing(true);
+    try {
+      /** 所有筛选和分页都交由服务端按当前经营者门店执行。 */
+      function getPage(index: number): Promise<WorkspaceData> {
+        const query = new URLSearchParams({ shop: shop.id, tab: target, page: String(index) });
+        for (const [key, value] of Object.entries(next)) if (value) query.set(key, value);
+        return b2Request<WorkspaceData>("/api/b2/workspace?" + query, { signal: controller.signal });
+      }
+      let result = await getPage(number);
+      const last = Math.max(1, Math.ceil(result.total / B2_PAGE_SIZE));
+      if (result.page > last && !controller.signal.aborted) result = await getPage(last);
+      if (controller.signal.aborted || !live.current) return;
+      setSelected(/** 翻页由显式导航清空，后台仅剔除已失效的勾选。 */ (previous) => {
+        const kept = new Map<string, B2BatchItem>();
+        for (const { state, item } of pageItems(result)) {
+          if (state !== "blocked" && matches(previous, item)) kept.set(item.feedbackId, item);
+        }
+        return kept;
+      });
+      sync(result.activeBatches ?? [], controller.signal);
+      if (target === "pending" && next.scope !== "outside" && !next.importId) {
+        pendingView.current = { filters: next, page: result.page };
+      }
+      if (target === "history" || !result.feedbacks.length) setBatchMode(false);
+      if (preservePosition) capture();
+      applied.current = next;
+      setFilters(next);
+      setTab(target);
+      setData(current => quiet ? keepPageOrder(current, result) : result);
+      setLoadError("");
+      if (!quiet) setError("");
+    } catch (failure) {
+      if (!controller.signal.aborted) setLoadError(failure instanceof Error ? failure.message : "暂时无法读取反馈，请刷新重试。");
+    } finally {
+      if (!controller.signal.aborted) {
+        setRefreshing(false);
+        setChoosing(undefined);
+      }
+    }
+  }, [capture, shop.id, sync]);
+
+  /** 详情按需挂载。已排队、生成中、失败或有历史稿件的任务不自动重复请求。 */
+  const open = useCallback(async (id?: string, feedbackId?: string, signal?: AbortSignal, generate = false): Promise<void> => {
+    setBusy(true);
+    setError("");
+    try {
+      const current = await readTask(shop.id, id, feedbackId, signal);
+      if (!live.current || signal?.aborted) return;
+      setAutoGenerate(generate && !id && Boolean(feedbackId) && b2Status(current) === "pending" && !current.draftVersion);
+      setTask(current);
+      address(shop.id, current.id);
+    } catch (failure) {
+      if (!signal?.aborted && live.current) setError(failure instanceof Error ? failure.message : "暂时无法打开反馈。");
+    } finally {
+      if (!signal?.aborted && live.current) setBusy(false);
+    }
   }, [shop.id]);
 
-  function updateAddress(next: B2Task | null, selectedMode: B2Mode): void {
-    const query = new URLSearchParams({ shop: shop.id });
-    if (next) query.set("task", next.id);
-    else if (selectedMode === "rehearsal") query.set("mode", selectedMode);
-    window.history.replaceState(window.history.state, "", "/agents/review-reply?" + query);
-  }
-  function showTask(next: B2Task, generate = false): void {
-    setAutoGenerateId(generate ? next.id : null);
-    activeId.current = next.id; setTask(next); upsert(next); setMode(next.mode);
-    setNewScenario(false); setListVisible(false); updateAddress(next, next.mode);
-  }
-
-  useEffect(() => {
+  useEffect(/** 进入门店时只读取一次首屏。反馈页的链接另外打开相应任务。 */ (): (() => void) => {
     live.current = true;
-    const controller = new AbortController(), epoch = ++navigation.current;
-    async function load(): Promise<void> {
-      try {
-        const result = await b2Request<WorkspaceData>(workspaceEndpoint, { signal: controller.signal });
-        if (controller.signal.aborted || epoch !== navigation.current) return;
-        setData(result);
-        const selected = initial.current;
-        let next: B2Task | null = null;
-        if (selected.taskId) next = (await b2Request<{ task: B2Task }>("/api/b2/tasks/" + encodeURIComponent(selected.taskId), { signal: controller.signal })).task;
-        else if (selected.feedbackId) next = (await b2Request<{ task: B2Task }>("/api/b2/tasks", {
-          method: "POST", signal: controller.signal,
-          body: JSON.stringify({ shopId: shop.id, mode: "feedback", feedbackId: selected.feedbackId }),
-        })).task;
-        if (controller.signal.aborted || epoch !== navigation.current) return;
-        if (next) {
-          if (next.shopId !== shop.id) throw new Error("该回复任务不属于当前门店，请从对应门店打开。");
-          setAutoGenerateId(selected.feedbackId ? next.id : null);
-          activeId.current = next.id; setTask(next); setMode(next.mode); setNewScenario(false); setListVisible(false);
-          upsert(next);
-          const query = new URLSearchParams({ shop: shop.id, task: next.id });
-          window.history.replaceState(window.history.state, "", "/agents/review-reply?" + query);
-        }
-      } catch (failure) {
-        if (!controller.signal.aborted && live.current) setError(failure instanceof Error ? failure.message : "暂时无法读取反馈。");
-      } finally { if (!controller.signal.aborted && live.current) setLoading(false); }
-    }
-    void load();
-    return () => { live.current = false; controller.abort(); };
-  }, [shop.id, upsert, workspaceEndpoint]);
+    const controller = new AbortController();
+    queueMicrotask(/** 跳过已卸载的初始化，避免重复创建反馈任务或触发起草。 */ (): void => {
+      if (controller.signal.aborted) return;
+      void load("pending", 1);
+      if (initialTaskId || initialFeedbackId) void open(initialTaskId, initialFeedbackId, controller.signal, true);
+    });
+    return /** 切店时中止原有读请求。 */ (): void => {
+      live.current = false;
+      controller.abort();
+      request.current?.abort();
+    };
+  }, [initialFeedbackId, initialTaskId, load, open]);
 
-  async function refresh(): Promise<void> {
-    setRefreshing(true); setError("");
-    try {
-      const result = await b2Request<WorkspaceData>(workspaceEndpoint);
-      if (!live.current) return;
-      setData(previous => {
-        if (!previous) return result;
-        return { ...result, tasks: result.tasks.map(item => {
-          const old = previous.tasks.find(value => value.id === item.id);
-          return old && old.revision > item.revision ? old : item;
-        }) };
-      });
-      const active = result.tasks.find(item => item.id === activeId.current);
-      if (active) upsert(active);
-    } catch (failure) { if (live.current) setError(failure instanceof Error ? failure.message : "刷新失败，请重试。"); }
-    finally { if (live.current) { setRefreshing(false); setLoading(false); } }
+  const processing = batches.some(inProgress) || data?.tasks.some(/** 调度、重试和执行中均需及时刷新。 */ (entry): boolean => Boolean(entry.run || entry.automation));
+  useEffect(/** 正在编辑时由详情独立轮询，避免列表刷新干扰本地编辑。 */ (): (() => void) | undefined => {
+    if (!data || task || preferences || importing || blocked) return;
+    const timer = setInterval(/** 有后台任务时缩短更新间隔，隐藏标签页暂停。 */ (): void => {
+      if (!document.hidden) void load(tab, page, true);
+    }, processing ? 3000 : 30000);
+    return /** 离开当前页停止轮询。 */ (): void => clearInterval(timer);
+  }, [data, task, preferences, importing, blocked, load, tab, page, processing]);
+
+  const signature = data && JSON.stringify([data.pendingCount, data.historyCount, data.outsideReadyCount, ...data.tasks.map(b2Status)]);
+  const previous = useRef<string | undefined>(undefined);
+  useEffect(/** 工作区从等待起草转为可审核时一并更新导航。 */ (): void => {
+    if (previous.current !== undefined && previous.current !== signature) notifyTasks();
+    previous.current = signature;
+  }, [signature]);
+
+  /** 切换列表或分页前清空本页选择和已有操作回执。 */
+  function navigate(target: Tab, number: number, next = filters, scrollToTop = true): void {
+    setSelected(new Map());
+    setReceipt(undefined);
+    if (scrollToTop && list.current && list.current.getBoundingClientRect().top < 0) list.current.scrollIntoView?.({ block: "start" });
+    void load(target, number, false, next, false);
   }
 
-  async function openEntry(entry: QueueEntry): Promise<void> {
-    if (opening) return;
-    const epoch = ++navigation.current;
-    setOpening(true); setError("");
-    try {
-      const result = entry.task
-        ? await b2Request<{ task: B2Task }>("/api/b2/tasks/" + encodeURIComponent(entry.task.id))
-        : await b2Request<{ task: B2Task }>("/api/b2/tasks", {
-          method: "POST", body: JSON.stringify({ shopId: shop.id, mode: "feedback", feedbackId: entry.review.id }),
-        });
-      if (live.current && epoch === navigation.current) showTask(result.task, !entry.task);
-    } catch (failure) {
-      if (live.current && epoch === navigation.current) setError(failure instanceof Error ? failure.message : "暂时无法打开任务。");
-    } finally { if (live.current && epoch === navigation.current) setOpening(false); }
+  /** 连续点选以当前可见选项为准。只采用最后一次请求的结果，失败时恢复与列表一致的筛选。 */
+  function changeFilters(next: B2Filters): void {
+    setChoosing(next);
+    navigate(tab, 1, next, false);
   }
 
-  function chooseMode(next: B2Mode): void {
-    if (mode === next) return;
-    navigation.current++; activeId.current = null; setTask(null); setAutoGenerateId(null); setMode(next); setFilter("all");
-    setOpening(false); setNewScenario(next === "rehearsal"); setListVisible(next === "feedback"); setError("");
-    updateAddress(null, next);
-  }
-  function startScenario(): void {
-    navigation.current++; activeId.current = null; setTask(null); setAutoGenerateId(null); setMode("rehearsal");
-    setOpening(false); setNewScenario(true); setListVisible(false); setError(""); updateAddress(null, "rehearsal");
-  }
-  async function createScenario(scenario: Extract<B2CreateTaskInput, { mode: "rehearsal" }>["scenario"]): Promise<void> {
-    setOpening(true); setError("");
-    const epoch = ++navigation.current;
-    try {
-      const result = await b2Request<{ task: B2Task }>("/api/b2/tasks", {
-        method: "POST", body: JSON.stringify({ shopId: shop.id, mode: "rehearsal", scenario }),
-      });
-      if (live.current && epoch === navigation.current) showTask(result.task, true);
-    } finally { if (live.current && epoch === navigation.current) setOpening(false); }
+  /** 从历史或临时范围返回时恢复本店待处理页的手动筛选。 */
+  function returnToList(): void {
+    navigate("pending", pendingView.current.page, pendingView.current.filters);
   }
 
-  const entries = useMemo<QueueEntry[]>(() => {
-    if (!data) return [];
-    if (mode === "rehearsal") return data.tasks.filter(item => item.mode === "rehearsal").map(item => ({ review: item.review, task: item }));
-    const feedbacks: QueueEntry[] = data.feedbacks.map(review => ({
-      review, task: data.tasks.find(item => item.mode === "feedback" && item.review.id === review.id),
+  /** 列表复制和抽屉编辑都只更新同一任务的最新回执。 */
+  const updateRow = useCallback((next: B2Task): void => {
+    if (!live.current || next.shopId !== shop.id) return;
+    setData(/** 只修改本页已有的同一条任务。 */ (current): WorkspaceData | undefined => current && ({
+      ...current, tasks: current.tasks.map(/** 忽略过时的编辑回执。 */ (entry): B2Task =>
+        entry.id === next.id && next.revision >= entry.revision ? next : entry),
     }));
-    const ids = new Set(data.feedbacks.map(review => review.id));
-    return [...feedbacks, ...data.tasks.filter(item => item.mode === "feedback" && !ids.has(item.review.id)).map(item => ({ review: item.review, task: item }))];
-  }, [data, mode]);
-  const visible = mode === "rehearsal" ? entries : entries.filter(entry => filter === "all" ||
-    (filter === "pending" && entry.task?.handlingStatus !== "resolved") ||
-    (filter === "draft" && Boolean(entry.task?.draft)) ||
-    (filter === "resolved" && entry.task?.handlingStatus === "resolved"));
+  }, [shop.id]);
+
+  const update = useCallback((next: B2Task): void => {
+    if (!live.current || next.shopId !== shop.id) return;
+    setTask(next);
+    updateRow(next);
+  }, [shop.id, updateRow]);
+
+  /** 关闭后恢复列表地址，并读取后台刚完成的起草、登记和审核结果。 */
+  function dismiss(): void {
+    if (task) { setTask(undefined); address(shop.id); }
+    void load(tab, page);
+  }
+
+  /** 混选时保留未参与本次操作的其他评价。 */
+  function uncheck(tasks: B2Task[]): void {
+    setSelected(current => {
+      const remaining = new Map(current);
+      for (const entry of tasks) remaining.delete(entry.review.id);
+      return remaining;
+    });
+  }
+
+  /** 单条、批量和撤销使用相同的服务端原子操作。出错时不移动列表项。 */
+  async function submit(action: B2ReviewInput["action"], selection: Pick<B2ReviewInput, "scope" | "items">): Promise<void> {
+    const body: B2ReviewInput = { ...selection, action, shopId: shop.id };
+    setBusy(true);
+    setError("");
+    try {
+      const { tasks } = await b2Request<{ tasks: B2Task[] }>("/api/b2/review", { method: "POST", body: JSON.stringify(body) });
+      if (!live.current) return;
+      const count = tasks.length;
+      const message = action === "adopt" ? `已采用 ${count} 条，未发送。` : action === "skip" ?
+        `已将 ${count} 条标为无需回复。` : task || history ? "已移回待处理。" : "已撤销本次操作。";
+      setReceipt({ message, undo: action === "reopen" ? undefined : { scope: body.scope, items: tasks.map(version) } });
+      uncheck(tasks);
+      dismiss();
+    } finally {
+      if (live.current) setBusy(false);
+    }
+  }
+
+  /** 采用和撤销沿用原审核接口，跳过与起草按反馈编号处理尚无回复任务的记录。 */
+  async function batch(action: B2ReviewInput["action"] | "draft" | "cancel", progress?: B2BatchProgress, row?: QueueRow): Promise<void> {
+    if (blocked || (row && action !== "reopen" && row.state === "blocked")) return;
+    request.current?.abort();
+    setBusy(true);
+    setError("");
+    try {
+      if (action === "adopt" || action === "reopen") {
+        const selection = row?.task ? { scope: "single" as const, items: [version(row.task)] }
+          : action === "reopen" ? receipt?.undo : { scope: "batch" as const, items: toAdopt };
+        if (selection?.items.length) await submit(action, selection);
+        return;
+      }
+      if (action === "cancel") {
+        const result = await b2Request<{ progress: B2BatchProgress }>("/api/b2/batch", {
+          method: "POST", body: JSON.stringify({ shopId: shop.id, action, batchId: progress?.batchId }),
+        });
+        if (!live.current) return;
+        remember(result.progress);
+      } else {
+        const items = row ? [row.item] : progress ? progress.retryItems : (action === "draft" ? toDraft : checked).map(entry => entry.item);
+        if (!items?.length) return;
+        const result = await b2Request<{ tasks: B2Task[]; progress?: B2BatchProgress }>("/api/b2/batch", {
+          method: "POST", body: JSON.stringify({ shopId: shop.id, action, items }),
+        });
+        if (!live.current) return;
+        uncheck(result.tasks);
+        if (action === "skip") {
+          setReceipt({ message: `已将 ${result.tasks.length} 条标为无需回复。`,
+            undo: { scope: row ? "single" : "batch", items: result.tasks.map(version) } });
+        } else if (result.progress) {
+          if (progress) forget(progress.batchId);
+          if (row) trackInline(result.progress.batchId);
+          else remember(result.progress);
+          if (!receipt?.undo) setReceipt(undefined);
+          if (!row) progressPanel.current?.scrollIntoView?.({ block: "nearest" });
+        }
+      }
+      void load(tab, page);
+    } catch (failure) {
+      if (!live.current) return;
+      setError(failure instanceof Error ? failure.message : "操作未完成，请重试。");
+      if (action === "reopen") setReceipt(undefined);
+      if (progress) recheck(progress.batchId);
+      void load(tab, page, true);
+    } finally {
+      if (live.current) setBusy(false);
+    }
+  }
+
+  /** 同时保留无任务状态和已有任务的版本信息。 */
+  function toggle(item: B2BatchItem): void {
+    const next = new Map(selected);
+    if (matches(next, item)) next.delete(item.feedbackId);
+    else next.set(item.feedbackId, item);
+    setSelected(next);
+  }
 
   return <div className={"b-workspace-page " + styles.page}>
     <MerchantPageHeader title="评价回复">
       <div className={styles.scope}>
-        <label className={styles.shopSelect}><Store size={15} aria-hidden /><span className={styles.srOnly}>回复门店</span>
-          <select value={shop.id} onChange={event => router.push("/agents/review-reply?" + new URLSearchParams({ shop: event.target.value }))}>
-            {shops.map(option => <option key={option.id} value={option.id}>{option.name}</option>)}
+        <label className={styles.shopSelect}><Store size={16} aria-hidden="true" />
+          <select aria-label="回复门店" value={shop.id} disabled={blocked}
+            onChange={/** 切换门店由服务端重新校验归属。 */ (event): void =>
+              router.push("/agents/review-reply?" + new URLSearchParams({ shop: event.target.value }))}>
+            {shops.map(/** 门店范围取自当前经营者。 */ (option): ReactElement =>
+              <option key={option.id} value={option.id}>{option.name}</option>)}
           </select>
         </label>
-        <button className={styles.iconButton} type="button" disabled={!data} onClick={() => setPreferencesOpen(true)} aria-label="门店回复偏好">
-          <Settings2 size={16} aria-hidden /><span>回复偏好</span>
-        </button>
+        <button className={styles.iconButton} type="button" disabled={!data || blocked} onClick={/** 按需挂载偏好。 */ (): void =>
+          setPreferences(true)} aria-label="门店回复偏好"><Settings2 size={16} aria-hidden="true" />回复偏好</button>
+        <button className={styles.primary} type="button" disabled={blocked}
+          onClick={() => setImporting(true)}><Plus size={16} aria-hidden="true" />添加评价</button>
       </div>
     </MerchantPageHeader>
-    {error && <div className={styles.notice + " " + styles.error + " " + styles.pageError} role="alert">
-      {error} <button type="button" className={styles.textButton} onClick={() => { void refresh(); }} disabled={refreshing}>重新读取</button>
-    </div>}
-    <div className={styles.stage} data-list={listVisible}>
-      <aside className={styles.queue} aria-label="评价处理列表">
-        <div className={styles.queueHeader}>
-          <div className={styles.tabs} role="group" aria-label="回复工作方式">
-            <button type="button" aria-pressed={mode === "feedback"} disabled={loading} onClick={() => chooseMode("feedback")}>处理反馈</button>
-            <button type="button" aria-pressed={mode === "rehearsal"} disabled={loading} onClick={() => chooseMode("rehearsal")}>场景预演</button>
-          </div>
-          <h2>{mode === "feedback" ? "顾客内部反馈" : "我的预演"} <span className={styles.status}>{entries.length}</span></h2>
-          <p>{mode === "feedback" ? "选中一条反馈，直接起草回复。" : "放入一条评价，试试自然的回应。"}</p>
-          <div className={styles.queueTools}>
-            {mode === "rehearsal" ? <button type="button" className={styles.textButton} onClick={startScenario} disabled={loading}><Plus size={14} aria-hidden />新建预演</button> :
-              <select aria-label="筛选反馈" value={filter} onChange={event => setFilter(event.target.value as ListFilter)}>
-                <option value="all">全部反馈</option><option value="pending">尚待处理</option><option value="draft">已有草稿</option><option value="resolved">已登记解决</option>
-              </select>}
-            <button type="button" className={styles.textButton} disabled={refreshing || loading} onClick={() => { void refresh(); }} aria-label="刷新评价列表">
-              <RefreshCw size={13} aria-hidden className={refreshing ? styles.spinner : undefined} />刷新
-            </button>
-          </div>
+    <section ref={list} className={styles.main} aria-label="评价处理列表" aria-busy={refreshing}>
+      <div className={styles.tabs} role="group" aria-label="反馈列表">
+        <button type="button" disabled={blocked} aria-pressed={!history} onClick={returnToList}>
+          待处理{!history && data ? <span aria-live="polite"> {data.total}</span> : null}
+        </button>
+        <button type="button" disabled={blocked} aria-pressed={history} onClick={() => navigate("history", 1, history ? filters : {})}>
+          历史记录
+        </button>
+        <div className={styles.listTools}>
+          {!history && rows.length > 0 && <button type="button" disabled={blocked} onClick={() => {
+            setSelected(new Map());
+            setBatchMode(!batchMode);
+          }}>{batchMode ? "退出批量" : "批量处理"}</button>}
+          <button type="button" className={styles.refresh} disabled={blocked} aria-label="刷新评价列表"
+            onClick={() => void load(tab, page)}>
+            <RefreshCw size={15} aria-hidden="true" className={refreshing ? styles.spinner : undefined} />
+          </button>
         </div>
-        <div className={styles.queueList}>
-          {loading ? <div className={styles.queueEmpty} role="status"><LoaderCircle size={20} className={styles.spinner} aria-hidden />正在读取反馈…</div> :
-            visible.length ? visible.map(entry => <button key={entry.task?.id || entry.review.id} type="button"
-              className={styles.queueItem} aria-current={task?.review.id === entry.review.id} disabled={opening}
-              onClick={() => { void openEntry(entry); }}>
-              <div className={styles.rowMeta}>
-                {entry.review.score !== null && <span className={styles.rating}><Star size={12} aria-hidden />{entry.review.score} 星</span>}
-                <TaskStatus task={entry.task} />
-                <time>{b2Time(entry.task?.updatedAt || entry.review.submitted, true)}</time>
-              </div>
-              <p>{entry.review.text}</p>
-              <div className={styles.rowMeta}><span>{entry.review.pointLabel || (mode === "rehearsal" ? "模拟场景" : entry.review.sourceLabel)}</span><ChevronRight size={12} aria-hidden /></div>
-            </button>) :
-              <div className={styles.queueEmpty}><Inbox size={24} aria-hidden /><strong>{mode === "feedback" ? (filter === "all" ? "暂无内部反馈" : "没有符合筛选的反馈") : "还没有预演记录"}</strong>
-                <p>{mode === "feedback" ? "顾客提交的内部反馈会出现在这里。" : "从一条模拟评价开始，保存你的处理思路。"}</p>
-                {mode === "feedback" ? <button type="button" className={styles.textButton} onClick={startScenario}>先试试场景预演<ChevronRight size={13} aria-hidden /></button> :
-                  <button type="button" className={styles.textButton} onClick={startScenario}>新建预演<Plus size={13} aria-hidden /></button>}
-              </div>}
-        </div>
-        <div className={styles.queueFoot}>{mode === "feedback" ? "顾客确认的评价草稿仍可在顾客反馈页查看。" : "预演不会影响真实门店的反馈统计。"}</div>
-      </aside>
-
-      <section className={styles.main} aria-label="回复工作区">
-        <div className={styles.mobileBar}>
-          <button type="button" onClick={() => setListVisible(true)}><ArrowLeft size={15} aria-hidden />{mode === "feedback" ? "反馈列表" : "预演列表"}</button>
-          <span>{shop.name}</span>
-        </div>
-        {opening && <div className={styles.notice} role="status"><LoaderCircle size={15} className={styles.spinner} aria-hidden /> 正在打开任务…</div>}
-        {task ? <TaskEditor key={task.id} task={task} onTask={upsert} autoGenerate={autoGenerateId === task.id} /> :
-          newScenario && data ? <RehearsalForm busy={opening} onCreate={createScenario} /> :
-            <div className={styles.empty}>
-              <div className={styles.emptyIcon}>{loading ? <LoaderCircle size={27} className={styles.spinner} aria-hidden /> : <MessageCircle size={27} aria-hidden />}</div>
-              <h2>{loading ? "正在准备回复工作区" : entries.length ? "选一条反馈，认真回应每个问题" : "把顾客的反馈，变成具体的回应"}</h2>
-              <p>{loading ? "正在读取当前门店的反馈和处理记录。" : entries.length ? "直接起草可编辑的回复，需要时再补充情况或调整语气。" : "有反馈时可以从左侧开始；也可以先用模拟场景，练习沟通与处理方式。"}</p>
-              {!loading && <div className={styles.emptyActions}>
-                <button type="button" className={styles.primary} onClick={startScenario}><FlaskConical size={16} aria-hidden />开始场景预演</button>
-                <Link className={styles.secondary} href={"/merchant/reviews?" + new URLSearchParams({ shop: shop.id })}><List size={15} aria-hidden />查看顾客反馈</Link>
-              </div>}
-            </div>}
-      </section>
-    </div>
-    {data && <PreferencesDialog shopId={shop.id} shopName={shop.name} preferences={data.preferences}
-      open={preferencesOpen} onClose={() => setPreferencesOpen(false)}
-      onSaved={preferences => { setData(previous => previous ? { ...previous, preferences } : previous); void refresh(); }} />}
+      </div>
+      <ReviewFilters history={history} filters={choosing ?? filters} disabled={blocked && !choosing}
+        effectiveScores={data?.effectiveScores} outsideReadyCount={data?.outsideReadyCount}
+        onReturn={returnToList} onChange={changeFilters} />
+      {!history && <div ref={progressPanel} className={styles.progressPanel}>
+        {batches.map(progress =>
+          <BatchProgress key={progress.batchId} batch={progress} disabled={blocked}
+            onCancel={() => void batch("cancel", progress)} onRetry={() => void batch("draft", progress)}
+            onClose={() => forget(progress.batchId)} />)}
+      </div>}
+      <div className={styles.reviewActions}>
+        {batchMode && !history && <SelectionToolbar disabled={blocked} checked={checked.length} eligible={eligible.length}
+          ready={toAdopt.length} drafts={toDraft.length} retry={toDraft.every(row => row.task?.runError)}
+          onToggle={() => setSelected(checkAll ? new Map() : new Map(eligible.map(({ item }) => [item.feedbackId, item])))}
+          onAction={action => void batch(action)} />}
+        {receipt && <div className={styles.receipt}><span role="status">{receipt.message}</span>
+          {receipt.undo && <button type="button" className={styles.textButton} disabled={blocked}
+            onClick={() => void batch("reopen")}>撤销</button>}
+          {receipt.importId && <button type="button" className={styles.textButton} disabled={blocked}
+            onClick={() => navigate("pending", 1, { importId: receipt.importId })}>查看刚导入的评价</button>}
+        </div>}
+        {(error || loadError) && <div className={styles.notice + " " + styles.error} role="alert">{error || loadError}</div>}
+      </div>
+      {loading ? <div className={styles.empty} role="status"><LoaderCircle size={20} className={styles.spinner} />正在读取反馈…</div> :
+        rows.map((row, index) =>
+          <FeedbackRow key={row.review.id} review={row.review} index={index} task={row.task} history={history}
+            batchMode={batchMode} selected={!history && row.state !== "blocked" && matches(selected, row.item)}
+            disabled={blocked} onToggle={() => toggle(row.item)} onCopied={updateRow}
+            onDraft={() => void batch("draft", undefined, row)} onDecision={action => void batch(action, undefined, row)}
+            onOpen={() => void open(row.task?.id, row.review.id)} />)}
+      {data && !data.feedbacks.length && !error && !loadError && <div className={styles.empty}>
+        <Inbox size={24} aria-hidden="true" />
+        {filters.importId ? "本次导入的评价已处理完毕" : filters.scope === "outside" ? "其他星级暂无待审核回复"
+          : filters.scores === "empty" ? "请选择星级或无评分"
+          : filters.scores || filters.days ? "没有符合条件的评价" : history ? "暂无历史记录"
+          : filters.scope === "auto" && data.effectiveScores !== null ? "当前偏好范围内暂无待处理评价" : "暂无待处理评价"}
+        {!filters.importId && filters.scope !== "outside" && filters.scores !== "empty" && (filters.scores || filters.days ||
+          (filters.scope === "auto" && data.effectiveScores !== null)) &&
+          <button type="button" className={styles.textButton} disabled={blocked}
+            onClick={() => navigate(tab, 1, {})}>查看全部评价</button>}
+      </div>}
+      {pages > 1 && <nav className={styles.pagination} aria-label="反馈分页">
+        <button type="button" className={styles.secondary} disabled={blocked || page <= 1}
+          onClick={/** 上一页。 */ (): void => navigate(tab, page - 1)}>上一页</button>
+        <span>第 {page} / {pages} 页</span>
+        <button type="button" className={styles.secondary} disabled={blocked || page >= pages}
+          onClick={/** 下一页。 */ (): void => navigate(tab, page + 1)}>下一页</button>
+      </nav>}
+    </section>
+    {importing && <B2ImportDialog shop={shop} onDismiss={() => setImporting(false)}
+      onImported={result => {
+        setImporting(false);
+        setSelected(new Map());
+        setBatchMode(false);
+        setReceipt({ importId: result.importId, message: `已添加 ${result.added} 条评价`
+          + (result.duplicates ? `，跳过 ${result.duplicates} 条重复记录` : "") });
+        void load("pending", 1, false, pendingView.current.filters);
+        if (result.feedbackId) void open(undefined, result.feedbackId, undefined, true);
+      }} />}
+    {task && <TaskEditor task={task} onTask={update} onDismiss={dismiss} autoGenerate={autoGenerate}
+      onReview={/** 详情提交前已串行保存最新草稿。 */ (action, current): Promise<void> =>
+        submit(action, { scope: "single", items: [version(current)] })} />}
+    {data && preferences && <PreferencesDialog shopId={shop.id} shopName={shop.name} preferences={data.preferences}
+      onClose={/** 放弃偏好修改。 */ (): void => setPreferences(false)}
+      onSaved={() => {
+        setPreferences(false);
+        if (filters.scope === "auto" || filters.scope === "outside") {
+          navigate("pending", 1, { ...FOLLOW, days: filters.days });
+        } else void load(tab, page);
+      }} />}
   </div>;
 }

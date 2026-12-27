@@ -1,4 +1,4 @@
-/** 登记新门店时可选的行业事实。行业词库独立于商户、评价对象及实体点位。 */
+/** 演示与历史样例使用的行业标签词库；不参与正式门店配置。 */
 import { MERCHANT_CATEGORY, TagDefinitionSchema, TagOptionSchema, type TagDefinition } from "@/domain/a1/schema";
 
 /** 各行业可选事实与等义表达，供店主配置和生成器核验事实来源。 */
@@ -137,7 +137,7 @@ export const INDUSTRY_REVIEW_TAGS = TagDefinitionSchema.array().parse([
   },
 ]);
 
-/** 行业初始启用的门店通用选项。 */
+/** 演示门店初始启用的通用选项；新店由经营者配置。 */
 export const GENERAL_REVIEW_OPTIONS = TagOptionSchema.array().parse([
   {
     itemId: null,

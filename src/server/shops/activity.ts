@@ -1,13 +1,16 @@
 /** 门店入口访问与已确认反馈。通过匿名访问号幂等写入，保存当时的显示名称。 */
+import { enqueueB2Draft } from "@/server/b2/queue";
 import type { A1Progress } from "@/domain/a1/task";
 import { initializeA1Funnel, recordA1Progress } from "./a1-funnel";
 import type { DatabaseSync } from "node:sqlite";
-import { countGraphemes, DRAFT_MAX_LENGTH } from "@/domain/a1/draft-text";
+import { feedbackKind, type FeedbackKind } from "@/domain/a1/feedback-kind";
+import { countGraphemes, DRAFT_MAX_LENGTH, NOTE_MAX_LENGTH } from "@/domain/a1/draft-text";
 import { isShopAppOpen, reviewSelectionKey, shopTagOptions, type ShopConfig } from "@/domain/shops";
 import { ShopError } from "./http";
 import { findShopByCard, withShopDb } from "./store";
 
 export interface FeedbackInput {
+  contentKind?: FeedbackKind;
   score: number;
   text: string;
   itemId: string | null;
@@ -23,7 +26,7 @@ export interface StoreFeedback extends FeedbackInput {
   submitted: string;
 }
 
-/** 在现有门店数据库内独立初始化顾客侧的两类事实。 */
+/** 在现有门店数据库内初始化访问、反馈和平台入口点击汇总。 */
 function activityDb<T>(operation: (db: DatabaseSync) => T): T {
   return withShopDb(db => {
     db.exec(`CREATE TABLE IF NOT EXISTS store_visits (
@@ -34,6 +37,9 @@ function activityDb<T>(operation: (db: DatabaseSync) => T): T {
       CREATE TABLE IF NOT EXISTS store_feedback (
         visit TEXT PRIMARY KEY REFERENCES store_visits(id), shop TEXT NOT NULL, payload TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS feedback_shop ON store_feedback(shop);
+      CREATE TABLE IF NOT EXISTS review_platform_clicks (
+        shop TEXT NOT NULL, platform TEXT NOT NULL, name TEXT NOT NULL, clicks INTEGER NOT NULL,
+        PRIMARY KEY(shop,platform));
       CREATE INDEX IF NOT EXISTS visits_shop_opened_iso ON store_visits(shop, strftime('%Y-%m-%dT%H:%M:%fZ',opened));
       CREATE INDEX IF NOT EXISTS feedback_shop_submitted ON store_feedback(shop, json_extract(payload,'$.submitted'));`);
     return operation(db);
@@ -41,21 +47,30 @@ function activityDb<T>(operation: (db: DatabaseSync) => T): T {
 }
 
 /** 来访和确认共用一次事务，重复提交只承认相同内容。 */
-export function recordVisit(cardId: string, visitId: string, input?: FeedbackInput, selectionKey?: string, progress?: A1Progress): void {
+export function recordVisit(cardId: string, visitId: string, input?: FeedbackInput, selectionKey?: string,
+  progress?: A1Progress, platform?: string): void {
   activityDb(db => {
     db.exec("BEGIN IMMEDIATE");
     try {
       const shop = findShopByCard(db, cardId);
       const card = shop?.cards.find(entry => entry.cardId === cardId);
       if (!shop || !card) throw new ShopError(404, "找不到该门店入口。");
-      if (input || progress ? !isShopAppOpen(shop, "a1") : shop.status !== "active") {
-        throw new ShopError(409, input || progress ? "门店暂未开放评价。" : "门店暂未开放顾客页面。");
+      const reviewAction = input || progress || platform;
+      if (reviewAction ? !isShopAppOpen(shop, "a1") : shop.status !== "active") {
+        throw new ShopError(409, reviewAction ? "门店暂未开放评价。" : "门店暂未开放顾客页面。");
       }
       const source: StoreVisitSource = card.pointType === "online" ? "store_link" : "point";
       db.prepare("INSERT OR IGNORE INTO store_visits(id,shop,card,point,opened,source) VALUES(?,?,?,?,?,?)")
         .run(visitId,shop.merchant.id,cardId,card.pointLabel,new Date().toISOString(),source);
       const visit = db.prepare("SELECT card FROM store_visits WHERE id=?").get(visitId);
       if (visit?.card !== cardId) throw new ShopError(409,"入口已发生变化，请重新打开。");
+      if (platform) {
+        const target = shop.merchant.reviewTargets.find(entry => entry.platform === platform);
+        if (!target) throw new ShopError(409, "评价平台已更新，请刷新后重试。");
+        db.prepare(`INSERT INTO review_platform_clicks(shop,platform,name,clicks) VALUES(?,?,?,1)
+          ON CONFLICT(shop,platform) DO UPDATE SET clicks=clicks+1,name=excluded.name`)
+          .run(shop.merchant.id, platform, target.displayName);
+      }
       if (progress) {
         initializeA1Funnel(db);
         recordA1Progress(db, visitId, shop.merchant.id, cardId, { ...progress,
@@ -65,7 +80,7 @@ export function recordVisit(cardId: string, visitId: string, input?: FeedbackInp
         const prior = db.prepare("SELECT payload FROM store_feedback WHERE visit=?").get(visitId);
         if (prior) {
           const old = JSON.parse(String(prior.payload)) as StoreFeedback;
-          if (old.score !== input.score || old.text !== input.text.trim() || old.itemId !== input.itemId ||
+          if (feedbackKind(old) !== feedbackKind(input) || old.score !== input.score || old.text !== input.text.trim() || old.itemId !== input.itemId ||
             JSON.stringify(old.tagIds) !== JSON.stringify(input.tagIds))
             throw new ShopError(409,"这次反馈已经提交。");
         } else {
@@ -74,20 +89,38 @@ export function recordVisit(cardId: string, visitId: string, input?: FeedbackInp
           const options = shopTagOptions(shop,input.itemId);
           if ((input.itemId && !item) || input.tagIds.some(id => !options.some(o=>o.tagId===id)))
             throw new ShopError(409,"门店选项已更新，请重新选择。");
-          if (input.score >= 3 ? (input.tagIds.length === 0 || countGraphemes(input.text) > DRAFT_MAX_LENGTH) :
-            (input.text.length < 3 || input.text.length > 2000 || input.tagIds.length || input.itemId))
+          const contentKind = feedbackKind(input);
+          const limit = contentKind === "original" ? NOTE_MAX_LENGTH : DRAFT_MAX_LENGTH;
+          if (!input.text.trim() || countGraphemes(input.text.trim()) > limit)
             throw new ShopError(422,"评分或反馈内容无效。");
           const facts = input.tagIds.map(id => {
             const fact = shop.facts.find(f => f.id===id && f.itemId===input.itemId) ?? shop.facts.find(f => f.id===id && f.itemId===null);
             return {id,dimension:fact?.dimension ?? "",label:options.find(o=>o.tagId===id)!.label};
           });
-          const payload: StoreFeedback = {...input,feedbackId:visitId,text:input.text.trim(),shopId:shop.merchant.id,shopName:shop.merchant.name,
+          const payload: StoreFeedback = {...input,contentKind,feedbackId:visitId,text:input.text.trim(),shopId:shop.merchant.id,shopName:shop.merchant.name,
             pointLabel:card.pointLabel,itemName:item?.name ?? null,facts,submitted:new Date().toISOString()};
           db.prepare("INSERT INTO store_feedback(visit,shop,payload) VALUES(?,?,?)").run(visitId,shop.merchant.id,JSON.stringify(payload));
+          enqueueB2Draft(db, payload.shopId, payload.feedbackId);
         }
       }
       db.exec("COMMIT");
     } catch (error) { db.exec("ROLLBACK"); throw error; }
+  });
+}
+
+/** 汇总所选门店的入口点击。数据不关联顾客或反馈，也不推断平台发布结果。 */
+export function readReviewClicks(shops: ShopConfig[]) {
+  return activityDb(db => {
+    const query = db.prepare("SELECT platform,name,clicks FROM review_platform_clicks WHERE shop=?");
+    const totals = new Map<string, { platform: string; name: string; clicks: number }>();
+    for (const shop of shops) {
+      for (const row of query.all(shop.merchant.id)) {
+        const platform = String(row.platform);
+        const clicks = (totals.get(platform)?.clicks ?? 0) + Number(row.clicks);
+        totals.set(platform, { platform, name: String(row.name), clicks });
+      }
+    }
+    return [...totals.values()].sort((a, b) => b.clicks - a.clicks);
   });
 }
 

@@ -258,7 +258,7 @@ export function OccBackground({
               保留主体
               <select value={subject} onChange={(e) => setSubject(e.target.value as typeof subject)}>
                 <option value="people">人物</option>
-                <option value="product">商品或菜品</option>
+                <option value="product">商品、作品或实物主体</option>
               </select>
             </label>
             <label className={s.fieldSmall}>
@@ -304,7 +304,7 @@ export function OccBackground({
             生成换背景片段
           </button>
           {subject === "product" && (
-            <p className={ui.note}>适合主体清晰的商品或菜品。多个突出物体可能一起保留。</p>
+            <p className={ui.note}>适合主体清晰的商品、作品或现场实物。多个突出主体可能一起保留。</p>
           )}
         </fieldset>
       ) : (

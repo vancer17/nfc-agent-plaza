@@ -1,4 +1,5 @@
 /** 按请求键受理诊断，按持久化事件序号接续同一次运行。 */
+import {chatRequest} from "./diagnosis-scope";
 import {readDiagnosisEvents, type DiagnosisEvent} from "./chat-stream";
 
 export interface ClientRun {
@@ -20,6 +21,10 @@ export function putSubmission(key:string,value:Submission|null) {
 class RequestError extends Error {
   constructor(public status:number,message:string){super(message);}
 }
+/** 受理回执与查询都不可用时，需保留原提交编号继续核对。 */
+export class PendingReceipt extends Error {
+  constructor(){super("连接暂时中断，尚未确认问题是否已受理。");}
+}
 function bounded(signal:AbortSignal,ms=20000){return AbortSignal.any([signal,AbortSignal.timeout(ms)]);}
 async function verify(res:Response) {
   if(res.ok)return res;
@@ -39,13 +44,14 @@ function pause(signal:AbortSignal,ms:number){
   });
 }
 export async function findRun(base:string,key:"sessionId"|"requestId",id:string,signal:AbortSignal):Promise<ClientRun|null>{
-  const res=await fetch(base+"?"+new URLSearchParams({[key]:id}),{cache:"no-store",signal:bounded(signal)});
+  const res=await fetch(chatRequest(base,{[key]:id}),{cache:"no-store",signal:bounded(signal)});
   if(res.status===404)return null;
   const value=await (await verify(res)).json();return value.run??null;
 }
 export async function acceptRun(base:string,pending:Submission,file:File|undefined,signal:AbortSignal,
   notice:(text:string)=>void,restore=false):Promise<ClientRun> {
-  let backoff=400,lookup=restore;
+  let backoff=400,lookup=restore,attempts=0;
+  let rejected=false;
   while(true){
     signal.throwIfAborted();
     try {
@@ -53,8 +59,11 @@ export async function acceptRun(base:string,pending:Submission,file:File|undefin
         const saved=await findRun(base,"requestId",pending.requestId,signal);
         if(saved)return saved;
         if(pending.runId)throw new RequestError(404,"这轮诊断已不可用，可打开会话记录核对。");
+        // 服务明确拒绝并确认没有落库后，恢复编辑，避免在服务不可用时循环提交。
+        if(rejected)break;
         if(pending.hasFile&&!file)throw new RequestError(422,"原照片尚未受理，请重新选择后发送。");
       }
+      lookup=false;
       let body:BodyInit=pending.payload;
       const headers:Record<string,string>={"X-B1-Request-Id":pending.requestId};
       if(file){const form=new FormData();form.set("payload",pending.payload);form.set("file",file,file.name);body=form;}
@@ -62,14 +71,17 @@ export async function acceptRun(base:string,pending:Submission,file:File|undefin
       const res=await fetch(base,{method:"POST",headers,body,signal:bounded(signal,file?60000:20000),cache:"no-store"});
       const json=await (await verify(res)).json();
       const run=json.run??json;
-      if(!run.runId||!run.sessionId)throw new RequestError(422,"服务未返回本轮诊断编号。");
+      if(!run.runId||!run.sessionId)throw new RequestError(502,"服务未返回本轮诊断编号。");
       return run;
     }catch(error){
       if(signal.aborted||permanent(error))throw error;
+      if(!lookup && error instanceof RequestError)rejected=true;
+      if(++attempts>=4)throw new PendingReceipt();
       lookup=true;notice("连接暂时中断，正在确认问题是否已受理…");
       await pause(signal,backoff);backoff=Math.min(backoff*2,8000);
     }
   }
+  throw new RequestError(503,"诊断服务暂时不可用，请稍后重试。");
 }
 export async function watchRun(base:string,run:ClientRun,signal:AbortSignal,
   apply:(event:DiagnosisEvent)=>void,notice:(text:string)=>void) {
@@ -79,7 +91,7 @@ export async function watchRun(base:string,run:ClientRun,signal:AbortSignal,
     try{
       const headersDeadline=new AbortController();
       const timer=setTimeout(()=>headersDeadline.abort(),20000);
-      const resp=await fetch(base+"/"+encodeURIComponent(run.runId)+"/events?after="+cursor,
+      const resp=await fetch(chatRequest(base,{after:String(cursor)},"/"+encodeURIComponent(run.runId)+"/events"),
         {cache:"no-store",signal:AbortSignal.any([signal,headersDeadline.signal])}).finally(()=>clearTimeout(timer));
       await verify(resp);
       notice("");
@@ -97,5 +109,5 @@ export async function watchRun(base:string,run:ClientRun,signal:AbortSignal,
   }
 }
 export async function requestRunStop(base:string,id:string){
-  await verify(await fetch(base+"/"+encodeURIComponent(id),{method:"DELETE",cache:"no-store",signal:AbortSignal.timeout(15000)}));
+  await verify(await fetch(chatRequest(base,{},"/"+encodeURIComponent(id)),{method:"DELETE",cache:"no-store",signal:AbortSignal.timeout(15000)}));
 }

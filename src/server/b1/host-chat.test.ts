@@ -20,9 +20,11 @@ import { readB1Evidence } from "./evidence";
 import { createShop, getShop, saveShop } from "@/server/shops/store";
 import type { ChatEvent } from "./host-chat-events";
 
+vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
+
 const key = "c".repeat(64), owner = createHash("sha256").update(key).digest("hex");
 const asOf = "2026-01-10T04:00:00.000Z";
-let dir: string, shop: string, clarificationConflictOnce: boolean, holdEvents: boolean;
+let dir: string, shop: string, clarificationConflictOnce: boolean, holdEvents: boolean, readbackStatus: string, readbackEvents: Response|undefined, eventReads: number;
 const requests: {path:string;body:Record<string,unknown>}[] = [];
 const eventBatches: Response[] = [];
 function events(...payloads: Record<string,unknown>[]) {
@@ -53,7 +55,7 @@ function session(events: ChatEvent[]) {
 }
 beforeEach(()=>{
   vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
-  clarificationConflictOnce = false; holdEvents = false;
+  clarificationConflictOnce = false; holdEvents = false; readbackStatus = "completed"; readbackEvents = undefined; eventReads = 0;
   dir = mkdtempSync(join(tmpdir(),"b1-native-chat-")); requests.length=0; eventBatches.length=0;
   vi.stubEnv("SHOP_DATA_DIR",dir); shop=createShop(owner,{name:"测试店",category:"restaurant"}).merchant.id;
   vi.stubEnv("B1_HOST_SHOP_ID",shop); vi.stubEnv("B1_HOST_DATA_FILE",join(dir,"snapshot.sqlite"));
@@ -70,6 +72,8 @@ beforeEach(()=>{
     if (path === "/api/sessions/ses_native" && init.method==="DELETE") return Response.json({ok:true});
     if (path === "/api/sessions") return Response.json({session:{id:"ses_native"}});
     if (path === "/api/console/chat") return Response.json({chat:{id:"chat_native"}});
+    if (path.endsWith("/snapshot")) return Response.json({session:{id:"ses_native",datasource_id:"ds-private"},has_more:false,
+      chats:[{id:"chat_native",session_id:"ses_native",status:readbackStatus}]});
     if (holdEvents && path.endsWith("/events")) {
       return new Response(new ReadableStream({start(controller) {
         const aborted=()=>controller.error(new Error("canceled"));
@@ -77,7 +81,10 @@ beforeEach(()=>{
         else init.signal?.addEventListener("abort",aborted,{once:true});
       }}),{headers:{"Content-Type":"text/event-stream"}});
     }
-    if (path.endsWith("/events")) return eventBatches.shift()!;
+    if (path.endsWith("/events")) {
+      eventReads++;
+      return readbackEvents && eventReads>1 && u.searchParams.get("after_sequence_number")==="-1" ? readbackEvents : eventBatches.shift()!;
+    }
     if (path.endsWith("/clarification/answer") && clarificationConflictOnce) {
       clarificationConflictOnce=false;
       return Response.json({code:"CONFLICT"},{status:409});
@@ -105,6 +112,51 @@ it("用选定门店数据源运行原生计划，对话正文排除内部推理�
   expect(output.at(-1)).toEqual({type:"done",text:"入口记录只能说明扫码变化。",turnId:"chat_native"});
   expect(JSON.stringify(output)).not.toMatch(/RAW_SQL|INTERNAL_REASONING/);
   expect(requests[1].body).toMatchObject({session_id:"ses_native",datasource_id:"ds-private"});
+  const prompt=String(requests.find(row=>row.path==="/api/console/chat")?.body.text);
+  expect(prompt).toContain("b1_store");
+  expect(prompt).not.toMatch(/zone_occupancy_5m|有效观测秒|uncertain/);
+  const stored=(await storedDetail(session(output))).turns[0].progress;
+  expect(stored).toContainEqual({kind:"plan",text:expect.stringContaining("检查触点覆盖")});
+  expect(stored).toContainEqual({kind:"tool",tool:"execute_read",text:"正在查询门店数据"});
+});
+
+it("完成信号缺少消息终态时回读同一原生轮次，仅接受覆盖已展示前缀的完整正文",async()=>{
+  eventBatches.push(events(
+    {object:"message",type:"message",role:"assistant",id:"m",status:"in_progress",sequence_number:1},
+    {object:"content",type:"text",msg_id:"m",delta:true,text:"标题",sequence_number:2},
+    {object:"response",status:"completed",sequence_number:3}));
+  readbackEvents=events(
+    {object:"message",type:"message",role:"assistant",id:"m",status:"in_progress",sequence_number:1},
+    {object:"content",type:"text",msg_id:"m",delta:true,text:"标题",sequence_number:2},
+    {object:"content",type:"text",msg_id:"m",delta:true,text:"\n\n完整结论",sequence_number:3},
+    message("m","标题\n\n完整结论"),{object:"response",status:"completed",sequence_number:5});
+  const output=await read(await call({message:"核对完整性",asOf}));
+  expect(output.at(-1)).toEqual({type:"done",text:"标题\n\n完整结论",turnId:"chat_native"});
+  expect(output.some(event=>event.type==="error")).toBe(false);
+  expect(requests.filter(row=>row.path.includes("/snapshot?limit=25"))).toHaveLength(1);
+  expect(requests.filter(row=>row.path.includes("/events?after_sequence_number=-1"))).toHaveLength(2);
+});
+
+it("回读仍不完整时保留部分正文和明确错误，刷新历史后仍可恢复",async()=>{
+  readbackStatus="failed";
+  eventBatches.push(events(
+    {object:"message",type:"message",role:"assistant",id:"m",status:"in_progress"},
+    {object:"content",type:"text",msg_id:"m",delta:true,text:"仅有标题"},
+    {object:"response",status:"completed"}));
+  const output=await read(await call({message:"核对部分回答",asOf}));
+  expect(output.at(-1)).toMatchObject({type:"error",code:"incomplete_response",partialText:"仅有标题"});
+  const detail=await storedDetail(session(output));
+  expect(detail.turns.at(-1)).toMatchObject({answer:"仅有标题",error:expect.stringContaining("未能确认")});
+});
+
+it("文件归档缺项独立保存并随完成事件提示，不拼接进回答正文",async()=>{
+  eventBatches.push(events(message("m","主要结论。[明细](#artifact:reports/missing.csv)"),{object:"response",status:"completed"}));
+  const output=await read(await call({message:"核对报告文件",asOf}));
+  expect(output.at(-1)).toMatchObject({type:"done",text:"主要结论。[明细](#artifact:reports/missing.csv)",
+    archiveWarning:expect.stringContaining("部分文件未能归档")});
+  const detail=await storedDetail(session(output));
+  expect(detail.turns.at(-1)).toMatchObject({answer:"主要结论。[明细](#artifact:reports/missing.csv)",
+    archiveWarning:expect.stringContaining("部分文件未能归档")});
 });
 
 it("原生追问可跨 HTTP 请求恢复同一任务；时间窗、经营范围验证先行，错误答案数量可以重新填写",async()=>{

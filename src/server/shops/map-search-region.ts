@@ -2,6 +2,7 @@
 import "server-only";
 import { wgs84ToGcj02 } from "../../../third-party/site-selection/geo";
 import { pinToWgs84 } from "@/domain/shop-map";
+import { getServerRuntimeConfig } from "@/config/runtime";
 import { buildUrl, getJson, list, object, point, word, type Coordinates } from "@/server/b1/maps/providers";
 import { getOpenMap } from "@/server/b1/maps/openstreetmap";
 import { ShopError } from "./http";
@@ -17,14 +18,15 @@ export interface SearchRegion {
 
 export function searchProviders(): Provider[] {
   const providers: Provider[] = [];
-  const amap = process.env.B1_AMAP_WEB_KEY || process.env.AMAP_WEB_SERVICE_KEY || process.env.AMAP_MAPS_API_KEY;
-  const tencent = process.env.B1_TENCENT_MAP_KEY || process.env.TENCENT_MAP_KEY;
+  const maps = getServerRuntimeConfig().maps;
+  const amap = maps.amapKey;
+  const tencent = maps.tencentKey;
   if (amap) providers.push({ source: "amap", endpoint: "https://restapi.amap.com", key: amap });
   if (tencent) providers.push({ source: "tencent", endpoint: "https://apis.map.qq.com", key: tencent });
-  if (process.env.B1_OSM_FALLBACK !== "0")
+  if (maps.osmFallback)
     providers.push({
       source: "osm",
-      endpoint: (process.env.B1_PHOTON_URL || "https://photon.komoot.io").replace(/\/+$/, ""),
+      endpoint: (maps.photonUrl || "https://photon.komoot.io").replace(/\/+$/, ""),
       key: "",
     });
   return providers;
@@ -296,6 +298,80 @@ async function administrativeAddress(provider: Provider, at: Coordinates, signal
     signal,
   );
   return object(object(data.result).ad_info);
+}
+
+/** 将不同供应商的省市区字段归一成搜索范围；直辖市以省字段作为城市。 */
+function normalizedArea(parts: { province?: string; city?: string; district?: string }) {
+  const province = word(parts.province),
+    cityName = word(parts.city),
+    districtName = word(parts.district);
+  const municipality = [province, cityName]
+    .map((name) => name.match(/^(北京|天津|上海|重庆)市?$/u)?.[1])
+    .find(Boolean);
+  if (municipality) {
+    const district = [districtName, cityName].find(
+      (name) => name && !/^(?:北京|天津|上海|重庆)市?$/u.test(name) && /(?:区|县|旗|市)$/u.test(name),
+    );
+    return {
+      city: municipality + "市",
+      ...(district ? { district } : {}),
+      ...(province ? { province } : {}),
+    };
+  }
+  const city = cityName && !/(?:区|县|旗)$/u.test(cityName) ? cityName : "";
+  const district =
+    districtName && !/(?:街道|镇|乡|社区)$/u.test(districtName) && /(?:区|县|旗|市)$/u.test(districtName)
+      ? districtName
+      : "";
+  if (!city && !district) return;
+  return {
+    city,
+    ...(district ? { district } : {}),
+    ...(province ? { province } : {}),
+  };
+}
+
+/** 使用高德或腾讯逆地理编码，输入须先由 WGS84 转成 GCJ-02。 */
+async function domesticReverseArea(provider: Provider, at: Coordinates, signal: AbortSignal) {
+  const info = await administrativeAddress(provider, wgs84ToGcj02(at.lat, at.lng), signal);
+  return normalizedArea({
+    province: word(info.province),
+    city: word(info.city),
+    district: word(info.district),
+  });
+}
+
+/** 使用 Photon 反查坐标附近的行政区；街道级 district 不作为区县搜索范围。 */
+async function photonReverseArea(provider: Provider, at: Coordinates, signal: AbortSignal) {
+  const data = await getOpenMap(
+    buildUrl(provider.endpoint + "/reverse", {
+      lat: String(at.lat),
+      lon: String(at.lng),
+      limit: "5",
+    }),
+    signal,
+  );
+  if (!Array.isArray(data.features)) throw new Error("行政区服务响应有误");
+  for (const feature of data.features.map(object)) {
+    const p = object(feature.properties);
+    const area = normalizedArea({
+      province: word(p.state),
+      city: word(p.city),
+      district: word(p.county) || word(p.district),
+    });
+    if (area) return area;
+  }
+}
+
+/** 根据设备 WGS84 坐标反查搜索城市和区县，供没有百度城市反查的备用地图复用。 */
+export async function reverseSearchArea(at: Coordinates, signal: AbortSignal) {
+  return (
+    (await firstMapResult(searchProviders(), signal, async (provider) =>
+      provider.source === "osm"
+        ? photonReverseArea(provider, at, signal)
+        : domesticReverseArea(provider, at, signal),
+    )) ?? null
+  );
 }
 
 export async function regionContainsFocus(region: SearchRegion, wgs: Coordinates, signal: AbortSignal) {

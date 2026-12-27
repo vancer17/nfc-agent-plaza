@@ -15,8 +15,8 @@ const statusLabel:Partial<Record<HistoryItem["status"],string>> = {
   waiting:"待你补充",running:"正在分析",interrupted:"已中断",expired:"补数已超时",
 };
 
-export function SessionNavigation({items,active,archived,loading,error,onSelect,onNew,onRetry,onArchiveView,onManage,children}:{
-  items:HistoryItem[];active?:string;archived:boolean;loading:boolean;error:string;
+export function SessionNavigation({items,active,archived,loading,error,onSelect,onNew,onRetry,onArchiveView,onManage,children,allShops=false}:{
+  items:HistoryItem[];active?:string;archived:boolean;loading:boolean;error:string;allShops?:boolean;
   onSelect:(id:string)=>void;onNew:()=>void;onRetry:()=>void;onArchiveView:(archived:boolean)=>void;
   onManage:(item:HistoryItem,action:HistoryAction,title?:string)=>Promise<void>;
   children:(toggle:()=>void,visible:boolean)=>React.ReactNode;
@@ -102,11 +102,12 @@ export function SessionNavigation({items,active,archived,loading,error,onSelect,
     ["今天",shown.filter(x=>!x.pinnedAt&&recent(x))],["更早",shown.filter(x=>!x.pinnedAt&&!recent(x))],
   ];
   const item=menu&&shown.find(row=>row.id===menu.id);
+  const listName=allShops?"跨店会话":"本店会话";
   const list=<>
-    <div className={styles.listHead}><span>{archived?"已归档会话":"本店会话"}</span><button type="button" aria-label="收起会话列表" onClick={toggle}>{narrow?<X size={16}/>:<ChevronLeft size={16}/>}</button></div>
+    <div className={styles.listHead}><span>{archived?"已归档会话":listName}</span><button type="button" aria-label="收起会话列表" onClick={toggle}>{narrow?<X size={16}/>:<ChevronLeft size={16}/>}</button></div>
     <button className={styles.start} type="button" onClick={()=>{setMenu(null);setOpen(false);onNew();}}><Plus size={16}/>新建诊断</button>
     <div className={styles.listItems} aria-label="历史诊断">
-      {!shown.length&&!error&&<p className={styles.noHistory}>{loading?"正在读取会话…":archived?"暂无已归档的会话。":"发起第一次提问后，可在这里找回会话。"}</p>}
+      {!shown.length&&!error&&<p className={styles.noHistory}>{loading?"正在读取会话…":archived?"暂无已归档的会话。":"暂无历史会话。"}</p>}
       {error&&<p className={styles.historyError}>{error} <button type="button" onClick={onRetry}>重试</button></p>}
       {actionError&&!edit&&<p className={styles.historyError} role="alert">{actionError}</p>}
       {groups.map(([label,rows])=>rows.length>0&&<div key={label}>{label&&<p className={styles.listGroup}>{label}</p>}{rows.map(row=>{
@@ -116,7 +117,7 @@ export function SessionNavigation({items,active,archived,loading,error,onSelect,
             onClick={()=>{setMenu(null);setOpen(false);onSelect(row.id);}}>
             <Icon size={15} aria-hidden/><span><strong>{row.title}</strong><small>
               <time dateTime={row.updatedAt}>{(recent(row)?timeFormat:dateFormat).format(new Date(row.updatedAt))}</time>
-              {row.kind==="workbook"&&<> · <span className={nav.fileName} title={row.fileName}>{row.fileName||"单表查询"}</span></>}
+              {row.kind==="workbook"&&<> · <span className={nav.fileName} title={row.fileName}>{row.fileName||"报表分析"}</span></>}
               {statusLabel[row.status]&&<em data-waiting={row.status==="waiting"}> · {statusLabel[row.status]}</em>}
             </small></span>
           </button>
@@ -133,8 +134,8 @@ export function SessionNavigation({items,active,archived,loading,error,onSelect,
     onClick={()=>{if(item)action(item,which);}}><Icon size={15} aria-hidden/>{label}</button>;
   const stopDelete=edit?.item.status==="running"||edit?.item.status==="waiting";
   return <div className={styles.chatFrame} ref={root}>
-    {!narrow&&expanded&&<nav className={styles.history} aria-label="本店会话">{list}</nav>}
-    {narrow&&<dialog ref={drawer} className={styles.historyDrawer} aria-label="本店会话" onClose={()=>{setMenu(null);setOpen(false);}}
+    {!narrow&&expanded&&<nav className={styles.history} aria-label={listName}>{list}</nav>}
+    {narrow&&<dialog ref={drawer} className={styles.historyDrawer} aria-label={listName} onClose={()=>{setMenu(null);setOpen(false);}}
       onClick={e=>{if(e.target===drawer.current)drawer.current?.close();}}><nav>{list}</nav></dialog>}
     {menu&&item&&createPortal(<div className={nav.menu} role="menu" aria-label="会话操作" ref={menuNode}
       onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))setMenu(null);}}
@@ -154,8 +155,8 @@ export function SessionNavigation({items,active,archived,loading,error,onSelect,
       <form onSubmit={e=>{e.preventDefault();if(edit.action==="delete"||name.trim())void perform(edit.item,edit.action,name.trim());}}>
         <h2 id={id}>{edit.action==="rename"?"重命名会话":"删除会话？"}</h2>
         {edit.action==="rename"?<label>会话名称<input ref={nameInput} value={name} maxLength={72} required disabled={working}
-          onChange={e=>setName(e.target.value)}/></label>:<p>删除后将无法再打开「{edit.item.title}」及其专属附件和报告。已保存到门店资料的数据会保留。
-          {stopDelete&&"当前分析或待补请求也会结束。"}</p>}
+          onChange={e=>setName(e.target.value)}/></label>:<p>删除后将无法再打开「{edit.item.title}」{allShops?"。":"及其专属附件和报告。已保存到门店资料的数据会保留。"}
+          {stopDelete&&(allShops?"当前分析也会结束。":"当前分析或待补请求也会结束。")}</p>}
         {actionError&&<p className={nav.danger} role="alert">{actionError}</p>}
         <div className={nav.actions}><button type="button" autoFocus={edit.action==="delete"} disabled={working} onClick={closeEdit}>取消</button>
           <button type="submit" className={edit.action==="delete"?nav.deleteButton:nav.primary} disabled={working||(edit.action==="rename"&&!name.trim())}>

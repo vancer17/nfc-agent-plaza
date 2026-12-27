@@ -1,13 +1,13 @@
 /** 从 fetch 响应读取完整 SSE 事件，保留跨网络分块的 UTF-8 字符与事件边界。 */
-import type { FieldEvidence } from "@/domain/b1/history";
+import type { FieldEvidence, ProgressKind } from "@/domain/b1/history";
 export type DiagnosisEvent = (
   | { type: "evidence"; text: string; evidence: FieldEvidence }
   | { type: "session"; sessionId: string; workspaceFileIds?:string[] }
-  | { type: "progress"; text: string; clearDraft?: boolean }
+  | { type: "progress"; kind?: ProgressKind; tool?: string; text: string; clearDraft?: boolean }
   | { type: "delta"; text:string }
-  | { type: "error"; text:string; code?:string; retryClarificationId?:string }
-  | { type: "answer"; text:string; turnId:string }
-  | { type: "done"; text: string; turnId?: string }
+  | { type: "error"; text:string; code?:string; partialText?:string; retryClarificationId?:string }
+  | { type: "answer"; text:string; turnId:string; archiveWarning?:string }
+  | { type: "done"; text: string; turnId?: string; archiveWarning?:string }
   | { type: "clarification"; questionId?: string; expiresAt?: string; text: string; questions?: string[]; descriptions?:string[]; choices?: string[][]; multiSelect?: boolean[] }) & {sequence?:number};
 
 export async function* readDiagnosisEvents(response: Response): AsyncGenerator<DiagnosisEvent> {

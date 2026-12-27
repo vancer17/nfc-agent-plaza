@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
+import { getServerRuntimeConfig } from "@/config/runtime";
 import { occOperationSchema, type OccOperation, type OccView } from "@/domain/a2/occ";
 import { withMediaSlot } from "@/server/media/processing";
 import { A2Error } from "./http";
@@ -19,7 +20,8 @@ type Request = { action: string; [key: string]: unknown };
 /** Keep OCC's SQLite profile, browser and media store private to the owned work. */
 async function request<T>(directory: string, body: Request): Promise<T> {
   const dir = resolve(directory);
-  const home = process.env.A2_OCC_HOME || join(homedir(), "openchatcut-a2");
+  const runtime = getServerRuntimeConfig();
+  const home = runtime.storage.a2OccHome;
   const script = join(/* turbopackIgnore: true */ process.cwd(), "scripts/a2-occ/worker.mjs");
   const envHome = join(dir, "runtime-home");
   await mkdir(envHome, { recursive: true, mode: 0o700 });
@@ -32,7 +34,7 @@ async function request<T>(directory: string, body: Request): Promise<T> {
       cwd: home, detached: true, stdio: ["pipe", "pipe", "pipe"],
       env: { NODE_ENV: process.env.NODE_ENV, PATH: process.env.PATH, LANG: "C.UTF-8", HOME: envHome, TMPDIR: join(dir, "tmp"),
         OPENCHATCUT_DATA_DIR: join(dir, "store"), OPENCHATCUT_DEV_PROFILE_ID: "bdce4b81-7fc2-4760-9bab-ab734ac070d1",
-        CC_BROWSER_EXECUTABLE: process.env.A2_OCC_CHROMIUM || "/usr/bin/chromium", OPENCHATCUT_RENDER_CONCURRENCY: "2" },
+        CC_BROWSER_EXECUTABLE: runtime.storage.a2OccChromium, OPENCHATCUT_RENDER_CONCURRENCY: "2" },
     });
     const stdout: Buffer[] = [];
     let size = 0, stderr = "", stopped = false;

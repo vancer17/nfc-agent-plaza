@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { B1MapPoint, B1MapRequest, B1MapResult } from "@/domain/b1/map-investigation";
 import { wgs84ToGcj02 } from "../../../third-party/site-selection/geo";
 import { createDomesticProvider } from "./maps/domestic";
+import { getServerRuntimeConfig } from "@/config/runtime";
 import { openStreetMapProvider } from "./maps/openstreetmap";
 import { reconcilePlaces } from "./maps/merge";
 import type { MapProvider, Nearby, GeocodeIssue } from "./maps/providers";
@@ -29,12 +30,12 @@ export const mapRequestSchema = z
 
 export function configuredProviders(): MapProvider[] {
   const providers: MapProvider[] = [];
-  const amap =
-    process.env.B1_AMAP_WEB_KEY || process.env.AMAP_WEB_SERVICE_KEY || process.env.AMAP_MAPS_API_KEY;
-  const qq = process.env.B1_TENCENT_MAP_KEY || process.env.TENCENT_MAP_KEY;
+  const maps = getServerRuntimeConfig().maps;
+  const amap = maps.amapKey;
+  const qq = maps.tencentKey;
   if (amap) providers.push(createDomesticProvider("amap", amap));
   if (qq) providers.push(createDomesticProvider("tencent", qq));
-  if (!providers.length && process.env.B1_OSM_FALLBACK !== "0") providers.push(openStreetMapProvider());
+  if (!providers.length && maps.osmFallback) providers.push(openStreetMapProvider());
   return providers;
 }
 

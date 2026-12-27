@@ -21,6 +21,7 @@ export interface AgentMarketplaceProps {
   /** 服务端初次渲染时的条件。 */
   initialFilters: AgentMarketplaceFilters;
   scenarioTerms: Record<string, string[]>;
+  guest: boolean;
 }
 
 /** 可用 Agent 优先，状态相同时保持目录顺序。 */
@@ -42,7 +43,7 @@ function replaceQuery(value: string): void {
 }
 
 /** 展示广场 Hero、搜索结果及 Agent 的可用状态。 */
-export function AgentMarketplace({ initialFilters, scenarioTerms }: AgentMarketplaceProps) {
+export function AgentMarketplace({ initialFilters, scenarioTerms, guest }: AgentMarketplaceProps) {
   const params = useSearchParams();
   const urlQuery = params ? (params.get("q") ?? "") : initialFilters.query;
   const [query, setQuery] = useState(urlQuery);
@@ -113,7 +114,7 @@ export function AgentMarketplace({ initialFilters, scenarioTerms }: AgentMarketp
           </div>
           {filteredAgents.length > 0 ? (
             <div className="b-catalog-grid">
-              {filteredAgents.map((agent) => <AgentCard key={agent.id} agent={agent} />)}
+              {filteredAgents.map((agent) => <AgentCard key={agent.id} agent={agent} guest={guest} />)}
             </div>
           ) : (
             <div className="b-empty-state">

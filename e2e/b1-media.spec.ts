@@ -1,7 +1,7 @@
 import {randomUUID} from "node:crypto";
-import {expect,test} from "@playwright/test";
+import {expect,test} from "./fixtures";
 
-test("历史原图使用缩略图和行内引用；回答图组保持位置并按缺项单独重查",async({page})=>{
+test("历史原图使用缩略图和行内引用；回答中的图片与文件链接保持 Markdown 位置",async({page})=>{
   test.setTimeout(100_000);
   await page.setViewportSize({width:390,height:844});
   const created=await page.request.post("/api/merchant/shops",{data:{name:"图片验收-"+randomUUID(),category:"restaurant"}});
@@ -73,12 +73,9 @@ test("历史原图使用缩略图和行内引用；回答图组保持位置并�
   await expect(dialog.getByRole("link",{name:"下载图片"})).toHaveAttribute("href",inputs[2].downloadUrl);
   await page.keyboard.press("Escape");
   await expect(sourceRef).toBeFocused();
-  const gallery=final.getByRole("figure",{name:"回答展示图"});
-  await expect(gallery).toHaveCount(1);
-  await expect(gallery.locator("img")).toHaveCount(1);
-  await expect(gallery).toContainText("1 / 3");
-  await gallery.getByRole("button",{name:"下一张展示图"}).click();
-  const current=gallery.getByRole("button",{name:"查看大图："+labels[1]});
+  await expect(final.getByRole("figure",{name:"回答展示图"})).toHaveCount(0);
+  await expect(final.locator("ul > li")).toHaveCount(4);
+  const current=final.getByRole("button",{name:"查看图片："+labels[1]});
   await current.click();
   await expect(dialog.getByRole("link",{name:"下载图片"})).toHaveAttribute("href",links[1].item!.downloadUrl);
   await page.keyboard.press("ArrowRight");
@@ -87,8 +84,8 @@ test("历史原图使用缩略图和行内引用；回答图组保持位置并�
   await final.getByRole("button",{name:"重新核对 "+labels[4]}).click();
   await expect.poll(()=>retried).toEqual([paths[4]]);
   await final.getByRole("button",{name:"重新核对 "+labels[3]}).click();
-  await expect(gallery).toContainText("2 / 4");
-  await expect(current).toBeVisible();
+  await expect.poll(()=>retried).toEqual([paths[4],paths[3]]);
+  await expect(final.getByRole("button",{name:"查看图片："+labels[3]})).toBeVisible();
   const delivery=final.getByRole("link",{name:"图片索引",exact:true});
   await expect(delivery).toHaveAttribute("href",index.url);await delivery.click();
   const preview=page.getByRole("dialog",{name:"文件预览"});
@@ -97,5 +94,7 @@ test("历史原图使用缩略图和行内引用；回答图组保持位置并�
   await preview.getByRole("button",{name:"关闭文件预览"}).click();
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);
   await page.reload();
-  await expect(thumb).toHaveCount(4);await expect(gallery).toContainText("/ 4");await expect(gallery.locator("img")).toHaveCount(1);
+  await expect(thumb).toHaveCount(4);
+  await expect(final.locator("ul > li")).toHaveCount(4);
+  await expect(final.getByRole("button",{name:"查看图片："+labels[3]})).toBeVisible();
 });

@@ -28,6 +28,8 @@ export interface A2GenerationJob {
   workId: string | null;
   /** 云端已产出视频，允许仅重试下载和本地合成。 */
   canRecoverOutput?: boolean;
+  /** 临时依赖中断且自动重试已暂停，可继续核对或推进本任务。 */
+  canResume?: boolean;
   createdAt: string;
   updatedAt: string;
 }

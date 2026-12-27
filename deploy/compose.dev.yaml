@@ -1,0 +1,66 @@
+# 开发覆盖：只允许在 Docker Desktop 或开发机本地构建镜像，生产环境不得加载本文件。
+services:
+  web:
+    build:
+      context: ..
+      dockerfile: deploy/docker/web.Dockerfile
+  monitor-config:
+    build:
+      context: ..
+      dockerfile: deploy/docker/monitor.Dockerfile
+  monitor-relay:
+    build:
+      context: ..
+      dockerfile: deploy/docker/monitor.Dockerfile
+  monitor-capture:
+    build:
+      context: ..
+      dockerfile: deploy/docker/monitor.Dockerfile
+  monitor-encoder:
+    build:
+      context: ..
+      dockerfile: deploy/docker/monitor.Dockerfile
+  monitor-device-manager:
+    build:
+      context: ..
+      dockerfile: deploy/docker/monitor.Dockerfile
+  monitor-gateway:
+    build:
+      context: ..
+      dockerfile: deploy/docker/monitor.Dockerfile
+  monitor-vision:
+    build:
+      context: ..
+      dockerfile: deploy/docker/monitor.Dockerfile
+  monitor-lan-rtsp:
+    build:
+      context: ..
+      dockerfile: deploy/docker/monitor.Dockerfile
+  monitor-onvif:
+    build:
+      context: ..
+      dockerfile: deploy/docker/monitor.Dockerfile
+  b1-tunnel:
+    build:
+      context: ..
+      dockerfile: deploy/docker/tunnel.Dockerfile
+  b1-snapshot:
+    build:
+      context: ..
+      dockerfile: deploy/docker/monitor.Dockerfile
+  monitor-rtsp-loopback:
+    build:
+      context: ..
+      dockerfile: deploy/docker/monitor.Dockerfile
+  deploy-config:
+    build:
+      context: ..
+      dockerfile: deploy/docker/web.Dockerfile
+  lianjing:
+    build: &lianjing-build
+      context: ..
+      dockerfile: deploy/docker/lianjing.Dockerfile
+  lianjing-init:
+    build: *lianjing-build
+  lianjing-check:
+    build: *lianjing-build

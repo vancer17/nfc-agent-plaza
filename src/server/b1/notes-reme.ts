@@ -5,16 +5,17 @@ import { join } from "node:path";
 import { z } from "zod";
 import { shopDataRoot } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
+import { getServerRuntimeConfig } from "@/config/runtime";
 
 export type NoteSource={text:string;at:string|null;sessionId:string|null;turnId:string|null};
 const responseSchema=z.object({success:z.boolean(),answer:z.unknown(),metadata:z.record(z.string(),z.unknown()).optional()});
 export function remeShopEnabled(shop:string) {
-  return shop===(process.env.B1_REME_SHOP_ID || process.env.B1_HOST_SHOP_ID);
+  return shop===getServerRuntimeConfig().b1.remeShopId;
 }
 
 async function job(shop:string,action:string,body:Record<string,unknown>,canRetry=true):Promise<z.infer<typeof responseSchema>> {
   const workspace=join(shopDataRoot(),"reme",createHash("sha256").update(shop).digest("hex"));
-  const port=Number(process.env.B1_REME_PORT || 2379);
+  const port=getServerRuntimeConfig().b1.remePort;
   if (!remeShopEnabled(shop)) throw new ShopError(503,"这家门店尚未接入经营笔记服务。");
   let res:Response;
   try {

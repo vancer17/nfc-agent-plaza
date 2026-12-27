@@ -7,9 +7,9 @@ export function configureRestaurant(shop: ShopConfig): ShopConfig {
   const items = A1_DEMO_DATA.items.filter(item => item.merchantId === sample.id)
     .map(item => ({ ...item, merchantId: shop.merchant.id }));
   const facts = A1_DEMO_DATA.tagOptions.flatMap(option => {
-    const definition = shop.facts.find(fact => fact.id === option.tagId);
-    return definition && (!option.itemId || items.some(item => item.id === option.itemId))
-      ? [{ ...definition, label: option.label, itemId: option.itemId, enabled: true }] : [];
+    const definition = A1_DEMO_DATA.tags.find(tag => tag.id === option.tagId);
+    return definition && definition.category === sample.category && (!option.itemId || items.some(item => item.id === option.itemId))
+      ? [{ id: definition.id, dimension: definition.canonicalLabel, label: option.label, itemId: option.itemId, enabled: true }] : [];
   });
   return { ...shop, status: "active", enabledApps: ["a1"], items, facts,
     merchant: { ...shop.merchant, reviewTargets: sample.reviewTargets },

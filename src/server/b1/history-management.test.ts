@@ -11,6 +11,8 @@ import { lookupWorkbookSubmission,saveWorkbookHistory } from "./history";
 import { claimThread,createThread,historySchema,markActive,releaseThread } from "./host-chat-store";
 import { ownedArtifactPrefix } from "./report-files";
 
+vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
+
 const {generate}=vi.hoisted(()=>({generate:vi.fn()}));
 vi.mock("ai",async orig=>({...await orig<typeof import("ai")>(),generateText:generate}));
 const cookie="a".repeat(64),owner=createHash("sha256").update(cookie).digest("hex");
