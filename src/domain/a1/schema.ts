@@ -59,6 +59,8 @@ export const REVIEW_PLATFORM = {
   DIANPING: "dianping",
   /** 美团。 */
   MEITUAN: "meituan",
+  /** 抖音生活服务。 */
+  DOUYIN: "douyin",
 } as const;
 
 /** 评价平台稳定标识；内置平台使用预设值，自定义平台使用商户生成的稳定标识。 */
@@ -69,7 +71,7 @@ export const ReviewPlatformSchema = z.string().trim().regex(/^[a-zA-Z0-9_-]{1,40
 
 /** 顾客反馈的业务状态。 */
 export const REVIEW_FEEDBACK_STATUS = {
-  /** 高分顾客确认后的公开表达草稿。 */
+  /** 顾客确认给门店的反馈草稿，保留历史存储值。 */
   PUBLIC_DRAFT: "public_draft",
   /** 低分只面向商家的内部反馈。 */
   INTERNAL_FEEDBACK: "internal_feedback",
@@ -107,6 +109,16 @@ export const ReviewTargetSchema = z.object({
   webUrl: z.string().url(),
   /** 可选 App Scheme，仅作为尽力跳转。 */
   appUrl: z.string().min(1).optional(),
+  /** 仅解析绑定的门店拥有平台标识。长数字必须以字符串保存。 */
+  poiId: z.string().regex(/^[A-Za-z0-9_-]{1,80}$/u).optional(),
+  /** 商户核对分店用的分享资料，不向顾客分发。 */
+  storeName: z.string().trim().min(1).max(120).optional(),
+  storeAddress: z.string().trim().min(1).max(240).optional(),
+  /** 已知可直达空白写评价页的 App 地址，门店主页仍保留在 appUrl。 */
+  reviewAppUrl: z.string().min(1).optional(),
+  targetType: z.enum(["store", "review"]).optional(),
+  /** 经营者核对分店的时间，不代表平台验证或顾客已发布。 */
+  verifiedAt: z.iso.datetime().optional(),
 });
 
 /** 商户平台配置类型。 */

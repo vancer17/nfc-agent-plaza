@@ -13,11 +13,11 @@ export const A1_SCREEN = {
   RATING: "rating",
   /** 选择体验项目和标签。 */
   DETAILS: "details",
-  /** 查看、编辑并确认公开草稿。 */
+  /** 查看、编辑并确认给商家的反馈。 */
   DRAFT: "draft",
   /** 填写仅商家可见的低分反馈。 */
   PRIVATE_FEEDBACK: "private_feedback",
-  /** 完成提交或复制后的成功状态。 */
+  /** 商家收到反馈后的成功状态。 */
   SUBMITTED: "submitted",
 } as const;
 
@@ -38,12 +38,8 @@ export interface A1FlowState {
   customerNote: string;
   /** 当前草稿响应，尚未生成时为空。 */
   draft: ReviewDraftResponse | null;
-  /** 顾客正在编辑或准备复制的文本。 */
+  /** 顾客正在编辑或已确认发送的反馈。 */
   editableText: string;
-  /** 是否已由顾客主动确认。 */
-  confirmed: boolean;
-  /** 是否已成功复制到剪贴板。 */
-  copied: boolean;
   /** 当前步骤是否正在执行外部请求。 */
   busy: boolean;
   /** 可恢复的操作提示。 */
@@ -100,18 +96,8 @@ export type A1FlowAction =
       text: string;
     }
   | {
-      /** 顾客主动确认草稿。 */
+      /** 顾客主动确认，且服务端已保存反馈。 */
       type: "CONFIRM";
-    }
-  | {
-      /** 浏览器完成文本复制。 */
-      type: "MARK_COPIED";
-    }
-  | {
-      /** 浏览器无法完成复制，需要顾客手动选择。 */
-      type: "COPY_FAILED";
-      /** 面向顾客的处理提示。 */
-      message: string;
     }
   | {
       /** 开始提交低分内部反馈。 */
@@ -146,8 +132,6 @@ export function createInitialA1FlowState(): A1FlowState {
     customerNote: "",
     draft: null,
     editableText: "",
-    confirmed: false,
-    copied: false,
     busy: false,
     notice: null,
     error: null,
@@ -161,8 +145,6 @@ function clearDraftState(state: A1FlowState): A1FlowState {
     selectedTagIds: [],
     draft: null,
     editableText: "",
-    confirmed: false,
-    copied: false,
     busy: false,
     notice: null,
     error: null,
@@ -230,8 +212,6 @@ export function reduceA1Flow(
         screen: A1_SCREEN.DRAFT,
         draft: action.draft,
         editableText: action.draft.text,
-        confirmed: false,
-        copied: false,
         busy: false,
         notice: null,
         error: null,
@@ -246,8 +226,6 @@ export function reduceA1Flow(
       return {
         ...state,
         editableText: truncateGraphemes(action.text, DRAFT_MAX_LENGTH),
-        confirmed: false,
-        copied: false,
         notice: null,
       };
     case "CONFIRM":
@@ -259,24 +237,10 @@ export function reduceA1Flow(
       }
       return {
         ...state,
+        screen: A1_SCREEN.SUBMITTED,
         editableText: state.editableText.trim(),
-        confirmed: true,
         notice: null,
         error: null,
-      };
-    case "MARK_COPIED":
-      return state.confirmed
-        ? {
-            ...state,
-            copied: true,
-            notice: "文字已复制，可以继续前往评价平台。",
-          }
-        : state;
-    case "COPY_FAILED":
-      return {
-        ...state,
-        copied: false,
-        notice: action.message,
       };
     case "PRIVATE_SUBMIT_START":
       return {

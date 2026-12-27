@@ -144,6 +144,18 @@ function checkTargets(shop: ShopConfig): void {
   for (const target of shop.merchant.reviewTargets) {
     const issue = reviewTargetIssue(target);
     if (issue) throw new ShopError(422, issue.message);
+    if (target.poiId && !target.verifiedAt) throw new ShopError(422, "请核对评价平台分店后再保存。");
+  }
+}
+
+/** 旧客户端只识别网页和应用地址。未修改的入口保留核对信息，切换网页时不再沿用旧分店。 */
+function reconcileReviewTargets(prev: ShopConfig, next: ShopConfig): void {
+  for (const target of next.merchant.reviewTargets) {
+    if (target.poiId || target.reviewAppUrl || target.targetType || target.verifiedAt) continue;
+    const old = prev.merchant.reviewTargets.find(item => item.id === target.id && item.platform === target.platform);
+    if (!old?.poiId || (target.appUrl && old.appUrl !== target.appUrl)) continue;
+    if (old.webUrl === target.webUrl) Object.assign(target, old, { displayName: target.displayName });
+    else delete target.appUrl;
   }
 }
 
@@ -218,6 +230,7 @@ export function saveShop(owner: string, id: string, input: unknown): ShopConfig 
     }
     // 旧版保存请求省略地图字段时，保留当前入口。显式 null 才移除。
     if (next.merchant.mapPin === undefined && prev.merchant.mapPin !== undefined) next.merchant.mapPin = prev.merchant.mapPin;
+    reconcileReviewTargets(prev, next);
     checkReferences(next);
     reconcilePhotoSettings(prev, next);
     validateShopPhotoFiles(db, id, next.photos);

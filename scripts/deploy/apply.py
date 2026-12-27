@@ -26,7 +26,7 @@ from scripts.monitor.site_config import load_yaml, parse_site
 def _env_file(path: Path) -> dict[str, str]:
     """读取纯部署参数。禁止隐式 shell 展开和父进程覆盖，否则宿主核验与实际挂载会分叉。"""
     values: dict[str, str] = {}
-    allowed = {"PLAZA_REGISTRY", "PLAZA_IMAGE_TAG", "PLAZA_CONFIG_ROOT", "PLAZA_STATE_ROOT",
+    allowed = {"PLAZA_REGISTRY", "PLAZA_IMAGE_TAG", "PLAZA_WEB_IMAGE_TAG", "PLAZA_CONFIG_ROOT", "PLAZA_STATE_ROOT",
                "PLAZA_SECRETS_ROOT", "PLAZA_UID", "PLAZA_GID", "PLAZA_TZ"}
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip() or line.lstrip().startswith("#"):
@@ -38,8 +38,11 @@ def _env_file(path: Path) -> dict[str, str]:
         values[name] = fields[0]
     for name in allowed | {"COMPOSE_PROFILES", "PLAZA_LAN_ADDRESS"}:
         os.environ.pop(name, None)
-    if not re.fullmatch("[0-9a-f]{40}", values.get("PLAZA_IMAGE_TAG", "")):
-        raise SystemExit("PLAZA_IMAGE_TAG 必须使用 CI 发布的完整提交标识")
+    for name in ("PLAZA_IMAGE_TAG", "PLAZA_WEB_IMAGE_TAG"):
+        if name == "PLAZA_WEB_IMAGE_TAG" and name not in values:
+            continue
+        if not re.fullmatch("[0-9a-f]{40}", values.get(name, "")):
+            raise SystemExit(f"{name} 必须使用 CI 发布的完整提交标识")
     return values
 
 

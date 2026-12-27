@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { B2GenerationResult, B2Task } from "@/domain/b2/schema";
 import { GET as workspace } from "@/app/api/b2/workspace/route";
 import { POST as create } from "@/app/api/b2/tasks/route";
+import { POST as review } from "@/app/api/b2/review/route";
 import { GET as detail, PATCH as patch } from "@/app/api/b2/tasks/[id]/route";
 import { POST as send } from "@/app/api/b2/tasks/[id]/messages/route";
 import { PUT as preferences } from "@/app/api/b2/preferences/route";
@@ -146,3 +147,66 @@ it("可展示的超时状态保持准确HTTP码，取消后的结果不覆盖人
   expect(late.status).toBe(409);
   expect((await late.json()).task.draft).toBe("商家的最新编辑。");
 });
+
+it("真实接口拒绝场景预演、旧确认写入和无效分页，不生成虚构任务",
+  /** 历史预演入口关闭后，查询和命令不能绕过来源约束。 */ async (): Promise<void> => {
+    const scenario = { shopId, mode: "rehearsal", scenario: { score: 1, text: "虚构的评价" } };
+    expect((await create(request("/tasks", scenario))).status).toBe(422);
+    expect((await patch(request("/tasks/" + task.id,
+      { action: "confirm", revision: task.revision, draftVersion: 1 }), context())).status).toBe(422);
+    for (const query of ["mode=rehearsal", "page=0", "page=1.5", "page=9007199254740992", "tab=unknown"]) {
+      expect((await workspace(request("/workspace?" + query))).status).toBe(422);
+    }
+    expect(await (await workspace(request("/workspace?shop=" + shopId))).json()).toMatchObject({
+      page: 1, total: 1, pendingCount: 1, historyCount: 0, tasks: [{ id: task.id }], preferences: { autoDraft: true },
+    });
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+it("审核接口核验经营范围、请求来源与两种版本，撤销后保留完整稿件且不会发起生成",
+  /** 真实审核在服务端分流至历史页，审核决定不构成回复或解决。 */ async (): Promise<void> => {
+    const saved = await patch(request("/tasks/" + task.id,
+      { action: "save_draft", revision: task.revision, draft: "抱歉让您久等了。" }), context());
+    const { task: current }: { task: B2Task } = await saved.json();
+    const item = { id: current.id, revision: current.revision, draftVersion: current.draftVersion };
+    const body = { shopId, action: "adopt", scope: "batch", items: [item] };
+    expect((await review(request("/review", body, { cookie, origin: "https://other.test" }))).status).toBe(403);
+    expect((await review(request("/review", { ...body, shopId: "other" }))).status).toBe(404);
+    expect((await review(request("/review", { ...body, items: [item, item] }))).status).toBe(422);
+    expect((await review(request("/review", { ...body, items: [{ ...item, draftVersion: 0 }] }))).status).toBe(409);
+    vi.stubEnv("DEMO_MERCHANT_OWNER", "unrelated");
+    expect((await review(request("/review", body))).status).toBe(404);
+    vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
+    const accepted = await review(request("/review", body));
+    expect(accepted.status).toBe(200);
+    expect(accepted.headers.get("cache-control")).toContain("no-store");
+    const { tasks }: { tasks: B2Task[] } = await accepted.json();
+    expect(tasks).toMatchObject([{ decision: { kind: "adopt", draft: current.draft, draftVersion: current.draftVersion },
+      handlingStatus: "pending", manuallyRepliedAt: null, automation: null }]);
+    expect((await review(request("/review", body))).status).toBe(409);
+    expect(await (await workspace(request("/workspace?shop=" + shopId + "&tab=pending"))).json()).toMatchObject({
+      feedbacks: [], tasks: [], total: 0, historyCount: 1, pendingCount: 0,
+    });
+    expect(await (await workspace(request("/workspace?shop=" + shopId + "&tab=history"))).json()).toMatchObject({
+      feedbacks: [{ id: current.review.id }], tasks: [{ id: current.id }], total: 1,
+    });
+    const undo = await review(request("/review", {
+      ...body, action: "reopen", items: [{ ...item, revision: tasks[0].revision }],
+    }));
+    expect(await undo.json()).toMatchObject({ tasks: [{ decision: null, draft: current.draft }] });
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+it("关闭自动起草会取消当前队列，旧客户端省略开关也不会重新启用",
+  /** 验证偏好接口与当前任务租约的联动。 */ async (): Promise<void> => {
+    const settings = { shopId, version: 0, voice: "", examples: [] };
+    const off = await preferences(request("/preferences", { ...settings, autoDraft: false }));
+    expect(await off.json()).toMatchObject({ preferences: { autoDraft: false, version: 1 } });
+    expect(await (await detail(request("/tasks/" + task.id), context())).json()).toMatchObject({
+      task: { id: task.id, automation: null, run: null, messages: [] },
+    });
+    const oldClient = await preferences(request("/preferences", { ...settings, version: 1, voice: "自然" }));
+    expect(await oldClient.json()).toMatchObject({ preferences: { autoDraft: false, version: 2 } });
+    expect((await preferences(request("/preferences", { ...settings, autoDraft: true }))).status).toBe(409);
+    expect(generate).not.toHaveBeenCalled();
+  });

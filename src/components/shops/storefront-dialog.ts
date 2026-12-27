@@ -8,7 +8,7 @@ function dialogStack(state: { storefrontDialogs?: string[] } | null): string[] {
 }
 
 /** 每个弹窗按需挂载。历史记录只写弹窗标识，不写照片、坐标或编辑草稿。 */
-export function useStorefrontDialog(onDismiss: () => void, trackBack = true) {
+export function useStorefrontDialog(onDismiss: () => void, trackBack = true, fallbackHash?: string) {
   const ref = useRef<HTMLDialogElement>(null);
   const id = useId();
   const afterBack = useEffectEvent(onDismiss);
@@ -32,6 +32,11 @@ export function useStorefrontDialog(onDismiss: () => void, trackBack = true) {
     /** 仅关闭历史栈中已退出的弹窗，等浏览器处理完锚点后再检查焦点。 */
     function pop(event: PopStateEvent): void {
       if (dialogStack(event.state).includes(id)) return;
+      // 未安装 App 时 Chrome 新增同页锚点，退回原面板记录并保留输入及备用链接。
+      if (fallbackHash && !event.state && window.location.hash === fallbackHash && window.location.href !== openingUrl) {
+        history.back();
+        return;
+      }
       afterBack();
       if (window.location.hash) window.requestAnimationFrame(restoreAnchorFocus);
     }
@@ -41,7 +46,7 @@ export function useStorefrontDialog(onDismiss: () => void, trackBack = true) {
       dialog.close();
       if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus({ preventScroll: true });
     };
-  }, [id, trackBack]);
+  }, [id, trackBack, fallbackHash]);
 
   function dismiss() {
     if (closing.current) return;

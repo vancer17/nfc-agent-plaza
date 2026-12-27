@@ -415,7 +415,10 @@ test("工作台两组导航覆盖十一个入口，高亮随切换、刷新和�
   await page.getByRole("link", { name: "工作台", exact: true }).click();
   await expect(page).toHaveURL("/merchant");
   const nav = page.getByRole("navigation", { name: "工作台导航" });
-  await expect(nav.getByRole("link")).toHaveText(["到店评价", "碰卡出片", "碰入会", "经营诊断", "评价回复", "内容工作台", "经营总览", "门店管理", "门店监控", "顾客反馈", "数据触点"]);
+  const labels = ["到店评价", "碰卡出片", "碰入会", "经营诊断", "评价回复", "内容工作台", "经营总览", "门店管理", "门店监控", "顾客反馈", "数据触点"];
+  await expect(nav.getByRole("link")).toHaveCount(labels.length);
+  // 待确认数量与栏目名称分开读取。
+  for (const [index, label] of labels.entries()) await expect(nav.getByRole("link").nth(index)).toHaveAccessibleName(label);
   await expect(nav.getByText("Agent 应用", { exact: true })).toBeVisible();
   await expect(nav.getByText("经营管理", { exact: true })).toBeVisible();
   const current = nav.locator('a[aria-current="page"]');
@@ -456,7 +459,7 @@ test("工作台两组导航覆盖十一个入口，高亮随切换、刷新和�
       await expect(page).toHaveURL(destination);
     }
     await expect(page.getByRole("heading", { name: label, level: 1, exact: true })).toBeVisible();
-    await expect(current).toHaveText(label);
+    await expect(current).toHaveAccessibleName(label);
   }
   await page.reload();
   await expect(current).toHaveText("顾客反馈");
@@ -1172,16 +1175,56 @@ test("短栏目共用页底时，点击、后退和直达链接都高亮目标�
   await expect(current).toHaveText("本店项目");
 });
 
-test("评价回复从筛选空态进入场景预演，不会隐藏未解决的预演", async ({ page }) => {
-  const shop = await registerStore(page, "场景测试");
-  const text = "测试预演，店内环境整洁。";
-  const created = await page.request.post("/api/b2/tasks", { data: {
-    shopId: shop.merchant.id, mode: "rehearsal", scenario: { text, score: null },
-  } });
-  expect(created.status()).toBe(201);
-  await page.goto("/agents/review-reply?shop=" + shop.merchant.id);
-  await page.getByLabel("筛选反馈").selectOption("resolved");
-  await page.getByRole("button", { name: "先试试场景预演" }).click();
-  await expect(page.getByRole("button", { name: new RegExp(text) })).toBeVisible();
-  await expect(page.getByText("还没有预演记录")).toHaveCount(0);
-});
+test("评价回复角标只计待确认草稿，选择采用后反馈入口与历史同步",
+  /** 使用真实门店和内部反馈，手工保存草稿使审核过程独立于模型响应。 */
+  async ({ page }): Promise<void> => {
+    const shop = await registerStore(page, "回复审核");
+    const shopId = shop.merchant.id;
+    const preferences = await page.request.put("/api/b2/preferences", {
+      data: { shopId, version: 0, autoDraft: false, voice: "", examples: [] },
+    });
+    expect(preferences.status()).toBe(200);
+    const selected = "等了很久才拿到餐具。";
+    const verify = "请核对是否重复收费。";
+    const untouched = "希望可以提供更多儿童座椅。";
+    for (const text of [selected, verify, "门口排队没有引导。", untouched]) {
+      const feedbackId = randomUUID();
+      const submission = await page.request.post("/api/shop-visits/" + shop.cards[0].cardId, {
+        data: { visitId: feedbackId, feedback: { score: 2, text, itemId: null, tagIds: [] } },
+      });
+      expect(submission.status()).toBe(200);
+      if (text === untouched) continue;
+      const created = await page.request.post("/api/b2/tasks", { data: { shopId, mode: "feedback", feedbackId } });
+      expect(created.status()).toBe(201);
+      const { task } = await created.json();
+      const saved = await page.request.patch("/api/b2/tasks/" + task.id, {
+        data: { action: "save_draft", revision: task.revision, draft: "很抱歉影响了您的用餐体验。" },
+      });
+      expect(saved.status()).toBe(200);
+    }
+    const feedbackPath = "/merchant/reviews?shop=" + shopId;
+    await page.goto(feedbackPath);
+    const nav = page.getByRole("navigation", { name: "工作台导航" });
+    const record = page.getByRole("article").filter({ hasText: selected });
+    await expect(nav.getByRole("status", { name: "3 条回复待确认" })).toBeVisible();
+    await expect(record.getByRole("link", { name: "确认回复" })).toBeVisible();
+    await expect(page.getByRole("article").filter({ hasText: untouched }).getByRole("link", { name: "起草回复" })).toBeVisible();
+    await nav.getByRole("link", { name: "评价回复", exact: true }).click();
+    await expect(page.getByRole("button", { name: "待确认 4" })).toBeVisible();
+    const sensitive = page.getByRole("article").filter({ hasText: verify });
+    await expect(sensitive).toContainText("需核实");
+    await expect(sensitive.getByRole("checkbox")).toHaveCount(0);
+    await record.getByRole("checkbox").check();
+    await page.getByRole("button", { name: /采用所选/ }).click();
+    await expect(nav.getByRole("status", { name: "2 条回复待确认" })).toBeVisible();
+    await expect(record).toHaveCount(0);
+    await page.getByRole("button", { name: "历史记录" }).click();
+    await expect(record).toContainText("已采纳");
+    await page.goto(feedbackPath);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole("button", { name: "打开工作台导航" }).click();
+    await expect(nav.getByRole("status", { name: "2 条回复待确认" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await record.getByRole("link", { name: "查看回复" }).click();
+    await expect(page.getByRole("dialog", { name: "反馈详情" })).toContainText(selected);
+  });

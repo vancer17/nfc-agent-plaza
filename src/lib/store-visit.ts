@@ -77,6 +77,14 @@ export function recordTapOnce(card: string) {
   return request;
 }
 
+/** 仅记录顾客点击了已配置的平台。跳转不等待上报，也不发送评分、反馈或剪贴板。 */
+export function noteReviewLaunch(card: string, platform: string): void {
+  void fetch("/api/shop-visits/" + card, {
+    method: "POST", keepalive: true, headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ visitId: visitId(card), platform }),
+  }).catch(() => { /* 弱网不影响同步唤起 App。 */ });
+}
+
 export async function sendVisit(card:string,feedback?:FeedbackInput,selectionKey?:string) {
   const id=visitId(card);
   if (feedback && pendingSteps.has(id)) {

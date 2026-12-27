@@ -1,0 +1,31 @@
+/** 小屏平台面板贴底，宽屏居中。打开期间只允许面板本身滚动。 */
+html:has(.platformSheet[open]) {
+  overflow: hidden;
+}
+
+.platformSheet {
+  position: fixed;
+  inset: auto 0 0;
+  width: 100%;
+  max-width: 28rem;
+  max-height: 90dvh;
+  margin: 0 auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-radius: 1.5rem 1.5rem 0 0;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 20px 40px rgb(15 23 42 / 15%);
+}
+
+.platformSheet::backdrop {
+  background: rgb(15 23 42 / 40%);
+}
+
+@media (min-width: 640px) {
+  .platformSheet {
+    inset: 0;
+    margin: auto;
+    border-radius: 1.5rem;
+  }
+}

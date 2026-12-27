@@ -1,4 +1,4 @@
-/** 服务启动时登记 A1 任务采集起点，并接管待处理的 A2 成片任务。 */
+/** 服务启动时登记采集起点，接管监控回放、成片、经营诊断和评价回复后台任务。 */
 export async function register() {
   if (process.env.NEXT_RUNTIME === "nodejs" && process.env.NEXT_PHASE !== "phase-production-build") {
     const { recordLocalPeer } = await import("./server/auth/peer");
@@ -14,5 +14,7 @@ export async function register() {
     startCutoutWorker();
     const {startChatRunWorker}=await import("./server/b1/chat-runs");
     startChatRunWorker();
+    const { startB2Worker } = await import("./server/b2/worker");
+    startB2Worker();
   }
 }

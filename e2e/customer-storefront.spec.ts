@@ -182,12 +182,12 @@ test("线上入口可以真实保存评价，生成调用使用隔离响应，�
   await page.getByRole("button", { name: "服务友好", exact: true }).click();
   const text = "这次来店里，工作人员说话很亲切，点单时也耐心介绍。";
   await mockNextDraft(page, text);
-  await page.getByRole("button", { name: "生成评论草稿", exact: true }).click();
-  await expect(page.getByRole("textbox", { name: "可编辑评论草稿", exact: true })).toHaveValue(text);
+  await page.getByRole("button", { name: "AI 整理反馈", exact: true }).click();
+  await expect(page.getByRole("textbox", { name: "可编辑反馈草稿", exact: true })).toHaveValue(text);
   const saved = page.waitForResponse(r => r.url().includes("/api/shop-visits/") && r.request().postDataJSON()?.feedback && r.ok());
-  await page.getByRole("button", { name: "确认这段表达", exact: true }).click();
+  await page.getByRole("button", { name: "确认发送给商家", exact: true }).click();
   await saved;
-  await expect(page.getByRole("button", { name: "复制已确认文本", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "反馈已送达", exact: true })).toBeVisible();
   await returnHome(page, path);
   expect(new Set(visits.map(visit => visit.visitId)).size).toBe(1);
   await page.goto("/merchant/reviews?shop=" + shop.merchant.id);

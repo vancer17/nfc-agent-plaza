@@ -1,5 +1,5 @@
 /** 工作台导航的路由与首屏加载测试，验证切换 Agent 时保留经营范围。 */
-import { render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { AgentCard } from "@/components/agent-market/agent-card";
 import { AGENT_CATALOG } from "@/domain/agent-catalog";
@@ -20,6 +20,35 @@ vi.mock("next/navigation", () => ({
 }));
 
 describe("商家工作台入口", () => {
+  it("待确认角标跟随当前门店切换，只在非零时展示，审核后及时更新",
+    /** 断言晚到的旧请求不会覆盖后来选中的门店。 */
+    async (): Promise<void> => {
+      const old = Promise.withResolvers<Response>();
+      const request = vi.fn()
+        .mockReturnValueOnce(old.promise)
+        .mockResolvedValueOnce(Response.json({ count: 2 }))
+        .mockResolvedValueOnce(Response.json({ count: 0 }));
+      vi.stubGlobal("fetch", request);
+      try {
+        Object.assign(route, { pathname: "/merchant/reviews", search: "shop=first" });
+        const view = render(<WorkspaceNavigation />);
+        expect(request.mock.calls[0][0]).toBe("/api/b2/pending-count?shop=first");
+        route.search = "shop=second";
+        view.rerender(<WorkspaceNavigation />);
+        expect(await screen.findByRole("status", { name: "2 条回复待确认" })).toHaveTextContent("2");
+        expect(request.mock.calls[1][0]).toBe("/api/b2/pending-count?shop=second");
+        await act(/** 旧范围返回数据应被忽略。 */ async (): Promise<void> => {
+          old.resolve(Response.json({ count: 9 }));
+          await old.promise;
+        });
+        expect(screen.getByRole("status")).toHaveTextContent("2");
+        window.dispatchEvent(new Event("b2:tasks-changed"));
+        await waitFor(/** 审核完毕后清空角标。 */ (): void => {
+          expect(screen.queryByRole("status")).not.toBeInTheDocument();
+        });
+      } finally { vi.unstubAllGlobals(); }
+    });
+
   it("首屏路由未就绪时不暴露无门店筛选的入口，解析后指向原经营范围",
     /** 验证浏览器快速点击侧栏和顶栏时只能使用带当前筛选的链接。 */
     (): void => {

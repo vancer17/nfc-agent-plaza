@@ -120,6 +120,26 @@ describe("B2 原生模型与工具调用", () => {
     expect(request.task.draft).toBe("商家正在编辑的正文");
   });
 
+  it("独立审校发现争议时保留人工核实标记", async () => {
+    provider.mockReturnValue(new MockLanguageModelV3({ doGenerate: [
+      finalResponse({ draft: answer.draft }),
+      toolResponse("submitReviewedDraft", { canDeliver: true, needsHuman: true, draft: answer.draft }),
+    ] }));
+    const result = await generateB2Reply(input(), config);
+    expect(result.analysis?.needsHuman).toBe(true);
+    expect(result.draft).toBe(answer.draft);
+  });
+
+  it("旧预演和顾客评价稿都不能调用生成服务", async () => {
+    const request = input();
+    request.task.mode = "rehearsal";
+    await expect(generateB2Reply(request, config)).rejects.toThrow("内部反馈");
+    request.task.mode = "feedback";
+    request.task.review.score = 3;
+    await expect(generateB2Reply(request, config)).rejects.toThrow("内部反馈");
+    expect(provider).not.toHaveBeenCalled();
+  });
+
   it("只有完整草稿即可交付，缺省说明和分析不阻挡首次回复", async () => {
     const model = new MockLanguageModelV3({ doGenerate: [
       finalResponse({ draft: answer.draft }),

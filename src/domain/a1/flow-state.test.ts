@@ -1,7 +1,7 @@
 /**
  * A1 状态机单元测试。
  *
- * 验证评分分流、标签上限、编辑取消确认和复制前置条件。
+ * 验证评分分流、标签上限以及反馈编辑与提交。
  */
 import { describe, expect, it } from "vitest";
 import {
@@ -12,7 +12,7 @@ import {
 } from "./flow-state";
 
 describe("A1 流程状态机" /** 验证顾客评分和草稿确认的关键转换。 */, () => {
-  it("将 1–2 星直接路由到内部反馈" /** 验证低分不会进入公开表达步骤。 */, () => {
+  it("将 1–2 星直接路由到内部反馈" /** 验证低分不进入 AI 整理步骤。 */, () => {
     const state = reduceA1Flow(createInitialA1FlowState(), {
       type: "SELECT_RATING",
       rating: 2,
@@ -61,7 +61,7 @@ describe("A1 流程状态机" /** 验证顾客评分和草稿确认的关键转�
     expect(reduceA1Flow(state, { type: "EDIT_TEXT", text: expected + "呀" }).editableText).toBe(expected);
   });
 
-  it("编辑已确认草稿后必须重新确认" /** 验证用户修改文本会撤销原确认。 */, () => {
+  it("编辑反馈后仍需确认，提交成功才展示最终文字", /** 保留顾客最后修改的版本。 */ (): void => {
     const initial = {
       ...createInitialA1FlowState(),
       screen: A1_SCREEN.DRAFT,
@@ -77,20 +77,20 @@ describe("A1 流程状态机" /** 验证顾客评分和草稿确认的关键转�
       },
       editableText: "面条筋道。",
     };
-    const confirmed = reduceA1Flow(initial, { type: "CONFIRM" });
-    expect(confirmed.confirmed).toBe(true);
-    const edited = reduceA1Flow(confirmed, {
+    const edited = reduceA1Flow(initial, {
       type: "EDIT_TEXT",
-      text: "面条筋道，分量也够。",
+      text: " 面条筋道，分量也够。 ",
     });
-    expect(edited.confirmed).toBe(false);
-    expect(edited.copied).toBe(false);
+    expect(edited.screen).toBe(A1_SCREEN.DRAFT);
+    const confirmed = reduceA1Flow(edited, { type: "CONFIRM" });
+    expect(confirmed.screen).toBe(A1_SCREEN.SUBMITTED);
+    expect(confirmed.editableText).toBe("面条筋道，分量也够。");
+    expect(reduceA1Flow(confirmed, { type: "RESET" })).toEqual(createInitialA1FlowState());
   });
 
-  it("未确认时不能标记复制成功" /** 验证复制状态必须位于主动确认之后。 */, () => {
-    const state = reduceA1Flow(createInitialA1FlowState(), {
-      type: "MARK_COPIED",
-    });
-    expect(state.copied).toBe(false);
+  it("缺少草稿时不能进入送达页", /** 拦截无效的确认操作。 */ (): void => {
+    const state = reduceA1Flow(createInitialA1FlowState(), { type: "CONFIRM" });
+    expect(state.screen).toBe(A1_SCREEN.RATING);
+    expect(state.notice).toContain("不为空");
   });
 });

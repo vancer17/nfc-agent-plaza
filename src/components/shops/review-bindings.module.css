@@ -1,0 +1,32 @@
+/* 评价平台的解析和核对区共用工作台抽屉，分店长名称、地址与操作均可换行。 */
+.form, .preview, .row, .destination {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .7rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: .88rem;
+  line-height: 1.55;
+}
+.preview {
+  background: #f8f9fc;
+  border: 1px solid var(--line);
+  border-radius: .75rem;
+  padding: 1rem;
+}
+.preview > button { justify-self: start; }
+.row { border-top: 1px solid var(--line); padding-top: 1rem; gap: .4rem; }
+.destination { gap: .2rem; }
+.destination small { font-size: .8rem; color: var(--muted); }
+.error { color: #a13428; font-size: .85rem; }
+.actions { display: flex; align-items: center; flex-wrap: wrap; gap: .25rem 1rem; }
+.actions > button { min-height: 2.5rem; }
+.actions > [role=status] { order: 1; }
+@media (max-width: 480px) {
+  .preview { padding: .75rem; }
+  .preview > button { width: 100%; }
+  .actions { justify-content: space-between; gap: .2rem .65rem; }
+}
+@media (pointer: coarse) {
+  .actions > button { min-height: 2.75rem; }
+}

@@ -6,8 +6,9 @@ import { ArrowRight, ClipboardCheck, MessageSquareWarning, Nfc, Tags } from "luc
 import type { ShopConfig } from "@/domain/shops";
 import { formatDateTime } from "@/lib/format";
 import { requireWorkspace } from "@/server/auth/page";
+import { feedbackReplyStates } from "@/server/b2/summary";
 import { listOwnedShops } from "@/server/shops/store";
-import { readActivity, type StoreVisit } from "@/server/shops/activity";
+import { readActivity, readReviewClicks, type StoreVisit } from "@/server/shops/activity";
 import { MERCHANT_ROUTES } from "@/components/merchant-shell/navigation-items";
 import { B1FunnelDetail } from "./b1-funnel-detail";
 import { B1EvidenceDetail, type B1DrillQuery } from "./b1-detail";
@@ -113,10 +114,17 @@ export async function StoreDashboard({ view, query: filters }: { view: View; que
   </MerchantPageHeader>;
 
   const { visits, feedbacks } = readActivity(selected);
+  const platforms = view === "touchpoints" ? readReviewClicks(selected) : [];
   const memberRecords = view !== "reviews" ? readMemberRecords(selected) : [];
   const total = visits.reduce((count, visit) => count + visit.count, 0);
   if (view === "touchpoints") return <div className="b-workspace-page">{header}
     <TouchpointTable shops={selected} visits={visits} total={total} members={memberRecords} selectedShop={query.shop} />
+    {platforms.length > 0 && <section className={styles.panel}>
+      <div className={styles.panelHead}><h2>评价平台入口点击</h2></div>
+      <dl className={styles.dimensions}>{platforms.map(row =>
+        <div key={row.platform}><dt>{row.name}</dt><dd>{row.clicks} 次</dd></div>)}</dl>
+      <p className={styles.countNote}>仅统计顾客点击次数，无法确认是否发布评价。</p>
+    </section>}
   </div>;
 
   const confirmed = feedbacks.filter(feedback => feedback.score >= 3).length;
@@ -132,6 +140,9 @@ export async function StoreDashboard({ view, query: filters }: { view: View; que
 
   const rows = view === "overview" ? feedbacks.slice(0, 5) : feedbacks.filter(row =>
     feedbackType === "all" || (feedbackType === "internal" ? row.score < 3 : row.score >= 3));
+  const replyStates = feedbackReplyStates(owner, rows
+    .filter(/** 顾客确认的高分草稿不进入内部反馈处理队列。 */ row => row.score < 3)
+    .map(/** 只取当前列表中的反馈，避免总览加载整店任务。 */ row => row.feedbackId));
   return <div className="b-workspace-page">{header}
     {view === "overview" && <section className={styles.metrics} aria-label="经营指标">
       <MetricCard label="点位访问次数" value={total} icon={Nfc} tone="blue" />
@@ -153,7 +164,9 @@ export async function StoreDashboard({ view, query: filters }: { view: View; que
         </Link>)}
       </nav>}
       {rows.length ? <FeedbackRecords key={query.shop + ":" + feedbackType}
-        feedbacks={rows.map(row => ({ ...row, displayTime: formatDateTime(row.submitted) }))} />
+        feedbacks={rows.map(/** 反馈页和总览只接收处理状态，不携带回复草稿和会话。 */ row => ({
+          ...row, displayTime: formatDateTime(row.submitted), replyStatus: replyStates.get(row.feedbackId),
+        }))} />
         : feedbackType !== "all" ? <EmptyState title={"暂无" + feedbackTypes[feedbackType]}>
           <Link href={feedbackUrl(query.shop)}>查看全部类型<ArrowRight size={14} aria-hidden="true" /></Link>
         </EmptyState> : <EmptyState title="暂无反馈">

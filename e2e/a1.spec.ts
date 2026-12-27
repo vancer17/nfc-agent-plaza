@@ -49,13 +49,6 @@ function trackGenerateRequests(page: Page): GenerateRequestCounter {
   };
 }
 
-test.beforeEach(
-  /** 为每个测试授予剪贴板权限。 */
-  async ({ context }) => {
-    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
-  },
-);
-
 test("高分链路生成、编辑、确认并回流商家" /** 验证顾客表达草稿不会被自动发布且商家能看到确认结果。 */, async ({
   page, card,
 }) => {
@@ -80,15 +73,15 @@ test("高分链路生成、编辑、确认并回流商家" /** 验证顾客表�
   await note.fill(customerNote);
   await mockNextDraft(page, "进门聊两句就有座了，面里的配菜吃着脆，这个口感我喜欢。");
   const firstResponse = page.waitForResponse("**/api/generate");
-  await page.getByRole("button", { name: "生成评论草稿" }).click();
+  await page.getByRole("button", { name: "AI 整理反馈" }).click();
 
   await expect(
-    page.getByRole("heading", { name: "这是一条草稿" }),
+    page.getByRole("heading", { name: "确认给商家的反馈" }),
   ).toBeVisible();
-  const editor = page.getByRole("textbox", { name: "可编辑评论草稿" });
+  const editor = page.getByRole("textbox", { name: "可编辑反馈草稿" });
   const response = await firstResponse;
   const firstPayload = response.request().postDataJSON().payload;
-  await expect(page.getByText("你提供的素材", {exact: true})).toBeVisible();
+  await expect(page.getByText("你的选择", {exact: true})).toBeVisible();
   expect(firstPayload.customerNote).toBe(customerNote);
   expect(firstPayload).not.toHaveProperty("previousDraft");
   const firstText = await editor.inputValue();
@@ -117,16 +110,13 @@ test("高分链路生成、编辑、确认并回流商家" /** 验证顾客表�
   await expect(editor).toHaveValue(rewrittenText);
   await editor.fill(editedText);
   await expect(page.getByText(`${countGraphemes(editedText)}/200`, { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "确认这段表达" }).click();
-  await page.getByRole("button", { name: "复制已确认文本" }).click();
-  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(editedText);
+  await page.getByRole("button", { name: "确认发送给商家" }).click();
+  await expect(page.getByRole("heading", { name: "反馈已送达" })).toBeVisible();
+  await page.getByText("查看反馈内容").click();
+  await expect(page.getByText(editedText, { exact: true })).toBeVisible();
   expect(generateRequests.read()).toBe(2);
-
-  await expect(page.getByText("复制完成")).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "打开大众点评" }),
-  ).toBeVisible();
-  await expect(page.getByText("你可以打开下方平台")).toBeVisible();
+  await expect(page.getByRole("button", { name: /复制/ })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "打开大众点评" })).toBeVisible();
 
   await page.getByRole("link", { name: "返回本店" }).click();
   await expect(page.getByRole("link", {name:/商家反馈视角/})).toHaveCount(0);
@@ -137,13 +127,13 @@ test("首次失败留在素材页，评分、标签和补充可原样重试", as
   await page.goto(`/t/${card}/experience`);
   await page.getByRole("button", { name: "3 星" }).click();
   const note = page.getByRole("textbox", { name: /补充一句/ });
-  const editor = page.getByRole("textbox", { name: "可编辑评论草稿" });
+  const editor = page.getByRole("textbox", { name: "可编辑反馈草稿" });
   const noteText = "我刚收起雨伞就坐下了。";
   await note.fill(noteText);
   await page.getByRole("button", { name: /红烧牛肉面/ }).click();
   const tag = page.getByRole("button", { name: "等位快" });
   await tag.click();
-  const generate = page.getByRole("button", { name: /生成评论草稿|重新生成/ });
+  const generate = page.getByRole("button", { name: /AI 整理反馈|重新生成/ });
   const failures = [
     { status: 503, json: { code: "model_unavailable", error: "服务暂时不可用" } },
     { status: 504, json: { code: "model_timeout", error: "生成超时" } },
@@ -185,9 +175,9 @@ test("换稿失败和同稿不覆盖手动编辑，也不消耗次数", async ({
   const draft = "进门没怎么等就有座。";
   await mockNextDraft(page, draft);
   const firstResponse = page.waitForResponse("**/api/generate");
-  await page.getByRole("button", { name: "生成评论草稿" }).click();
+  await page.getByRole("button", { name: "AI 整理反馈" }).click();
   const original = await (await firstResponse).json();
-  const editor = page.getByRole("textbox", { name: "可编辑评论草稿" });
+  const editor = page.getByRole("textbox", { name: "可编辑反馈草稿" });
   const edit = "进门刚收好伞就有位子坐了。";
   await editor.fill(edit);
 
@@ -214,7 +204,7 @@ test("换稿失败和同稿不覆盖手动编辑，也不消耗次数", async ({
     });
     await expect(page.getByRole("main").getByRole("alert")).toContainText("已保留当前文字");
     await expect(editor).toHaveValue(edit);
-    await expect(page.getByRole("button", { name: "确认这段表达" })).toBeEnabled();
+    await expect(page.getByRole("button", { name: "确认发送给商家" })).toBeEnabled();
   }
 
   await mockNextDraft(page, different);
@@ -232,7 +222,7 @@ test("换稿失败和同稿不覆盖手动编辑，也不消耗次数", async ({
   await expect(page.getByRole("button", { name: "换一版" })).toBeDisabled();
 });
 
-test("低分链路只产生内部反馈" /** 验证低分页面没有公开草稿、复制或平台入口。 */, async ({
+test("低分链路只产生内部反馈" /** 低分不生成草稿，独立平台入口不随评分变化。 */, async ({
   page, card,
 }) => {
   const generateRequests = trackGenerateRequests(page);
@@ -244,9 +234,7 @@ test("低分链路只产生内部反馈" /** 验证低分页面没有公开草�
     page.getByRole("heading", { name: "告诉我们哪里需要改进" }),
   ).toBeVisible();
   await expect(page.getByRole("button", { name: /复制/ })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: /打开大众点评/ })).toHaveCount(
-    0,
-  );
+  await expect(page.getByRole("button", { name: "打开大众点评" })).toBeVisible();
 
   await page
     .getByPlaceholder("例如：结账时排队较久，希望能增加收银人员。")
@@ -290,9 +278,9 @@ test("关键页面视觉基线" /** 保存卡片落地页和评分页的移动�
   await page.getByRole("button", { name: "菜品新鲜" }).click();
   await mockNextDraft(page, "等位比我预想的快，配菜吃起来也挺新鲜。");
   const withoutNote = page.waitForRequest("**/api/generate");
-  await page.getByRole("button", { name: "生成评论草稿" }).click();
+  await page.getByRole("button", { name: "AI 整理反馈" }).click();
   expect((await withoutNote).postDataJSON().payload).not.toHaveProperty("customerNote");
-  const editor = page.getByRole("textbox", { name: "可编辑评论草稿" });
+  const editor = page.getByRole("textbox", { name: "可编辑反馈草稿" });
   await expect(editor).toBeVisible();
   await expect(page.getByText("你的补充", { exact: true })).toHaveCount(0);
   await expect(page).toHaveScreenshot("a1-draft.png", {

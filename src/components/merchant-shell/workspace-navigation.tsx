@@ -4,7 +4,7 @@
 import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
 import { Menu, X } from "lucide-react";
-import { Suspense, useEffect, useRef, useState } from "react";
+import { Suspense, useEffect, useRef, useState, type ReactElement } from "react";
 import { readSource, workspace as studio, workspaceLocation } from "@/components/c1/navigation";
 import { A1_EXPERIENCE_HREF } from "@/domain/agent-catalog";
 import { SHOP_APPLICATIONS } from "@/domain/shops";
@@ -15,8 +15,9 @@ const aggregateRoutes = new Set<string>([
   MERCHANT_ROUTES.OVERVIEW, MERCHANT_ROUTES.MONITOR, MERCHANT_ROUTES.REVIEWS, MERCHANT_ROUTES.TOUCHPOINTS,
   "/agents/operation-diagnosis",
 ]);
+const replyPath = "/agents/review-reply";
 const scopedRoutes = new Set<string>([
-  ...aggregateRoutes, "/agents/review-reply",
+  ...aggregateRoutes, replyPath,
   ...Object.values(SHOP_APPLICATIONS).map(app => app.workspace),
 ]);
 type NavigationProps = { onSelect?: () => void; overviewOnly?: boolean };
@@ -56,9 +57,53 @@ function DashboardNavigation({ pathname, ...props }: LinksProps) {
   return <NavigationLinks pathname={pathname} shop={shop} all={all} {...props} />;
 }
 
+/** 待确认角标按当前可见的导航及经营范围读取。失败时隐藏，切换经营范围时取消旧请求。 */
+function PendingReplies({ query, drawer }: { query: string; drawer: boolean }): ReactElement | null {
+  const [count, setCount] = useState(0);
+  useEffect(/** 抽屉按打开时加载，桌面导航只在可见时请求。 */ () => {
+    const desktop = drawer ? undefined : window.matchMedia?.("(min-width: 1024px)");
+    let pending: AbortController | undefined;
+    /** 旧响应即使晚到也不会覆盖新计数。 */
+    async function read(): Promise<void> {
+      pending?.abort();
+      if (document.hidden || desktop?.matches === false) return;
+      const request = new AbortController();
+      pending = request;
+      try {
+        const response = await fetch("/api/b2/pending-count" + query, {
+          cache: "no-store", signal: AbortSignal.any([request.signal, AbortSignal.timeout(8_000)]),
+        });
+        const value: unknown = response.ok ? (await response.json()).count : 0;
+        if (!request.signal.aborted) setCount(typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : 0);
+      } catch {
+        if (!request.signal.aborted) setCount(0);
+      }
+    }
+    /** 切回页面、审批操作完成或布局切换后重读经营数据。 */
+    function refresh(): void { void read(); }
+    refresh();
+    desktop?.addEventListener("change", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("b2:tasks-changed", refresh);
+    return /** 关闭抽屉或离开当前范围时释放请求和监听。 */ () => {
+      pending?.abort();
+      desktop?.removeEventListener("change", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("b2:tasks-changed", refresh);
+    };
+  }, [query, drawer]);
+  if (!count) return null;
+  return <span role="status" aria-label={count + " 条回复待确认"} title={count + " 条回复待确认"}
+    className="ml-auto inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-blue-600 px-1.5 text-xs font-semibold text-white">
+    {count > 99 ? "99+" : count}
+  </span>;
+}
+
 /** 导航高亮依据业务地址，门店范围仅用于有对应筛选器的页面。 */
-function NavigationLinks({ pathname, shop: candidate, all, onSelect, overviewOnly }: LinksProps) {
+function NavigationLinks({ pathname, shop: candidate, all, onSelect, overviewOnly }: LinksProps): ReactElement {
   const shop = candidate && /^[a-zA-Z0-9_-]{1,90}$/.test(candidate) ? candidate : undefined;
+  // 经营页未指定筛选时，服务端与页面共用上次记住的门店。无范围栏目展示经营者总数。
+  const countQuery = shop ? "?shop=" + encodeURIComponent(shop) : all || !aggregateRoutes.has(pathname) ? "?scope=all" : "";
   useEffect(() => {
     if (onSelect || overviewOnly || (!shop && !all)) return;
     const value = shop ? "shop-" + encodeURIComponent(shop) : "all";
@@ -78,20 +123,22 @@ function NavigationLinks({ pathname, shop: candidate, all, onSelect, overviewOnl
   }
   return (
     <nav aria-label="工作台导航" className="b-workspace-nav">
-      {WORKSPACE_GROUPS.map((group) => (
+      {WORKSPACE_GROUPS.map(/** 保留应用和经营管理两组导航。 */ (group) => (
         <section key={group.label} aria-label={group.label}>
           <p className="b-nav-group-label">{group.label}</p>
           <ul>
-            {group.items.map(({ href, label, icon: Icon }) => (
+            {group.items.map(/** 仅评价回复入口读取待确认数量。 */ ({ href, label, icon: Icon }) => (
               <li key={href}>
                 <Link
                   href={scopedHref(href)}
+                  aria-label={href === replyPath ? label : undefined}
                   className="b-workspace-nav-link"
                   aria-current={(pathname === href || (href !== "/merchant" && pathname.startsWith(href + "/"))) ? "page" : undefined}
                   onNavigate={onSelect}
                 >
                   <Icon size={17} strokeWidth={1.7} aria-hidden="true" />
                   {label}
+                  {href === replyPath && <PendingReplies key={pathname + countQuery} query={countQuery} drawer={Boolean(onSelect)} />}
                 </Link>
               </li>
             ))}
@@ -143,7 +190,7 @@ export function WorkspaceDrawer() {
               <X size={18} aria-hidden="true" />
             </button>
           </div>
-          <WorkspaceNavigation onSelect={close} />
+          {open && <WorkspaceNavigation onSelect={close} />}
         </div>
       </dialog>
     </div>

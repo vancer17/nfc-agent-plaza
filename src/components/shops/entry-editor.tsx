@@ -260,7 +260,7 @@ export function EntryEditor({ shop, saved, onChange, onEditTags, uploading, onUp
     {editing?.kind === "preference" && <PreferenceDrawer initial={shop.memberPreference ?? DEFAULT_MEMBER_PREFERENCE}
       validateOnOpen={editing.validate} onDismiss={dismiss}
       onApply={/** 偏好题独立于碰入会的开放状态。 */ memberPreference => apply({ memberPreference })} />}
-    {editing?.kind === "platforms" && <PlatformDrawer initial={shop.merchant.reviewTargets}
+    {editing?.kind === "platforms" && <PlatformDrawer merchant={shop.merchant}
       validateOnOpen={editing.validate} onDismiss={dismiss}
       onApply={/** 保留门店的其他资料。 */ reviewTargets => apply({ merchant: { ...shop.merchant, reviewTargets } })} />}
   </div>;

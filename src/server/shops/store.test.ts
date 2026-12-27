@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { shopTagOptions, type ShopConfig } from "@/domain/shops";
+import { reviewPlatformLinks, reviewPlatformWebUrl } from "@/lib/review-platforms";
 import { GET as list, POST as register } from "@/app/api/merchant/shops/route";
 import { GET as detail, PUT as update } from "@/app/api/merchant/shops/[id]/route";
 import { createShop, getShop, getShopByCard, listOwnedShops, listPublicShops, saveShop, withShopDb } from "./store";
@@ -20,6 +21,26 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllEnvs();
   rmSync(dir, { recursive: true, force: true });
+});
+
+it("旧版整店保存不丢失已核对的分店，修改链接不再唤起旧分店", () => {
+  const shop = createShop("owner", { name: "小馆", category: "restaurant" });
+  const { id } = shop.merchant;
+  const link = { id: "binding", platform: "dianping", displayName: "大众点评", poiId: "oldPOI",
+    ...reviewPlatformLinks("dianping", "oldPOI"), webUrl: reviewPlatformWebUrl("dianping", "oldPOI") };
+  shop.merchant.reviewTargets = [link];
+  expect(() => saveShop("owner", id, shop)).toThrow("核对评价平台分店");
+  const confirmed = { ...link, verifiedAt: new Date().toISOString(), storeName: "小馆" };
+  shop.merchant.reviewTargets = [confirmed];
+  const saved = saveShop("owner", id, shop);
+  const legacy = { id: link.id, platform: link.platform, displayName: link.displayName, appUrl: link.appUrl, webUrl: link.webUrl };
+  saved.merchant.reviewTargets = [legacy];
+  const restored = saveShop("owner", id, saved);
+  expect(restored.merchant.reviewTargets).toEqual([confirmed]);
+  restored.merchant.reviewTargets = [{ ...legacy, webUrl: "https://m.dianping.com/shopinfo/other" }];
+  const updated = saveShop("owner", id, restored);
+  expect(updated.merchant.reviewTargets[0].appUrl).toBeUndefined();
+  expect(updated.merchant.reviewTargets[0].poiId).toBeUndefined();
 });
 
 it("空库只建立业务表，顾客目录和经营者目录都为空，重开不会恢复样例", () => {

@@ -17,7 +17,7 @@
 
 ## 安装与发布
 
-从 [镜像工作流](../.github/workflows/images.yml) 选同一次通过的构建。版本标签发布到 GHCR，发布分支提供短期离线包。四个镜像均须来自同一个完整提交。PostgreSQL 和 DNS 转发器由 [生产清单](compose.yaml) 固定上游摘要。现场禁止编译镜像。开发机如需构建可单独加载 [开发覆盖](compose.dev.yaml)。
+从 [镜像工作流](../.github/workflows/images.yml) 选同一次通过的构建。版本标签发布到 GHCR，发布分支提供短期离线包。整套部署时把 PLAZA_IMAGE_TAG 设为该次构建的完整提交标识。独立发布工作台时，用 PLAZA_WEB_IMAGE_TAG 指定兼容的新版工作台镜像，配置校验器会自动使用这一版本，监控、连镜和隧道保持原版本。整套升级时移除该项。PostgreSQL 和 DNS 转发器由 [生产清单](compose.yaml) 固定上游摘要。现场禁止编译镜像。开发机如需构建可单独加载 [开发覆盖](compose.dev.yaml)。
 
 仅对空站点创建文件。旧实例先按下文迁移。部署用户对根目录需要有写权限。
 

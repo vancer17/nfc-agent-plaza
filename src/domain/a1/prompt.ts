@@ -16,7 +16,7 @@ export function buildDraftMessages(evidence: DraftPromptEvidence): ModelMessage[
   return [{
     role: "user",
     content: JSON.stringify({
-      任务: evidence.variation > 1 ? "换一种写法" : "写一段到店评价",
+      任务: evidence.variation > 1 ? "换一种写法" : "整理一段发给门店的反馈",
       评分: evidence.score,
       品类: evidence.categoryLabel,
       所选项目: evidence.item,

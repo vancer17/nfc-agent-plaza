@@ -110,7 +110,15 @@ test("门店照片按店铺、对象与公开范围展示，顾客可独立完�
     await guest.goto("/agents/experience-assistant");
     const directoryEntry = guest.locator("article").filter({ has: guest.getByRole("heading", { name, exact: true }) });
     await expect(directoryEntry.getByRole("img")).toHaveAttribute("src", url(facade.id));
-    await directoryEntry.getByRole("link", { name: /写评论/ }).click();
+    for (const width of [1440, 320, 390]) {
+      await guest.setViewportSize({ width, height: 844 });
+      const heading = (await guest.getByRole("heading", { name: "到店评价", exact: true }).boundingBox())!;
+      const card = (await directoryEntry.boundingBox())!;
+      expect(heading.x).toBeGreaterThanOrEqual(width >= 1200 ? (width - 1200) / 2 : 16);
+      expect(card.x).toBeGreaterThanOrEqual(heading.x);
+      expect(card.x + card.width).toBeLessThanOrEqual(width - 16);
+    }
+    await directoryEntry.getByRole("link", { name: /写评价/ }).click();
     await guest.locator("summary").filter({ hasText: "门店实景" }).click();
     await guest.getByRole("button", { name: "查看其他大图" }).click();
     const original = guest.getByRole("dialog", { name: "商家照片" });
@@ -140,13 +148,13 @@ test("门店照片按店铺、对象与公开范围展示，顾客可独立完�
     const modelReply = "来吃葱油拌面，感觉服务挺亲切。";
     await mockNextDraft(guest, modelReply);
     const generated = guest.waitForResponse((r) => r.url().endsWith("/api/generate"));
-    await guest.getByRole("button", { name: "生成评论草稿" }).click();
+    await guest.getByRole("button", { name: "AI 整理反馈" }).click();
     const request = (await generated).request().postData()!;
     expect(request).not.toMatch(/照片|shop-photos|photo_/);
-    const draft = await guest.getByRole("textbox", { name: "可编辑评论草稿" }).inputValue();
+    const draft = await guest.getByRole("textbox", { name: "可编辑反馈草稿" }).inputValue();
     expect(draft).toBe(modelReply);
-    await guest.getByRole("button", { name: "确认这段表达" }).click();
-    await expect(guest.getByRole("button", { name: "复制已确认文本" })).toBeVisible();
+    await guest.getByRole("button", { name: "确认发送给商家" }).click();
+    await expect(guest.getByRole("heading", { name: "反馈已送达" })).toBeVisible();
 
     await page.getByRole("button", { name: "管理葱油拌面" }).click();
     await photoAction(page, "第 1 张项目照片", "移除照片");

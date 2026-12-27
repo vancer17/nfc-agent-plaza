@@ -1,5 +1,6 @@
 /** 门店登记、可选评价事实及门店照片的前后端契约。 */
 import { z } from "zod";
+import { validReviewLinks } from "@/lib/review-platforms";
 import { shopMapPinSchema } from "./shop-map";
 export type { ShopMapPin } from "./shop-map";
 import {
@@ -92,7 +93,7 @@ export const SHOP_ENTRY_LIMITS = {
   /** 仅统计经营者维护的实体点位。 */
   maxPoints: 200,
   /** 可选的原生应用跳转地址长度上限。 */
-  maxAppUrlLength: 256,
+  maxAppUrlLength: 512,
 } as const;
 
 /** 检查经营者填写的评价目的地，给抽屉提供字段定位，也供整店保存复核。 */
@@ -105,9 +106,8 @@ export function reviewTargetIssue(target: ReviewTarget): {
   if (!url || url.protocol !== "https:" || url.username || url.password) {
     return { field: "webUrl", message: "请填写不含登录凭据的 HTTPS 评价页面链接。" };
   }
-  if (target.appUrl && (!/^[a-z][a-z0-9+.-]*:[^\s]+$/iu.test(target.appUrl) ||
-      target.appUrl.length > SHOP_ENTRY_LIMITS.maxAppUrlLength)) {
-    return { field: "appUrl", message: "评价平台 App 跳转地址格式无效。" };
+  if (!validReviewLinks(target) || (target.appUrl && target.appUrl.length > SHOP_ENTRY_LIMITS.maxAppUrlLength)) {
+    return { field: "appUrl", message: target.poiId ? "平台链接与门店不匹配，请重新解析。" : "评价平台 App 跳转地址格式无效。" };
   }
   return null;
 }
@@ -226,6 +226,12 @@ export function reviewSelectionKey(shop: ShopConfig, itemId: string | null, tagI
 export function publicShop(shop: ShopConfig): ShopConfig {
   const merchant = { ...shop.merchant };
   delete merchant.mapPin;
+  merchant.reviewTargets = isShopAppOpen(shop, "a1") ? merchant.reviewTargets
+    .filter(/** 旧链接也必须通过当前协议检查。 */ target => !reviewTargetIssue(target))
+    .map(/** 仅分发跳转所需字段，核对资料和时间留在工作台。 */ target => {
+      const { id, platform, displayName, webUrl, appUrl, poiId, reviewAppUrl, targetType } = target;
+      return { id, platform, displayName, webUrl, appUrl, poiId, reviewAppUrl, targetType };
+    }) : [];
   const photos = shop.status === "active" ? shop.photos.filter(
     /** 未开放相册展示的素材即使可出片也不进入公开列表。 */
     (photo: ShopPhoto): boolean => photo.visible,

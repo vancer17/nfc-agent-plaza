@@ -7,6 +7,9 @@ x-logging: &default-logging
     max-size: "10m"
     max-file: "5"
 
+# 单独交付工作台时，校验器必须使用同一份 Web 镜像，保持监控和连镜版本不变。
+x-web-image: &web-image ${PLAZA_REGISTRY:?请设置 PLAZA_REGISTRY}/plaza-web:${PLAZA_WEB_IMAGE_TAG:-${PLAZA_IMAGE_TAG:?请设置 PLAZA_IMAGE_TAG}}
+
 x-monitor-service: &monitor-service
   image: ${PLAZA_REGISTRY:?请设置 PLAZA_REGISTRY}/plaza-monitor:${PLAZA_IMAGE_TAG:?请设置 PLAZA_IMAGE_TAG}
   network_mode: host
@@ -75,7 +78,7 @@ services:
   # 主配置只在该短任务中与外部密钥同时挂载。
   deploy-config:
     <<: *lianjing
-    image: ${PLAZA_REGISTRY:?请设置 PLAZA_REGISTRY}/plaza-web:${PLAZA_IMAGE_TAG:?请设置 PLAZA_IMAGE_TAG}
+    image: *web-image
     profiles: [tools]
     network_mode: host
     command: ["node", "scripts/deploy/configure.mts"]
@@ -196,7 +199,7 @@ services:
   # 工作台与当前进程内后台任务；密钥文件由入口在进程内加载，不进入 Compose 配置。
   web:
     dns: [*resolver]
-    image: ${PLAZA_REGISTRY:?请设置 PLAZA_REGISTRY}/plaza-web:${PLAZA_IMAGE_TAG:?请设置 PLAZA_IMAGE_TAG}
+    image: *web-image
     network_mode: host
     restart: unless-stopped
     user: "${PLAZA_UID:-1000}:${PLAZA_GID:-1000}"
