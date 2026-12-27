@@ -14,8 +14,11 @@ if CommandLine.arguments.dropFirst().first == "--check-bootstrap" {
     }
 }
 
-let application = NSApplication.shared
-let delegate = DemoMenu()
-application.setActivationPolicy(.accessory)
-application.delegate = delegate
-application.run()
+// Cocoa 的命令行入口已在主线程。同步进入主执行器，避免在启动事件循环前异步切换。
+MainActor.assumeIsolated {
+    let application = NSApplication.shared
+    let delegate = DemoMenu()
+    application.setActivationPolicy(.accessory)
+    application.delegate = delegate
+    withExtendedLifetime(delegate) { application.run() }
+}

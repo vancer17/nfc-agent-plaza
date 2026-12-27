@@ -17,7 +17,9 @@ export PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig:$(brew --prefix)/share/pk
 ./configure --disable-debug --disable-doc --disable-ffplay --disable-autodetect --disable-network \
   --disable-devices --enable-indev=lavfi --enable-gpl --enable-libx264 --enable-libwebp \
   --enable-libfreetype --enable-libharfbuzz --enable-libfontconfig --enable-libmp3lame \
-  --enable-zlib --extra-ldflags="-Wl,-headerpad_max_install_names"
+  --enable-zlib --extra-cflags="-I$(brew --prefix)/include -I$(brew --prefix lame)/include" \
+  --extra-ldflags="-L$(brew --prefix)/lib -L$(brew --prefix lame)/lib -Wl,-headerpad_max_install_names" \
+  || { tail -100 ffbuild/config.log; exit 1; }
 make -s -j"$(sysctl -n hw.ncpu)" ffmpeg ffprobe
 cp ffmpeg ffprobe "$dest/bin/"
 cp COPYING.GPLv2 LICENSE.md "$dest/licenses"
