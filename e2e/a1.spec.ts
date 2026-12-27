@@ -518,7 +518,7 @@ test("窄屏完整展示多段感受，点选和取消不发请求，确认后�
   requests.stop();
 });
 
-test("旧版短句可同时勾选四项，失败保留勾选，改选一项仍通过模型成稿", async ({ page, card }) => {
+test("手机短句紧凑多选，失败可改单选重试，修改素材后原话和勾选一起成稿", async ({ page, card }) => {
   const requests = trackGenerateRequests(page);
   await page.goto(`/t/${card}/experience`);
   await page.getByRole("button", { name: "4 星" }).click();
@@ -527,8 +527,19 @@ test("旧版短句可同时勾选四项，失败保留勾选，改选一项仍�
   await suggestNext(page, choices);
   await page.getByRole("button", { name: "AI 帮我写评价" }).click();
   const supplement = page.getByRole("region", { name: "补充真实感受" });
+  await expect(supplement.getByText("可多选", { exact: true })).toBeVisible();
   const options = choices.map(name => supplement.getByRole("button", { name, exact: true }));
   for (const option of options) await option.click();
+  // 短选项在常用手机和桌面视口均保持两列，选中时仍有足够的触控面积。
+  const viewport = page.viewportSize()!;
+  for (const size of [{ width: 1440, height: 970 }, viewport]) {
+    await page.setViewportSize(size);
+    await expect.poll(() => supplement.getByRole("button").evaluateAll(buttons => {
+      const boxes = buttons.map(button => button.getBoundingClientRect());
+      return boxes[0].top === boxes[1].top && boxes[1].bottom < boxes[2].top && boxes[2].top === boxes[3].top &&
+        boxes.every(box => box.height >= 44 && box.left >= 0 && box.right <= window.innerWidth);
+    })).toBe(true);
+  }
   expect(requests.read()).toBe(1);
   await page.route("**/api/generate", route => route.fulfill({
     status: 504, json: { code: "model_timeout", error: "超时" },
@@ -550,6 +561,22 @@ test("旧版短句可同时勾选四项，失败保留勾选，改选一项仍�
   });
   await expect(editor).toHaveValue(text);
   expect(requests.read()).toBe(3);
+
+  await page.getByRole("button", { name: "修改素材" }).click();
+  await options[1].click();
+  const customerNote = "靠窗那桌还挺亮堂。";
+  await page.getByRole("textbox", { name: "补充感受" }).fill(customerNote);
+  for (const option of options.slice(0, 2)) await expect(option).toHaveAttribute("aria-pressed", "true");
+  expect(requests.read()).toBe(3);
+  const combined = "菜的味道挺正宗，靠窗那桌也亮堂，就是坐着有点挤。";
+  await mockNextDraft(page, combined, { stream: true });
+  const confirm = page.waitForRequest("**/api/generate");
+  await page.getByRole("button", { name: "生成评价（2）" }).click();
+  const { payload } = await readDraftRequest(await confirm);
+  expect(payload).toMatchObject({ customerNote, experienceDetails: choices.slice(0, 2), variation: 1 });
+  expect(payload).not.toHaveProperty("previousDraft");
+  await expect(editor).toHaveValue(combined);
+  expect(requests.read()).toBe(4);
   requests.stop();
 });
 

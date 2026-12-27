@@ -304,23 +304,23 @@ function ExperienceDetails({ options, selected, onToggle }: {
   useEffect(() => {
     choices.current?.scrollIntoView?.({ block: "nearest" });
   }, [options]);
-  return <section ref={choices} className="grid scroll-mb-24 gap-2" aria-label="补充真实感受">
+  return <section ref={choices} className="grid min-w-0 scroll-mt-20 scroll-mb-24 gap-2" aria-label="补充真实感受">
     <div className="flex flex-wrap items-center justify-between gap-1">
       <p className="text-sm font-bold">哪些符合你的感受？</p>
       <span className="text-xs text-slate-500">可多选</span>
     </div>
-    <div className="grid gap-2">
+    <div className="flex min-w-0 flex-wrap gap-2">
       {options.map(value => {
         const active = selected.includes(value);
         return <button type="button" key={value} aria-pressed={active} onClick={() => onToggle(value)}
-          className={`flex min-h-11 min-w-0 items-start gap-2.5 rounded-xl border px-3 py-2.5 text-left ${
-            active ? "border-blue-500 bg-blue-50 font-semibold text-blue-700" :
+          className={`flex min-h-11 min-w-[calc(50%_-_0.25rem)] max-w-full flex-auto scroll-mt-20 scroll-mb-24 items-start gap-1.5 rounded-xl border px-2 py-2.5 text-left transition-colors ${
+            active ? "border-blue-500 bg-blue-50 text-blue-700" :
               "border-slate-200 bg-white text-slate-700 hover:border-blue-300"
           }`}>
           <span aria-hidden="true" className={`mt-0.5 grid size-4 shrink-0 place-items-center rounded-[.3rem] border ${
             active ? "border-blue-600 bg-blue-600 text-white" : "border-slate-300"
           }`}>{active && <Check size={13} strokeWidth={3} />}</span>
-          <span className="min-w-0 text-sm leading-relaxed [overflow-wrap:anywhere]">{value}</span>
+          <span className="min-w-0 text-sm leading-5 font-medium [overflow-wrap:anywhere]">{value}</span>
         </button>;
       })}
     </div>
@@ -697,7 +697,7 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
                 {copyResult?.text === state.customerNote && (copyResult.success ? "原文已复制" : "已选中文字，请手动复制。")}
               </div>
             </div>
-            {choices && <div className="mt-5">{choices}</div>}
+            {choices && <div className="mt-4 sm:mt-5">{choices}</div>}
           </fieldset>
           {errorPanelView}
           <div className={styles.generate}>

@@ -82,9 +82,10 @@ describe("POST /api/generate", () => {
     expect(messages).toHaveLength(1);
     expect(messages[0].role).toBe("user");
     const materials = JSON.parse(messages[0].content);
-    expect(Object.keys(materials).sort()).toEqual(["版次", "门店", "评分", "品类", "所选项目", "顾客勾选的体验", "顾客自己说的", "当前编辑稿"].sort());
+    expect(Object.keys(materials).sort()).toEqual(["版次", "换一版", "门店", "评分", "品类", "所选项目", "顾客勾选的体验", "顾客自己说的", "当前编辑稿"].sort());
     expect(materials).toMatchObject({
       评分: 4,
+      换一版: true,
       顾客自己说的: customerNote,
       顾客勾选的体验: [{ id: "restaurant_portion", label: "分量正好" }],
       当前编辑稿: previousDraft,
@@ -104,6 +105,8 @@ describe("POST /api/generate", () => {
     expect(await response.json()).toMatchObject({ sourceItemId: null, text, fallback: false });
     const materials = JSON.parse(generate.mock.calls[0][0].messages[0].content);
     expect(materials).not.toHaveProperty("当前编辑稿");
+    expect(materials).not.toHaveProperty("换一版");
+    expect(generate.mock.calls[0][0].system).toBe(readFileSync(join(process.cwd(), "src/server/a1/review-writing/initial.md"), "utf8"));
   });
 
   it.each([
@@ -152,7 +155,9 @@ describe("POST /api/generate", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toContain("no-store");
     const materials = JSON.parse(generate.mock.calls[0][0].messages[0].content);
-    expect(materials).toMatchObject({ ...expected, 顾客勾选的体验: [] });
+    expect(materials).toMatchObject(expected);
+    if ("experienceDetails" in fields) expect(materials).not.toHaveProperty("顾客勾选的体验");
+    else expect(materials.顾客勾选的体验).toEqual([]);
     expect(materials).not.toHaveProperty("顾客自己说的");
     expect(materials.版次).toBe(1);
   });
@@ -180,13 +185,37 @@ describe("POST /api/generate", () => {
     });
   });
 
-  it("完整候选超过旧版短语长度时原样传入统一提示词", async () => {
+  it.each([
+    { fields: {}, offerChoices: true },
+    { fields: { experienceDetails: ["位置有点挤"] }, offerChoices: false },
+    { fields: { previousDraft: "靠窗很亮。", experienceDetails: ["位置有点挤"] }, offerChoices: false },
+    { fields: { previousDraft: "靠窗很亮。", variation: 2 }, offerChoices: false },
+  ])("向模型请求的输出格式只在初次起草时提供候选字段 $fields", async ({ fields, offerChoices }) => {
+    generate.mockResolvedValueOnce(modelOutput("我坐的地方挺亮。"));
+    expect((await request(fields)).status).toBe(200);
+    const { schema } = await generate.mock.calls[0][0].output.responseFormat;
+    expect(schema.properties).toHaveProperty("text");
+    expect(Object.hasOwn(schema.properties, "suggestions")).toBe(offerChoices);
+  });
+
+  it("兼容较长的历史候选，保留完整原文", async () => {
     const paragraph = "带家人来过几次，最喜欢靠窗的那几个位置，光线很好，一起聊天也比较安静，这次刚好又坐到了这里。";
     generate.mockResolvedValueOnce(modelOutput(paragraph));
     expect((await request({ itemId: null, tagIds: [], experienceDetails: [paragraph] })).status).toBe(200);
     const { messages, system } = generate.mock.calls[0][0];
     expect(JSON.parse(messages[0].content)).toMatchObject({ 顾客点选的感受: [paragraph], 评分: 4, 版次: 1 });
     expect(system).toBe(readFileSync(join(process.cwd(), "src/server/a1/review-writing/SKILL.md"), "utf8"));
+  });
+
+  it("只确认了一项感受时，合成请求不会带入其他话题", async () => {
+    const experienceDetails = ["环境有点拥挤"];
+    generate.mockResolvedValueOnce(modelOutput("坐着有点挤。"));
+    const response = await request({ itemId: null, tagIds: ["restaurant_service"], experienceDetails });
+    expect(response.status).toBe(200);
+    const input = JSON.parse(generate.mock.calls[0][0].messages[0].content);
+    expect(input.顾客点选的感受).toEqual(experienceDetails);
+    expect(input).not.toHaveProperty("顾客勾选的体验");
+    expect(input).not.toHaveProperty("门店");
   });
 
   it("四项感受连同原话一起成稿，不继续提供新的候选", async () => {

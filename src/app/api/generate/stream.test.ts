@@ -133,6 +133,15 @@ it("已选感受后拒绝空正文或重复追问，允许重试并只交付最�
   expect(result.at(-1).draft).not.toHaveProperty("suggestions");
 });
 
+it("来源混入感受文字、重复或未选编号时，保留正文且只回传已选标签 ID", async () => {
+  const text = "老师讲得挺细的，就是等了好一会儿。";
+  modelStream(JSON.stringify({ text, sourceTagIds: ["老师讲得细", "service", "等了很久", "service", "unknown"] }));
+  const result = await events(await request(input({
+    tagIds: ["service"], experienceDetails: ["老师讲得细", "等了很久"],
+  })));
+  expect(result.at(-1).draft).toMatchObject({ text, sourceTagIds: ["service"] });
+});
+
 it("上游返回不完整的正文时，以错误结束，不交付半截草稿", async () => {
   modelStream('{"text":"等了半天');
   const result = await events(await request(input({ customerNote: "等太久" })));
