@@ -97,9 +97,13 @@ enum Runtime {
     /// CI 在无窗口、无钥匙串的环境验收已安装应用，直接替换当前进程以便可靠停止。
     static func smoke() -> Never {
         guard chdir(web.path) == 0 else { exit(72) }
-        var argv: [UnsafeMutablePointer<CChar>?] = [node.path, script, "serve"].map { strdup($0) }
+        let executable: String = node.path
+        let arguments: [String] = [executable, script, "serve"]
+        var argv: [UnsafeMutablePointer<CChar>?] = arguments.map { value in
+            value.withCString { strdup($0) }
+        }
         argv.append(nil)
-        execv(node.path, &argv)
+        execv(executable, &argv)
         exit(71)
     }
 }

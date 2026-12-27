@@ -11,7 +11,7 @@ env:
   MACOSX_DEPLOYMENT_TARGET: "14.0"
 jobs:
   tools:
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -22,7 +22,7 @@ jobs:
         id: ffmpeg
         with:
           path: build/multimedia
-          key: mac-arm-ffmpeg-${{ hashFiles('scripts/macos/ffmpeg.sh', 'scripts/macos/relocate.py') }}
+          key: mac-arm-ffmpeg-${{ runner.os }}-${{ hashFiles('scripts/macos/ffmpeg.sh', 'scripts/macos/relocate.py') }}
       - name: 构建图片与视频工具
         if: steps.ffmpeg.outputs.cache-hit != 'true'
         run: bash scripts/macos/ffmpeg.sh "$PWD/build/multimedia"

@@ -21,3 +21,11 @@ tmp
 **/__pycache__
 .ruff_cache
 *.tsbuildinfo
+
+# Mac 演示版的打包工具、工作目录及私有安装器不参与任何容器构建。
+deploy/macos
+scripts/macos
+build
+**/*.pkg
+**/*.dmg
+**/*.p12
