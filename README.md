@@ -201,7 +201,7 @@ npm run build
 
 ## Docker Compose 部署
 
-生产部署支持使用预构建镜像和 Docker Compose 统一编排工作台、监控网关、采流、转码、视觉、局域网 RTSP、ONVIF 与可选 B1 隧道。部署参数、站点配置、密钥挂载和从现有 systemd 栈迁移的步骤见 [Docker Compose 部署说明](deploy/README.md)。
+生产部署支持使用预构建镜像和 Docker Compose 统一编排工作台、连镜、独立 PostgreSQL、监控网关、采流、转码、视觉、局域网 RTSP、ONVIF 与可选 B1 隧道。部署参数、站点配置、密钥挂载和从现有 systemd 栈迁移的步骤见 [Docker Compose 部署说明](deploy/README.md)。
 
 ## 许可与依赖
 

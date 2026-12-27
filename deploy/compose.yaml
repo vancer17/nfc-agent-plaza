@@ -380,12 +380,8 @@ services:
         read_only: true
       - type: bind
         source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/shop-data
+        # 主库使用 SQLite mode=ro。目录允许创建 WAL 共享内存，以便 Web 关闭连接后分析仍能读到标定。
         target: /var/lib/plaza/shop-data
-        read_only: true
-      # 门店主库仅供读取标定，只有独立的统计目录允许写入。
-      - type: bind
-        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/shop-data/monitor
-        target: /var/lib/plaza/shop-data/monitor
       - type: bind
         source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/models
         target: /var/lib/plaza/models
