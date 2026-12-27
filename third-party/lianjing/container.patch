@@ -44,6 +44,33 @@ index b9d1e3b..9401920 100644
  // Config 返回登录页需要的注册配置（GET /auth/config）。
  func (h *UserHandler) Config(c *gin.Context) {
  	cfg, err := h.svc.AuthConfig(c.Request.Context())
+diff --git a/backend/internal/repository/user_admin.go b/backend/internal/repository/user_admin.go
+index f9d3ea7..dc9b960 100644
+--- a/backend/internal/repository/user_admin.go
++++ b/backend/internal/repository/user_admin.go
+@@ -16,6 +16,8 @@ type UserTx interface {
+ 	// LockRegistration 取事务级咨询锁，串行化所有注册事务：
+ 	// “users 表是否为空”的判断与随后的插入必须在锁内完成，否则并发注册会产生多个 super_admin。锁在事务结束时自动释放。
+ 	LockRegistration(ctx context.Context) error
++	// RegisteredCount 仅用于广场初始化，已注销账号也表明当前实例不是空库。
++	RegisteredCount(ctx context.Context) (int64, error)
+ 	// Count 统计用户数（不含软删除）。
+ 	Count(ctx context.Context) (int64, error)
+ 	// UsernameExists 用户名是否已存在。
+@@ -85,6 +87,13 @@ func (r *UserRepository) ResetPassword(ctx context.Context, id uint64, hash stri
+ 	return nil
+ }
+ 
++// RegisteredCount 在注册锁内核对历史记录，禁止将只有软删除账号的库视为全新部署。
++func (r *UserRepository) RegisteredCount(ctx context.Context) (int64, error) {
++	var n int64
++	err := r.db.WithContext(ctx).Unscoped().Model(&model.User{}).Count(&n).Error
++	return n, err
++}
++
+ // Count 统计用户数（软删除的不算）。
+ func (r *UserRepository) Count(ctx context.Context) (int64, error) {
+ 	var n int64
 diff --git a/backend/internal/router/router.go b/backend/internal/router/router.go
 index d369b29..119e954 100644
 --- a/backend/internal/router/router.go
@@ -90,7 +117,7 @@ index 87406ab..df63b85 100644
  	if err := s.secrets.SetSecret(ctx, model.ChannelSecretName(key), value, actorID); err != nil {
  		return err
 diff --git a/backend/internal/service/user_register.go b/backend/internal/service/user_register.go
-index 7c3d342..c7ddf68 100644
+index 7c3d342..05c5c23 100644
 --- a/backend/internal/service/user_register.go
 +++ b/backend/internal/service/user_register.go
 @@ -191,6 +191,41 @@ func (s *UserService) Register(ctx context.Context, req *model.RegisterUserReq,
@@ -122,7 +149,7 @@ index 7c3d342..c7ddf68 100644
 +		if err := tx.LockRegistration(ctx); err != nil {
 +			return err
 +		}
-+		if n, err := tx.Count(ctx); err != nil || n != 0 {
++		if n, err := tx.RegisteredCount(ctx); err != nil || n != 0 {
 +			return err
 +		}
 +		if err := s.registerInTx(ctx, tx, users[0], 0, false, false, meta); err != nil {
@@ -135,3 +162,32 @@ index 7c3d342..c7ddf68 100644
  // registerInTx 是注册事务体：
  //  1. 取注册锁，串行化所有注册，让“表是否为空”的判断与插入原子；
  //  2. 锁内重新判断是否第一个用户：预检（锁外）之后可能已有别人注册，此时必须按“非首个”的规则复核，
+diff --git a/backend/internal/tests/handler/user_admin_test.go b/backend/internal/tests/handler/user_admin_test.go
+index dd10fc3..d1e5df9 100644
+--- a/backend/internal/tests/handler/user_admin_test.go
++++ b/backend/internal/tests/handler/user_admin_test.go
+@@ -114,6 +114,10 @@ func (r *uaUserRepo) InsertLoginLog(context.Context, *model.UserLoginLog) error
+ func (r *uaUserRepo) WithTx(_ context.Context, fn func(tx repository.UserTx) error) error {
+ 	return fn(r)
+ }
++
++// RegisteredCount 在无软删除记录的测试仓储中沿用现有计数。
++func (r *uaUserRepo) RegisteredCount(ctx context.Context) (int64, error) { return r.Count(ctx) }
++
+ func (r *uaUserRepo) LockRegistration(context.Context) error { return nil }
+ func (r *uaUserRepo) UsernameExists(ctx context.Context, name string) (bool, error) {
+ 	_, err := r.GetByUsername(ctx, name)
+diff --git a/backend/internal/tests/service/user_fakes_test.go b/backend/internal/tests/service/user_fakes_test.go
+index 40c3ad4..d235db3 100644
+--- a/backend/internal/tests/service/user_fakes_test.go
++++ b/backend/internal/tests/service/user_fakes_test.go
+@@ -139,6 +139,9 @@ func (r *fakeUserRepo) UsernameExists(_ context.Context, name string) (bool, err
+ 	return false, nil
+ }
+ 
++// RegisteredCount 在无软删除记录的测试仓储中沿用现有计数。
++func (r *fakeUserRepo) RegisteredCount(ctx context.Context) (int64, error) { return r.Count(ctx) }
++
+ func (r *fakeUserRepo) LockRegistration(context.Context) error { r.locked++; return nil }
+ 
+ func (r *fakeUserRepo) Create(_ context.Context, u *model.User) error {

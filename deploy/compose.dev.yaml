@@ -48,3 +48,15 @@ services:
     build:
       context: ..
       dockerfile: deploy/docker/monitor.Dockerfile
+  deploy-config:
+    build:
+      context: ..
+      dockerfile: deploy/docker/web.Dockerfile
+  lianjing:
+    build: &lianjing-build
+      context: ..
+      dockerfile: deploy/docker/lianjing.Dockerfile
+  lianjing-init:
+    build: *lianjing-build
+  lianjing-check:
+    build: *lianjing-build

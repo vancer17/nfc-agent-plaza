@@ -30,7 +30,7 @@ WORKDIR /app
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
     TZ=Asia/Shanghai \
-    PATH=/opt/b1-vision/bin:/usr/local/bin:/usr/bin:/bin
+    PATH=/opt/b1-vision/bin:/usr/local/bin:/usr/sbin:/usr/bin:/bin
 
 COPY --from=builder /app/.next ./.next
 COPY --from=builder /app/node_modules ./node_modules
@@ -44,8 +44,7 @@ COPY --from=builder /app/src/server/b2/review-reply ./src/server/b2/review-reply
 COPY --from=node-deps /usr/local/bin/node /usr/local/bin/node
 COPY --from=vision-deps /opt/b1-vision /opt/b1-vision
 RUN groupadd --gid 1000 plaza \
-    && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin plaza \
-    && chown -R plaza:plaza /app
+    && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin plaza
 
 USER 1000:1000
 EXPOSE 3189

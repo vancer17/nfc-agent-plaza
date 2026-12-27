@@ -46,7 +46,7 @@ ENV LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
     PYTHONDONTWRITEBYTECODE=1 \
     TZ=Asia/Shanghai \
-    PATH=/opt/plaza-venv/bin:/usr/local/bin:/usr/bin:/bin \
+    PATH=/opt/plaza-venv/bin:/usr/local/bin:/usr/sbin:/usr/bin:/bin \
     MONITOR_MEDIAMTX_BIN=/usr/local/bin/mediamtx
 
 COPY --from=node-deps /usr/local/bin/node /usr/local/bin/node
@@ -59,7 +59,6 @@ COPY --from=media-binaries /usr/local/bin/go2rtc /usr/local/bin/go2rtc
 COPY scripts ./scripts
 COPY src/config ./src/config
 COPY src/server/monitor ./src/server/monitor
-RUN chown -R plaza:plaza /app
 
 USER 1000:1000
 ENTRYPOINT ["/usr/bin/tini", "--"]

@@ -10,7 +10,7 @@ import * as shopPhotos from "@/server/shops/a2-photos";
 import { insertAsset,listLibrary,mediaPath,withLibrary } from "./library";
 import { approveGeneration,createGeneration,getGeneration,claimGeneration,releaseGeneration,completeGeneration,generationGallery,generationRefs,withGenerationLibrary } from "./generation-store";
 import { advanceGeneration } from "./generation-worker";
-import { LianjingClient,LianjingError } from "./lianjing";
+import { LianjingClient,LianjingError,LianjingRejection } from "./lianjing";
 
 let dir: string, cardId: string;
 const owner = "guest";
@@ -21,6 +21,8 @@ const project = (status:string,scriptStatus:string,output=false) => ({
 });
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(),"a2-director-test-"));
+  vi.stubEnv("PLAZA_CONFIG_FILE","");
+  vi.stubEnv("A2_LIANJING_ENV_FILE",join(dir,"unused.env"));
   vi.stubEnv("A2_DATA_DIR", join(dir,"library"));
   vi.stubEnv("SHOP_DATA_DIR", join(dir,"shops"));
   vi.stubEnv("A2_LIANJING_BASE_URL","http://127.0.0.1:1/api/v1");
@@ -307,6 +309,22 @@ it("连镜配置中断后退避并暂停，恢复原任务不生成新单", /** 
   expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({idempotency_key:job.id}));
 });
 
+it("上游明确拒绝渲染后可使用原幂等键重试提交", /** 鉴权拒绝与结果未知需要不同的恢复路径。 */ async (): Promise<void> => {
+  const prototype = LianjingClient.prototype;
+  vi.spyOn(prototype,"create").mockResolvedValue("project");
+  vi.spyOn(prototype,"project").mockResolvedValue(project("ready","draft"));
+  vi.spyOn(prototype,"prompt").mockResolvedValue({format:"generic",prompt});
+  const render = vi.spyOn(prototype,"render")
+    .mockRejectedValueOnce(new LianjingRejection("鉴权失败",false,true)).mockResolvedValue(undefined);
+  const job = createGeneration(owner, {...input("auto"), customerAssetIds:[]});
+  for (let i=0; i<3; i++) await advanceGeneration();
+  expect(getGeneration(owner,job.id)).toMatchObject({status:"rendering",error:expect.stringContaining("保留进度")});
+  makeDue(job.id);
+  await advanceGeneration();
+  expect(render.mock.calls).toEqual([["bb",job.id],["bb",job.id]]);
+  expect(getGeneration(owner,job.id)).toMatchObject({status:"rendering",error:null});
+});
+
 it("视频提交结果未知且暂时没有镜次时只对账，找到记录后沿用原项目", /** 确认旧项目而不重发渲染。 */ async (): Promise<void> => {
   const prototype = LianjingClient.prototype;
   vi.spyOn(prototype,"create").mockResolvedValue("project");
@@ -315,6 +333,9 @@ it("视频提交结果未知且暂时没有镜次时只对账，找到记录后�
   const render = vi.spyOn(prototype,"render").mockRejectedValue(new LianjingError("超时",true));
   const job = createGeneration(owner, {...input("auto"), customerAssetIds:[]});
   for (let i=0; i<3; i++) await advanceGeneration();
+  inspect.mockRejectedValueOnce(new LianjingRejection("鉴权失败",false,true));
+  makeDue(job.id);
+  await advanceGeneration();
   makeDue(job.id);
   await advanceGeneration();
   expect(getGeneration(owner,job.id)).toMatchObject({status:"rendering",error:expect.stringContaining("核对")});

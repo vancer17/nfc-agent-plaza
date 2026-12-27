@@ -1,4 +1,4 @@
-# Agent Plaza 生产编排：只运行 CI 预构建镜像，不在现场编译；所有核心服务共享 Linux 主机网络。
+# Agent Plaza 生产编排：只运行 CI 预构建镜像，不在现场编译；采流与工作台使用主机网络，视频服务使用独立网络。
 name: nfc-agent-plaza
 
 x-logging: &default-logging
@@ -26,7 +26,112 @@ x-monitor-service: &monitor-service
     SHOP_DATA_DIR: /var/lib/plaza/shop-data
     PLAZA_MONITOR_CONFIG: /var/lib/plaza/runtime/data/monitor/config.json
 
+# 连镜组件复用同一个镜像。初始化和日常检查均以短任务运行，权限依次收窄。
+x-lianjing: &lianjing
+  image: ${PLAZA_REGISTRY:?请设置 PLAZA_REGISTRY}/plaza-lianjing:${PLAZA_IMAGE_TAG:?请设置 PLAZA_IMAGE_TAG}
+  user: "${PLAZA_UID:-1000}:${PLAZA_GID:-1000}"
+  read_only: true
+  restart: "no"
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,size=512m
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  logging: *default-logging
+  environment:
+    TZ: ${PLAZA_TZ:-Asia/Shanghai}
+
+networks:
+  # 数据库仅允许与连镜服务通信。
+  database:
+    internal: true
+  # 连镜访问百炼并在本机回环提供业务接口。
+  generation: {}
+
 services:
+  # 主配置只在该短任务中与外部密钥同时挂载。
+  deploy-config:
+    <<: *lianjing
+    image: ${PLAZA_REGISTRY:?请设置 PLAZA_REGISTRY}/plaza-web:${PLAZA_IMAGE_TAG:?请设置 PLAZA_IMAGE_TAG}
+    profiles: [tools]
+    network_mode: host
+    command: ["node", "scripts/deploy/configure.mts"]
+    environment:
+      PLAZA_CONFIG_FILE: /etc/plaza/config/plaza.yaml
+    volumes:
+      - ${PLAZA_CONFIG_ROOT:-/etc/nfc-agent-plaza}/config/plaza.yaml:/etc/plaza/config/plaza.yaml:ro
+      - ${PLAZA_SECRETS_ROOT:-/etc/nfc-agent-plaza/secrets}/plaza.env:/run/secrets/plaza.env:ro
+      - ${PLAZA_SECRETS_ROOT:-/etc/nfc-agent-plaza/secrets}/lianjing:/var/lib/plaza/private
+      - ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/generated:/var/lib/plaza/generated
+
+  # 使用上游 PostgreSQL 16 镜像。数据库和应用账号分离，不发布主机端口。
+  lianjing-db:
+    image: postgres:16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa
+    networks: [database]
+    restart: unless-stopped
+    user: "${PLAZA_UID:-1000}:${PLAZA_GID:-1000}"
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    logging: *default-logging
+    tmpfs:
+      - /var/run/postgresql:rw,uid=${PLAZA_UID:-1000},gid=${PLAZA_GID:-1000},mode=0700,size=16m
+      - /tmp:rw,noexec,nosuid,size=64m
+    environment:
+      TZ: ${PLAZA_TZ:-Asia/Shanghai}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    entrypoint: ["sh", "/opt/plaza/postgres.sh"]
+    volumes:
+      - ./docker/entrypoints/postgres.sh:/opt/plaza/postgres.sh:ro
+      - ./docker/entrypoints/lianjing.sql:/docker-entrypoint-initdb.d/10-lianjing.sql:ro
+      - ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/generated/postgres.env:/run/secrets/postgres.env:ro
+      - ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/lianjing/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U nfc_lianjing -d nfc_lianjing && psql -U nfc_lianjing -d nfc_lianjing -tAc 'SELECT 1'"]
+      interval: 5s
+      timeout: 4s
+      retries: 8
+
+  # 只给连镜挂载数据库连接和服务密钥。媒体与数据库目录分开持久化。
+  lianjing:
+    <<: *lianjing
+    networks: [database, generation]
+    restart: unless-stopped
+    ports: ["127.0.0.1:38180:38180"]
+    volumes:
+      - ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/generated/lianjing-server.env:/run/secrets/lianjing-server.env:ro
+      - ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/lianjing/storage:/var/lib/lianjing
+    depends_on:
+      lianjing-db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-B", "/app/container.py", "health"]
+      interval: 5s
+      timeout: 4s
+      retries: 8
+      start_period: 60s
+
+  # 启动时确认账号、渠道及别名，不创建视频订单。
+  lianjing-init:
+    <<: *lianjing
+    network_mode: host
+    command: ["init"]
+    volumes:
+      - ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/generated/lianjing-init.env:/run/secrets/lianjing-init.env:ro
+      - ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/generated/lianjing.json:/etc/plaza/lianjing.json:ro
+    depends_on:
+      lianjing:
+        condition: service_healthy
+
+  # 常规核验只需工作台的普通服务账号。
+  lianjing-check:
+    <<: *lianjing
+    profiles: [tools]
+    network_mode: host
+    command: ["check"]
+    volumes:
+      - ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/generated/lianjing-check.env:/run/secrets/lianjing-check.env:ro
+      - ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/generated/lianjing.json:/etc/plaza/lianjing.json:ro
+
   # 一次性校验站点配置、来源文件并生成所有媒体服务私有配置。
   monitor-config:
     <<: *monitor-service
@@ -36,8 +141,8 @@ services:
       - -B
       - -m
       - scripts.monitor.site_config
-      - --site
-      - /etc/plaza/monitor/site.yaml
+      - --private-state
+      - /run/secrets/monitor-state
       - --runtime
       - /var/lib/plaza/runtime
       - --config
@@ -50,9 +155,8 @@ services:
         target: /etc/plaza/config/plaza.yaml
         read_only: true
       - type: bind
-        source: ${PLAZA_CONFIG_ROOT:-/etc/nfc-agent-plaza}/monitor/site.yaml
-        target: /etc/plaza/monitor/site.yaml
-        read_only: true
+        source: ${PLAZA_SECRETS_ROOT:-/etc/nfc-agent-plaza/secrets}/monitor/state
+        target: /run/secrets/monitor-state
       - type: bind
         source: ${PLAZA_SECRETS_ROOT:-/etc/nfc-agent-plaza/secrets}/monitor/capture
         target: /run/secrets/monitor/capture
@@ -93,7 +197,7 @@ services:
         target: /etc/plaza/config/plaza.yaml
         read_only: true
       - type: bind
-        source: ${PLAZA_SECRETS_ROOT:-/etc/nfc-agent-plaza/secrets}/web.env
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/generated/web.env
         target: /run/secrets/plaza-web.env
         read_only: true
       - type: bind
@@ -106,8 +210,8 @@ services:
         source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/b1-data
         target: /var/lib/plaza/b1-data
       - type: bind
-        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime
-        target: /var/lib/plaza/runtime
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime/data/monitor
+        target: /var/lib/plaza/runtime/data/monitor
         read_only: true
       - type: bind
         source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/cache/web
@@ -124,6 +228,8 @@ services:
         source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/b1-run
         target: /run/plaza-b1
     depends_on:
+      lianjing-init:
+        condition: service_completed_successfully
       monitor-config:
         condition: service_completed_successfully
     healthcheck:
@@ -139,8 +245,8 @@ services:
     command: ["/usr/local/bin/mediamtx", "/var/lib/plaza/runtime/relay.json"]
     volumes:
       - type: bind
-        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime
-        target: /var/lib/plaza/runtime
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime/relay.json
+        target: /var/lib/plaza/runtime/relay.json
         read_only: true
     depends_on:
       monitor-config:
@@ -170,8 +276,8 @@ services:
       - NET_RAW
     volumes:
       - type: bind
-        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime
-        target: /var/lib/plaza/runtime
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime/capture
+        target: /var/lib/plaza/runtime/capture
         read_only: true
       - type: bind
         source: ${PLAZA_SECRETS_ROOT:-/etc/nfc-agent-plaza/secrets}/monitor/capture
@@ -186,8 +292,8 @@ services:
     command: ["python", "-B", "-m", "scripts.monitor.live.encoder_manager", "--config", "/var/lib/plaza/runtime/encoder.json"]
     volumes:
       - type: bind
-        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime
-        target: /var/lib/plaza/runtime
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime/encoder.json
+        target: /var/lib/plaza/runtime/encoder.json
         read_only: true
     depends_on:
       monitor-capture:
@@ -205,8 +311,8 @@ services:
         target: /etc/plaza/config/plaza.yaml
         read_only: true
       - type: bind
-        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime
-        target: /var/lib/plaza/runtime
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime/data/monitor
+        target: /var/lib/plaza/runtime/data/monitor
         read_only: true
     depends_on:
       monitor-config:
@@ -236,8 +342,12 @@ services:
       - /var/lib/plaza/runtime/vision.json
     volumes:
       - type: bind
-        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime
-        target: /var/lib/plaza/runtime
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime/data/monitor
+        target: /var/lib/plaza/runtime/data/monitor
+        read_only: true
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime/vision.json
+        target: /var/lib/plaza/runtime/vision.json
         read_only: true
       - type: bind
         source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/shop-data
@@ -260,12 +370,13 @@ services:
 
   # 局域网免密出口只绑定站点配置中的私网地址与端口。
   monitor-lan-rtsp:
+    profiles: [lan]
     <<: *monitor-service
     command: ["/usr/local/bin/mediamtx", "/var/lib/plaza/runtime/lan/mediamtx.json"]
     volumes:
       - type: bind
-        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime
-        target: /var/lib/plaza/runtime
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime/lan
+        target: /var/lib/plaza/runtime/lan
         read_only: true
     depends_on:
       monitor-config:
@@ -278,12 +389,13 @@ services:
       start_period: 5s
 
   monitor-onvif:
+    profiles: [onvif]
     <<: *monitor-service
     command: ["python", "-B", "-s", "-m", "scripts.monitor.onvif.service", "--config", "/var/lib/plaza/runtime/onvif/devices.json"]
     volumes:
       - type: bind
-        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime
-        target: /var/lib/plaza/runtime
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime/onvif
+        target: /var/lib/plaza/runtime/onvif
         read_only: true
     depends_on:
       monitor-config:
@@ -316,7 +428,7 @@ services:
     command: ["ssh", "-F", "/etc/plaza/b1/ssh_config", "-NT", "b1-host"]
     volumes:
       - type: bind
-        source: ${PLAZA_CONFIG_ROOT:-/etc/nfc-agent-plaza}/b1/ssh_config
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/generated/ssh_config
         target: /etc/plaza/b1/ssh_config
         read_only: true
       - type: bind
@@ -335,7 +447,7 @@ services:
     command: ["python", "-B", "/app/scripts/b1-host-policy/local_upload_proxy.py", "--config", "/etc/plaza/b1/snapshot.yaml"]
     volumes:
       - type: bind
-        source: ${PLAZA_CONFIG_ROOT:-/etc/nfc-agent-plaza}/b1/snapshot.yaml
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/generated/snapshot.yaml
         target: /etc/plaza/b1/snapshot.yaml
         read_only: true
       - type: bind
@@ -354,7 +466,7 @@ services:
   monitor-rtsp-loopback:
     <<: *monitor-service
     profiles: [wsl]
-    command: ["python", "-B", "-m", "scripts.monitor.rtsp_proxy", "--listen", "127.0.0.1:8554"]
+    command: ["python", "-B", "-m", "scripts.monitor.rtsp_proxy"]
     environment:
       TZ: ${PLAZA_TZ:-Asia/Shanghai}
       PLAZA_LAN_ADDRESS: ${PLAZA_LAN_ADDRESS:-}

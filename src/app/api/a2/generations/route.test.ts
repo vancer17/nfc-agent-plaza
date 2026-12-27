@@ -17,6 +17,7 @@ let dir: string, card: string, cookie: string;
 /** 初始化独立测试库，确保外部连镜配置不会被使用。 */
 beforeEach(async (): Promise<void> => {
   dir = mkdtempSync(join(tmpdir(),"plaza-a2-preflight-"));
+  vi.stubEnv("PLAZA_CONFIG_FILE","");
   vi.stubEnv("A2_DATA_DIR", join(dir,"media"));
   vi.stubEnv("SHOP_DATA_DIR", join(dir,"shops"));
   vi.stubEnv("DEMO_MERCHANT_OWNER","test");
@@ -24,6 +25,8 @@ beforeEach(async (): Promise<void> => {
   vi.stubEnv("A2_LIANJING_USERNAME","test");
   vi.stubEnv("A2_LIANJING_PASSWORD","");
   vi.stubEnv("A2_LIANJING_BASE_URL","");
+  vi.stubEnv("A2_LIANJING_TEXT_MODEL","a2-vision");
+  vi.stubEnv("A2_LIANJING_VIDEO_MODEL","wan3.0-video");
   const shop = createShop("test",{name:"门店",category:"other"});
   card = saveShop("test", shop.merchant.id,{...shop, status:"active",enabledApps:["a2"]}).cards[0].cardId;
   const response = await GET(new Request("http://localhost/api/a2/generations?cardId=" + card));
@@ -65,12 +68,17 @@ it("缺少连镜时拒绝建单，顾客和本店经营端分别收到合适提�
 });
 
 it("并发探测共享，故障缓存过期后恢复，幂等重试与历史不受配置撤回影响", /** 通过本机 HTTP 核对调用次数与请求范围。 */ async (): Promise<void> => {
-  let ready = false;
+  let ready = false, alias = "fallback";
   const paths:string[] = [];
-  const server = createServer(/** 只实现连镜登录和能力查询，不创建任何上游项目。 */ (request: IncomingMessage, response: ServerResponse): void => {
+  const server = createServer(/** 只实现连镜登录、能力和模型查询，不创建任何上游项目。 */ (request: IncomingMessage, response: ServerResponse): void => {
     paths.push(request.url ?? "");
     const login = request.url === "/api/v1/auth/login";
-    const data = login ? {token:"test",expire_at:Date.now()/1000 + 3600} : {visit_text:true,project_idempotency:ready};
+    const models = [
+      {key:"a2-vision",kind:"agent",capabilities:{vision:true}},
+      {key:alias,kind:"video",capabilities:{ops:["omni","t2v"]}},
+    ];
+    const data = login ? {token:"test",expire_at:Date.now()/1000 + 3600} :
+      request.url === "/api/v1/models" ? models : {visit_text:true,project_idempotency:ready};
     response.writeHead(200,{"content-type":"application/json"});
     response.end(JSON.stringify({code:0,data}));
   });
@@ -87,9 +95,15 @@ it("并发探测共享，故障缓存过期后恢复，幂等重试与历史不�
     expect((await submit(key)).status).toBe(503);
     expect(paths).toEqual(["/api/v1/auth/login","/api/v1/marketing/options"]);
     expect(await history()).toEqual([]);
-    vi.spyOn(Date,"now").mockReturnValue(Date.now()+5000);
+    const now = vi.spyOn(Date,"now").mockReturnValue(Date.now()+5000);
+    expect((await submit(key)).status).toBe(503);
+    expect(await history()).toEqual([]);
+    alias = "wan3.0-video";
+    expect((await submit(key)).status).toBe(503);
+    now.mockReturnValue(Date.now()+5000);
     for (const response of await Promise.all([submit(key),submit(key)])) expect(response.status).toBe(202);
-    expect(paths).toEqual(["/api/v1/auth/login","/api/v1/marketing/options","/api/v1/marketing/options"]);
+    expect(paths).toEqual(["/api/v1/auth/login","/api/v1/marketing/options",
+      "/api/v1/marketing/options","/api/v1/models","/api/v1/marketing/options","/api/v1/models"]);
     vi.stubEnv("A2_LIANJING_PASSWORD","");
     expect((await submit(key)).status).toBe(202);
     expect((await submit(randomUUID())).status).toBe(503);

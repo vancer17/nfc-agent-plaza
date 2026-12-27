@@ -314,6 +314,10 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
   const [generationRound, setGenerationRound] = useState(1);
   const [replaceEditedVersion, setReplaceEditedVersion] = useState(false);
   const requestController = useRef<AbortController | null>(null);
+  const errorPanel = useRef<HTMLDivElement>(null);
+  useEffect(/** 长项目列表和手机小屏下，生成失败提示应在可见区域内。 */ (): void => {
+    if (state.error) errorPanel.current?.scrollIntoView?.({block:"nearest"});
+  }, [state.error]);
   const selectedItem =
     items.find(
       /** 读取顾客当前选择的具体评价项目。 */
@@ -565,18 +569,17 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
     void recordTapOnce(card.cardId).catch(() => {});
   }
 
+  const errorPanelView = state.error ? (
+    <div ref={errorPanel} role="alert"
+      className="scroll-mt-20 rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm leading-6 text-red-900">
+      {state.error}
+    </div>
+  ) : null;
   return (
     <div className="mx-auto flex w-full max-w-lg flex-col gap-4">
       <FlowHeader card={card} merchant={merchant} screen={state.screen} homeHref={homeHref} customer={customer} />
       {saveError && <p role="alert" className="surface-card p-4 text-red-800">{saveError}</p>}
-      {state.error ? (
-        <div
-          role="alert"
-          className="rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm leading-6 text-red-900"
-        >
-          {state.error}
-        </div>
-      ) : null}
+      {state.screen !== A1_SCREEN.DETAILS && errorPanelView}
       {state.notice ? (
         <div
           role="status"
@@ -697,6 +700,7 @@ export function ExperienceFlow({ card, shop, homeHref, customer = false, taskSou
               />
             </div>
             <div className="mt-7 grid gap-2">
+              {errorPanelView}
               <button
                 type="button"
                 className="primary-button w-full"

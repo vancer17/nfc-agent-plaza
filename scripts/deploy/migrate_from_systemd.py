@@ -100,7 +100,7 @@ def _env(paths: list[Path]) -> dict[str, str]:
                     raise MigrationError(f"{name} 引号或行尾无效")
                 value = parts[0]
             else:
-                value = re.split(r"\s+#", raw, 1)[0].strip()
+                value = re.split(r"\s+#", raw, maxsplit=1)[0].strip()
             if not value:
                 continue
             if name in merged and merged[name] != value:

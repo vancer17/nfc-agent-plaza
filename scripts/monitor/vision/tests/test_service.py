@@ -164,6 +164,28 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(self.channel.reader.stopped.is_set())
         self.assertEqual(self.runtime.active[1], {})
 
+    def test_rtsp_request_uses_configured_loopback_port(self) -> None:
+        """从真实规则加载到本机 RTSP 首次协商均使用同一个非默认端口，不连接相机。"""
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.settimeout(3)
+            port = listener.getsockname()[1]
+            runtime = Runtime(self.root, rtsp_port=port)
+            try:
+                runtime.reload()
+                with listener.accept()[0] as reader:
+                    reader.settimeout(3)
+                    first = reader.makefile("rb")
+                    with first:
+                        self.assertEqual(
+                            first.readline(),
+                            f"DESCRIBE rtsp://127.0.0.1:{port}/s/test0/main RTSP/1.0\r\n".encode(),
+                        )
+                    runtime.apply("", {})
+            finally:
+                runtime.apply("", {})
+
     def test_catalog_without_wall(self) -> None:
         """兼容旧的独立机位编号，无需视频墙记录。换机不能挪用历史统计。"""
         config = json.loads(self.config.read_bytes())

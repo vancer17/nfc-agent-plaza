@@ -24,10 +24,13 @@ export class LianjingError extends Error {
   constructor(message: string, readonly transient = false, readonly authentication = false) { super(message); }
 }
 
+/** 上游明确以鉴权或限流为由拒绝，区别于已发出请求却丢失回执。 */
+export class LianjingRejection extends LianjingError {}
+
 /** 服务依赖故障。仅经营端展示原因，存量任务可以从原阶段恢复。 */
 export class GenerationNotReady extends LianjingError {
   /** 按已验证的本地故障类别给出处理建议，禁止复述上游响应。 */
-  constructor(readonly reason: "configuration" | "connection" | "version" | "authentication" | "account") {
+  constructor(readonly reason: "configuration" | "connection" | "version" | "models" | "authentication" | "account") {
     super({
       /** 环境凭据缺失或无法读取。 */
       configuration: "出片服务尚未配置，请联系运维人员检查连镜地址和服务账号。",
@@ -35,6 +38,8 @@ export class GenerationNotReady extends LianjingError {
       connection: "出片服务暂不可用，请检查连镜服务和网络连接。",
       /** 不支持安全建单。 */
       version: "当前连镜版本不支持无图创作或幂等建单，请联系运维人员升级。",
+      /** 服务账号必须能直接使用指定的视觉和视频模型。 */
+      models: "出片模型尚未就绪，请联系运维人员核对连镜模型名称、能力和账号权限。",
       /** 连镜业务凭据失效。 */
       authentication: "出片服务认证失败，请联系运维人员检查连镜账号和权限。",
       /** 已有项目不允许切换上游经营身份。 */
@@ -73,10 +78,10 @@ export function modelProblem(stage: "facts" | "plan" | "video", ...errors: (stri
 
 /** HTTP 错误优先使用连镜业务码。代理返回 HTML 时仍按 HTTP 状态判断是否可重试。 */
 function requestError(status: number, code?: number): LianjingError {
-  if (status === 401 || status === 403 || code === 20003) return new LianjingError(messages.config, false, true);
+  if (status === 401 || status === 403 || code === 20003) return new LianjingRejection(messages.config, false, true);
   if ([40003, 40013, 50015, 68003, 68004].includes(code ?? 0)) return new LianjingError(messages.config);
   if (status === 402 || code === 40001 || code === 40015) return new LianjingError(messages.balance);
-  if (status === 429 || code === 10005 || code === 40002) return new LianjingError(messages.busy, true);
+  if (status === 429 || code === 10005 || code === 40002) return new LianjingRejection(messages.busy, true);
   if (status === 413 || code === 40009) return new LianjingError("素材过大，请换用较小的照片后重试");
   if (code === 40007 || code === 40008 || code === 68002) return new LianjingError("参考素材不可用，请重新选择照片");
   if (code === 68008) return new LianjingError("分镜内容过长，请精简后重试");
@@ -103,6 +108,24 @@ const projectSchema = z.object({
   })).min(1),
 });
 const envelope = z.object({ code: z.number().int(), data: z.unknown().optional() });
+
+/** 按当前账号可见的别名和能力核验模型。报价可能自动换用其他模型，不能代替此检查。 */
+function requireGenerationModels(data: unknown, config: LianjingConfig): void {
+  const models = z.array(z.unknown()).safeParse(data);
+  if (!models.success) throw new GenerationNotReady("models");
+  const agent = z.object({
+    key: z.literal(config.vision), kind: z.literal("agent"), capabilities: z.object({vision: z.literal(true)}),
+  });
+  const video = z.object({
+    key: z.literal(config.video), kind: z.literal("video"), capabilities: z.object({ops: z.array(z.string())}),
+  });
+  const hasAgent = models.data.some(/** 忽略同账号的其他模型。 */ (model: unknown): boolean => agent.safeParse(model).success);
+  const hasVideo = models.data.some(/** 既要支持纯文字创作，又要支持参考图创作。 */ (model: unknown): boolean => {
+    const ops = video.safeParse(model).data?.capabilities.ops;
+    return !!ops && ops.includes("omni") && ops.includes("t2v");
+  });
+  if (!hasAgent || !hasVideo) throw new GenerationNotReady("models");
+}
 
 /** 业务端只连部署配置里的工作室；不接受网页传来的远程 URL 或上游项目 ID。 */
 export class LianjingClient {
@@ -165,6 +188,10 @@ export class LianjingClient {
     const result = await this.authorized("/marketing/options", "GET", undefined, false, signal);
     const data = z.object({ visit_text:z.boolean().optional(), project_idempotency:z.boolean().optional() })
       .parse(await this.decode(result));
+    if (data.visit_text && data.project_idempotency) {
+      const models = await this.authorized("/models", "GET", undefined, false, signal);
+      requireGenerationModels(await this.decode(models), this.config);
+    }
     return { visitText: !!data.visit_text, idempotency: !!data.project_idempotency };
   }
 
@@ -189,6 +216,7 @@ export class LianjingClient {
     let capabilities: Capabilities;
     try { capabilities = await this.capabilities(); }
     catch (error) {
+      if (error instanceof GenerationNotReady) throw error;
       throw new GenerationNotReady(error instanceof LianjingError && error.authentication
         ? "authentication" : "connection");
     }

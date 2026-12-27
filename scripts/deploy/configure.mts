@@ -78,6 +78,13 @@ async function checkAlibaba(key: string, baseUrl: string, model: string): Promis
 async function configure(): Promise<void> {
   if (!process.env.PLAZA_CONFIG_FILE) throw new Error("必须挂载 plaza.yaml");
   const config = readConfigFile();
+  if (Object.keys(config.storage).length || config.monitor.privateConfigPath) {
+    throw new Error("容器路径由 Compose 提供，请移除 storage 及 monitor.privateConfigPath");
+  }
+  if (!config.monitor.site) throw new Error("缺少 monitor.site");
+  if (!readFileSync("src/server/a1/review-writing/SKILL.md","utf8").trim()) {
+    throw new Error("到店评价写作指引为空");
+  }
   const { ai } = getServerRuntimeConfig();
   const a2 = ai.a2Generation;
   if (!a2) throw new Error("缺少 ai.a2Generation");

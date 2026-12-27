@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import unittest
 from pathlib import Path
@@ -127,6 +128,62 @@ class SiteConfigTests(unittest.TestCase):
         self.write_site()
         with self.assertRaises(FileNotFoundError):
             render(self.site, self.runtime, source_dir=self.source_dir)
+
+    def test_unified_site_preserves_legacy_material_and_regenerates_runtime(self) -> None:
+        """迁移后只维护 monitor.site，删掉可重建运行目录也不会改变标定绑定。"""
+        self.write_site()
+        render(self.site, self.runtime)
+        before = {name: (self.runtime / name).read_bytes() for name in (
+            "capture/routes.json", "encoder.json", "data/monitor/config.json", "relay.json",
+        )}
+        del self.data["capture"]["channels"]["door"]["path"]
+        config = self.root / "plaza.yaml"
+        state = self.root / "private"
+        config.write_text(yaml.safe_dump({"monitor": {
+            "site": self.data, "gateway": {"rtspPort": 20554}, "vision": {"snapshotPort": 20555},
+        }}))
+        render(None, self.runtime, runtime_config=config, private_state=state)
+        self.assertEqual(stat.S_IMODE((state / "identity.json").stat().st_mode), 0o600)
+        shutil.rmtree(self.runtime)
+        render(None, self.runtime, runtime_config=config, private_state=state)
+        for name, content in before.items():
+            self.assertEqual((self.runtime / name).read_bytes(), content)
+        self.assertEqual(json.loads((self.runtime / "vision.json").read_bytes()), {
+            "rtspPort": 20554, "snapshotPort": 20555,
+        })
+
+    def test_unified_site_generates_once_and_rejects_bad_input_without_rotation(self) -> None:
+        """错误的私有路径、端口、重复 YAML 键与损坏的既有密钥均不能导致凭据轮换。"""
+        config = self.root / "plaza.yaml"
+        state = self.root / "private"
+        data = {"monitor": {"site": self.data}}
+        config.write_text(yaml.safe_dump(data))
+        with self.assertRaisesRegex(ValueError, "path"):
+            render(None, self.runtime, runtime_config=config, private_state=state)
+        del self.data["capture"]["channels"]["door"]["path"]
+        data["monitor"]["gateway"] = {"rtspPort": 18555}
+        config.write_text(yaml.safe_dump(data))
+        with self.assertRaisesRegex(ValueError, "端口冲突"):
+            render(None, self.runtime, runtime_config=config, private_state=state)
+        config.write_text("monitor: {}\nmonitor: {}\n")
+        with self.assertRaisesRegex(ValueError, "重复键"):
+            read_site(config)
+        self.assertFalse(state.exists())
+        del data["monitor"]["gateway"]
+        config.write_text(yaml.safe_dump(data))
+        render(None, self.runtime, runtime_config=config, private_state=state)
+        routes = self.runtime / "capture/routes.json"
+        before = routes.read_bytes()
+        self.assertRegex(json.loads(before)["door"]["path"], "^[0-9a-f]{64}$")
+        render(None, self.runtime, runtime_config=config, private_state=state)
+        self.assertEqual(routes.read_bytes(), before)
+        file = state / "identity.json"
+        material = json.loads(file.read_bytes())
+        material["accessKey"] = ""
+        file.write_text(json.dumps(material))
+        with self.assertRaisesRegex(ValueError, "密钥"):
+            render(None, self.runtime, runtime_config=config, private_state=state)
+        self.assertEqual(routes.read_bytes(), before)
 
 
 if __name__ == "__main__":

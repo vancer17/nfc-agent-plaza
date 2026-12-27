@@ -8,7 +8,7 @@ import { applyA2Brand } from "./brand-film";
 import { SHOP_CATEGORIES, type ShopConfig } from "@/domain/shops";
 import { probe, requireVisual } from "@/server/media/processing";
 import { claimGeneration, checkpoint, completeGeneration, generationRefs, jobInput, releaseGeneration, type JobRow, type Progress } from "./generation-store";
-import { GenerationNotReady, LianjingClient, LianjingError, lianjingConfig, modelProblem } from "./lianjing";
+import { GenerationNotReady, LianjingClient, LianjingError, LianjingRejection, lianjingConfig, modelProblem } from "./lianjing";
 
 /** 下载真实视频后再登记，失败时自动清理不完整的文件。 */
 async function collectFilm(row: JobRow, state: Progress, client: LianjingClient) {
@@ -126,7 +126,12 @@ async function advance(row: JobRow, state: Progress, client: LianjingClient): Pr
     if (state.edited && row.plan && state.format) await client.edit(state.script, state.format, row.plan);
     state.renderAttempted = true;
     checkpoint(row, state);
-    await client.render(state.script, row.id);
+    try { await client.render(state.script, row.id); }
+    catch (error) {
+      // 仅本次提交被明确拒绝才允许再试。后续对账阶段的鉴权失败不能删除待核对标记。
+      if (error instanceof LianjingRejection) delete state.renderAttempted;
+      throw error;
+    }
     state.renderSubmitted = true;
     releaseGeneration(row, "rendering", state, {delay:4000});
     return;

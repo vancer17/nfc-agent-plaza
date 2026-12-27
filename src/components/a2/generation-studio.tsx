@@ -42,6 +42,11 @@ function inProgress(job: A2GenerationJob) {
   return ["queued", "planning", "rendering", "finalizing"].includes(job.status);
 }
 
+/** 区分原任务可恢复的暂停与已经确认的生成失败。 */
+function statusLabel(job: A2GenerationJob): string {
+  return job.canResume ? "出片已暂停" : labels[job.status];
+}
+
 /** 保留 HTTP 状态，匿名会话结束时停止重试而不是继续重连旧任务。 */
 class GenerationRequestError extends Error {
   constructor(public readonly status: number, message: string) { super(message); }
@@ -254,7 +259,7 @@ export function GenerationStudio({ surface, cardId, merchantId, merchantName, in
       <div className={styles.resultHeading}>
         <div><small className={styles.hint}>{dateOf(active)} · {merchantName}{referenceLabel(active)}</small>
           <h2 role="status">{inProgress(active) ? <LoaderCircle className={styles.spinner} size={20}/> :
-            active.status === "succeeded" ? <Check size={20}/> : <Film size={20}/>} {active.canResume ? "出片已暂停" : labels[active.status]}</h2></div>
+            active.status === "succeeded" ? <Check size={20}/> : <Film size={20}/>} {statusLabel(active)}</h2></div>
         <button type="button" className={shared.button} disabled={busy} onClick={() => show(null)}>
           <Plus size={16}/>{active.status === "failed" && !active.canResume ? "调整后再拍" : "创作另一条"}</button>
       </div>
@@ -291,7 +296,7 @@ export function GenerationStudio({ surface, cardId, merchantId, merchantName, in
         <button type="button" className={shared.button} onClick={() => show(null)}><ArrowLeft size={15}/>去创作第一条</button></div> :
         <ul className={styles.recordList}>{catalog.jobs.map(job => <li key={job.id}>
           <div className={styles.recordText}><strong>{job.autoCreative ? "AI 自由发挥" : job.intent.split("\n").filter(Boolean).at(-1) || "到店短片"}</strong>
-            <small>{dateOf(job)} · {job.canResume ? "出片已暂停" : labels[job.status]}{referenceLabel(job)}</small></div>
+            <small>{dateOf(job)} · {statusLabel(job)}{referenceLabel(job)}</small></div>
           <div className={shared.actions}><button className={shared.button} type="button" disabled={busy} onClick={() => show(job.id)}>
             {job.status === "succeeded" ? "查看成片" : "查看任务"}<ChevronRight size={14}/></button>
             {job.status === "succeeded" && <EditorLink surface={surface} basePath={basePath} returnShop={returnShop} job={job} cardId={cardId} works={works}/>}</div>

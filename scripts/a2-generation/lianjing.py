@@ -102,6 +102,16 @@ def check_quotes(client: Client, text_alias: str, video_alias: str) -> None:
     options = client.call("GET", "/marketing/options")
     if not isinstance(options, dict) or not (options.get("visit_text") and options.get("project_idempotency")):
         raise SetupError("连镜缺少无图创作或幂等建单能力，请核对部署版本。")
+    # 报价接口在别名不存在时可能改用首个可用模型。核对普通账号实际可见的已启用模型及能力。
+    catalog = client.call("GET", "/models")
+    if not isinstance(catalog, list):
+        raise SetupError("连镜模型清单无效。")
+    enabled = {(row["kind"], row["key"]): row.get("capabilities") or {} for row in catalog}
+    if not enabled.get(("agent", text_alias), {}).get("vision"):
+        raise SetupError("连镜分镜模型未启用或缺少图片理解能力。")
+    operations = enabled.get(("video", video_alias), {}).get("ops", [])
+    if not {"t2v", "omni"}.issubset(operations):
+        raise SetupError("连镜视频模型需要同时启用文字和多图生成能力。")
     balance = client.call("GET", "/credits")
     if not isinstance(balance, dict) or type(balance.get("available")) is not int or balance["available"] <= 0:
         raise SetupError("连镜普通服务账号无可用积分，请核对余额。")

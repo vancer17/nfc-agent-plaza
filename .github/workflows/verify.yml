@@ -3,7 +3,7 @@ name: 工程验证
 
 on:
   pull_request:
-    branches: [main, codex/import-base]
+    branches: [main, codex/import-base, codex/merchant-monitor-analytics]
   push:
     branches: [main]
 
@@ -41,6 +41,12 @@ jobs:
       - run: npm test
       - name: 验证生成服务离线检查脚本
         run: python3 -m unittest discover -s scripts/a2-generation
+      - name: 核对预构建服务清单和部署契约
+        run: |
+          docker compose --env-file deploy/.env.example -f deploy/compose.yaml --profile '*' config --quiet
+          python3 -m venv /tmp/deploy-check
+          /tmp/deploy-check/bin/pip install PyYAML==6.0.5
+          /tmp/deploy-check/bin/python -m unittest discover -s scripts/deploy/tests
       - run: npm run build
 
   browser:

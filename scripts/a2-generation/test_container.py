@@ -54,11 +54,24 @@ class DeploymentTests(TestCase):
             client = Mock(spec=Client)
             client.call.side_effect = [
                 {"visit_text": True, "project_idempotency": True},
+                [{"kind": "agent", "key": "text", "capabilities": {"vision": True}},
+                 {"kind": "video", "key": "video", "capabilities": {"ops": ["omni", "t2v"]}}],
                 {"available": balance},
                 {"steps": [{"credits": first}], "credits": 2},
             ]
             with self.assertRaises(SetupError):
                 check_quotes(client, "text", "video")
+
+    def test_quote_fallback_does_not_hide_missing_model(self) -> None:
+        """报价成功不能代替别名核对，缺少目标视频模型时不得继续调用估价接口。"""
+        client = Mock(spec=Client)
+        client.call.side_effect = [
+            {"visit_text": True, "project_idempotency": True},
+            [{"kind": "agent", "key": "text", "capabilities": {"vision": True}},
+             {"kind": "video", "key": "other", "capabilities": {"ops": ["omni", "t2v"]}}],
+        ]
+        with self.assertRaisesRegex(SetupError, "视频模型"):
+            check_quotes(client, "text", "video")
 
     def test_reconcile_unchanged(self) -> None:
         """已启用的相同映射不再提交模型版本或覆盖渠道；密钥由连镜端做只写对账。"""
