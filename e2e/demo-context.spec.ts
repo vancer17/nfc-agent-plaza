@@ -94,6 +94,11 @@ test("新设备登录后恢复经营门店、反馈、B1入口和B2任务，修�
     expect(listing.status()).toBe(200);
     expect(listing.headers()["set-cookie"]).toBeUndefined();
     expect((await listing.json()).shops.some((entry: ShopConfig) => entry.merchant.id === id)).toBe(true);
+    // 此处验证跨设备手动保存，避免后台自动起草在两次请求之间推进任务版本。
+    const preferences = await page.request.put("/api/b2/preferences", {
+      data: { shopId: id, version: 0, autoDraft: false, voice: "", examples: [] },
+    });
+    expect(preferences.status()).toBe(200);
     const feedbackId = randomUUID();
     expect((await customer.request.post("/api/shop-visits/" + shop.cards[0].cardId, {
       data: { visitId: feedbackId, feedback: {
