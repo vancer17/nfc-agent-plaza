@@ -19,7 +19,7 @@ test("只接受公开页面和顾客接口", /** 保护账号、管理页面和�
 
 test("临时 TLS 入口校验 Origin，仅传递匿名 Cookie", /** 请求真实的本地 HTTPS 入口并检查上游。 */ async t => {
   const root = mkdtempSync(join(tmpdir(), "plaza-https-"));
-  const web = createServer(/** 返回代理后的匿名会话。 */ (req, res) => res.end(req.headers.cookie));
+  const web = createServer(/** 返回代理后的匿名会话。 */ (req, res) => res.end([req.headers.cookie, req.headers["next-router-segment-prefetch"]].join(" ")));
   web.listen(0, "127.0.0.1");
   await once(web, "listening");
   t.after(/** 清理测试服务、签发凭据。 */ () => {
@@ -33,13 +33,13 @@ test("临时 TLS 入口校验 Origin，仅传递匿名 Cookie", /** 请求真实
   /** 模拟已信任本机证书的浏览器。@param {string} path 请求路径 @param {string} [from] 来源 */
   async function check(path, from = origin) {
     const req = get(origin + path, { ca: readFileSync(join(root, "lan/ca.pem")),
-      headers: { cookie: "plaza_session=merchant; a2_device=guest", origin: from } });
+      headers: { cookie: "plaza_session=merchant; a2_device=guest", origin: from, "next-router-segment-prefetch": "/_tree" } });
     const [response] = await once(req, "response");
     let value = "";
     for await (const chunk of response) value += chunk;
     return [response.statusCode, value];
   }
-  assert.deepEqual(await check("/api/a2/library"), [200, "a2_device=guest"]);
+  assert.deepEqual(await check("/api/a2/library"), [200, "a2_device=guest /_tree"]);
   assert.deepEqual(await check("/api/merchant/shops"), [403, ""]);
   assert.deepEqual(await check("/api/generate", "https://example.org"), [403, ""]);
 });

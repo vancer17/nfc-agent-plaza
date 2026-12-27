@@ -83,7 +83,8 @@ export async function startLan(home, ip, port, listenPort = 3190) {
       /** @type {import('node:http').OutgoingHttpHeaders} */
       const headers = { host, "x-forwarded-host": host, "x-forwarded-proto": "https", "x-forwarded-for": req.socket.remoteAddress };
       for (const key of ["accept", "accept-language", "content-type", "content-length", "origin", "range",
-        "sec-fetch-site", "if-none-match", "user-agent", "rsc", "next-router-state-tree", "next-router-prefetch"]) {
+        "sec-fetch-site", "if-none-match", "user-agent", "rsc", "next-router-state-tree", "next-router-prefetch",
+        "next-router-segment-prefetch", "next-url", "purpose", "sec-purpose"]) {
         if (req.headers[key]) headers[key] = req.headers[key];
       }
       headers.cookie = (req.headers.cookie || "").split(/;\s*/u)
