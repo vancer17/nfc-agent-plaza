@@ -8,14 +8,16 @@ import Security
 /// 安装包中携带的服务端凭证与浏览器地图凭证，不继承开发机的其他授权。
 enum Credentials {
     /// 使用账户和服务名定位当前登录用户的一条通用密码。
-    private static let key: [String: Any] = [
-        kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: "com.nfcagentplaza.demo",
-        kSecAttrAccount as String: "demo-bootstrap"
-    ]
+    private static func key(_ service: String) -> [String: Any] {
+        return [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: "demo-bootstrap"
+        ]
+    }
 
     /// 从登录钥匙串读取原始值；只有全新空白安装允许没有条目。
-    private static func stored() throws -> Data? {
+    private static func stored(_ key: [String: Any]) throws -> Data? {
         var request = key
         request[kSecReturnData as String] = true
         var answer: CFTypeRef?
@@ -61,24 +63,44 @@ enum Credentials {
         return values
     }
 
+    /// 将输入凭证保存至指定条目。安装器可能同时完成更新，只移除已导入的同一份输入。
+    private static func save(_ data: Data, from url: URL, into key: [String: Any]) throws {
+        let change = [kSecValueData as String: data]
+        var status = SecItemUpdate(key as CFDictionary, change as CFDictionary)
+        if status == errSecItemNotFound {
+            var entry = key
+            entry[kSecValueData as String] = data
+            status = SecItemAdd(entry as CFDictionary, nil)
+        }
+        guard status == errSecSuccess, try stored(key) == data, try bootstrap(url) == data else {
+            throw LaunchIssue("演示凭证未能存入钥匙串。请检查授权后重新启动服务。")
+        }
+        try FileManager.default.removeItem(at: url)
+    }
+
     /// 首装或升级时导入私有配置；无预置文件的验证包允许无凭证启动。
     static func load(from url: URL) throws -> [String: String] {
+        let entry = key("com.nfcagentplaza.demo")
         if let data = try bootstrap(url) {
             let values = try fields(data)
-            let change = [kSecValueData as String: data]
-            var status = SecItemUpdate(key as CFDictionary, change as CFDictionary)
-            if status == errSecItemNotFound {
-                var entry = key
-                entry[kSecValueData as String] = data
-                status = SecItemAdd(entry as CFDictionary, nil)
-            }
-            guard status == errSecSuccess, try stored() == data else {
-                throw LaunchIssue("演示凭证未能存入钥匙串。请检查授权后重新启动服务。")
-            }
-            try FileManager.default.removeItem(at: url)
+            try save(data, from: url, into: entry)
             return values
         }
-        guard let data = try stored() else { return [:] }
+        guard let data = try stored(entry) else { return [:] }
         return try fields(data)
+    }
+
+    /// 无窗口打包验收仅接受指定的两项假值，以一次性条目检查导入和重启读取，不接触演示条目。
+    static func checkBootstrap(_ url: URL) throws {
+        let fixture = ["ALIBABA_API_KEY": "ci-demo-alibaba", "B1_BAIDU_MAP_AK": "ci-demo-baidu"]
+        guard let data = try bootstrap(url), try fields(data) == fixture else {
+            throw LaunchIssue("缺少指定的安装校验样例。")
+        }
+        let entry = key("com.nfcagentplaza.verify." + UUID().uuidString)
+        defer { SecItemDelete(entry as CFDictionary) }
+        try save(data, from: url, into: entry)
+        guard !FileManager.default.fileExists(atPath: url.path), let read = try stored(entry), try fields(read) == fixture else {
+            throw LaunchIssue("未能回读安装校验样例。")
+        }
     }
 }

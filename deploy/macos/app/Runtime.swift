@@ -17,6 +17,7 @@ struct RuntimeState: Decodable {
     let pid: Int32
     let lanUrl: String?
     let lanEnabled: Bool?
+    let capabilities: [String: Bool]?
 }
 
 /// 菜单栏服务的安装位置、用户状态和子进程启动方式。

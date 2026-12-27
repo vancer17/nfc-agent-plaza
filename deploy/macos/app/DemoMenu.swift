@@ -88,6 +88,7 @@ final class DemoMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("登录时自动启动", #selector(toggleLogin), true, checked: SMAppService.mainApp.status == .enabled)
         menu.addItem(.separator())
         add(replay == nil ? "回放监控视频…" : "结束监控回放", #selector(toggleReplay), idle)
+        add("检查服务状态", #selector(showStatus))
         add("编辑扩展配置…", #selector(settings), idle)
         add("查看运行日志", #selector(viewLogs))
         menu.addItem(.separator())
@@ -299,6 +300,24 @@ final class DemoMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if process.terminationReason == .exit && process.terminationStatus != 0 {
             warn(LaunchIssue("回放未能完成，请检查视频格式与运行日志。"))
         }
+    }
+
+    /// 只报告本地健康响应与本次启动的配置状态，避免自动调用按量计费的云服务。
+    @objc private func showStatus() {
+        var lines = ["本机工作台 · " + status]
+        if let current = Runtime.state(server) {
+            lines.append("手机访问 · " + (current.lanUrl != nil ? "已开启" :
+                (current.lanEnabled == true ? "等待局域网连接" : "未开启")))
+            if let flags = current.capabilities {
+                let items = [("text", "文本生成"), ("vision", "图片理解"), ("reply", "评价回复"),
+                             ("video", "连镜出片"), ("diagnosis", "经营诊断"), ("replay", "监控回放")]
+                for (key, title) in items {
+                    if let active = flags[key] { lines.append(title + " · " + (active ? "已配置" : "未配置")) }
+                }
+                lines.append("\n仅检查服务配置，未调用云端模型。")
+            }
+        }
+        alert("服务状态", lines.joined(separator: "\n"))
     }
 
     /// 使用纯文本编辑器打开用户配置，不修改安装目录或打包资源。

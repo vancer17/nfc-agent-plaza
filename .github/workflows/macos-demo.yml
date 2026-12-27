@@ -11,17 +11,13 @@ env:
   MACOSX_DEPLOYMENT_TARGET: "14.0"
 jobs:
   tools:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - name: 检查架构和菜单栏程序
-        run: |
-          test "$(uname -m)" = arm64
-          swiftc -swift-version 5 -O -target arm64-apple-macos14.0 deploy/macos/app/*.swift -o "$RUNNER_TEMP/AgentPlaza"
-      - uses: actions/cache@v5
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
         id: ffmpeg
         with:
           path: build/multimedia
@@ -29,3 +25,7 @@ jobs:
       - name: 构建图片与视频工具
         if: steps.ffmpeg.outputs.cache-hit != 'true'
         run: bash scripts/macos/ffmpeg.sh "$PWD/build/multimedia"
+      - name: 检查架构和菜单栏程序
+        run: |
+          test "$(uname -m)" = arm64
+          swiftc -swift-version 5 -O -target arm64-apple-macos14.0 deploy/macos/app/*.swift -o "$RUNNER_TEMP/AgentPlaza"

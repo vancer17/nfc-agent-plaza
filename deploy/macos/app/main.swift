@@ -3,6 +3,16 @@ import AppKit
 
 umask(0o077)
 if CommandLine.arguments.dropFirst().first == "--smoke" { Runtime.smoke() }
+if CommandLine.arguments.dropFirst().first == "--check-bootstrap" {
+    do {
+        try Credentials.checkBootstrap(Runtime.support.appendingPathComponent("bootstrap.env"))
+        exit(0)
+    } catch {
+        // 不将私有字段、输入内容或系统钥匙串错误写入日志。
+        fputs("安装凭证自检失败，请检查样例文件和临时钥匙串。\n", stderr)
+        exit(1)
+    }
+}
 
 let application = NSApplication.shared
 let delegate = DemoMenu()
