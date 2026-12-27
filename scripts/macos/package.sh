@@ -18,6 +18,9 @@ version=$(git rev-list --count HEAD)
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 1.0.$version" "$contents/Info.plist"
 swiftc -swift-version 5 -O -target arm64-apple-macos14.0 deploy/macos/app/*.swift -o "$exe"
 cp -R "$out/multimedia/." "$resources/"
+cp deploy/macos/{README.md,media.md} "$resources/"
+node_license="$(node -p 'require("node:path").resolve(process.execPath, "../../LICENSE")')"
+if [[ -f "$node_license" ]]; then cp "$node_license" "$resources/NODE-LICENSE"; fi
 cp "$(node -p process.execPath)" "$resources/bin/node"
 curl -fsSL --retry 3 https://github.com/astral-sh/uv/releases/download/0.14.0/uv-aarch64-apple-darwin.tar.gz -o "$out/uv.tar.gz"
 echo "9f29a3f22aff771cb5695eb5e3f77e359177e6d09ea0278b0aa3928ec6b63fb1  $out/uv.tar.gz" | shasum -a 256 -c -
