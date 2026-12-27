@@ -10,7 +10,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 printf 'ALIBABA_API_KEY=ci-demo-alibaba\nB1_BAIDU_MAP_AK=ci-demo-baidu\nQWENPAW_DATA_API_TOKEN=exclude-me\n' > "$work/fake.env"
 python3 scripts/macos/personalize.py --source build/output/Agent-Plaza-arm64.pkg --env "$work/fake.env" --output "$work/Install.pkg"
-sudo installer -pkg "$work/Install.pkg" -target /
+sudo installer -verboseR -pkg "$work/Install.pkg" -target / || { tail -45 /var/log/install.log; exit 1; }
 resources="$app/Contents/Resources"
 executable="$app/Contents/MacOS/AgentPlaza"
 test "$(cat "$resources/REVISION")" = "$(git rev-parse HEAD)"
@@ -31,6 +31,6 @@ node scripts/macos/media-smoke.mjs "$resources"
 )
 # 再安装同一构建，检查程序升级不会替换演示工作目录。
 echo ok > "$support/keep"
-sudo installer -pkg "$work/Install.pkg" -target /
+sudo installer -verboseR -pkg "$work/Install.pkg" -target / || { tail -45 /var/log/install.log; exit 1; }
 test "$(cat "$support/keep")" = ok
 "$executable" --check-bootstrap

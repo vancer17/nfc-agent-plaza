@@ -38,7 +38,7 @@ for directory, subdirs, files in os.walk(root):
         if item.is_symlink() and not item.resolve().is_relative_to(root):
             raise SystemExit('应用中存在外部符号链接 ' + str(item.relative_to(root)))
 PY
-# 默认仅作本机临时签名，使 Apple Silicon Mach-O 可执行。证书发行路径另由 release.sh 驱动。
+# 默认仅作本机临时签名，使 Apple Silicon Mach-O 可执行。证书发行路径先签名应用，装配后再由 release.sh 签名安装器。
 if [[ -n "${MAC_APP_IDENTITY:-}" ]]; then
   bash scripts/macos/sign.sh "$app"
 else

@@ -66,7 +66,8 @@ function replaceTree(dest, source) {
 /** 在当前进程内启动服务，让信号、托管任务和目录锁拥有同一生命周期。 */
 async function main() {
   mkdirSync(root, { recursive: true, mode: 0o700 });
-  process.env.PATH = join(resources, "bin") + ":" + process.env.PATH;
+  const cutout = join(root, "cutout/bin");
+  process.env.PATH = [join(resources, "bin"), ...(existsSync(join(cutout, "python3")) ? [cutout] : []), process.env.PATH].join(":");
   if (action === "replay" && process.argv[3]) {
     const { replay } = await import("./replay.mjs");
     return replay(process.argv[3], root);

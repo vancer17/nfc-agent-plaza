@@ -7,14 +7,19 @@ trap 'rm -rf "$work"' EXIT
 app="/Applications/Agent Plaza.app"
 support="$HOME/Library/Application Support/Agent Plaza"
 [[ ! -e "$app" && ! -e "$support" ]]
-for arch in arm64 x86_64; do
-  swiftc -swift-version 5 -O -target "$arch-apple-macos14.0" deploy/macos/app/*.swift -o "$work/$arch"
-done
-lipo -create "$work/arm64" "$work/x86_64" -output "$work/AgentPlaza"
-codesign --force --sign - "$work/AgentPlaza"
-codesign --verify --all-architectures "$work/AgentPlaza"
-lipo -verify_arch arm64 x86_64 "$work/AgentPlaza"
-tar czf "$RUNNER_TEMP/menu.tar.gz" -C "$work" AgentPlaza
+if [[ "$1" = build ]]; then
+  for arch in arm64 x86_64; do
+    swiftc -swift-version 5 -O -target "$arch-apple-macos14.0" deploy/macos/app/*.swift -o "$work/$arch"
+  done
+  lipo -create "$work/arm64" "$work/x86_64" -output "$work/AgentPlaza"
+  codesign --force --sign - "$work/AgentPlaza"
+  codesign --verify --all-architectures "$work/AgentPlaza"
+  lipo "$work/AgentPlaza" -verify_arch arm64 x86_64
+  tar czf "$RUNNER_TEMP/menu.tar.gz" -C "$work" AgentPlaza
+  exit 0
+fi
+[[ "$1" = install ]]
+tar xzf "$RUNNER_TEMP/menu.tar.gz" -C "$work"
 mkdir -p "$work/root$app/Contents/MacOS" "$work/hooks"
 cp "$work/AgentPlaza" "$work/root$app/Contents/MacOS/"
 cp deploy/macos/app/Info.plist "$work/root$app/Contents/"
@@ -29,7 +34,7 @@ security unlock-keychain -p ephemeral "$work/check.keychain-db"
 security default-keychain -d user -s "$work/check.keychain-db"
 security list-keychains -d user -s "$work/check.keychain-db"
 for stage in install upgrade; do
-  sudo installer -pkg "$work/Install.pkg" -target /
+  sudo installer -verboseR -pkg "$work/Install.pkg" -target / || { tail -45 /var/log/install.log; exit 1; }
   test "$(stat -f%Lp "$support/bootstrap.env")" = 600
   "$app/Contents/MacOS/AgentPlaza" --check-bootstrap
   test ! -e "$support/bootstrap.env"

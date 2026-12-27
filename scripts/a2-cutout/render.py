@@ -6,10 +6,16 @@ import os
 import re
 import subprocess
 import signal
+import sys
 from pathlib import Path
 
 
 def terminate_with_parent(expected_pid):
+    if sys.platform == "darwin":
+        # macOS 由站点作业的独立进程组统一回收，不提供 Linux 的 prctl。
+        if os.getppid() != expected_pid:
+            os.kill(os.getpid(), signal.SIGKILL)
+        return
     # Debian 子进程随父进程终止。即使站点工作进程被 SIGKILL，旧模型也不会继续占用内存。
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:

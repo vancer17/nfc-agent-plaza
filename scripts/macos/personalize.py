@@ -1,5 +1,6 @@
 """将两项授权值离线装入未签名的 Apple 安装器。只改预留的 Scripts 文件，应用载荷与签名保持原字节。"""
 import argparse
+import copy
 import gzip
 import hashlib
 import os
@@ -18,7 +19,7 @@ KEYS = (b"ALIBABA_API_KEY", b"B1_BAIDU_MAP_AK")
 
 def credentials(path: Path) -> bytes:
     """严格从属于当前用户的私密文件中选择两项，忽略其余字段，不解释 shell 语法。"""
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as source:
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
         info = os.fstat(source.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.getuid() or info.st_size > 65536:
             raise ValueError("凭证须为本人持有、仅本人可读写的普通文件")
@@ -83,7 +84,9 @@ class Package:
         scripts = self.scripts()
         if scripts.count(SLOT) != 1 or b"demo.config" not in scripts:
             raise ValueError("预留文件缺失或安装包已装配过")
-        script = self.files["Scripts"]
+        # 必须保留原始目录的位置与长度，后续校验会独立重读模板和装配结果。
+        toc = copy.deepcopy(self.xml)
+        script = toc.find("toc/file[name='Scripts']/data")
         old = self.read("Scripts")
         compress = script.find("encoding").attrib["style"] == "application/x-gzip"
         plain = zlib.decompress(old) if compress else old
@@ -97,10 +100,10 @@ class Package:
         for name, data in [("extracted-checksum", decoded), ("archived-checksum", encoded)]:
             for tag in script.findall(name):
                 tag.text = hashlib.new(tag.attrib["style"], data).hexdigest()
-        for item in self.xml.findall(".//data/offset"):
+        for item in toc.findall(".//data/offset"):
             if int(item.text) > start:
                 item.text = str(int(item.text) + len(encoded) - len(old))
-        xml = ET.tostring(self.xml, encoding="UTF-8", xml_declaration=True)
+        xml = ET.tostring(toc, encoding="UTF-8", xml_declaration=True)
         archive = zlib.compress(xml)
         digest = hashlib.new(DIGESTS[self.kind], archive).digest()
         return HEADER.pack(b"xar!", HEADER.size, 1, len(archive), len(xml), self.kind) + archive + digest + heap[len(digest):]
@@ -124,6 +127,10 @@ def main() -> None:
         raise ValueError("私有包只能输出到项目目录外")
     source = Package(args.source.read_bytes())
     value = credentials(args.env)
+    if os.environ.get("GITHUB_ACTIONS") == "true" and value.rstrip(b"\n") != (
+        b"ALIBABA_API_KEY=ci-demo-alibaba\nB1_BAIDU_MAP_AK=ci-demo-baidu"
+    ):
+        raise ValueError("托管构建机仅接受固定的虚拟测试值")
     result = source.personalize(value)
     check = Package(result)
     if check.scripts() != source.scripts().replace(SLOT, value) or check.read("Payload") != source.read("Payload"):

@@ -46,6 +46,7 @@ jobs:
           A2_DATA_DIR: ${{ runner.temp }}/isolated/media
         run: |
           npm ci --no-fund --no-audit
+          python3 -m unittest discover -s scripts/macos
           node --test scripts/macos/*.test.mjs
           npm run build
       - name: 生成无凭证安装模板
@@ -62,16 +63,18 @@ jobs:
           if-no-files-found: error
   menu:
     runs-on: macos-15-intel
-    timeout-minutes: 10
+    timeout-minutes: 16
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - name: 通用菜单交叉编译及安装钩子、钥匙串验证
-        run: bash scripts/macos/verify-menu.sh
+      - name: 通用菜单交叉编译
+        run: bash scripts/macos/verify-menu.sh build
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: Agent-Plaza-menu
           path: ${{ runner.temp }}/menu.tar.gz
           retention-days: 2
           if-no-files-found: error
+      - name: 验证安装钩子、升级及临时钥匙串
+        run: bash scripts/macos/verify-menu.sh install
