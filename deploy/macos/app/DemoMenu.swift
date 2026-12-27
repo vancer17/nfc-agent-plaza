@@ -107,6 +107,7 @@ final class DemoMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         retry = nil
         ready = false
         status = "正在启动"
+        Runtime.record(status)
         do {
             let child = try Runtime.child(["serve"])
             child.terminationHandler = { [weak self] process in
@@ -140,7 +141,9 @@ final class DemoMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func report(_ child: Process, healthy: Bool) {
         guard child === server, pending == nil, !quitting else { return }
         ready = healthy
-        status = healthy ? "运行中" : (Date().timeIntervalSince(began) < 30 ? "正在启动" : "服务暂无响应")
+        let current = healthy ? "运行中" : (Date().timeIntervalSince(began) < 30 ? "正在启动" : "服务暂无响应")
+        if status != current { Runtime.record(current) }
+        status = current
         item.button?.toolTip = "Agent Plaza · " + status
         if healthy && showOnReady { showOnReady = false; openDashboard() }
         DispatchQueue.main.asyncAfter(deadline: .now() + (healthy ? 10 : 1)) { [weak self] in
@@ -151,6 +154,7 @@ final class DemoMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 退出回调区分手动操作和崩溃，只有意外退出触发指数退避。
     private func ended(_ child: Process) {
         guard child === server else { return }
+        Runtime.record("服务退出，状态码 \(child.terminationStatus)")
         server = nil
         ready = false
         if quitting { finishQuit(); return }
@@ -189,6 +193,7 @@ final class DemoMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if command == "stop" { status = "已停止"; return }
         if command == "restart" { start(); return }
         status = "正在处理"
+        Runtime.record("开始操作 " + command)
         do {
             let child = try Runtime.child([command])
             child.terminationHandler = { [weak self] process in
@@ -202,6 +207,7 @@ final class DemoMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 任务退出后重启服务。备份、恢复等需要显式告知完成状态。
     private func maintenanceFinished(_ process: Process, command: String) {
         guard process === job else { return }
+        Runtime.record("操作 \(command) 退出，状态码 \(process.terminationStatus)")
         job = nil
         if quitting { finishQuit(); return }
         start()
@@ -288,6 +294,7 @@ final class DemoMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 DispatchQueue.main.async { self?.replayFinished(process) }
             }
             try child.run()
+            Runtime.record("回放任务已启动")
             replay = child
         } catch { warn(error) }
     }
@@ -295,6 +302,7 @@ final class DemoMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 正常结束或手动终止不打断演示，失败时提示查看日志。
     private func replayFinished(_ process: Process) {
         guard replay === process else { return }
+        Runtime.record("回放任务退出，状态码 \(process.terminationStatus)")
         replay = nil
         if quitting { finishQuit(); return }
         if process.terminationReason == .exit && process.terminationStatus != 0 {
@@ -357,6 +365,7 @@ final class DemoMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 只显示可公开的故障说明，不打印传入进程的参数、凭证或底层错误。
     private func warn(_ error: Error) {
         let detail = (error as? LaunchIssue)?.message ?? "请检查程序安装、用户目录权限和运行日志。"
+        Runtime.record(detail)
         alert("Agent Plaza", detail)
     }
 

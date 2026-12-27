@@ -1,0 +1,52 @@
+<!doctype html>
+<!-- Mac 菜单栏离线回放页。仅连接本机当前选中的视频会话。 -->
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>客流回放 · Agent Plaza</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f7fb;color:#16243f;font:15px/1.6 system-ui,"PingFang SC",sans-serif}
+main{width:min(1240px,95vw);margin:auto;padding:25px 0}h1,h2,p{margin:0}h1{font-size:26px}h2{font-size:16px}
+header,.row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}header{margin-bottom:16px}
+.tag{font-size:13px;letter-spacing:.05em;color:#315ff7;font-weight:650}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) 318px;gap:18px;align-items:start}
+.box{background:white;border:1px solid #dfe5f2;border-radius:18px;padding:19px;min-width:0}
+.tools{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
+button,label,input{font:inherit}button{background:#fff;border:1px solid #d8dfed;color:#203453;font-weight:550;padding:8px 12px;min-height:42px;border-radius:11px;cursor:pointer}
+button:hover{border-color:#315ff7}button[aria-pressed=true]{background:#edf2ff;color:#2147d1;border-color:#afbef9}
+button:disabled{cursor:default;opacity:.45}#run{background:#315ff7;color:white;border:0;padding:10px 20px}#run.stop{background:#a73636}
+canvas{width:100%;display:block;max-height:65vh;background:#101826;border-radius:12px;cursor:crosshair;touch-action:manipulation}
+#guide,#status,.muted{color:#566681;font-size:14px;margin:9px 0}#status{min-height:23px}#status.error{color:#ba2828}
+.stat{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:14px 0 22px}
+.stat div{background:#f3f6ff;border-radius:12px;padding:10px 14px;font-size:14px;color:#465577}
+strong{display:block;color:#1a315a;font-size:27px;font-variant-numeric:tabular-nums}
+.zone{border-top:1px solid #e4e8f2;margin-top:12px;padding-top:10px}
+.zone input{color:#172848;min-width:80px;flex:1;width:100px;border:1px solid #dfe5f2;border-radius:8px;padding:6px 8px}
+.zone p{color:#51617e;font-size:14px;margin-top:6px}.zone button{padding:3px 7px;min-height:34px;font-size:14px}
+input[type=checkbox]{accent-color:#315ff7}#clock{font-variant-numeric:tabular-nums;font-weight:650}
+@media(max-width:860px){.grid{grid-template-columns:minmax(0,1fr)}.box{padding:14px}button{font-size:14px}main{padding:16px 0}.stat{grid-template-columns:repeat(4,1fr)}.stat div{padding:8px}.tools{gap:6px}}
+</style>
+<main>
+<header><div><div class="tag">Agent Plaza　/　本地视频</div><h1>客流回放</h1></div><button id="close">结束回放</button></header>
+<div class="grid">
+<section class="box">
+<div class="tools">
+<button id="door" aria-pressed="false">画门线</button><button id="flip" disabled>反转进店方向</button>
+<button id="zone" aria-pressed="false">添加区域</button><button id="done" disabled>完成区域</button>
+<button id="undo" disabled>撤销一点</button><button id="clear">清空标定</button>
+</div>
+<canvas width="1024" height="576" aria-label="视频与标定画布"></canvas>
+<p id="guide">可先画门线和统计区域，或直接分析画面人数。视频仅在本机处理。</p>
+<div class="row"><span id="clock">00:00</span><label><input id="heat" type="checkbox"> 近 5 分钟停留热力</label>
+<button id="run" disabled>开始分析</button></div>
+<p role="status" id="status">正在读取视频…</p>
+</section>
+<aside class="box">
+<h2>本次回放</h2>
+<div class="stat"><div>画面人数<strong id="now">—</strong></div><div>最高人数<strong id="peak">—</strong></div>
+<div>进店人次<strong id="in">—</strong></div><div>出店人次<strong id="out">—</strong></div></div>
+<h2>区域统计</h2><div id="zones"></div>
+<p class="muted" id="empty">点「添加区域」，在画面上依次点选边界。</p>
+</aside></div></main>
+<script src="ui"></script>
+</html>

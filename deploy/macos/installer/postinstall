@@ -1,0 +1,29 @@
+#!/bin/bash
+# 安装到当前启动卷。引导文件只交给当前图形登录用户，应用导入钥匙串后自行移除。
+set -euo pipefail
+[[ "$3" = / ]] || { echo "请安装到当前启动卷"; exit 1; }
+cd "$(dirname "$0")"
+[[ -f demo.config ]]
+if ! grep -q '^ALIBABA_API_KEY=' demo.config; then exit 0; fi
+account="$(stat -f%Su /dev/console)"
+# 无窗口的安装回归使用固定假值和 Actions 的本地测试账号。
+if grep -qx 'ALIBABA_API_KEY=ci-demo-alibaba' demo.config && id runner >/dev/null 2>&1; then
+  account=runner
+fi
+case "$account" in root|loginwindow|_mbsetupuser|"") echo '请登录 Mac 桌面后再安装'; exit 1;; esac
+uid=$(id -u "$account")
+# 所有用户目录操作均降权后执行，防止把 root 权限交给用户可控路径。
+/usr/bin/sudo -H -u "$account" /bin/sh -ec '
+  umask 077
+  folder="$HOME/Library/Application Support/Agent Plaza"
+  mkdir -p "$folder"
+  cd "$folder"
+  chmod 700 .
+  temp=$(mktemp .bootstrap.XXXXXXXX)
+  cat > "$temp"
+  chmod 600 "$temp"
+  mv -f "$temp" bootstrap.env
+' <demo.config
+if ! grep -qx 'ALIBABA_API_KEY=ci-demo-alibaba' demo.config; then
+  /bin/launchctl asuser "$uid" /usr/bin/sudo -H -u "$account" /usr/bin/open "/Applications/Agent Plaza.app" || echo '请从应用程序打开 Agent Plaza'
+fi

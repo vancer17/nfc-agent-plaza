@@ -1,9 +1,9 @@
-// Invoked under a per-work Linux flock. Never start OCC in its default profile.
+/** 每件作品持有独立的进程锁。仅使用私有目录运行剪辑引擎和渲染器。 */
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { edit, EditError, seedTimeline, view } from './timeline.mjs';
@@ -185,10 +185,25 @@ async function run() {
       // can exceed Linux's sun_path limit, so use the caller's short /tmp dir.
       const renderTemp = await mkdtemp(join(dirname(req.resultFile), 'r-'));
       try {
+        // macOS 发行包预先编译渲染网页。每个任务独占素材链接，避免并发改写或污染安装目录。
+        const source = join(process.cwd(), 'plaza-render');
+        const bundle = join(renderTemp, 'bundle');
+        const prebuilt = await present(join(source, 'index.html'));
+        if (prebuilt) {
+          await mkdir(join(bundle, 'media'), { recursive: true });
+          // 目录需按用户权限新建，避免继承只读安装目录的模式而无法写入、清理任务素材。
+          for (const entry of await readdir(source, { recursive: true, withFileTypes: true })) {
+            const file = join(entry.parentPath, entry.name);
+            const output = join(bundle, relative(source, file));
+            if (entry.isDirectory()) await mkdir(output, { recursive: true });
+            else if (entry.isFile()) await copy(file, output);
+          }
+        }
         await exec(process.execPath, ['--import', 'tsx', 'cli/main.ts', 'render', head.project, '--out', target, '--resolution', req.preview ? '480p' : '720p', '--from', '0f', '--to', total + 'f', '--fps', '30', '--codec', 'h264', '--quiet'], {
           cwd: process.cwd(),
           env: {
             ...process.env,
+            ...(prebuilt ? { CC_REMOTION_BUNDLE: bundle } : {}),
             TMPDIR: renderTemp,
             XDG_RUNTIME_DIR: renderTemp,
             HOME: renderTemp

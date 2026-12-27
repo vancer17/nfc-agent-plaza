@@ -57,6 +57,21 @@ enum Runtime {
         return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
+    /// 仅记录菜单栏事件及退出码。每份最多约 1 MiB，保留上一份，不记录进程参数或模型内容。
+    static func record(_ event: String) {
+        let path = logs.appendingPathComponent("service.log").path
+        let fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
+        guard fd >= 0 else { return }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var statInfo = stat()
+        guard fstat(fd, &statInfo) == 0, statInfo.st_uid == getuid(), statInfo.st_nlink == 1,
+              statInfo.st_mode & S_IFMT == S_IFREG, statInfo.st_mode & 0o077 == 0 else { return }
+        let date = ISO8601DateFormatter().string(from: Date())
+        try? file.write(contentsOf: Data((date + "  " + event + "\n").utf8))
+        if statInfo.st_size >= 1024 * 1024 { _ = rename(path, path + ".1") }
+    }
+
     /// 为服务和短任务创建同一运行环境。只有服务进程需要调用模型。
     static func child(_ arguments: [String]) throws -> Process {
         var env = [

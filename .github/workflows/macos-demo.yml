@@ -11,12 +11,13 @@ env:
   MACOSX_DEPLOYMENT_TARGET: "14.0"
 jobs:
   tools:
-    runs-on: macos-26
-    timeout-minutes: 40
+    runs-on: macos-latest
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
         id: ffmpeg
         with:
@@ -29,3 +30,28 @@ jobs:
         run: |
           test "$(uname -m)" = arm64
           swiftc -swift-version 5 -O -target arm64-apple-macos14.0 deploy/macos/app/*.swift -o "$RUNNER_TEMP/AgentPlaza"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24.22.3
+          cache: npm
+      - name: 构建独立工作台
+        env:
+          PLAZA_BUILD_TARGET: macos
+          SHOP_DATA_DIR: ${{ runner.temp }}/isolated/shops
+          A2_DATA_DIR: ${{ runner.temp }}/isolated/media
+        run: |
+          npm ci --no-fund --no-audit
+          node --test scripts/macos/*.test.mjs
+          npm run build
+      - name: 生成无凭证安装模板
+        run: bash scripts/macos/package.sh
+      - name: 在临时 Mac 上装配样例并验证安装、重启、升级及离线扩展
+        run: bash scripts/macos/verify-install.sh
+      - name: 仅保留原始无凭证模板与摘要
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Agent-Plaza-arm64-template
+          path: build/output/
+          compression-level: 0
+          retention-days: 2
+          if-no-files-found: error
