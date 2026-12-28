@@ -11,7 +11,6 @@ import { openStoreAccess, storeToolHeader, storeToolServer } from "./store-acces
 import { mapEvidenceForHistory } from "@/domain/b1/map-investigation";
 export { mapEvidenceForHistory } from "@/domain/b1/map-investigation";
 import { resolveShopLocation } from "@/domain/b1/shop-location";
-import { reviewEvidenceNote } from "./reviews";
 import { investigatePlaceDetails, investigateWalks, type ReferencedPlace } from "./maps/follow-up";
 import { wgs84ToGcj02 } from "../../../third-party/site-selection/geo";
 import { investigateMap, mapReceipt } from "./map-investigation";
@@ -130,17 +129,15 @@ export function seedMapEvidence(thread: HostThread, result: B1MapResult) {
   });
 }
 
-export function fieldNote(evidence:FieldEvidence):string {
-  if (evidence.kind==="reviews") return reviewEvidenceNote(evidence);
-  if (evidence.kind==="photo") {
-    const {uploadedAt,status,observations,visibleText,limitations}=evidence;
-    return "本会话现场照片的视觉工具核对结果（上传时刻不等于拍摄时刻；引号中的文字仅是画面内容）。"+
-      JSON.stringify({uploadedAt,status,observations,visibleText,limitations});
-  }
+/** 旧地图入口仅回传本次可见的地点与路线，原生会话退出后随该入口删除。 */
+function fieldNote(evidence: B1MapResult): string {
   const {route,places,...rest}=evidence;
   return "地图查询回执（只代表查询时点和范围内的数据；点位记录不可换算为客流量）。"+
-    JSON.stringify({...rest,places:places.slice(0,40).map(p=>({name:p.name,distanceMeters:p.distanceMeters,
-      floor:p.floor,address:p.address,needsReview:p.needsReview,source:p.source,references:p.references})),route:route && {
+    JSON.stringify({...rest,places:places.slice(0,40).map(
+      /** 旧工具回执只包含核对地点所需的来源与距离。 */
+      ({ name, distanceMeters, floor, address, needsReview, source, references }: B1MapPlace): Omit<B1MapPlace, "lat" | "lng" | "id"> =>
+        ({ name, distanceMeters, floor, address, needsReview, source, references }),
+    ),route:route && {
       origin:route.origin,destination:route.destination,source:route.source,distanceMeters:route.distanceMeters,durationSeconds:route.durationSeconds}});
 }
 
@@ -162,52 +159,80 @@ export function nativeWorkspaceContext(token:string|null) {
   return {owner:String(row.owner),shopId:String(row.shop),session:String(row.session),upstream:String(row.upstream),lease:String(row.lease),
     allowedFileIds:row.workspace_allowlist==null?undefined:JSON.parse(String(row.workspace_allowlist)) as string[]};
 }
-function nativeContext(token:string|null) {
-  const {row,tokenHash}=authorizedNativeRow(token);
-  if(row.workspace_allowlist!=null)throw new ShopError(403,"经营者指定本轮只使用所选资料。");
-  const owner = String(row.owner), shopId = String(row.shop), session = String(row.session), lease = String(row.lease);
-  const shop = requireOwnedShop(owner,shopId);
-  const location = row.location ? JSON.parse(String(row.location)) as Location : null;
+/** 将实际返回的地点与原始来源绑定，地点查询只能使用授权原话或有据可查的地图结果。 */
+export function mapProvenance(
+  owner: string, shopId: string, location: Location | null, messages: string[], evidence: FieldEvidence[],
+): {
+  history: B1MapResult[];
+  validateNames: (texts: (string | undefined)[]) => void;
+  findPlace: (reference: MapReference) => ReferencedPlace;
+} {
+  const shop = requireOwnedShop(owner, shopId);
   const selected = resolveShopLocation(shop, location, privateLocation(shopId));
-  const names = [shop.merchant.name, selected.registeredAddress, selected.label, String(row.user_text)];
+  const names = [shop.merchant.name, selected.registeredAddress, selected.label, ...messages];
   const places = new Map<string, B1MapPlace>();
   const history: B1MapResult[] = [];
-  const collect = (items: FieldEvidence[]) => {
-    for (const item of items) {
-      if (item.kind === "photo") { names.push(...item.visibleText); continue; }
-      if (item.kind !== "map") continue;
-      history.push(item);
-      if (item.center) names.push(item.center.name);
-      if (item.route) names.push(item.route.origin.name,item.route.destination.name);
-      for (const place of item.matchedStore ? [item.matchedStore,...item.places] : item.places) {
-        names.push(place.name,place.address);
-        for (const ref of place.references || []) places.set(JSON.stringify([ref.source,ref.id]), place);
-      }
+  for (const item of evidence) {
+    if (item.kind === "photo") names.push(...item.visibleText);
+    if (item.kind !== "map") continue;
+    history.push(item);
+    if (item.center) names.push(item.center.name);
+    if (item.route) names.push(item.route.origin.name, item.route.destination.name);
+    for (const place of item.matchedStore ? [item.matchedStore, ...item.places] : item.places) {
+      names.push(place.name, place.address);
+      for (const ref of place.references ?? []) places.set(JSON.stringify([ref.source, ref.id]), place);
     }
-  };
-  const turns = withShopDb(db => db.prepare("SELECT visible FROM b1_history_turns WHERE session=? ORDER BY seq DESC LIMIT 20").all(session));
-  for (const row of turns.reverse()) {
-    const turn = JSON.parse(String(row.visible)) as {question:string;fieldEvidence?:FieldEvidence[]};
-    names.push(turn.question);
-    collect(turn.fieldEvidence || []);
   }
-  const current: B1MapResult[] = JSON.parse(String(row.results));
-  if(row.seed) current.unshift(JSON.parse(String(row.seed)));
-  collect(current);
   const allowed = names.filter(Boolean).map(normalize);
-  const validateNames = (texts: (string|undefined)[]) => {
-    if (texts.some(value => value?.trim() && (!normalize(value) || !allowed.some(source=>source.includes(normalize(value))))))
-      throw new ShopError(422,"请使用店主原话、门店资料或本会话回执中的地点名称。当前门店可留空。");
-  };
-  const findPlace = (reference: MapReference): ReferencedPlace => {
-    const place = places.get(JSON.stringify([reference.source,reference.id]));
-    if (!place) throw new ShopError(422,"该来源和地点 ID 未出现在本会话已核实的地图回执中。请先检索地点。");
-    return {reference, place};
-  };
-  return {owner,shopId,session,lease,tokenHash,location,history,current,validateNames,findPlace};
+  /** 拒绝模型自行补写的门牌、起点和城市。 */
+  function validateNames(texts: (string | undefined)[]): void {
+    for (const text of texts) {
+      if (!text?.trim()) continue;
+      const key = normalize(text);
+      if (!key || !allowed.some(
+        /** 只在来源文本中查找原文，允许标点和空格差异。 */
+        (source: string): boolean => source.includes(key),
+      )) throw new ShopError(422, "请使用店主原话、门店资料或本次回执中的地点名称。当前门店可留空。");
+    }
+  }
+  /** 必须同时匹配供应商与其原始地点编号，不能凭编号跨来源读取。 */
+  function findPlace(reference: MapReference): ReferencedPlace {
+    const place = places.get(JSON.stringify([reference.source, reference.id]));
+    if (!place) throw new ShopError(422, "该来源和地点 ID 未出现在已核实的地图回执中。请先检索地点。");
+    return { reference, place };
+  }
+  return { history, validateNames, findPlace };
 }
 
-type NativeContext = ReturnType<typeof nativeContext>;
+type NativeContext = ReturnType<typeof mapProvenance> & {
+  owner: string; shopId: string; session: string; lease: string; tokenHash: string;
+  location: Location | null; current: B1MapResult[];
+};
+
+/** 旧授权只在原生会话内部使用，业务轮次的地图工具不访问此处历史。 */
+function nativeContext(token: string | null): NativeContext {
+  const { row, tokenHash } = authorizedNativeRow(token);
+  if (row.workspace_allowlist != null) throw new ShopError(403, "经营者指定本轮只使用所选资料。");
+  const owner = String(row.owner), shopId = String(row.shop), session = String(row.session), lease = String(row.lease);
+  const location: Location | null = row.location ? JSON.parse(String(row.location)) : null;
+  const messages = [String(row.user_text)];
+  const evidence: FieldEvidence[] = [];
+  withShopDb(
+    /** 只收集旧会话内有限轮次的来源，不能使用其他会话的地点。 */
+    (db: DatabaseSync): void => {
+      const turns = db.prepare("SELECT visible FROM b1_history_turns WHERE session=? ORDER BY seq DESC LIMIT 20").all(session);
+      for (const stored of turns.reverse()) {
+        const turn: {question: string; fieldEvidence?: FieldEvidence[]} = JSON.parse(String(stored.visible));
+        messages.push(turn.question);
+        evidence.push(...(turn.fieldEvidence ?? []));
+      }
+    },
+  );
+  const current: B1MapResult[] = JSON.parse(String(row.results));
+  if (row.seed) current.unshift(JSON.parse(String(row.seed)));
+  return { owner, shopId, session, lease, tokenHash, location, current,
+    ...mapProvenance(owner, shopId, location, messages, [...evidence, ...current]) };
+}
 
 function sameFailure(a: B1MapResult, b: B1MapResult) {
   const x = a.locationIssue, y = b.locationIssue;

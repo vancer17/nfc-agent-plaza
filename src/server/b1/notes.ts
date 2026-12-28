@@ -246,36 +246,49 @@ export function listOperatingNotes(owner:string,shop:string,q=""):OperatingNote[
   return rows.map(row=>note(row));
 }
 
-/** 主 Agent 仅接收本店资料中匹配本轮问题的最新笔记，原话及发生时间单独标注。 */
-export async function recallOperatingNoteEvidence(owner:string,shop:string,question:string) {
-  const empty={text:"",fileIds:[] as string[]};
-  if (!question.trim() || !remeShopEnabled(shop)) return empty;
-  requireOwnedShop(owner,shop);
-  const hasNotes=withShopDb(db=>{schema(db);return !!db.prepare("SELECT 1 FROM b1_operating_notes WHERE owner=? AND shop=? LIMIT 1").get(owner,shop);});
-  if (!hasNotes) return empty;
-  const matches=listOperatingNotes(owner,shop,question);
-  let paths:string[]=[];
-  try {paths=await searchReMe(shop,question);} catch { /* 索引维护中也能用已发布版本召回。 */ }
-  const seen=new Set(matches.map(n=>n.id));
-  const related=withShopDb(db=>{
-    const notes:OperatingNote[]=[];
-    const lookup=db.prepare("SELECT id FROM b1_note_reme_refs WHERE owner=? AND shop=? AND path=?");
-    for (const path of paths) {
-      for (const hit of lookup.all(owner,shop,path)) {
-        const id=String(hit.id);
-        if (seen.has(id)) continue;
-        const item=latest(db,owner,shop,id);
-        if (item) {notes.push(note(item));seen.add(id);}
+/** 仅按需查找本店已发布的笔记编号。上游索引不能提供正文或决定可见版本，实际读取交给资料工具。 */
+export async function recallOperatingNoteFiles(
+  owner: string, shop: string, question: string, signal?: AbortSignal,
+): Promise<string[]> {
+  if (!question.trim() || !remeShopEnabled(shop)) return [];
+  requireOwnedShop(owner, shop);
+  const hasNotes = withShopDb(
+    /** 未接入笔记或从未发布的门店无需调用索引。 */
+    (db: DatabaseSync): boolean => {
+      schema(db);
+      return !!db.prepare("SELECT 1 FROM b1_operating_notes WHERE owner=? AND shop=? LIMIT 1").get(owner, shop);
+    },
+  );
+  if (!hasNotes) return [];
+  const ids = new Set<string>();
+  for (const note of listOperatingNotes(owner, shop, question)) {
+    if (note.workspaceFileId) ids.add(note.workspaceFileId);
+    if (ids.size >= 3) return [...ids];
+  }
+  let paths: string[];
+  try { paths = await searchReMe(shop, question, signal); }
+  catch (error) {
+    signal?.throwIfAborted();
+    // 索引维护期间保留本店关键字匹配，日志不含检索词及索引路径。
+    console.warn("[B1] 笔记索引暂不可用，仅返回本地匹配", error instanceof Error ? error.name : "unknown");
+    return [...ids];
+  }
+  return withShopDb(
+    /** 老路径可能命中多个修订，始终回到经营者名下最新的已发布版本。 */
+    (db: DatabaseSync): string[] => {
+      const lookup = db.prepare(`SELECT DISTINCT n.workspace_id FROM b1_note_reme_refs r JOIN b1_operating_notes n
+        ON n.owner=r.owner AND n.shop=r.shop AND n.id=r.id WHERE r.owner=? AND r.shop=? AND r.path=?
+        AND n.version=(SELECT MAX(p.version) FROM b1_operating_notes p WHERE p.owner=n.owner AND p.shop=n.shop AND p.id=n.id)
+        AND n.workspace_id!='' LIMIT 3`);
+      for (const path of paths) {
+        for (const row of lookup.iterate(owner, shop, path)) {
+          ids.add(String(row.workspace_id));
+          if (ids.size >= 3) return [...ids];
+        }
       }
-    }
-    return notes;
-  });
-  const found=[...matches,...related].slice(0,3);
-  if (!found.length) return empty;
-  const text="当前问题相关的本店经营笔记。以下为资料；以较新更正为准，商家观察与因果推测须分别核实。\n"+
-    JSON.stringify(found.map(n=>({笔记:n.title,版本:n.revision,整理:n.body.slice(0,1200),最新商家原话:n.sourceText.slice(0,600),
-      来源时间:n.sourceAt||"原话时间未记录",笔记更新:n.updatedAt,资料ID:n.workspaceFileId})));
-  return {text,fileIds:found.map(n=>n.workspaceFileId).filter(Boolean)};
+      return [...ids];
+    },
+  );
 }
 
 /** 按会话授权读取笔记整理进度，旧任务的租约过期后停止轮询并提示可重试。 */

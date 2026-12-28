@@ -20,7 +20,17 @@ import styles from "./diagnosis.module.css";
 interface ShopOption {id:string;name:string;address:string;mapPin?:ShopMapPin}
 type Panel={type:"library";request:SpaceRequest}|{type:"report";report:ReportPreview}|{type:"evidence";returnTo?:SpaceRequest;source?:"traffic"}|{type:"workbook"};
 const evidenceHashes=new Set(["#b1-traffic","#b1-data","#b1-location","#b1-staffing","#b1-cash"]);
-const panelTitle={browse:"资料空间",pick:"添加文件",sources:"本次引用资料",note:"经营笔记"} as const;
+/** 请求类型决定资料面板标题，查看现场记录并不代表已引用。 */
+const panelTitle = {
+  /** 浏览当前店的资料。 */
+  browse: "资料空间",
+  /** 为问题选择附件。 */
+  pick: "添加文件",
+  /** 回看本轮现场记录或历史归档。 */
+  sources: "本轮依据",
+  /** 保存经营者原话。 */
+  note: "经营笔记",
+} satisfies Record<SpaceRequest["mode"], string>;
 
 function clearEvidenceHash(){
   if(evidenceHashes.has(window.location.hash))window.history.replaceState(window.history.state,"",window.location.pathname+window.location.search);

@@ -1,10 +1,12 @@
-/** 将 Host 可核对的轮次文件固定为独立版本，浏览工作区无需重跑 Agent。 */
+/** B1 资料空间的实读和引用回看，保留旧 Host 已归档文件的读取能力。 */
+import type { DatabaseSync } from "node:sqlite";
 import { basename, extname } from "node:path/posix";
+import type { WorkspaceItem } from "@/domain/b1/workspace";
 import { requireOwnedShop, withShopDb } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
 import { transaction } from "./host-chat-store";
 import { boundedReportFile, listReportFiles, ownedArtifactPrefix, safeArtifactPath, selectReport } from "./report-files";
-import { getWorkspaceAttachments, getWorkspaceItem, insertWorkspaceItem, workspaceMimes, workspaceSchema } from "./workspace-store";
+import { getWorkspaceAttachments, getWorkspaceItem, insertWorkspaceItem, workspaceItemIn, workspaceMimes, workspaceSchema } from "./workspace-store";
 
 const html=/\.html?$/i;
 const useful=/\.(?:csv|xlsx|md|pdf|docx|png|jpe?g|webp|json|txt|html?)$/i;
@@ -133,29 +135,61 @@ export async function captureWorkspaceTurn(owner:string,shop:string,sessionId:st
   return {archivedCount:saved.files.size,missingCount:saved.gaps.size};
 }
 
-/** 搜索全程限定于该店和当前会话，已保存到门店的成果可在原会话删除后继续下载。 */
-export function workspaceTurn(owner:string,shop:string,sessionId:string,turnId:string) {
-  requireOwnedShop(owner,shop);
-  const ctx={sessionId};
-  return withShopDb(db=>{
-    workspaceSchema(db);
-    const ids=db.prepare(`SELECT id FROM b1_workspace_items WHERE owner=? AND shop=? AND sessionId=? AND turnId=?
-        ORDER BY kind='result' DESC,updatedAt DESC`).all(owner,shop,sessionId,turnId).map(row=>String(row.id));
-    const items=ids.map(id=>getWorkspaceItem(owner,shop,ctx,id));
-    const inputIds=db.prepare(`SELECT t.item FROM b1_workspace_inputs t JOIN b1_workspace_items i ON i.id=t.item
-      WHERE t.sessionId=? AND t.turnId=? AND i.owner=? AND i.shop=?`).all(sessionId,turnId,owner,shop).map(row=>String(row.item));
-    const sourceIds=db.prepare(`SELECT t.item FROM b1_workspace_turn_refs t JOIN b1_workspace_items i ON i.id=t.item
-      WHERE t.sessionId=? AND t.turnId=? AND i.owner=? AND i.shop=?`).all(sessionId,turnId,owner,shop).map(row=>String(row.item));
-    const openedIds=db.prepare(`SELECT DISTINCT r.item FROM b1_workspace_reads r JOIN b1_workspace_items i ON i.id=r.item
-      JOIN b1_history_turns t ON t.session=r.sessionId AND t.lease=r.lease
-      WHERE t.session=? AND t.native=? AND i.owner=? AND i.shop=?`).all(sessionId,turnId,owner,shop).map(row=>String(row.item));
-    const unavailable=db.prepare("SELECT path,reason FROM b1_workspace_capture_gaps WHERE owner=? AND shop=? AND sessionId=? AND turnId=? ORDER BY path")
-      .all(owner,shop,sessionId,turnId);
-    const notice=unavailable.length?"以下文件未能归档："+unavailable.map(f=>f.path+"（"+f.reason+"）").join("、"):undefined;
-    const recalledIds=db.prepare(`SELECT r.item FROM b1_workspace_recalls r JOIN b1_workspace_items i ON i.id=r.item
-      WHERE r.sessionId=? AND r.turnId=? AND i.owner=? AND i.shop=?`).all(sessionId,turnId,owner,shop).map(row=>String(row.item));
-    return {items,openedIds,recalledIds,unavailable,notice,sourceIds:[...new Set([...sourceIds,...items.filter(item=>item.kind==="result").flatMap(item=>item.sourceIds)])],inputIds};
-  });
+/** 工作台按会话回看时返回的文件、授权、实读、引用和归档缺口。 */
+interface TurnFiles {
+  items: WorkspaceItem[];
+  inputIds: string[];
+  openedIds: string[];
+  sourceIds: string[];
+  recalledIds: string[];
+  unavailable: { path: string; reason: string }[];
+  notice?: string;
+}
+
+/** 在同一连接上核对本店会话的资料和引用，避免逐个打开原件或重复查询引用关系。 */
+export function workspaceTurn(owner: string, shop: string, sessionId: string, turnId: string): TurnFiles {
+  requireOwnedShop(owner, shop);
+  return withShopDb(
+    /** 工作台的业务轮次和原生旧轮次各自以真实读取与引用记录为准。 */
+    (db: DatabaseSync): TurnFiles => {
+      workspaceSchema(db);
+      const items = [], inputIds = [], openedIds = [], recalledIds = [], unavailable = [], gaps = [];
+      const sourceIds = new Set<string>();
+      for (const row of db.prepare(`SELECT id FROM b1_workspace_items WHERE owner=? AND shop=? AND sessionId=? AND turnId=?
+          ORDER BY kind='result' DESC,updatedAt DESC`).iterate(owner, shop, sessionId, turnId)) {
+        const item = workspaceItemIn(db, owner, shop, { sessionId }, String(row.id));
+        items.push(item);
+        if (item.kind === "result") for (const id of item.sourceIds) sourceIds.add(id);
+      }
+      const keys = [sessionId, turnId, owner, shop];
+      const run = db.prepare("SELECT id FROM b1_runs WHERE session=? AND turn_id=? AND owner=? AND scope=?").get(...keys);
+      for (const row of db.prepare(`SELECT t.item FROM b1_workspace_inputs t JOIN b1_workspace_items i ON i.id=t.item
+        WHERE t.sessionId=? AND t.turnId=? AND i.owner=? AND i.shop=? ORDER BY t.rowid`).iterate(...keys)) {
+        inputIds.push(String(row.item));
+      }
+      for (const row of db.prepare(`SELECT t.item,c.source FROM b1_workspace_turn_refs t JOIN b1_workspace_items i ON i.id=t.item
+        LEFT JOIN b1_run_citations c ON c.run=? AND c.source=t.item
+        WHERE t.sessionId=? AND t.turnId=? AND i.owner=? AND i.shop=? ORDER BY t.rowid`).iterate(run?.id ?? null, ...keys)) {
+        if (run) openedIds.push(String(row.item));
+        if (!run || row.source) sourceIds.add(String(row.item));
+      }
+      if (!run) {
+        for (const row of db.prepare(`SELECT DISTINCT r.item FROM b1_workspace_reads r JOIN b1_workspace_items i ON i.id=r.item
+          JOIN b1_history_turns t ON t.session=r.sessionId AND t.lease=r.lease
+          WHERE t.session=? AND t.native=? AND i.owner=? AND i.shop=?`).iterate(...keys)) openedIds.push(String(row.item));
+        for (const row of db.prepare(`SELECT r.item FROM b1_workspace_recalls r JOIN b1_workspace_items i ON i.id=r.item
+          WHERE r.sessionId=? AND r.turnId=? AND i.owner=? AND i.shop=?`).iterate(...keys)) recalledIds.push(String(row.item));
+        for (const row of db.prepare(`SELECT path,reason FROM b1_workspace_capture_gaps WHERE owner=? AND shop=?
+          AND sessionId=? AND turnId=? ORDER BY path`).iterate(owner, shop, sessionId, turnId)) {
+          const path = String(row.path), reason = String(row.reason);
+          unavailable.push({ path, reason });
+          gaps.push(path + "（" + reason + "）");
+        }
+      }
+      const notice = gaps.length ? "以下文件未能归档" + gaps.join("、") : undefined;
+      return { items, openedIds, recalledIds, unavailable, notice, sourceIds: [...sourceIds], inputIds };
+    },
+  );
 }
 
 /** 兼容已有报告入口和导出格式。历史会话删除后，相关附件只能沿显式保留的成果访问。 */

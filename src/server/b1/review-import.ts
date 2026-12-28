@@ -82,19 +82,29 @@ function mergeRecord(previous: ReviewRecord, record: ReviewRecord, line: number)
 export interface ReviewRowSource {
   id: string; externalStore: string; url: string; line: number; rawScore: string;
 }
-export function normalizeReviewRows(rows: Row[], shop: string, shopName: string,
-  onSource?: (record: ReviewRecord, source: ReviewRowSource) => void) {
+type Summary = Pick<ReviewEvidence, "total" | "written" | "dated" | "start" | "end" | "duplicates" | "otherStore" |
+  "omitted" | "draft" | "anonymousRows" | "sources" | "additionalSources" | "namedStore">;
+
+/** 将逐条原始评价归一、排除草稿并按来源去重。仅附件模式不匹配门店资料，只在表内按门店标识区分记录。 */
+export function normalizeReviewRows(rows: Row[], shop: string, shopName: string | null,
+  onSource?: (record: ReviewRecord, source: ReviewRowSource) => void): { records: ReviewRecord[]; summary: Summary } {
+  if (!rows.length) throw new ShopError(422, "工作表中没有逐条评价。");
   const keys=identify(Object.keys(rows[0]));
   const fingerprint=hash(JSON.stringify(rows));
-  const text=(row: Row,field: keyof typeof columns) => String(row[keys[field] ?? ""] ?? "").trim();
-  const value=(row: Row,field: keyof typeof columns) => row[keys[field] ?? ""];
+  /** 按已识别列提取原始值，编号仍需做类型和精度校验。 */
+  const value = (row: Row, field: keyof typeof columns): SheetCell | undefined => row[keys[field] ?? ""];
+  /** 仅去除首尾空白，原话正文与平台编号不做分词。 */
+  const text = (row: Row, field: keyof typeof columns): string => String(value(row, field) ?? "").trim();
   const records=new Map<string,ReviewRecord>();
   let duplicates=0,otherStore=0,omitted=0,draft=0;
-  const namedStore=rows.some(row=>text(row,"shop") || text(row,"b1Shop"));
+  const namedStore = rows.some(
+    /** 部分记录已有门店标记时，常规单店导入排除无法确认归属的行。 */
+    (row: Row): boolean => Boolean(text(row, "shop") || text(row, "b1Shop")),
+  );
   const platformStores=new Map<string,Set<string>>();
   for (const [index,row] of rows.entries()) {
     const rowShop=text(row,"shop"),b1Shop=text(row,"b1Shop");
-    if ((b1Shop && b1Shop!==shop) || (rowShop && normalized(rowShop)!==normalized(shopName)) || (namedStore && !b1Shop && !rowShop)) {
+    if (shopName !== null && ((b1Shop && b1Shop!==shop) || (rowShop && normalized(rowShop)!==normalized(shopName)) || (namedStore && !b1Shop && !rowShop))) {
       otherStore++;continue;
     }
     const source=text(row,"source") || "未注明来源";
@@ -111,8 +121,9 @@ export function normalizeReviewRows(rows: Row[], shop: string, shopName: string,
     const original=text(row,"text"),stars=rating(value(row,"stars"));
     if (!original && stars===null) {omitted++;continue;}
     const id=boundedId(value(row,"id"),index+2);
-    const ref=id ? "P-"+hash(JSON.stringify([shop,sourceKey==="未注明来源"?fingerprint:sourceKey,id]))
-      : "F-"+hash(JSON.stringify([shop,fingerprint,index]));
+    const partition = shopName === null ? [fingerprint, b1Shop, normalized(rowShop)] : shop;
+    const ref=id ? "P-"+hash(JSON.stringify([partition,sourceKey==="未注明来源"?fingerprint:sourceKey,id]))
+      : "F-"+hash(JSON.stringify([partition,fingerprint,index]));
     const record: ReviewRecord={ref,source,channel:channel(source,type),date:day(value(row,"date")),stars,text:original,hasPlatformId:!!id};
     onSource?.(record, { id, externalStore, url: text(row,"url"), line: index + 2, rawScore: text(row,"stars") });
     const previous=records.get(ref);
@@ -123,12 +134,24 @@ export function normalizeReviewRows(rows: Row[], shop: string, shopName: string,
     : "表内没有可分析的逐条评价或星级。请提供已发表评价或店内实际反馈，并核对「评价内容」「评分」列。");
   const result=[...records.values()];
   const sourceCounts=new Map<string,number>();
-  for(const row of result) sourceCounts.set(row.source,(sourceCounts.get(row.source)??0)+1);
-  const dates=result.map(row=>row.date).filter((d):d is string=>!!d).sort();
-  const counts=[...sourceCounts].map(([name,count])=>({name,count})).sort((a,b)=>b.count-a.count || a.name.localeCompare(b.name));
-  const summary:Pick<ReviewEvidence,"total"|"written"|"dated"|"start"|"end"|"duplicates"|"otherStore"|"omitted"|"draft"|"anonymousRows"|"sources"|"additionalSources"|"namedStore">={
-    total:result.length,written:result.filter(row=>row.text).length,dated:dates.length,start:dates[0]??null,end:dates.at(-1)??null,
-    duplicates,otherStore,omitted,draft,anonymousRows:result.filter(row=>!row.hasPlatformId).length,
+  let written = 0, anonymousRows = 0;
+  const dates: string[] = [];
+  for (const row of result) {
+    sourceCounts.set(row.source, (sourceCounts.get(row.source) ?? 0) + 1);
+    if (row.date) dates.push(row.date);
+    if (row.text) written++;
+    if (!row.hasPlatformId) anonymousRows++;
+  }
+  dates.sort();
+  const counts: Summary["sources"] = [];
+  for (const [name, count] of sourceCounts) counts.push({ name, count });
+  counts.sort(
+    /** 高频来源优先，相同数量按名称稳定排序。 */
+    (a: Summary["sources"][number], b: Summary["sources"][number]): number => b.count - a.count || a.name.localeCompare(b.name),
+  );
+  const summary: Summary = {
+    total:result.length,written,dated:dates.length,start:dates[0]??null,end:dates.at(-1)??null,
+    duplicates,otherStore,omitted,draft,anonymousRows,
     sources:counts.slice(0,16),additionalSources:Math.max(0,counts.length-16),namedStore,
   };
   return {records:result,summary};

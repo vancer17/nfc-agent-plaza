@@ -62,10 +62,54 @@ export const clarificationSchema = questions.refine(
 /** SSE 和历史记录可直接恢复的待答事项。 */
 export type Clarification = z.infer<typeof clarificationSchema>;
 
-/** 已核验的商户可见依据，摘要只供展示。 */
-const sourceSchema = z.strictObject({ id: nonblank, name: nonblank, summary: nonblank });
-/** 单次读取在历史和当前轮次内共用的依据摘要。 */
+/** 资料使用程度从低到高排列，文件已提供并不代表读过或引用过。 */
+const sourceStage = z.enum([
+  /** 经营者选入，仅授予本轮访问权限。 */
+  "provided",
+  /** 工具检索到目录条目，尚未读取内容。 */
+  "searched",
+  /** 工具已实际读取资料或获得计算结果。 */
+  "read",
+  /** 已核对本轮读取记录并明确引用。 */
+  "cited",
+]);
+
+/** 服务端确认的依据快照。文件按版本编号回看，独立计算结果各有自己的来源编号。 */
+export const sourceSchema = z.strictObject({
+  id: nonblank,
+  name: nonblank,
+  summary: nonblank,
+  stage: sourceStage.optional(),
+  fileId: z.uuid().optional(),
+  fileName: nonblank.optional(),
+  version: z.int().positive().optional(),
+  sheet: nonblank.optional(),
+  metric: nonblank.optional(),
+  resultId: z.uuid().optional(),
+  details: z.array(nonblank).max(8).optional(),
+  truncated: z.boolean().optional(),
+  limitations: z.array(nonblank).optional(),
+});
+/** 当前轮次和已存历史共用的来源摘要。未记录使用程度的旧摘要只显示原文。 */
 export type ChatSource = z.infer<typeof sourceSchema>;
+
+/** 按来源编号更新完整快照。迟到的较低阶段不能覆盖引用，同一文件的多次计算分别保留。 */
+export function mergeChatSource(sources: readonly ChatSource[] | undefined, source: ChatSource): ChatSource[] {
+  const result = sources?.slice() ?? [];
+  const index = result.findIndex(
+    /** 同名文件和相同工作表都不能作为结果身份。 */
+    (item: ChatSource): boolean => item.id === source.id,
+  );
+  if (index < 0) {
+    result.push(source);
+  } else {
+    const previous = result[index].stage;
+    if (!previous || (source.stage && sourceStage.options.indexOf(source.stage) >= sourceStage.options.indexOf(previous))) {
+      result[index] = source;
+    }
+  }
+  return result;
+}
 
 /** 已归档报告的可用格式，预览与下载地址按业务轮次生成。 */
 const reportSchema = z.strictObject({

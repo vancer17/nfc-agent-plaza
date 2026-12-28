@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { chatEventSchema, clientRunSchema, evidenceScopeSchema, type ChatEvent, type Clarification, type ClientRun } from "@/domain/b1/chat";
+import { chatEventSchema, mergeChatSource, clientRunSchema, evidenceScopeSchema, type ChatEvent, type Clarification, type ClientRun } from "@/domain/b1/chat";
 import { executionLimits } from "@/domain/b1/execution";
 import type { HistoryExchange } from "@/domain/b1/history";
 import { withShopDb } from "@/server/shops/store";
@@ -37,7 +37,23 @@ export function chatSchema(db: DatabaseSync): void {
       digest TEXT NOT NULL, PRIMARY KEY(run,attempt,event_key));
     CREATE TABLE IF NOT EXISTS b1_run_tools(
       run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, call_id TEXT NOT NULL, digest TEXT NOT NULL,
-      result TEXT, PRIMARY KEY(run,call_id));`);
+      result TEXT, PRIMARY KEY(run,call_id));
+    -- 临时页签仅在本次尝试内有效，文件内容位于工作台的私有临时目录。
+    CREATE TABLE IF NOT EXISTS b1_run_datasets(
+      id TEXT PRIMARY KEY, run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE,
+      file_id TEXT NOT NULL, version INTEGER NOT NULL, sheet TEXT NOT NULL, UNIQUE(run,file_id,sheet));
+    -- 结果保留版本化的计算参数、口径、实际覆盖及不可变来源，与会话一起删除。
+    CREATE TABLE IF NOT EXISTS b1_run_results(
+      id TEXT PRIMARY KEY, run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE,
+      operation TEXT NOT NULL, revision INTEGER NOT NULL, parameters TEXT NOT NULL, receipt TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS b1_results_run ON b1_run_results(run);
+    -- 现场证据与引用独立于展示文案，凭证回收后仍可通过授权会话核验。
+    CREATE TABLE IF NOT EXISTS b1_run_evidence(
+      run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, id TEXT NOT NULL, payload TEXT NOT NULL,
+      PRIMARY KEY(run,id));
+    CREATE TABLE IF NOT EXISTS b1_run_citations(
+      run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, source TEXT NOT NULL,
+      PRIMARY KEY(run,source));`);
 }
 
 /** 一次原子变更的连接范围。只接收同步仓储操作，不跨网络请求持有锁。 */
@@ -103,15 +119,17 @@ export function append(db: DatabaseSync, run: string, event: ChatEvent): void {
 }
 
 /** 进度、依据和正文按同一事件投影到历史，刷新后可见内容与事件回放一致。 */
-export function publish(db: DatabaseSync, run: Run, event: Extract<ChatEvent, { type: "delta" | "progress" | "source" }>): void {
+export function publish(db: DatabaseSync, run: Run, event: Extract<ChatEvent, { type: "delta" | "progress" | "source" | "evidence" }>): void {
   const visible = exchange(run);
   if (event.type === "delta") {
     if (visible.answer.length + event.text.length > 32768) throw new ShopError(413, "回答超过本轮长度限制。");
     visible.answer += event.text;
   } else if (event.type === "progress") {
     visible.progress.push({ kind: event.kind ?? "stage", text: event.text, tool: event.tool });
+  } else if (event.type === "evidence") {
+    (visible.fieldEvidence ??= []).push(event.evidence);
   } else {
-    (visible.sources ??= []).push(event.source);
+    visible.sources = mergeChatSource(visible.sources, event.source);
   }
   run.visible = JSON.stringify(visible);
   db.prepare("UPDATE b1_runs SET visible=? WHERE id=?").run(run.visible, run.id);
@@ -153,6 +171,7 @@ export function finish(db: DatabaseSync, run: Run, outcome: Outcome): void {
     outcome.status === "waiting" ? JSON.stringify(outcome.question) : null, run.session,
   );
   db.prepare("DELETE FROM b1_run_tools WHERE run=?").run(run.id);
+  db.prepare("DELETE FROM b1_run_datasets WHERE run=?").run(run.id);
 }
 
 /** 单轮只允许派发前安全重领。已派发的临时线程不可恢复，保留部分答案并提示重新发起。 */

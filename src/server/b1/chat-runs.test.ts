@@ -5,6 +5,7 @@ import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import ExcelJS from "exceljs";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { POST as execute } from "@/app/api/internal/b1/execution/route";
@@ -18,8 +19,9 @@ import { clientRunSchema, clarificationSchema, type Clarification, type ClientRu
 import { clarificationTool, jobSchema, storeToolHeader, type Job, type RunReport } from "@/domain/b1/execution";
 import { createShop, withShopDb } from "@/server/shops/store";
 import * as shopHttp from "@/server/shops/http";
-import { getWorkspaceItem, saveWorkspaceUpload } from "./workspace-store";
-import { historyDetail } from "./history";
+import { getWorkspaceItem, saveWorkspaceNote, saveWorkspaceUpload } from "./workspace-store";
+import { workspaceTurn } from "./workspace-artifacts";
+import { deleteHistory, historyDetail } from "./history";
 import { findRun } from "./chat-runs";
 import { claimJob } from "./chat-execution";
 import { merchantSupplement } from "./chat-supplement";
@@ -325,7 +327,10 @@ it("带文件只答第二题，保持题目和选项归属，不继承上一轮�
     expect(tools).not.toMatch(/get_store_overview|get_business_records/);
     await report(job, 1, started);
     expect(await tool(job.access, "open_workspace_file", { id: hidden.id })).toContain("请选择");
-    expect(await tool(job.access, "open_workspace_file", { id: file.id })).toContain("173");
+    const catalog = await tool(job.access, "open_workspace_file", { id: file.id });
+    const page = z.object({ data: z.object({ sheets: z.array(z.object({ datasetId: z.uuid() })) }) }).parse(JSON.parse(catalog));
+    const { datasetId } = page.data.sheets[0];
+    expect(await tool(job.access, "describe_dataset", { datasetId })).toContain("173");
     expect(await tool(job.access, "get_business_records")).not.toContain("经营者填报");
     await report(job, 2, done);
     const detail = historyDetail(owner, shop, sessionId);
@@ -404,4 +409,164 @@ it("设备退出后既有诊断流停止发送结果",
     await writer.write(new Uint8Array([2]));
     expect((await next).done).toBe(true);
   },
+);
+
+it("仅附件通过真实 MCP 核对第二页取消率，复用同轮结果并回看已引用的准确版本",
+  /** 首页和未选资料各含干扰值，页签目录不算实读，临时表与业务结果的生命周期彼此独立。 */
+  async (): Promise<void> => {
+    const draftId = randomUUID();
+    const book = new ExcelJS.Workbook();
+    book.addWorksheet("首页").addRows([["预约", "取消"], [982671, 98765]]);
+    book.addWorksheet("预约明细").addRows([
+      ["日期", "渠道", "预约", "取消"], ["2026-11-23", "线上", 50, 4], ["2026-11-23", "门店", 30, 2],
+      ["2026-11-30", "线上", 60, 8], ["2026-11-30", "门店", 40, 2],
+    ]);
+    book.addWorksheet("编码说明").addRows([["名称", "单位"], ["取消", "笔"]]);
+    book.addWorksheet("公式页").addRows([["公式"], [{ formula: "1+1", result: 2 }]]);
+    const file = await saveWorkspaceUpload(owner, shop, { draftId },
+      new File([await book.xlsx.writeBuffer()], "预约.xlsx"), "session", randomUUID());
+    saveWorkspaceNote(owner, shop, { noteId: randomUUID(), title: "预约秘密", revision: 1, markdown: "892317" });
+    const run = await accept({ draftId, message: "比较两周取消率", workspaceFileIds: [file.id],
+      period: "lastWeek", asOf: "2026-12-08T04:00:00.000Z" });
+    const job = await claim();
+    expect(await tool(job.access)).not.toMatch(/get_store_overview|investigate_store_area|inspect_field_photo/);
+    await report(job, 1, started);
+    const search = await tool(job.access, "search_workspace", { query: "预约" });
+    expect(search).toContain("预约.xlsx");
+    expect(search).not.toMatch(/预约秘密|892317/);
+    const opened = await tool(job.access, "open_workspace_file", { id: file.id });
+    const catalog = z.object({ data: z.object({ sheets: z.array(z.object({ sheet: z.string(), datasetId: z.uuid().optional() })) }) })
+      .parse(JSON.parse(opened));
+    expect(catalog.data.sheets).toHaveLength(4);
+    expect(JSON.parse(opened).data).not.toHaveProperty("sample");
+    expect(await tool(job.access, "cite_sources", { ids: [file.id] })).toContain("只能引用");
+    const { datasetId } = catalog.data.sheets[1];
+    const fields = await tool(job.access, "describe_dataset", { datasetId });
+    expect(fields).toContain("渠道");
+    expect(fields).not.toMatch(/982671|98765|892317/);
+    const args = { datasetId, periodField: "c1", groupBy: ["c2"], metric: { kind: "ratioOfSums", numerator: "c4", denominator: "c3" } };
+    const result = await tool(job.access, "compare_periods", args, "compare");
+    const { resultId } = z.object({ resultId: z.uuid() }).parse(JSON.parse(result));
+    expect(JSON.parse(result)).toMatchObject({
+      status: "ready", sourceRefs: [{ fileId: file.id, version: 1, sheet: "预约明细", datasetId }],
+      data: { total: {
+        previous: { numerator: 6, denominator: 80, value: 7.5 }, current: { numerator: 10, denominator: 100, value: 10 },
+        change: 2.5, numeratorChange: 4,
+      }, groups: [{ group: { c2: "线上" }, numeratorChange: 4 }, { group: { c2: "门店" }, numeratorChange: 0 }] },
+    });
+    expect(await tool(job.access, "compare_periods", { ...args, includeTotals: true,
+      previous: { start: "2026-11-23T00:00:00+08:00", end: "2026-11-30T00:00:00+08:00" },
+      current: { start: "2026-11-30T00:00:00+08:00", end: "2026-12-07T00:00:00+08:00" },
+    })).toBe(result);
+    expect(await tool(job.access, "cite_sources", { ids: [resultId, randomUUID()] })).toContain("只能引用");
+    expect(await tool(job.access, "cite_sources", { ids: [resultId] })).toContain(file.id);
+    await report(job, 2, done);
+    expect(await tool(job.access, "compare_periods", args)).toBe("已撤权");
+    const [turn] = historyDetail(owner, shop, run.sessionId).turns;
+    expect(turn.sources).toMatchObject([
+      { id: file.id, stage: "cited" }, { sheet: "预约明细", stage: "read" },
+      { resultId, stage: "cited", sheet: "预约明细", version: 1, metric: expect.stringContaining("取消") },
+    ]);
+    expect(turn.sources?.[2].details?.join(" ")).toContain("2.5");
+    expect(turn.sources?.[0].limitations?.join(" ")).toContain("公式页");
+    expect(workspaceTurn(owner, shop, run.sessionId, turn.turnId ?? "")).toMatchObject({
+      inputIds: [file.id], openedIds: [file.id], sourceIds: [file.id],
+    });
+    withShopDb(
+      /** 归档结果可复核，单次调用缓存和原始工作表引用均已撤销。 */
+      (db: DatabaseSync): void => {
+        expect(db.prepare("SELECT sum(used) n FROM b1_model_usage").get()?.n).toBe(1);
+        expect(db.prepare("SELECT operation FROM b1_run_results WHERE run=? ORDER BY rowid").all(run.runId))
+          .toEqual([{ operation: "describe_dataset" }, { operation: "compare_periods" }]);
+        expect(db.prepare("SELECT id FROM b1_run_datasets WHERE run=?").all(run.runId)).toEqual([]);
+        expect(db.prepare("SELECT call_id FROM b1_run_tools WHERE run=?").all(run.runId)).toEqual([]);
+      },
+    );
+    await cleanupSnapshots();
+    expect(readdirSync(join(dir, "b1-runs"))).toEqual([]);
+    await accept({ sessionId: run.sessionId, message: "再看这份资料", workspaceFileIds: [file.id] });
+    const fresh = await claim();
+    expect(fresh.prompt).not.toContain(resultId);
+    await report(fresh, 1, started);
+    expect(await tool(fresh.access, "describe_dataset", { datasetId })).toContain("本轮已打开");
+    expect(await tool(fresh.access, "cite_sources", { ids: [resultId] })).toContain("只能引用");
+    await report(fresh, 2, { kind: "failed", reason: "runtime" });
+    await accept({ sessionId: run.sessionId, message: "刚才那张表是哪一张？", evidenceScope: "store" });
+    const followup = await claim();
+    expect(JSON.parse(followup.prompt).上次核对的工作表).toEqual([
+      { id: file.id, version: 1, title: "预约.xlsx", sheet: "预约明细" },
+    ]);
+    expect(followup.prompt).not.toContain(datasetId);
+    await report(followup, 1, started);
+    await report(followup, 2, done);
+    await deleteHistory(owner, shop, run.sessionId);
+    withShopDb(
+      /** 所有原件和持久化回执都跟随私有业务会话清除。 */
+      (db: DatabaseSync): void => {
+        expect(db.prepare("SELECT id FROM b1_run_results WHERE id=?").get(resultId)).toBeUndefined();
+        expect(db.prepare("SELECT id FROM b1_workspace_items WHERE id=?").get(file.id)).toBeUndefined();
+      },
+    );
+  }, 30000,
+);
+
+it("读取资料后修订笔记，重放相同调用也不能取回未授权旧版，通用方法按需获取",
+  /** 搜索、正文、明确引用和缓存分别检查最新可见版本；查阅方法不塑造经营证据。 */
+  async (): Promise<void> => {
+    const note = { noteId: randomUUID(), title: "营业说明", revision: 1, markdown: "旧版营业时间" };
+    const file = saveWorkspaceNote(owner, shop, note);
+    const run = await accept({ message: "核对营业说明" });
+    const job = await claim();
+    await report(job, 1, started);
+    expect(await tool(job.access, "search_workspace", { query: "营业说明" })).toContain(file.id);
+    const open = { id: file.id };
+    expect(await tool(job.access, "open_workspace_file", open, "doc")).toContain("旧版营业时间");
+    const current = saveWorkspaceNote(owner, shop, { ...note, revision: 2, markdown: "新版营业时间" });
+    expect(await tool(job.access, "open_workspace_file", open, "doc")).toContain("请选择");
+    expect(await tool(job.access, "open_workspace_file", open)).toContain("请选择");
+    expect(await tool(job.access, "cite_sources", { ids: [file.id] })).toContain("请选择");
+    expect(await tool(job.access, "open_workspace_file", { id: current.id })).toContain("新版营业时间");
+    for (const method of ["b1-review-reputation", "b1-growth-pulse"]) {
+      const guide = await tool(job.access, "get_analysis_method", { method });
+      expect(guide).toContain("方法来源");
+      expect(guide).not.toMatch(/Host|上传路径|__b1_maps__/);
+    }
+    await report(job, 2, done);
+    const [turn] = historyDetail(owner, shop, run.sessionId).turns;
+    expect(workspaceTurn(owner, shop, run.sessionId, turn.turnId ?? "")).toMatchObject({
+      openedIds: expect.arrayContaining([file.id, current.id]), sourceIds: [],
+    });
+    expect(turn.sources).toHaveLength(2);
+  },
+);
+
+it("无法提取的原件显示真实限制，再次搜索不覆盖缺口或伪造实读",
+  /** 通过真实 MCP 读取损坏文件和长文本，验证片段续读与回看、失败文件不可引用。 */
+  async (): Promise<void> => {
+    const draftId = randomUUID(), ids = [];
+    for (const file of [new File(["损坏的压缩包"], "损坏.xlsx"), new File(["缺少文字层"], "损坏.pdf"),
+      new File(["甲".repeat(3499) + "🌱第二段"], "说明.txt")]) {
+      ids.push((await saveWorkspaceUpload(owner, shop, { draftId }, file, "session", randomUUID())).id);
+    }
+    const run = await accept({ draftId, message: "核对资料", workspaceFileIds: ids });
+    const job = await claim();
+    await report(job, 1, started);
+    for (const id of ids.slice(0, 2)) {
+      const opened = await tool(job.access, "open_workspace_file", { id });
+      expect(JSON.parse(opened)).toMatchObject({ status: "unavailable", limitations: [expect.any(String)] });
+      expect(await tool(job.access, "cite_sources", { ids: [id] })).toContain("只能引用");
+    }
+    const first = await tool(job.access, "open_workspace_file", { id: ids[2] });
+    expect(JSON.parse(first)).toMatchObject({ status: "partial", data: { nextOffset: 3499 }, truncated: true });
+    const rest = await tool(job.access, "open_workspace_file", { id: ids[2], offset: 3499 });
+    expect(JSON.parse(rest).data.text).toBe("🌱第二段");
+    await tool(job.access, "search_workspace", { query: "" });
+    await report(job, 2, done);
+    const [turn] = historyDetail(owner, shop, run.sessionId).turns;
+    expect(turn.sources).toMatchObject([
+      { stage: "searched", limitations: [expect.any(String)] }, { stage: "searched", limitations: [expect.any(String)] },
+      { stage: "read", truncated: true },
+    ]);
+    expect(workspaceTurn(owner, shop, run.sessionId, turn.turnId ?? "").openedIds).toEqual([ids[2]]);
+  }, 15000,
 );

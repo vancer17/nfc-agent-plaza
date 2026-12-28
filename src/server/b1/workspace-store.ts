@@ -9,7 +9,7 @@ import { requireOwnedShop, withShopDb } from "@/server/shops/store";
 import { chatSchema } from "./chat-store";
 import { transaction } from "./host-chat-store";
 
-import { workspaceFileLimit, workspaceMimes } from "@/domain/b1/workspace";
+import { workspaceFileLimit, workspaceKinds, workspaceMimes, workspaceScopes } from "@/domain/b1/workspace";
 export { workspaceFileLimit, workspaceMimes };
 export interface WorkspaceContext { sessionId?: string; draftId?: string; via?: string }
 interface Meta {
@@ -123,21 +123,50 @@ export function listWorkspace(owner:string,shop:string,ctx:WorkspaceContext,scop
     return rows.map(row=>toItem(db,shop,row,ctx));
   });
 }
-export function getWorkspaceItem(owner:string,shop:string,ctx:WorkspaceContext,id:string):WorkspaceItem {
-  requireOwnedShop(owner,shop); validContext(ctx);
-  return withShopDb(db=>{workspaceSchema(db); return toItem(db,shop,visibleRow(db,owner,shop,ctx,id),ctx);});
+/** 在调用方的授权连接内解析文件版本和可回看的来源，不读取原件。 */
+export function workspaceItemIn(db: DatabaseSync, owner: string, shop: string, ctx: WorkspaceContext, id: string): WorkspaceItem {
+  return toItem(db, shop, visibleRow(db, owner, shop, ctx, id), ctx);
 }
-export function getWorkspaceAttachments(owner:string,shop:string,ctx:WorkspaceContext,ids:string[]) {
-  requireOwnedShop(owner,shop); validContext(ctx);
-  return withShopDb(db=>{
-    workspaceSchema(db);
-    return [...new Set(ids)].map(id=>{
-      const row=visibleRow(db,owner,shop,ctx,id);
-      const blob=db.prepare("SELECT bytes FROM b1_workspace_blobs WHERE digest=?").get(row.digest);
-      if (!blob) throw new ShopError(410,"该版本的原件已不可用。");
-      return {item:toItem(db,shop,row,ctx),bytes:Buffer.from(blob.bytes as Uint8Array)};
-    });
-  });
+
+/** 由已授权的门店和会话复查实际版本，下载与工具读取共用相同的可见性条件。 */
+export function workspaceBytesIn(db: DatabaseSync, owner: string, shop: string, ctx: WorkspaceContext, id: string): Buffer {
+  const row = visibleRow(db, owner, shop, ctx, id);
+  const bytes = db.prepare("SELECT bytes FROM b1_workspace_blobs WHERE digest=?").get(row.digest)?.bytes;
+  if (!(bytes instanceof Uint8Array)) throw new ShopError(410, "该版本的原件已不可用。");
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+
+/** 查询当前用户可打开的单份资料版本。 */
+export function getWorkspaceItem(owner: string, shop: string, ctx: WorkspaceContext, id: string): WorkspaceItem {
+  requireOwnedShop(owner, shop);
+  validContext(ctx);
+  return withShopDb(
+    /** 文件元数据和来源关系来自同一个门店库连接。 */
+    (db: DatabaseSync): WorkspaceItem => {
+      workspaceSchema(db);
+      return workspaceItemIn(db, owner, shop, ctx, id);
+    },
+  );
+}
+
+/** 浏览器预览和下载只取已授权版本，避免重复加载同一份原件。 */
+export function getWorkspaceAttachments(
+  owner: string, shop: string, ctx: WorkspaceContext, ids: string[],
+): { item: WorkspaceItem; bytes: Buffer }[] {
+  requireOwnedShop(owner, shop);
+  validContext(ctx);
+  return withShopDb(
+    /** 单连接逐份核验当前原件归属和字节内容。 */
+    (db: DatabaseSync): { item: WorkspaceItem; bytes: Buffer }[] => {
+      workspaceSchema(db);
+      return [...new Set(ids)].map(
+        /** 标题及预览链接与文件内容指向同一编号。 */
+        (id: string): { item: WorkspaceItem; bytes: Buffer } => ({
+          item: workspaceItemIn(db, owner, shop, ctx, id), bytes: workspaceBytesIn(db, owner, shop, ctx, id),
+        }),
+      );
+    },
+  );
 }
 
 /** 原件与解析产物分开，重试沿用原操作标识。 */
@@ -238,25 +267,38 @@ export function releaseWorkspaceDraft(owner:string,shop:string,draftId:string,se
   });});
 }
 
-/** 只向原生工具返回少量匹配资料；经营笔记也可按正文找到，完整文件按需打开。 */
-export function searchWorkspaceForAgent(owner:string,shop:string,sessionId:string,query:string,kind?:WorkspaceKind,allowedFileIds?:readonly string[]) {
-  requireOwnedShop(owner,shop);
-  return withShopDb(db=>{
-    workspaceSchema(db);assertSession(db,owner,shop,sessionId);
-    const keyword=query.trim().slice(0,160);
-    const allowlist=allowedFileIds===undefined?null:JSON.stringify(allowedFileIds);
-    return db.prepare(`SELECT i.id,i.title,i.kind,i.scope,i.size,i.version,i.updatedAt,i.mime
-      FROM b1_workspace_items i WHERE i.owner=? AND i.shop=? AND (i.scope='shop' OR i.sessionId=?)
-        AND (? IS NULL OR i.id IN (SELECT value FROM json_each(?)))
-        AND (? IS NULL OR i.kind=?) AND (instr(lower(i.title),lower(?))>0 OR
-          (i.kind='note' AND EXISTS(SELECT 1 FROM b1_workspace_blobs b WHERE b.digest=i.digest
-             AND instr(lower(CAST(b.bytes AS TEXT)),lower(?))>0)))
-        AND (? IS NOT NULL OR i.sourceNoteId IS NULL OR NOT EXISTS(SELECT 1 FROM b1_workspace_items n
-          WHERE n.shop=i.shop AND n.owner=i.owner AND n.sourceNoteId=i.sourceNoteId AND n.version>i.version
-            AND (n.scope='shop' OR n.sessionId=?)))
-      ORDER BY instr(lower(i.title),lower(?))>0 DESC,i.updatedAt DESC LIMIT 10`)
-      .all(owner,shop,sessionId,allowlist,allowlist,kind??null,kind??null,keyword,keyword,allowlist,sessionId,keyword);
-  });
+const directoryEntry = z.strictObject({
+  id: z.uuid(), title: z.string(), kind: z.enum(workspaceKinds), scope: z.enum(workspaceScopes),
+  size: z.int().nonnegative(), version: z.int().positive(), updatedAt: z.string(), mime: z.string(),
+});
+
+/** 按当前会话和可选文件清单搜索有限的目录项。额外一条只用于判断结果是否被截断。 */
+export function searchWorkspaceForAgent(
+  owner: string, shop: string, sessionId: string, query: string, kind?: WorkspaceKind,
+  allowedFileIds?: readonly string[], limit: 10 | 11 = 10,
+): z.infer<typeof directoryEntry>[] {
+  requireOwnedShop(owner, shop);
+  return withShopDb(
+    /** 目录不传正文，只允许在可见的笔记中匹配内容。 */
+    (db: DatabaseSync): z.infer<typeof directoryEntry>[] => {
+      workspaceSchema(db);
+      assertSession(db, owner, shop, sessionId);
+      const keyword=query.trim().slice(0,160);
+      const allowlist=allowedFileIds===undefined?null:JSON.stringify(allowedFileIds);
+      const rows = db.prepare(`SELECT i.id,i.title,i.kind,i.scope,i.size,i.version,i.updatedAt,i.mime
+        FROM b1_workspace_items i WHERE i.owner=? AND i.shop=? AND (i.scope='shop' OR i.sessionId=?)
+          AND (? IS NULL OR i.id IN (SELECT value FROM json_each(?)))
+          AND (? IS NULL OR i.kind=?) AND (instr(lower(i.title),lower(?))>0 OR
+            (i.kind='note' AND EXISTS(SELECT 1 FROM b1_workspace_blobs b WHERE b.digest=i.digest
+               AND instr(lower(CAST(b.bytes AS TEXT)),lower(?))>0)))
+          AND (? IS NOT NULL OR i.sourceNoteId IS NULL OR NOT EXISTS(SELECT 1 FROM b1_workspace_items n
+            WHERE n.shop=i.shop AND n.owner=i.owner AND n.sourceNoteId=i.sourceNoteId AND n.version>i.version
+              AND (n.scope='shop' OR n.sessionId=?)))
+        ORDER BY instr(lower(i.title),lower(?))>0 DESC,i.updatedAt DESC LIMIT ?`)
+        .all(owner,shop,sessionId,allowlist,allowlist,kind??null,kind??null,keyword,keyword,allowlist,sessionId,keyword,limit);
+      return z.array(directoryEntry).parse(rows);
+    },
+  );
 }
 
 /** 工具实际打开过的资料区别于用户附加和报告明确引用。 */
@@ -297,27 +339,15 @@ export function bindRunFiles(
   }
 }
 
-/** 仅查询本轮实际选中的可见版本。目录不读取文件内容，正文预览限制字节数并登记实际读取的版本。 */
-export function runFiles(db: DatabaseSync, owner: string, shop: string, sessionId: string, turnId: string, id?: string):
-  { id: string; title: string; version: number; text?: string; truncated?: boolean }[] {
+/** 只为当前轮的不可变版本生成模型可见目录。文件字节必须由授权工具另行读取。 */
+export function runFiles(db: DatabaseSync, owner: string, shop: string, sessionId: string, turnId: string):
+  { id: string; title: string; version: number; mime: string }[] {
   const items = [];
-  const selected = db.prepare(`SELECT item FROM b1_workspace_inputs WHERE sessionId=? AND turnId=?
-    AND (? IS NULL OR item=?) ORDER BY rowid`).all(sessionId, turnId, id ?? null, id ?? null);
+  const selected = db.prepare("SELECT item FROM b1_workspace_inputs WHERE sessionId=? AND turnId=? ORDER BY rowid")
+    .all(sessionId, turnId);
   for (const row of selected) {
-    const file = visibleRow(db, owner, shop, { sessionId }, String(row.item));
-    const info = { id: file.id, title: file.title, version: file.version };
-    if (!id) items.push(info);
-    else {
-      if (!file.mime.startsWith("text/") && file.mime !== "application/json") {
-        throw new ShopError(422, "这份文件暂不支持文本预览，请选用 CSV 或纯文本。");
-      }
-      const limit = 12000;
-      const bytes = db.prepare("SELECT substr(bytes,1,?) content FROM b1_workspace_blobs WHERE digest=?").get(limit, file.digest)?.content;
-      if (!(bytes instanceof Uint8Array)) throw new ShopError(410, "当前版本原件不可用。");
-      db.prepare("INSERT OR IGNORE INTO b1_workspace_turn_refs(sessionId,turnId,item) VALUES(?,?,?)")
-        .run(sessionId, turnId, file.id);
-      items.push({ ...info, text: new TextDecoder().decode(bytes, { stream: file.size > limit }), truncated: file.size > limit });
-    }
+    const { id, title, version, mime } = visibleRow(db, owner, shop, { sessionId }, String(row.item));
+    items.push({ id, title, version, mime });
   }
   return items;
 }

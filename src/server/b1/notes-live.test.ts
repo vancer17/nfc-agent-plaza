@@ -9,7 +9,7 @@ import { claimThread,createThread,markActive,releaseThread } from "./host-chat-s
 import { linkWorkspaceRecall } from "./workspace-store";
 import { archivedWorkspacePath,workspaceTurn } from "./workspace-artifacts";
 import { containsInventedDate } from "./notes-reme";
-import { listOperatingNotes, recallOperatingNoteEvidence, saveOperatingNote, type OperatingNote } from "./notes";
+import { listOperatingNotes, recallOperatingNoteFiles, saveOperatingNote, type OperatingNote } from "./notes";
 
 it.skipIf(process.env.B1_NOTES_LIVE!=="1")("店主口述、时间更正和跨会话检索使用相同来源并保留历史版本",
 /** 由显式保存与版本号更正驱动真实提炼，仅允许使用指定的独立验收环境。 */
@@ -57,11 +57,11 @@ async (): Promise<void> => {
   expect(listOperatingNotes(owner,shop)[0].workspaceFileId).toBe(b.workspaceFileId);
   releaseThread(session,null,correctedTurn,"done");
   const other=createThread({owner,shop,datasource:"accept",period:"week"},"test-"+randomUUID());
-  const recall=await recallOperatingNoteEvidence(owner,shop,"上周末取消可能跟施工有关吗？");
-  expect(recall.text).toContain("周三");expect(recall.text).toContain("版本");expect(recall.fileIds).toEqual([b.workspaceFileId]);
+  const recall=await recallOperatingNoteFiles(owner,shop,"上周末取消可能跟施工有关吗？");
+  expect(recall).toEqual([b.workspaceFileId]);
   const question="上周末取消可能跟施工有关吗？";
   markActive(other,"third",{question,answer:"",progress:[],recordedAt:new Date().toISOString()});
-  linkWorkspaceRecall(owner,shop,other.id,"third",recall.fileIds);
+  linkWorkspaceRecall(owner,shop,other.id,"third",recall);
   const evidence=workspaceTurn(owner,shop,other.id,"third");
   expect(evidence.recalledIds).toEqual([b.workspaceFileId]);expect(evidence.inputIds).toEqual([]);expect(evidence.sourceIds).toEqual([]);
   const opened=archivedWorkspacePath(owner,shop,other.id,"third","uploads/"+b.workspaceFileId+".md");
@@ -75,5 +75,5 @@ async (): Promise<void> => {
     (): OperatingNote[] => listOperatingNotes("different-owner", shop),
   ).toThrow();
   console.info("[ReMe 验收]",JSON.stringify({first:a.body.slice(0,480),corrected:b?.body.slice(0,650),version:b?.revision,
-    replaySame:listOperatingNotes(owner,shop)[0].workspaceFileId===b.workspaceFileId,privateShopVisible:false,thirdSession:other.id,recall:recall.text.slice(0,900)}));
+    replaySame:listOperatingNotes(owner,shop)[0].workspaceFileId===b.workspaceFileId,privateShopVisible:false,thirdSession:other.id,recalled:recall.length}));
 },420000);

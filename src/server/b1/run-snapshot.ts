@@ -78,12 +78,12 @@ export async function cleanupSnapshots(): Promise<void> {
       const active = db.prepare("SELECT 1 FROM b1_runs WHERE id=? AND attempt=? AND tool_hash IS NOT NULL AND until_ms>?");
       const stale = [];
       for (const file of files) {
-        const match = /^([0-9a-f-]{36})-(\d+)\.sqlite(?:\.[0-9a-f-]{36}(?:-journal)?)?$/.exec(file);
+        const match = /^([0-9a-f-]{36})-(\d+)\.(?:datasets|sqlite(?:\.[0-9a-f-]{36}(?:-journal)?)?)$/.exec(file);
         if (match && !active.get(match[1], Number(match[2]), Date.now())) stale.push(file);
         if (stale.length >= 32) break;
       }
       return stale;
     },
   );
-  for (const file of expired) await rm(join(dir, file), { force: true });
+  for (const file of expired) await rm(join(dir, file), { force: true, recursive: file.endsWith(".datasets") });
 }

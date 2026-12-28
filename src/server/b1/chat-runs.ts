@@ -16,7 +16,7 @@ import {
 import { currentScope, type chatContext } from "./group-scope";
 import { historyTitle } from "./host-chat-store";
 import { validAsOf, validPeriod } from "./validation";
-import { bindRunFiles, bindWorkspaceDraftIn } from "./workspace-store";
+import { bindRunFiles, bindWorkspaceDraftIn, runFiles } from "./workspace-store";
 
 /** 单轮可见性始终从当前经营者与门店范围校验，不能凭运行编号直接读取。 */
 function owned(db: DatabaseSync, owner: string, scope: string, id: string): Run {
@@ -81,6 +81,14 @@ export function acceptChatRun(
       db.prepare("UPDATE b1_sessions SET status='running',pending=NULL,updated_at=? WHERE id=?").run(created, session);
       append(db, id, { type: "session", sessionId: session, workspaceFileIds: effective.files });
       const run = readRun(db, id);
+      if (effective.files.length) {
+        for (const file of runFiles(db, owner, scope, session, turn)) {
+          publish(db, run, { type: "source", source: {
+            id: file.id, fileId: file.id, fileName: file.title, version: file.version, name: "所选资料",
+            stage: "provided", summary: "已选入本轮，尚未读取内容。",
+          } });
+        }
+      }
       publish(db, run, { type: "progress", kind: "stage", text: "已收到问题，等待执行诊断" });
       return clientView(run);
     },

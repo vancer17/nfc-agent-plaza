@@ -14,7 +14,9 @@ function paste(input:HTMLElement,files:File[],text=""){
 }
 afterEach(()=>{sessionStorage.clear();vi.unstubAllGlobals();props.onSend.mockClear();});
 
-it("普通粘贴保留原生文本，图文混合替换选区，重复的剪贴板表示只上传一次，发送稳定引用",async()=>{
+it("普通粘贴保留原生文本，图文混合替换选区，重复的剪贴板表示只上传一次，发送稳定引用",
+  /** 验证从剪贴板选入本轮的附件只在上传成功后提交。 */
+  async (): Promise<void> => {
   let finish!:(response:Response)=>void;
   const request=vi.fn<typeof fetch>().mockReturnValue(new Promise(resolve=>{finish=resolve;}));
   vi.stubGlobal("fetch",request);render(<ReplyComposer {...props}/>);
@@ -23,7 +25,7 @@ it("普通粘贴保留原生文本，图文混合替换选区，重复的剪贴�
   fireEvent.change(box,{target:{value:"原说明"}});box.setSelectionRange(1,2);
   expect(paste(box,[photo()],"有图")).toBe(false);
   expect(box).toHaveValue("原有图明");
-  const tray=screen.getByRole("group",{name:"本次引用资料"});
+  const tray=screen.getByRole("group",{name:"本轮所选资料"});
   expect(tray.compareDocumentPosition(box)&Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(screen.getByRole("button",{name:"发送经营问题"})).toBeDisabled();
   await waitFor(()=>expect(request).toHaveBeenCalledTimes(1));
@@ -82,14 +84,16 @@ it("批量文件不会越过八份和两项并发，移除已取消任务后迟�
   expect(screen.queryByText("行8.txt")).toBeNull();
 });
 
-it("两份附件并发逆序返回时，提交仍沿用店主原来的选取顺序",async()=>{
+it("两份附件并发逆序返回时，提交仍沿用店主原来的选取顺序",
+  /** 验证与上传顺序无关的选中列表和最终提交编号。 */
+  async (): Promise<void> => {
   const pending:Array<(r:Response)=>void>=[];
   vi.stubGlobal("fetch",vi.fn(()=>new Promise<Response>(resolve=>pending.push(resolve))));
   render(<ReplyComposer {...props}/>);
   paste(screen.getByRole("textbox"),[photo(),pdf()]);
   await waitFor(()=>expect(pending).toHaveLength(2));
   pending[1](received("账单.pdf"));await screen.findByRole("button",{name:"移除 账单.pdf"});
-  const tray=screen.getByRole("group",{name:"本次引用资料"});
+  const tray=screen.getByRole("group",{name:"本轮所选资料"});
   expect(within(tray).getByRole("button",{name:"取消上传 门头.png"}).compareDocumentPosition(
     within(tray).getByRole("link",{name:"账单.pdf"}))&Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   pending[0](received("门头.png"));await screen.findByRole("button",{name:"预览 门头.png"});
@@ -103,7 +107,7 @@ it("澄清草稿中按实际顺序预览图片，移除仅影响本次附件",
   const refs=[{id:"a",title:"门头.png",mime:"image/png",url:"/current/a"},{id:"b",title:"店内.png",mime:"image/png",url:"/current/b"}];
   sessionStorage.setItem(props.storageKey,JSON.stringify({references:refs,responses:[{questionId:"first",choiceIds:[],text:"入口在西侧"}]}));
   render(<ReplyComposer {...props} question={question}/>);
-  const box=screen.getByRole("textbox"),tray=screen.getByRole("group",{name:"本次引用资料"});
+  const box=screen.getByRole("textbox"),tray=screen.getByRole("group",{name:"本轮所选资料"});
   expect(tray.compareDocumentPosition(box)&Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   fireEvent.click(screen.getByRole("button",{name:"预览 店内.png"}));
   const dialog=await screen.findByRole("dialog",{name:"图片查看器"});

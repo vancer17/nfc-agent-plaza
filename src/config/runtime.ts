@@ -346,6 +346,23 @@ export function getServerRuntimeConfig() {
   } as const;
 }
 
+/** 现场视觉进程只继承必需的代理和证书设置，沿用统一视觉配置，不传入其他服务凭据。 */
+export function getB1VisionProcessConfig(): { python: string; env: NodeJS.ProcessEnv } | null {
+  const { storage, ai } = getServerRuntimeConfig();
+  const { apiKey, baseUrl, model } = ai.b1Vision;
+  if (!apiKey) return null;
+  const child: NodeJS.ProcessEnv = {
+    NODE_ENV: process.env.NODE_ENV, LANG: "C.UTF-8", PATH: process.env.PATH,
+    B1_VISION_API_KEY: apiKey, B1_VISION_BASE_URL: baseUrl, B1_VISION_MODEL: model, QWEN_MM_CHAT_TIMEOUT: "30",
+  };
+  for (const name of ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "https_proxy", "http_proxy",
+    "all_proxy", "no_proxy", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"]) {
+    const value = env(name);
+    if (value) child[name] = value;
+  }
+  return { python: storage.b1VisionPython, env: child };
+}
+
 /** 读取连镜生成服务的密钥文件与环境覆盖；缺文件或字段不全时返回 null，由业务入口给出用户提示。 */
 export function getA2LianjingConfig() {
   const runtime = getServerRuntimeConfig();

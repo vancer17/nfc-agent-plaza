@@ -1,7 +1,8 @@
+/** B1 提问草稿中的待上传和已选文件。这里展示店主的选择，助手的实际引用由业务事件确认。 */
 /* eslint-disable @next/next/no-img-element -- 草稿原件与私有文件预览直接使用受授权的 URL。 */
 "use client";
 
-import {useEffect,useRef,useState} from "react";
+import {useEffect,useRef,useState,type ReactElement} from "react";
 import {AlertCircle,ImageOff,LoaderCircle,RotateCw,X} from "lucide-react";
 import {pendingOriginal,type PendingFile} from "./composer-uploads";
 import {AttachmentIcon,PhotoViewer,mediaEndpoint,type Photo} from "./turn-media";
@@ -35,7 +36,7 @@ interface Props {
   onRemove:(id:string)=>void;onCancel:(id:string)=>void;onRetry:(id:string)=>void;
 }
 /** 一条草稿按用户选择顺序展示附件，排队与已上传的条目共用同一位置。 */
-export function DraftAttachments({files,jobs,shopId,getLocation,onRemove,onCancel,onRetry}:Props) {
+export function DraftAttachments({files,jobs,shopId,getLocation,onRemove,onCancel,onRetry}:Props): ReactElement | null {
   const [view,setView]=useState<{id:string;photos:Photo[]}>();
   const [thumbnailErrors,setThumbnailErrors]=useState<string[]>([]);
   const resources=useRef<string[]>([]);
@@ -79,8 +80,10 @@ export function DraftAttachments({files,jobs,shopId,getLocation,onRemove,onCance
     setView({id,photos});
   }
   if(!entries.length && !view)return null;
-  return <><div className={css.tray} aria-label="本次引用资料" role="group">
-    {entries.map(entry=>{
+  return <><div className={css.tray} aria-label="本轮所选资料" role="group">
+    {entries.map(
+      /** 按草稿顺序呈现单个条目的预览、重试、移除或取消操作。 */
+      (entry: Entry): ReactElement => {
       const saved=entry.kind==="saved"?entry.file:undefined,job=entry.kind==="pending"?entry.file:undefined;
       const id=entry.file.id,name=saved?.title??job!.name,picture=isPhoto(entry);
       return <div className={css.draftItem} key={entry.file.order??id} data-attachment={id}>
@@ -93,8 +96,10 @@ export function DraftAttachments({files,jobs,shopId,getLocation,onRemove,onCance
         {job&&!job.error&&<span className={css.uploadMark} role="status" aria-label={"正在上传 "+name}><LoaderCircle size={13}/></span>}
         {job?.error&&<button type="button" className={css.retryUpload} onClick={()=>onRetry(id)}
           aria-label={"重试上传 "+name} title={job.error}><RotateCw size={12}/>重试</button>}
-        <button type="button" className={css.remove} onClick={()=>saved?onRemove(id):onCancel(id)}
-          aria-label={(saved?"移除 ":"取消上传 ")+name} title={saved?"移除本条消息的引用":"取消上传"}><X size={12}/></button>
+        <button type="button" className={css.remove} onClick={
+          /** 只移除当前草稿内的选择，原件继续保留。 */
+          (): void => saved ? onRemove(id) : onCancel(id)
+        } aria-label={(saved?"移除 ":"取消上传 ")+name} title={saved?"从本轮移除":"取消上传"}><X size={12}/></button>
       </div>;
     })}
   </div>{jobs.some(job=>job.error)&&<div className={css.uploadErrors} role="status">{jobs.filter(job=>job.error).map(job=>

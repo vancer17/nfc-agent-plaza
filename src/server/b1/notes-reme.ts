@@ -1,6 +1,6 @@
 /** 按服务端已绑定的门店访问 ReMe。只接受由其实际生成、可读取的 Markdown。 */
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { shopDataRoot } from "@/server/shops/store";
@@ -13,23 +13,25 @@ export function remeShopEnabled(shop:string) {
   return shop===getServerRuntimeConfig().b1.remeShopId;
 }
 
-async function job(shop:string,action:string,body:Record<string,unknown>,canRetry=true):Promise<z.infer<typeof responseSchema>> {
+/** 向本店笔记服务提交具备超时和取消边界的任务；仅自动整理允许一次相同键重试。 */
+async function job(shop:string,action:string,body:Record<string,unknown>,canRetry=true,signal?:AbortSignal):Promise<z.infer<typeof responseSchema>> {
   const workspace=join(shopDataRoot(),"reme",createHash("sha256").update(shop).digest("hex"));
   const port=getServerRuntimeConfig().b1.remePort;
   if (!remeShopEnabled(shop)) throw new ShopError(503,"这家门店尚未接入经营笔记服务。");
   let res:Response;
   try {
-    const token=readFileSync(join(workspace,".access"),"utf8").trim();
+    const timeout=AbortSignal.timeout(action==="auto_memory"?95000:8000);
+    const token=(await readFile(join(workspace,".access"),{encoding:"utf8",signal})).trim();
     res=await fetch("http://127.0.0.1:"+port+"/"+action,{method:"POST",redirect:"error",cache:"no-store",
       headers:{"Content-Type":"application/json","X-ReMe-API-Token":token},
-      body:JSON.stringify(body),signal:AbortSignal.timeout(action==="auto_memory"?95000:8000)});
+      body:JSON.stringify(body),signal:signal?AbortSignal.any([signal,timeout]):timeout});
   } catch { throw new ShopError(503,"经营笔记服务暂时不可用或整理超时，请重试。"); }
   if (!res.ok) throw new ShopError(502,"经营笔记服务未完成此次请求，请重试。");
   const parsed=responseSchema.safeParse(await res.json());
   // 模型偶发生成非法工具参数。ReMe 对已完成的相同键可重放，失败的请求可以同键重试。
   if (canRetry && action==="auto_memory" && parsed.success && !parsed.data.success &&
     typeof parsed.data.answer==="string" && /function\.arguments.{0,90}JSON format/i.test(parsed.data.answer)) {
-    return job(shop,action,body,false);
+    return job(shop,action,body,false,signal);
   }
   if (!parsed.success || !parsed.data.success) throw new ShopError(502,"经营笔记整理失败，尚未保存为门店资料。");
   return parsed.data;
@@ -76,7 +78,10 @@ export function containsInventedDate(body:string,sources:NoteSource[]) {
 }
 
 /** 返回检索到的上游引用，发布版本和门店归属由应用账本重新核对。 */
-export async function searchReMe(shop:string,question:string) {
-  const value=await job(shop,"search",{query:question,limit:8});
-  return z.array(z.object({path:z.string()})).parse(value.metadata?.results || []).map(hit=>hit.path);
+export async function searchReMe(shop:string,question:string,signal?:AbortSignal):Promise<string[]> {
+  const value=await job(shop,"search",{query:question,limit:8},false,signal);
+  return z.array(z.object({path:z.string()})).max(8).parse(value.metadata?.results || []).map(
+    /** 只保留待核验的索引路径。 */
+    (hit:{path:string}):string=>hit.path,
+  );
 }

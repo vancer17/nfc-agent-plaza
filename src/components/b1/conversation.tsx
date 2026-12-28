@@ -4,8 +4,9 @@
 import { useContext, useEffect, useId, useRef, useState, type MutableRefObject, type ReactElement, type ReactNode } from "react";
 import { Answer } from "./answer";
 import { InputFiles } from "./turn-media";
+import { TurnSources } from "./turn-sources";
 import { ArrowUpRight, ChartNoAxesCombined, ChevronRight, Database, NotebookPen, Square, Terminal } from "lucide-react";
-import type { ChatEvent, ChatSource, ClientRun } from "@/domain/b1/chat";
+import { mergeChatSource, type ChatEvent, type ClientRun } from "@/domain/b1/chat";
 import type {ShopMapPin} from "@/domain/shops";
 import type {FieldEvidence,HistoryExchange,ProgressEntry,ProgressItem} from "@/domain/b1/history";
 import type { B1LocationInput, B1Period } from "@/domain/b1/diagnosis";
@@ -265,7 +266,7 @@ export function Conversation(props:Props):ReactElement {
             }
             break;
           case "source":
-            turn.sources = [...(turn.sources ?? []), event.source];
+            turn.sources = mergeChatSource(turn.sources, event.source);
             break;
           case "evidence":turn.fieldEvidence=[...(turn.fieldEvidence??[]),event.evidence];break;
           case "delta":turn.answer+=event.text;break;
@@ -393,7 +394,7 @@ export function Conversation(props:Props):ReactElement {
     {header}
     {!thread.turns.length?<div className={styles.welcome}>
       <h2>{shopId?"想了解门店的哪些经营情况？":"想比较各家门店的哪些表现？"}</h2>
-      {enabled?<><p>{shopId?"直接提问，也可以附上文本或 CSV 文件。":"可对比各店的客流、顾客反馈和经营变化。"}</p>
+      {enabled?<><p>{shopId?"直接提问，也可以附上表格、文本或照片。":"可对比各店的客流、顾客反馈和经营变化。"}</p>
         <div className={styles.prompts}>{(shopId ? prompts : acrossShopPrompts(period)).map(
           /** 推荐问题与手动输入共用表单，不能绕过附件范围和未完成的上传。 */
           (prompt: string): ReactElement =>
@@ -413,12 +414,18 @@ export function Conversation(props:Props):ReactElement {
         /** 在同一视图呈现历史和正在订阅的轮次，操作只依赖业务回执。 */
         (turn:Exchange,i:number):ReactElement=>{
         const running=busy && i===thread.turns.length-1;
-        const hasFiles=!!shopId && Boolean(turn.workspaceFileIds?.length || turn.fieldEvidence?.some(item=>item.kind==="photo"));
+        // 只有未绑定运行编号的旧照片缺少附件记录。新运行检索的照片不能放进店主原话。
+        const legacyEvidence = turn.runId ? undefined : turn.fieldEvidence;
+        const hasFiles = !!shopId && Boolean(turn.workspaceFileIds?.length || legacyEvidence?.some(
+          /** 从原有现场记录恢复旧轮次的上传照片。 */
+          (item: FieldEvidence): boolean => item.kind === "photo",
+        ));
         const showQuestion=turn.question && !(hasFiles && turn.attachmentsOnly);
+        const showArchive = Boolean(turn.report || (!turn.runId && turn.workspaceFileIds?.length));
         return <article className={styles.exchange} key={i} id={turn.turnId?"b1-turn-"+turn.turnId:undefined}>
           {(hasFiles || showQuestion) && <div className={styles.userMessage} aria-label="店主消息">
             <span className={styles.srOnly}>你：</span>
-            {hasFiles&&<InputFiles shopId={shopId} location={filesLocation(shopId,draftKey,thread.sessionId)} ids={turn.workspaceFileIds} files={turn.workspaceFiles} active={running} fieldEvidence={turn.fieldEvidence}/>}
+            {hasFiles&&<InputFiles shopId={shopId} location={filesLocation(shopId,draftKey,thread.sessionId)} ids={turn.workspaceFileIds} files={turn.workspaceFiles} active={running} fieldEvidence={legacyEvidence}/>}
             {showQuestion&&<div className={styles.user}>{turn.question}</div>}
           </div>}
           <div className={styles.reply}><div className={styles.author}><ChartNoAxesCombined size={15} aria-hidden/>经营分析助手</div>
@@ -428,21 +435,16 @@ export function Conversation(props:Props):ReactElement {
               :turn.answer && (!shopId?<Answer text={turn.answer}/>:<AnswerWithReport
                 report={!running && !turn.error ? turn.report : null}
                 archiving={running} text={turn.answer} shopId={shopId} sessionId={thread.sessionId} turnId={turn.turnId}/>)}
-            {!!turn.sources?.length && <details className={styles.sources}>
-              <summary>查看本轮依据（{turn.sources.length}）</summary>
-              <dl>{turn.sources.map(
-                /** 原样展示本轮工具核验的商户摘要，正文中的引用不产生依据。 */
-                (source: ChatSource): ReactElement => <div key={source.id}>
-                  <dt>{source.name}</dt><dd>{source.summary}</dd>
-                </div>,
-              )}</dl>
-            </details>}
+            {!!turn.sources?.length && <TurnSources sources={turn.sources} shopId={shopId} sessionId={thread.sessionId}/>}
             {turn.archiveWarning && <p role="status" className={styles.archiveWarning}>{turn.archiveWarning}</p>}
             {shopId&&space&&thread.sessionId&&!running&&!turn.error&&(turn.turnId||turn.fieldEvidence?.length)&&<div className={styles.sourceActions}>
-              {(turn.workspaceFileIds?.length || turn.fieldEvidence?.length || turn.report) ? <button className={styles.evidenceLink} type="button" onClick={
-                /** 只在当前轮次确有资料时提供文件空间入口。 */
-                (): void => space.open({mode:"sources",sessionId:thread.sessionId,turnId:turn.turnId,fieldEvidence:turn.fieldEvidence})
-              }><Database size={13}/>本次引用资料</button> : null}
+              {(showArchive || turn.fieldEvidence?.length) ? <button className={styles.evidenceLink} type="button" onClick={
+                /** 现场证据直接来自本轮事件，仅回看已归档的资料时额外查询目录。 */
+                (): void => space.open({
+                  mode: "sources", sessionId: thread.sessionId, turnId: showArchive ? turn.turnId : undefined,
+                  fieldEvidence: turn.fieldEvidence,
+                })
+              }><Database size={13}/>{showArchive ? "本次引用资料" : "查看现场依据"}</button> : null}
               {turn.turnId && turn.evidenceScope === "store" && !turn.skipped && !turn.clarification &&
                 !turn.attachmentsOnly && turn.answer.trim() && turn.question.trim() &&
                 <button className={styles.evidenceLink} type="button" onClick={

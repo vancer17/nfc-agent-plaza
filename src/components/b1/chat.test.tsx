@@ -2,9 +2,10 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { DiagnosisChat } from "./chat";
+import { FileSpace } from "./file-space";
 import {SpaceContext,type SpaceRequest} from "./space-context";
 import type { HistoryDetail, HistoryExchange } from "@/domain/b1/history";
-import type { ChatEvent, Clarification, ClientRun } from "@/domain/b1/chat";
+import type { ChatEvent, ChatSource, Clarification, ClientRun, FieldEvidence } from "@/domain/b1/chat";
 
 const fetchMock = vi.fn<typeof fetch>();
 const props = { shopId: "test-store", shopName: "问答验收店", period: "week" as const, asOf: "2026-12-08T04:00:00.000Z", location: null, enabled: true };
@@ -718,6 +719,164 @@ it("换设备后仍能查看本轮依据并在仅文件范围内继续作答",
       evidenceScope: "selectedFiles", clarificationId: "pending",
       responses: [{ questionId: "q1", choiceIds: ["c1-1"], text: "" }],
     });
+  },
+);
+
+it("同一文件的使用状态逐步升级，两次独立核算与资料缺口能从历史完整回看",
+  /** 先通过流查看来源变化，再清空本机记录，仅依靠服务端保存的结果快照恢复界面。 */
+  async (): Promise<void> => {
+    const id = crypto.randomUUID();
+    const file: ChatSource = {
+      id, fileId: id, version: 2, name: "两周预约.xlsx", summary: "商家选入本轮。", stage: "provided",
+    };
+    const read: ChatSource = { ...file, stage: "read", summary: "已读取 180 条预约。" };
+    const cited: ChatSource = { ...read, stage: "cited" };
+    const resultId = crypto.randomUUID();
+    const rate: ChatSource = {
+      ...cited, id: resultId, resultId, fileName: file.name, sheet: "预约明细", name: "取消率",
+      metric: "取消数合计 ÷ 预约数合计", summary: "本期上升 2.5 个百分点。",
+      details: ["上期 6/80（7.5%）", "本期 10/100（10%）"],
+    };
+    const otherId = crypto.randomUUID();
+    const channel: ChatSource = {
+      ...rate, id: otherId, resultId: otherId, name: "渠道变化", stage: "read", metric: "按渠道汇总取消数",
+      summary: "线上增加 4 笔。", details: ["线上 4 → 8", "到店 2 → 2"], truncated: true,
+    };
+    const oldId = crypto.randomUUID();
+    const previous: ChatSource = {
+      ...file, id: oldId, fileId: oldId, version: 1, stage: "searched",
+      summary: "命中同名旧表。", limitations: ["没有可用工作表。"],
+    };
+    const scanned: ChatSource = {
+      id: "scan", name: "说明.pdf", stage: "provided", summary: "已选中扫描件。", limitations: ["未能提取正文。"],
+    };
+    const stream = liveStream("rates");
+    const view = <SpaceContext.Provider value={{ open: vi.fn(), register: vi.fn() }}>
+      <DiagnosisChat {...props}/>
+    </SpaceContext.Provider>;
+    const page = render(view);
+    const question = "最近的经营情况怎么样？";
+    fireEvent.click(await screen.findByRole("button", { name: question }));
+    stream.send({ type: "session", sessionId: "rates", workspaceFileIds: [id] });
+    stream.send({ type: "source", source: file });
+    fireEvent.click(await screen.findByText("查看本轮依据（1）"));
+    expect(screen.getByText("仅提供")).toBeVisible();
+    stream.send({ type: "source", source: { ...file, stage: "searched" } });
+    expect(await screen.findByText("已检索")).toBeVisible();
+    stream.send({ type: "source", source: read });
+    expect(await screen.findByText("已读取")).toBeVisible();
+    const sources = [cited, rate, channel, previous, scanned];
+    for (const source of sources) stream.send({ type: "source", source });
+    stream.send({ type: "source", source: file });
+    const answer = "线上取消增加。";
+    stream.send({ type: "done", text: answer, turnId: "calculation" });
+    stream.close();
+    await screen.findByText(answer);
+    /** 核对可见的业务数据，链接只能指向本店本轮的具体文件版本。 */
+    function checkSources(): void {
+      expect(screen.getByText("查看本轮依据（5）")).toBeVisible();
+      expect(screen.getByText("部分资料受限")).toBeVisible();
+      expect(screen.getAllByText("已引用")).toHaveLength(2);
+      expect(screen.getByText("已读取")).toBeVisible();
+      expect(screen.getByText("已检索")).toBeVisible();
+      expect(screen.getByText("仅提供")).toBeVisible();
+      expect(screen.queryByText(file.summary)).toBeNull();
+      expect(screen.getAllByText("两周预约.xlsx · 版本 2 · 工作表「预约明细」")).toHaveLength(2);
+      expect(screen.getByText("统计口径 · 取消数合计 ÷ 预约数合计")).toBeVisible();
+      for (const item of sources) {
+        expect(screen.getByText(item.summary)).toBeVisible();
+        for (const line of [...item.details ?? [], ...item.limitations ?? []]) expect(screen.getByText(line)).toBeVisible();
+      }
+      expect(screen.getByText("内容已截断，仅展示部分数据。")).toBeVisible();
+      expect(screen.queryByRole("button", { name: "本次引用资料" })).toBeNull();
+      const base = "/api/merchant/shops/test-store/diagnosis/workspace?sessionId=rates&id=";
+      for (const [i, link] of screen.getAllByRole("link", { name: "预览原件" }).entries()) {
+        expect(link).toHaveAttribute("href", base + sources[i].fileId + "&format=preview");
+      }
+      const downloads = screen.getAllByRole("link", { name: "下载原件" });
+      expect(downloads).toHaveLength(4);
+      expect(downloads[1]).toHaveAttribute("href", base + id + "&format=download");
+    }
+    checkSources();
+    page.unmount();
+    sessionStorage.clear();
+    histories.set("rates", {
+      id: "rates", title: question, period: "week", asOf: props.asOf, updatedAt: props.asOf,
+      status: "done", kind: "diagnosis", turns: [{ question, answer, sources, progress: [], turnId: "calculation", runId: "run-1",
+        workspaceFileIds: [id], evidenceScope: "selectedFiles" }],
+    });
+    window.history.replaceState({}, "", "?sessionId=rates");
+    render(view);
+    fireEvent.click(await screen.findByText("查看本轮依据（5）"));
+    checkSources();
+    expect(fetchMock).toHaveBeenCalledOnce();
+  },
+);
+
+it("跨店依据按纯文本展示，历史中残留的文件编号不会生成单店入口",
+  /** 使用真实历史选择流程验证跨店视图不会拼接预览地址，也不会执行摘要内的标签。 */
+  async (): Promise<void> => {
+    const id = "group";
+    const summary = '<a href="/other">查看附件</a>';
+    histories.set(id, {
+      id, kind: "diagnosis", title: "门店变化", status: "done", period: "week", asOf: props.asOf, updatedAt: props.asOf,
+      turns: [{ question: "各店情况如何？", answer: "部分缺测。", progress: [],
+        sources: [{ id: "store", name: "点位访问", summary, fileId: crypto.randomUUID(), stage: "read" }] }],
+    });
+    window.history.replaceState({}, "", "?scope=all&sessionId=group");
+    render(<DiagnosisChat allScopeKey="group-1" shopName="所有门店" enabled period="week" asOf={props.asOf} location={null}/>);
+    fireEvent.click(await screen.findByText("查看本轮依据（1）"));
+    expect(screen.getByText(summary)).toBeVisible();
+    expect(screen.queryByRole("link", { name: /原件|查看附件/ })).toBeNull();
+  },
+);
+
+it("回看照片、地图与评价原文无需查询旧报告目录",
+  /** 现场事件沿用当前会话的可回看证据，按需打开原图、地图和商家导入的评价。 */
+  async (): Promise<void> => {
+    const open = vi.fn<(request: SpaceRequest) => void>();
+    const endpoint = "/api/merchant/shops/test-store/diagnosis";
+    const photo: FieldEvidence = {
+      kind: "photo", photoId: "photo", uploadedAt: props.asOf, status: "analyzed",
+      url: endpoint + "/chat/photo?sessionId=field&photoId=photo",
+      observations: [{ text: "门头可见", box: [0, 0, 200, 200] }], visibleText: [], limitations: [],
+    };
+    const map: FieldEvidence = {
+      kind: "map", status: "ready", label: "入口位置", source: "商家标注", observedAt: props.asOf,
+      crs: "gcj02", center: { name: "南门", lng: 120, lat: 30 }, places: [], radiusMeters: 200, keyword: "", notes: [],
+    };
+    const reviews: FieldEvidence = {
+      kind: "reviews", label: "评价样本", datasetId: "reviews", observedAt: props.asOf,
+      fileName: "评价.csv", shopName: props.shopName, url: endpoint + "/chat/reviews?sessionId=field&datasetId=reviews",
+      total: 1, written: 1, dated: 0, start: null, end: null, duplicates: 0, otherStore: 0, omitted: 0,
+      draft: 0, anonymousRows: 0, sources: [{ name: "线上", count: 1 }], additionalSources: 0, namedStore: true,
+    };
+    fetchMock.mockResolvedValueOnce(response(
+      { type: "session", sessionId: "field" },
+      { type: "evidence", text: "照片", evidence: photo }, { type: "evidence", text: "地图", evidence: map },
+      { type: "evidence", text: "评价", evidence: reviews }, { type: "done", text: "已核对。", turnId: "observed" },
+    ));
+    render(<SpaceContext.Provider value={{ open, register: vi.fn() }}><DiagnosisChat {...props}/></SpaceContext.Provider>);
+    fireEvent.click(await screen.findByRole("button", { name: "最近的经营情况怎么样？" }));
+    fireEvent.click(await screen.findByRole("button", { name: "查看现场依据" }));
+    expect(screen.queryByRole("group", { name: "本条消息的附件" })).toBeNull();
+    const request = open.mock.calls[0][0];
+    expect(request.turnId).toBeUndefined();
+    render(<FileSpace endpoint={endpoint} request={request} onClose={vi.fn()}/>);
+    const panel = within(screen.getByRole("region", { name: "本次会话现场依据" }));
+    fireEvent.click(panel.getByText("门店现场照片"));
+    expect(panel.getByRole("link", { name: "打开门店现场原图" })).toHaveAttribute("href", photo.url);
+    const observation = panel.getByRole("button", { name: "门头可见" });
+    fireEvent.click(observation);
+    expect(observation).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(panel.getByText("入口位置", { selector: "span" }));
+    expect(panel.getByRole("img", { name: /点位与已取得的步行路线/ })).toBeVisible();
+    fireEvent.click(panel.getByText("评价样本"));
+    fetchMock.mockResolvedValueOnce(Response.json({ total: 1, page: 1, pageSize: 10,
+      rows: [{ ref: "review-1", source: "线上", channel: "外卖", date: null, stars: 4, text: "门头很醒目。" }] }));
+    fireEvent.click(panel.getByRole("button", { name: "查看或检索原文" }));
+    expect(await panel.findByText("门头很醒目。")).toBeVisible();
+    expect(String(fetchMock.mock.calls[1][0])).toContain(reviews.url + "&page=1");
   },
 );
 

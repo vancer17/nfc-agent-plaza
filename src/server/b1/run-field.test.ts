@@ -1,0 +1,151 @@
+// @vitest-environment node
+/** B1 业务工具的真实范围和地图来源联测。地图供应商由合成响应代替，其余使用实际门店库和运行授权。 */
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createShop, getShop, saveShop, withShopDb } from "@/server/shops/store";
+import { fieldOwner, fieldShop, fieldUpload, finishField, lastEvidence, startField } from "@/test/run-field";
+import { groupPageScope } from "./group-scope";
+import { historyDetail } from "./history";
+import { stopChatRun } from "./chat-runs";
+import { areaSchema, type FieldTool } from "./run-field";
+import { runTool } from "./run-tools";
+
+vi.mock("@/server/merchant-context",
+  /** 模拟登录，单店和跨店归属由门店数据库核实。 */
+  (): Promise<typeof import("@/test/merchant-context")> => import("@/test/merchant-context"),
+);
+let shop: string, close: () => void;
+beforeEach(
+  /** 商户已有正式门店入口坐标，地图工具应按需复用。 */
+  (): void => {
+    ({ shop, close } = fieldShop());
+    vi.stubEnv("B1_TENCENT_MAP_KEY", "fixture");
+    const config = getShop(shop)!;
+    saveShop(fieldOwner, shop, { ...config, merchant: { ...config.merchant, address: "示例区门店",
+      mapPin: { label: "正式南门", lat: 30.1, lng: 120.1, crs: "gcj02", source: "amap" } } });
+  },
+);
+afterEach(
+  /** 释放模拟供应商与全部业务记录。 */
+  (): void => close(),
+);
+
+/** 发起当前模拟执行进程的工具调用，保持实际的业务去重和授权。 */
+function invoke(access: string, tool: FieldTool): Promise<string> {
+  return runTool(access, randomUUID(), { ...tool, name: tool.kind }, AbortSignal.timeout(5000));
+}
+
+it("仅按请求调查门店，详情和步行比较必须核对本轮真实供应方及地点编号",
+  /** 保留当轮的商业详情供分析，并在持久化回执中只保留可重查的来源。 */
+  async (): Promise<void> => {
+    const calls: URL[] = [];
+    vi.stubGlobal("fetch",
+      /** 仅响应门店周边、地点详情和到店步行矩阵，不访问外部网络。 */
+      async (url: URL): Promise<Response> => {
+        calls.push(url);
+        if (url.pathname.endsWith("/search")) return Response.json({ status: 0, data: [
+          { id: "station", title: "甲站", address: "一号口", location: { lat: 30.101, lng: 120.101 } },
+        ] });
+        if (url.pathname.endsWith("/detail")) return Response.json({ status: 0, data: [
+          { id: "station", title: "甲站", star_level: 4.5, avg_price: 20, opening_hours: "8:00-18:00" },
+        ] });
+        if (url.pathname.endsWith("/matrix")) return Response.json({ status: 0, result: {
+          rows: [{ elements: [{ distance: 230, duration: 180 }] }],
+        } });
+        throw new Error("意外的定位请求。");
+      },
+    );
+    const job = startField(shop, { message: "核查门店附近车站，再核对到店步行距离。" });
+    expect(areaSchema.safeParse({ center: { lat: 0, lng: 0, crs: "gcj02" } }).success).toBe(false);
+    const ref = { source: "腾讯地图", id: "station" };
+    const detail: FieldTool = { kind: "place", input: { refs: [ref] } };
+    await expect(invoke(job.access, detail)).rejects.toMatchObject({ status: 422 });
+    await expect(invoke(job.access, { kind: "area", input: { address: "模型猜测的地址" } })).rejects.toMatchObject({ status: 422 });
+    expect(calls).toHaveLength(0);
+    const receipt = await invoke(job.access, { kind: "area", input: { keyword: "车站" } });
+    expect(JSON.parse(receipt)).toMatchObject({ status: "ready", data: {
+      crs: "gcj02", center: { name: "正式南门" }, places: [{ references: [ref] }],
+    } });
+    expect(receipt).not.toContain("fixture");
+    expect(calls[0].searchParams.get("boundary")).toContain("30.100000,120.100000");
+    await expect(invoke(job.access, { kind: "place", input: { refs: [{ ...ref, source: "高德地图" }] } })).rejects.toMatchObject({ status: 422 });
+    expect(JSON.parse(await invoke(job.access, detail))).toMatchObject({ data: { details: [{ reference: ref, rating: 4.5 }] } });
+    expect(JSON.stringify(lastEvidence(job))).not.toMatch(/rating|averagePrice|8:00-18:00/);
+    const walked = await invoke(job.access, { kind: "walk", input: { origins: [ref] } });
+    expect(JSON.parse(walked)).toMatchObject({ data: { walks: [{ origin: "甲站", distanceMeters: 230, durationSeconds: 180 }] } });
+    expect(calls[2].searchParams.get("from")).toBe("30.101000,120.101000");
+    expect(calls[2].searchParams.get("to")).toBe("30.100000,120.100000");
+    finishField(job);
+    withShopDb(
+      /** 当轮可见的商业字段不能通过持久化工具结果或调用缓存进入历史。 */
+      (db: DatabaseSync): void => {
+        const stored = db.prepare("SELECT receipt FROM b1_run_results WHERE run=? AND operation='place'").get(job.runId);
+        const receipt = String(stored?.receipt);
+        expect(JSON.parse(receipt)).toMatchObject({ data: { details: [{ reference: ref, name: "甲站" }] } });
+        expect(receipt).not.toMatch(/rating|averagePrice|8:00-18:00/);
+        expect(db.prepare("SELECT count(*) n FROM b1_run_tools WHERE run=?").get(job.runId)?.n).toBe(0);
+      },
+    );
+    expect(historyDetail(fieldOwner, shop, job.sessionId).turns[0].fieldEvidence).toHaveLength(3);
+    const next = startField(shop, { sessionId: job.sessionId });
+    await expect(invoke(next.access, detail)).rejects.toMatchObject({ status: 422 });
+    expect(calls).toHaveLength(3);
+  },
+);
+
+it("关闭外部地图服务后仅能核对已确认的门店位置，不能把缺失的周边数据算作零个地点",
+  /** 清空商业密钥并禁用公开回退，确认位置核对和路线查询均未触发网络访问。 */
+  async (): Promise<void> => {
+    vi.stubEnv("B1_TENCENT_MAP_KEY", "");
+    const external = vi.fn();
+    vi.stubGlobal("fetch", external);
+    const job = startField(shop, { message: "核查附近车站和甲站到店步行路线。" });
+    const pin = await invoke(job.access, { kind: "area", input: {} });
+    expect(JSON.parse(pin)).toMatchObject({ status: "ready", data: { center: { name: "正式南门" } } });
+    const nearby = await invoke(job.access, { kind: "area", input: { keyword: "车站" } });
+    expect(JSON.parse(nearby)).toMatchObject({ status: "unavailable", coverage: { totalPlaces: null },
+      limitations: [expect.stringContaining("尚未配置")] });
+    const walk = await invoke(job.access, { kind: "walk", input: { origins: [{ name: "甲站" }] } });
+    expect(JSON.parse(walk).status).toBe("unavailable");
+    expect(external).not.toHaveBeenCalled();
+  },
+);
+
+it("仅附件不允许地图查询，所有门店不允许任何现场资料工具",
+  /** 授权上限必须约束实际执行，不能只隐藏工具名称。 */
+  async (): Promise<void> => {
+    const external = vi.fn();
+    vi.stubGlobal("fetch", external);
+    const { job, id } = await fieldUpload(shop, new File(["评价内容\n真实样本"], "评价.csv"), "selectedFiles");
+    const maps: FieldTool[] = [
+      { kind: "area", input: { keyword: "车站" } },
+      { kind: "place", input: { refs: [{ source: "腾讯地图", id: "a" }] } },
+      { kind: "walk", input: { origins: [{ name: "甲站" }] } },
+    ];
+    for (const tool of maps) await expect(invoke(job.access, tool)).rejects.toMatchObject({ status: 403 });
+    finishField(job);
+    const branch = createShop(fieldOwner, { name: "另一店", category: "hotel" }).merchant.id;
+    const group = groupPageScope(fieldOwner, [{ id: shop }, { id: branch }]);
+    const all = startField(shop, {}, group.clientKey);
+    const tools: FieldTool[] = [...maps, { kind: "photo", input: { id } }, { kind: "reviews", input: { id } }];
+    for (const tool of tools) await expect(invoke(all.access, tool)).rejects.toMatchObject({ status: 403 });
+    expect(external).not.toHaveBeenCalled();
+  },
+);
+
+it("地图请求期间停止诊断，已抵达的响应不能继续发布",
+  /** 停止和结果发布间隔内重新检查实际活动票据。 */
+  async (): Promise<void> => {
+    const job = startField(shop, {});
+    vi.stubGlobal("fetch",
+      /** 让停止操作先于地图服务返回。 */
+      async (): Promise<Response> => {
+        stopChatRun(fieldOwner, shop, job.runId);
+        return Response.json({ status: 0, data: [] });
+      },
+    );
+    await expect(invoke(job.access, { kind: "area", input: { keyword: "车站" } })).rejects.toMatchObject({ status: 403 });
+    expect(historyDetail(fieldOwner, shop, job.sessionId).turns[0].fieldEvidence).toBeUndefined();
+  },
+);

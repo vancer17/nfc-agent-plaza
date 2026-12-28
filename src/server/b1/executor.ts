@@ -17,8 +17,8 @@ import { runAppServer } from "./app-server.ts";
 /** 仅包含执行服务所需的已校验配置。 */
 type WorkerConfig = ReturnType<typeof getB1WorkerConfig>;
 const claimResponse = z.strictObject({ job: jobSchema.nullable() });
-/** 首次调用可能需要生成经营快照，留出快照导出和回执传输时间。 */
-const toolTimeoutMs = 20000;
+/** 单次查询须覆盖受限的工作簿处理、现场识别和快照导出，仍受单轮总时限约束。 */
+const toolTimeoutMs = 90000;
 
 /** 记录运行归属和有限堆栈。外部错误正文可能包含原始资料，不写入日志。 */
 function logFailure(stage: string, error: unknown, job?: Job): void {

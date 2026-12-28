@@ -43,6 +43,9 @@ COPY --from=builder /app/src/config ./src/config
 COPY --from=builder /app/src/domain/b1/evidence.ts /app/src/domain/b1/shop-location.ts /app/src/domain/b1/traffic.ts ./src/domain/b1/
 COPY --from=builder /app/src/domain/monitor.ts /app/src/domain/monitor-analytics.ts /app/src/domain/monitor-tree.ts /app/src/domain/shop-map.ts /app/src/domain/traffic-display.ts ./src/domain/
 COPY --from=builder /app/src/server/b1/group-snapshot.ts /app/src/server/b1/host-snapshot.ts /app/src/server/b1/traffic.ts ./src/server/b1/
+# 多页资料由隔离的 Node 进程解析和统计，只携带固定查询入口、解析器和运行所需的契约。
+COPY --from=builder /app/src/domain/b1/workspace.ts ./src/domain/b1/
+COPY --from=builder /app/src/server/b1/dataset-worker.ts /app/src/server/b1/dataset-schema.ts /app/src/server/b1/dataset-parse.ts /app/src/server/b1/dataset-analysis.ts ./src/server/b1/
 COPY --from=builder /app/src/server/monitor/display.ts ./src/server/monitor/
 COPY --from=builder /app/src/server/a1/review-writing ./src/server/a1/review-writing
 COPY --from=builder /app/src/server/b2/review-reply ./src/server/b2/review-reply

@@ -1,6 +1,25 @@
 /** 门店经营资料的用户可见元数据。每个 id 指向一个确定的内容版本。 */
-export type WorkspaceKind = "upload" | "note" | "result" | "process";
-export type WorkspaceScope = "session" | "shop";
+export const workspaceKinds = [
+  /** 经营者上传的原件。 */
+  "upload",
+  /** 发布的经营笔记。 */
+  "note",
+  /** 已归档成果。 */
+  "result",
+  /** 分析过程资料。 */
+  "process",
+] as const;
+/** 目录搜索与上传记录共用的资料类别。 */
+export type WorkspaceKind = typeof workspaceKinds[number];
+/** 资料的可见范围，当前会话私有或同一门店共享。 */
+export const workspaceScopes = [
+  /** 仅当前会话。 */
+  "session",
+  /** 门店范围内可见。 */
+  "shop",
+] as const;
+/** 由可见范围清单导出工作区授权类型。 */
+export type WorkspaceScope = typeof workspaceScopes[number];
 
 export interface WorkspaceItem {
   id: string;

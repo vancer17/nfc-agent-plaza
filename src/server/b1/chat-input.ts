@@ -8,7 +8,7 @@ import { workspaceAttachmentLimit } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
 import { isGroupScope } from "./group-scope";
 import type { Run } from "./chat-store";
-import { runFiles } from "./workspace-store";
+import { runFiles, workspaceItemIn } from "./workspace-store";
 
 const location = z.strictObject({
   label: z.string().trim().min(1).max(160), latitude: z.number().min(-90).max(90), longitude: z.number().min(-180).max(180),
@@ -136,15 +136,34 @@ export function effectiveInput(
   };
 }
 
-/** 仅凭上一轮已确认的经营者提问解析指代，排除不在本轮范围内的文件、定位、模型答案和旧摘要。 */
-function previousQuestion(db: DatabaseSync, run: Run, input: Context): string | undefined {
-  if (input.evidenceScope !== "store" || input.replyTo) return undefined;
-  const last = db.prepare("SELECT input FROM b1_runs WHERE session=? AND status='done' ORDER BY seq DESC LIMIT 1")
+/** 承接同会话中的指代。仅附件轮次不查历史；常规单店也只带可见的上次表名和版本，不沿用旧结论。 */
+function previousContext(db: DatabaseSync, run: Run, input: Context): {
+  上次提问?: string; 上次核对的工作表?: { id: string; title: string; version: number; sheet: string }[];
+} {
+  if (input.evidenceScope !== "store" || input.replyTo) return {};
+  const last = db.prepare("SELECT id,input FROM b1_runs WHERE session=? AND status='done' ORDER BY seq DESC LIMIT 1")
     .get(run.session);
-  if (!last) return undefined;
+  if (!last) return {};
   const prior = contextSchema.parse(JSON.parse(String(last.input)));
-  if (prior.evidenceScope !== "store" || prior.location || prior.files.length) return undefined;
-  return (prior.original ?? prior.message).slice(0, 600);
+  const question = prior.evidenceScope === "store" && !prior.location && !prior.files.length
+    ? (prior.original ?? prior.message).slice(0, 600) : undefined;
+  const sheets = [];
+  if (!isGroupScope(run.scope) && !input.files.length) {
+    const rows = db.prepare(`SELECT DISTINCT json_extract(receipt,'$.sourceRefs[0].fileId') file,
+      json_extract(receipt,'$.sourceRefs[0].sheet') sheet FROM b1_run_results WHERE run=?
+      AND operation IN ('describe_dataset','aggregate_dataset','compare_periods')
+      AND json_extract(receipt,'$.status')!='unavailable' ORDER BY rowid DESC LIMIT 3`).all(last.id);
+    for (const row of rows) {
+      try {
+        const item = workspaceItemIn(db, run.owner, run.scope, { sessionId: run.session }, String(row.file));
+        if (item.kind === "upload") sheets.push({ id: item.id, title: item.title, version: item.version, sheet: String(row.sheet) });
+      } catch (error) {
+        // 原件不再可见时跳过该项，不回退到旧回答的文字。
+        if (!(error instanceof ShopError)) throw error;
+      }
+    }
+  }
+  return { 上次提问: question, 上次核对的工作表: sheets.length ? sheets : undefined };
 }
 
 /** 临时线程只接收必要的授权事实与问题。既往对话正文和工具结果不作为开发者指令。 */
@@ -167,7 +186,7 @@ export function executionInput(db: DatabaseSync, run: Run): { prompt: string; in
     } => ({ position, question, choices, text }),
   );
   const prompt = JSON.stringify({
-    上次提问: previousQuestion(db, run, input), 问题: input.original ?? input.message, 本轮补充: input.original ? input.message : undefined,
+    ...previousContext(db, run, input), 问题: input.original ?? input.message, 本轮补充: input.original ? input.message : undefined,
     已回答: responses, 已跳过: input.skip, 经营者标注: input.location, 选中文件: files,
   });
   return { prompt, instructions };
