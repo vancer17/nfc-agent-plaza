@@ -1,0 +1,256 @@
+/**
+ * B1 登记回执到报告的只读投影。按来源核对结构，只向 HTML 和 Excel 提供有明确单位的列，
+ * 不使用摘要反推数值，不从原始附件或历史正文补齐缺失记录。
+ */
+import { z } from "zod";
+import { formatDiagnosisWindow } from "@/domain/b1/evidence";
+import { ShopError } from "@/server/shops/http";
+import { supplementEntriesSchema } from "./chat-supplement";
+import { aggregateDatasetSchema, datasetResultSchema } from "./dataset-schema";
+import type { ReportCell, ReportTable } from "./report-workbook";
+
+/** 调用方已对本轮编号及依赖资料重新鉴权。原回执与参数取自同一条计算记录。 */
+export interface ReportSource {
+  id: string;
+  operation: string;
+  receipt: string;
+  parameters: string;
+}
+
+/** 图表只借用表格中已核实的同行数据，列下标由对应来源确定。 */
+export interface ResultTable extends ReportTable {
+  bars?: { labels: number[]; values: number[] };
+}
+
+/** 单节报告的展示内容和真实行集。只有总体统计时可展示表格，但不能交付明细工作簿。 */
+export interface ReportFacts {
+  title: string;
+  scope: string;
+  findings: string[];
+  tables: ResultTable[];
+  limitations: string[];
+  hasDetails: boolean;
+}
+
+const receiptSchema = datasetResultSchema.extend({
+  resultId: z.uuid(), data: z.unknown(),
+  sourceRefs: z.array(z.object({ sheet: z.string().optional(), version: z.int().optional() })),
+});
+type Receipt = z.infer<typeof receiptSchema>;
+const record = z.record(z.string(), z.unknown());
+const records = z.array(record);
+const scalar = z.union([z.string(), z.number(), z.boolean(), z.null()]);
+const metricValue = z.object({
+  rows: z.int().positive(), value: z.number().nullable(), numerator: z.number().optional(), denominator: z.number().nonnegative().optional(),
+});
+const comparison = z.object({
+  previous: metricValue.nullable(), current: metricValue.nullable(), change: z.number().nullable(),
+  numeratorChange: z.number().nullable().optional(), denominatorChange: z.number().nullable().optional(),
+});
+
+/** 统一报告中的短小数显示，区分空值、百分数和真实的零。 */
+export function reportText(cell: ReportCell): string {
+  if (cell === null) return "未知";
+  if (typeof cell === "string") return cell;
+  const n = typeof cell === "number" ? cell : cell.percent;
+  return (Math.abs(n) < 0.0001 ? String(n) : String(Number(n.toFixed(4)))) + (typeof cell === "number" ? "" : "%");
+}
+
+/** 统一保留显示名、分子分母和服务端计算的变化，绝不平均各组比率。 */
+function dataset(source: ReportSource, receipt: Receipt): ReportFacts {
+  const fields = z.object({ metric: aggregateDatasetSchema.shape.metric, groupBy: z.array(z.string()) });
+  const params = fields.parse(JSON.parse(source.parameters));
+  const data = fields.extend({ total: record.optional(), groups: records }).parse(receipt.data);
+  if (JSON.stringify(params) !== JSON.stringify({ metric: data.metric, groupBy: data.groupBy })) {
+    throw new ShopError(422, "指标与已核查的列不一致，请重新计算。");
+  }
+  const title = z.string().min(1).parse(receipt.metric);
+  const ratio = data.metric.kind === "ratioOfSums" || data.metric.kind === "ratioOfCounts";
+  const compare = source.operation === "compare_periods";
+  const headers = ["分组"];
+  if (compare) headers.push(...(ratio ? ["对比期分子", "对比期分母", "对比期比率"] : ["对比期"]));
+  headers.push(...(ratio ? ["本期分子", "本期分母", "本期比率"] : ["本期"]));
+  if (compare) headers.push(...(ratio ? ["变化（百分点）", "分子变化", "分母变化"] : ["变化"]));
+  const rows: ReportCell[][] = [], findings: string[] = [];
+  /** 每期只映射已存在的数值。缺期或零分母保留空值。 */
+  function period(value: z.infer<typeof metricValue> | null): ReportCell[] {
+    if (!ratio) return [value?.value ?? null];
+    if (!value) return [null, null, null];
+    if (value.numerator === undefined || value.denominator === undefined || (value.denominator === 0) !== (value.value === null)) {
+      throw new ShopError(422, "比率缺少可复核的分子或分母。");
+    }
+    return [value.numerator, value.denominator, value.value === null ? null : { percent: value.value }];
+  }
+  /** 以同一组原始量渲染报告正文，百分数的差值独立标注为百分点。 */
+  function shown(cells: ReportCell[]): string {
+    if (!ratio || cells[0] === null) return reportText(cells[0]);
+    return reportText(cells[0]) + "/" + reportText(cells[1]) + "（" + reportText(cells[2]) + "）";
+  }
+  /** 合计与各组共用同一列定义，缺测时不补零或生成差值。 */
+  function add(label: string, item: unknown): void {
+    if (!compare) {
+      const current = period(metricValue.parse(item));
+      rows.push([label, ...current]);
+      findings.push(label + "　" + shown(current));
+      return;
+    }
+    const pair = comparison.parse(item);
+    const previous = period(pair.previous), current = period(pair.current);
+    const values = [label, ...previous, ...current, pair.change];
+    if (ratio) values.push(pair.numeratorChange ?? null, pair.denominatorChange ?? null);
+    rows.push(values);
+    const change = pair.change === null ? "未知" : (pair.change > 0 ? "+" : "") + reportText(pair.change) + (ratio ? " 个百分点" : "");
+    findings.push(label + "　" + shown(previous) + " → " + shown(current) + "，变化 " + change);
+  }
+  if (data.total) add("总计", data.total);
+  for (const group of data.groups) {
+    const labels = z.record(z.string(), scalar).parse(group.group), names = [];
+    for (const field of data.groupBy) names.push(scalar.parse(labels[field]) ?? "（未填）");
+    if (!names.length) throw new ShopError(422, "分组结果没有可核对的维度。");
+    add(names.join(" / "), group);
+  }
+  const unit = ratio ? 3 : 1;
+  const bars = { labels: [0], values: compare ? [unit, unit * 2] : [unit] };
+  const ref = receipt.sourceRefs[0];
+  const scope = (ref?.sheet ? "工作表「" + ref.sheet + "」" + (ref.version ? " · 版本 " + ref.version : "") + "。" : "") + receipt.summary;
+  return { title, scope, findings, tables: [{ title: compare ? "两期比较" : "统计结果", rows, headers, bars }],
+    limitations: receipt.limitations, hasDetails: data.groups.length > 0 };
+}
+
+/** 把经营快照中允许展示的行列投影为原生单元格。百分数列和同单位图表列均显式指定。 */
+function storeTable(title: string, input: unknown, headers: string[], series: string[] = [], percentages: string[] = []): ResultTable {
+  const rows = [], values = [];
+  for (const key of series) values.push(headers.indexOf(key));
+  for (const row of records.parse(input)) {
+    const cells: ReportCell[] = [];
+    for (const key of headers) {
+      const cell = scalar.parse(row[key] ?? null);
+      if (cell === null) cells.push(null);
+      else if (series.includes(key) || percentages.includes(key)) {
+        const n = z.number().parse(cell);
+        cells.push(percentages.includes(key) ? { percent: n } : n);
+      } else if (typeof cell === "boolean") cells.push(cell ? "是" : "否");
+      else cells.push(cell);
+    }
+    if (!cells[0]) throw new ShopError(422, "记录缺少门店或来源，无法复核。");
+    rows.push(cells);
+  }
+  return { title, headers, rows, bars: values.length ? { labels: [0, 1], values } : undefined };
+}
+
+/** 只比较明确标注期次且范围、指标、单位及填报口径相同的记录，精确时间留在对应明细行。 */
+function supplement(receipt: Receipt): ReportFacts {
+  const title = "经营补录";
+  const entries = supplementEntriesSchema.parse(record.parse(receipt.data).经营者填报);
+  const rows = [], findings: string[] = [], units = new Set<string>();
+  const pairs = new Map<string, { item: typeof entries[number]; 上期?: number; 本期?: number }>();
+  for (const item of entries) {
+    const range = formatDiagnosisWindow({ start: item.开始, end: item.结束 });
+    rows.push([item.门店, item.指标, item.期次, item.数值, item.单位, item.范围, item.来源, range]);
+    units.add(item.单位);
+    const key = JSON.stringify([item.门店, item.范围, item.指标, item.单位, item.来源]);
+    const pair = pairs.get(key) ?? { item };
+    if (pair[item.期次] !== undefined) throw new ShopError(422, "同一期存在多笔相同口径的补录，请先核实。");
+    pair[item.期次] = item.数值;
+    pairs.set(key, pair);
+  }
+  for (const { item, 上期, 本期 } of pairs.values()) {
+    const parts = [item.范围 + item.指标];
+    if (上期 !== undefined) parts.push("上期 " + 上期 + " " + item.单位);
+    if (本期 !== undefined) parts.push("本期 " + 本期 + " " + item.单位);
+    if (上期 !== undefined && 本期 !== undefined) {
+      const change = Number((本期 - 上期).toPrecision(15));
+      parts.push(change === 0 ? "持平" : (change > 0 ? "增加 " : "减少 ") + reportText(Math.abs(change)) + " " + item.单位);
+    }
+    findings.push(parts.join("，") + "（" + item.来源 + "）");
+  }
+  const bars = units.size === 1 ? { labels: [1, 2], values: [3] } : undefined;
+  const value = bars ? "数值（" + entries[0].单位 + "）" : "数值";
+  const headers = ["门店", "指标", "期次", value, "单位", "范围", "来源", "统计时段（北京时间）"];
+  return { title, scope: receipt.summary, findings, tables: [{ title, headers, rows, bars }],
+    limitations: receipt.limitations, hasDetails: true };
+}
+
+/** 选择真实存在的业务行。不同指标分别存表，重叠填报不累加，入口的进出人次不作独立顾客数。 */
+function business(operation: string, receipt: Receipt): ReportFacts {
+  if (operation === "supplement") return supplement(receipt);
+  const tables: ResultTable[] = [], findings: string[] = [];
+  const scope = [receipt.summary];
+  let title: string;
+  if (operation === "get_business_records") {
+    title = "经营记录";
+    const data = record.parse(receipt.data);
+    tables.push(storeTable("点位访问", data.点位访问, ["门店", "点位", "访问次数"], ["访问次数"]),
+      storeTable("顾客反馈", data.顾客反馈, ["门店", "类型", "数量"], ["数量"]),
+      storeTable("会员", data.会员, ["门店", "点位", "新会员卡", "选择每周"], ["新会员卡", "选择每周"]),
+      storeTable("评价任务", data.评价任务, ["门店", "点位", "已开始", "已提交评价"], ["已开始", "已提交评价"]),
+      storeTable("经营者填报", data.经营者填报, ["门店", "指标", "数值", "单位", "范围", "来源", "开始", "结束"]));
+    for (const key of ["点位访问", "按日汇总", "查询时段"]) {
+      if (!receipt.coverage[key]) continue;
+      const range = z.object({ 开始: z.string(), 结束: z.string() }).parse(receipt.coverage[key]);
+      scope.push(key + "　" + formatDiagnosisWindow({ start: range.开始, end: range.结束 }));
+    }
+  } else if (operation === "get_traffic_summary") {
+    title = "区域客流";
+    const columns = ["平均在场人数", "有人时段占比", "观测分钟"];
+    tables.push(storeTable(title, receipt.data, ["门店", "区域", ...columns], ["平均在场人数"], ["有人时段占比"]));
+    const hourly = [];
+    for (const row of records.parse(receipt.data)) {
+      for (const item of records.parse(row.按小时)) hourly.push({ ...item, 门店: row.门店, 区域: row.区域 });
+    }
+    tables.push(storeTable("分时客流", hourly, ["门店", "区域", "时段", ...columns], [], ["有人时段占比"]));
+  } else if (operation === "compare_traffic_periods") {
+    title = "同期客流";
+    const series = ["对比期平均在场人数", "本期平均在场人数"], percentages = ["对比期有人时段占比", "本期有人时段占比"];
+    tables.push(storeTable(title, receipt.data, ["门店", "区域", ...series, "变化人数", ...percentages, "共同观测分钟", "可比较"], series, percentages));
+  } else if (operation === "get_entrance_flow") {
+    title = "入口客流";
+    tables.push(storeTable(title, receipt.data, ["门店", "入口", "进入人次", "离开人次", "观测分钟", "可靠", "提示"], ["进入人次", "离开人次"]));
+  } else if (operation === "get_store_overview") {
+    title = "门店概况";
+    tables.push(storeTable(title, record.parse(receipt.data).门店, ["门店", "业态", "营业时间", "快照生成时间"]));
+  } else if (operation === "reviews") {
+    title = "评价样本";
+    const { matches } = z.object({ matches: z.object({ rows: records }) }).parse(receipt.data);
+    const samples = [];
+    for (const row of matches.rows) samples.push({ 引用: row.ref, 来源: row.source, 日期: row.date, 评分: row.stars, 原文: row.text });
+    tables.push(storeTable("评价样本", samples, ["引用", "来源", "日期", "评分", "原文"]));
+  } else throw new ShopError(422, "请提供本轮统计、经营记录或评价样本的结果编号。");
+
+  const populated = [];
+  for (const table of tables) {
+    const [first] = table.rows;
+    if (!first) continue;
+    populated.push(table);
+    if (operation === "reviews") continue;
+    const facts = [];
+    for (const [i, cell] of first.entries()) {
+      if (cell !== null) facts.push((i < 2 ? "" : table.headers[i] + " ") + reportText(cell));
+    }
+    findings.push(table.title + "　" + facts.join(" · "));
+  }
+  if (operation === "get_entrance_flow" || operation === "compare_traffic_periods") {
+    for (const row of records.parse(receipt.coverage.门店)) {
+      const shop = z.object({ 门店: z.string(), 查询时段: z.string().nullable(), 对比时段: z.string().nullable().optional() }).parse(row);
+      scope.push(shop.门店 + "　" + (shop.对比时段 ? shop.对比时段 + " → " : "") + (shop.查询时段 ?? "无覆盖"));
+    }
+  }
+  return { title, scope: scope.join("　"), findings, tables: populated, limitations: receipt.limitations, hasDetails: true };
+}
+
+/** 核对回执编号、状态和操作后选择列。禁止把目录、缺测结果或空行作为报告事实。 */
+export function reportFacts(source: ReportSource): ReportFacts {
+  try {
+    const receipt = receiptSchema.parse(JSON.parse(source.receipt));
+    if (receipt.resultId !== source.id || receipt.status === "unavailable") throw new ShopError(422, "报告需要本轮可用的统计结果。");
+    const result = source.operation === "aggregate_dataset" || source.operation === "compare_periods"
+      ? dataset(source, receipt) : business(source.operation, receipt);
+    if (!result.tables[0]?.rows.length) throw new ShopError(422, "该结果没有可复核的记录，请更换依据。");
+    if (receipt.truncated) result.limitations.unshift("仅列出已返回的记录，未展开完整明细。");
+    if (receipt.status === "partial") result.limitations.unshift("此项仅有部分覆盖，请结合统计限制解读。");
+    return result;
+  } catch (error) {
+    if (error instanceof ShopError) throw error;
+    throw new ShopError(422, "统计回执字段不完整，请重新核算再生成报告。");
+  }
+}

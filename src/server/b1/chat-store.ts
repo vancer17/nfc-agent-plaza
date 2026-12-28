@@ -47,6 +47,11 @@ export function chatSchema(db: DatabaseSync): void {
       id TEXT PRIMARY KEY, run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE,
       operation TEXT NOT NULL, revision INTEGER NOT NULL, parameters TEXT NOT NULL, receipt TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS b1_results_run ON b1_run_results(run);
+    -- 主报告的配方、内容校验值和明细编号与业务轮次一一对应，缺件可按已引用的结果恢复。
+    CREATE TABLE IF NOT EXISTS b1_run_reports(
+      run TEXT PRIMARY KEY REFERENCES b1_runs(id) ON DELETE CASCADE, recipe TEXT NOT NULL,
+      version INTEGER NOT NULL, summary TEXT NOT NULL, html_id TEXT NOT NULL UNIQUE, html_digest TEXT NOT NULL,
+      workbook_id TEXT UNIQUE, workbook_digest TEXT);
     -- 现场证据与引用独立于展示文案，凭证回收后仍可通过授权会话核验。
     CREATE TABLE IF NOT EXISTS b1_run_evidence(
       run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, id TEXT NOT NULL, payload TEXT NOT NULL,
@@ -81,7 +86,7 @@ const rowSchema = z.object({
   request_id: z.uuid(), created_at: z.string(), input: z.string(), visible: z.string(),
   status: clientRunSchema.shape.status, attempt: z.int(), until_ms: z.int(), deadline_ms: z.int(),
   ticket_hash: z.string().nullable(), thread: z.string().nullable(), native_turn: z.string().nullable(),
-  period: z.enum(["week", "lastWeek"]), as_of: z.string(), shops: z.string(),
+  report_summary: z.string().nullable(), period: z.enum(["week", "lastWeek"]), as_of: z.string(), shops: z.string(),
 });
 /** 已读入的业务轮次与所属会话。 */
 export type Run = z.infer<typeof rowSchema>;
@@ -89,7 +94,8 @@ export type Run = z.infer<typeof rowSchema>;
 /** 仅通过内部编号读取轮次，调用方另行核验用户范围或服务票据。 */
 export function readRun(db: DatabaseSync, id: string): Run {
   const row = db.prepare(`SELECT r.id,r.session,r.owner,r.scope,r.turn_id,r.request_id,r.created_at,r.input,r.visible,
-    r.status,r.attempt,r.until_ms,r.deadline_ms,r.ticket_hash,r.thread,r.native_turn,s.period,s.as_of,s.shops
+    r.status,r.attempt,r.until_ms,r.deadline_ms,r.ticket_hash,r.thread,r.native_turn,s.period,s.as_of,s.shops,
+    (SELECT summary FROM b1_run_reports WHERE run=r.id) report_summary
     FROM b1_runs r JOIN b1_sessions s ON s.id=r.session AND s.owner=r.owner AND s.scope=r.scope WHERE r.id=?`).get(id);
   if (!row) throw new ShopError(404, "未找到当前门店的诊断轮次。");
   return rowSchema.parse(row);
@@ -106,8 +112,8 @@ export function clientView(run: Run): ClientRun {
   return clientRunSchema.parse({
     runId: run.id, sessionId: run.session, requestId: run.request_id, status: run.status, createdAt: run.created_at,
     question: turn.question, evidenceScope: evidenceScopeSchema.parse(turn.evidenceScope),
-    skipped: turn.skipped, attachmentsOnly: turn.attachmentsOnly, workspaceFileIds: turn.workspaceFileIds ?? [],
-    ...(run.status === "done" ? { turnId: run.turn_id } : {}),
+    supplement: turn.supplement, skipped: turn.skipped, attachmentsOnly: turn.attachmentsOnly, workspaceFileIds: turn.workspaceFileIds ?? [],
+    ...(run.status === "done" || turn.report ? { turnId: run.turn_id } : {}),
   });
 }
 
@@ -119,13 +125,17 @@ export function append(db: DatabaseSync, run: string, event: ChatEvent): void {
 }
 
 /** 进度、依据和正文按同一事件投影到历史，刷新后可见内容与事件回放一致。 */
-export function publish(db: DatabaseSync, run: Run, event: Extract<ChatEvent, { type: "delta" | "progress" | "source" | "evidence" }>): void {
+export function publish(db: DatabaseSync, run: Run, event: Extract<ChatEvent, { type: "delta" | "progress" | "source" | "evidence" | "noteProposal" }>): void {
   const visible = exchange(run);
   if (event.type === "delta") {
+    // 报告已提供同源的数字与结论，后续的自由转述不覆盖交付摘要。
+    if (run.report_summary) return;
     if (visible.answer.length + event.text.length > 32768) throw new ShopError(413, "回答超过本轮长度限制。");
     visible.answer += event.text;
   } else if (event.type === "progress") {
     visible.progress.push({ kind: event.kind ?? "stage", text: event.text, tool: event.tool });
+  } else if (event.type === "noteProposal") {
+    (visible.noteProposals ??= []).push(event.proposal);
   } else if (event.type === "evidence") {
     (visible.fieldEvidence ??= []).push(event.evidence);
   } else {
@@ -148,19 +158,21 @@ export function finish(db: DatabaseSync, run: Run, outcome: Outcome): void {
   const visible = exchange(run);
   const now = new Date();
   visible.elapsedMs = Math.max(0, now.getTime() - Date.parse(run.created_at));
+  const delivery = visible.report ? { report: visible.report, turnId: run.turn_id } : {};
+  if (visible.report) visible.turnId = run.turn_id;
   if (outcome.status === "done") {
-    visible.answer = outcome.text;
+    visible.answer = run.report_summary ?? outcome.text;
     visible.turnId = run.turn_id;
-    append(db, run.id, { type: "answer", text: outcome.text, turnId: run.turn_id });
-    append(db, run.id, { type: "done", text: outcome.text, turnId: run.turn_id });
+    append(db, run.id, { type: "answer", text: visible.answer, turnId: run.turn_id });
+    append(db, run.id, { type: "done", text: visible.answer, turnId: run.turn_id, report: visible.report });
   } else if (outcome.status === "waiting") {
     visible.answer = outcome.text;
     visible.clarification = outcome.question;
-    append(db, run.id, { type: "clarification", text: outcome.text, ...outcome.question });
+    append(db, run.id, { type: "clarification", ...delivery, text: outcome.text, ...outcome.question });
   } else {
     visible.error = outcome.status === "stopped" ? "已停止本轮诊断。" : outcome.text;
     visible.errorCode = outcome.status === "stopped" ? "user_stopped" : outcome.code;
-    append(db, run.id, { type: "error", text: visible.error, code: visible.errorCode, partialText: visible.answer || undefined });
+    append(db, run.id, { type: "error", ...delivery, text: visible.error, code: visible.errorCode, partialText: visible.answer || undefined });
   }
   const result = db.prepare(`UPDATE b1_runs SET status=?,visible=?,ticket_hash=NULL,tool_hash=NULL,until_ms=0
     WHERE id=? AND attempt=? AND status IN ('accepted','running','stopping')`)

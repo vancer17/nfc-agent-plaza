@@ -100,7 +100,7 @@ function applyReport(db: DatabaseSync, run: Run, event: RunReport): Control {
 }
 
 /** 按尝试代次和递增序号去重。已提交的相同回执只读状态，不允许旧票据改写已接管的任务。 */
-export function controlRun(command: Exclude<ExecutionRequest, { op: "claim" }>): Control {
+export function controlRun(command: Exclude<ExecutionRequest, { op: "claim" | "capture" }>): Control {
   return writeChat(
     /** 在同一事务内决定续租、停止、重复回执或原子提交。 */
     (db: DatabaseSync): Control => {

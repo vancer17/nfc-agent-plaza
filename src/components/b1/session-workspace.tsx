@@ -3,7 +3,9 @@
 
 import { useCallback, useContext, useEffect, useImperativeHandle, useRef, useState, type ReactElement, type Ref } from "react";
 import { Database, FileSpreadsheet, FolderOpen } from "lucide-react";
-import { clarificationSchema, sourceSchema } from "@/domain/b1/chat";
+import { clarificationSchema, reportSchema, sourceSchema } from "@/domain/b1/chat";
+import { noteProposalSchema } from "@/domain/b1/operating-note";
+import { supplementSchema } from "@/domain/b1/supplement";
 import type { HistoryDetail, HistoryItem } from "@/domain/b1/history";
 import type { B1Period } from "@/domain/b1/evidence";
 import { getSubmission, submissionKey } from "./run-client";
@@ -35,6 +37,8 @@ interface Selection {
 const changedScope="可查看的门店已变更，请刷新页面。";
 /** 恢复历史时与实时事件共用依据契约，避免给无效版本和文件生成入口。 */
 const sourcesSchema = sourceSchema.array();
+/** 提案只能从服务端登记的完整确认卡恢复。 */
+const proposalsSchema = noteProposalSchema.array();
 function latestKey(shop:string){return "b1:last-session:v2:"+shop;}
 function readLast(shop:string) {
   try {return sessionStorage.getItem(latestKey(shop));}catch{return null;}
@@ -162,6 +166,11 @@ export function DiagnosisChat(props:Props):ReactElement {
       }else detail=target;
       if(!detail?.id || detail.id !== targetId || !Array.isArray(detail.turns))throw new Error("这条会话暂时无法读取。");
       for (const turn of detail.turns) {
+        if ((turn.noteProposals !== undefined && !proposalsSchema.safeParse(turn.noteProposals).success) ||
+            (turn.supplement !== undefined && !supplementSchema.safeParse(turn.supplement).success) ||
+            (turn.report != null && !reportSchema.safeParse(turn.report).success)) {
+          throw new Error("这条会话的操作回执不完整，请刷新后重试。");
+        }
         if (turn.sources !== undefined && !sourcesSchema.safeParse(turn.sources).success) {
           throw new Error("这条会话的依据不完整，请刷新后重试。");
         }

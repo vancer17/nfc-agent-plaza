@@ -5,7 +5,8 @@ import { DiagnosisChat } from "./chat";
 import { FileSpace } from "./file-space";
 import {SpaceContext,type SpaceRequest} from "./space-context";
 import type { HistoryDetail, HistoryExchange } from "@/domain/b1/history";
-import type { ChatEvent, ChatSource, Clarification, ClientRun, FieldEvidence } from "@/domain/b1/chat";
+import type { NoteProposal } from "@/domain/b1/operating-note";
+import type { ChatEvent, ChatReport, ChatSource, Clarification, ClientRun, FieldEvidence } from "@/domain/b1/chat";
 
 const fetchMock = vi.fn<typeof fetch>();
 const props = { shopId: "test-store", shopName: "问答验收店", period: "week" as const, asOf: "2026-12-08T04:00:00.000Z", location: null, enabled: true };
@@ -649,6 +650,7 @@ it("只答第二题并附文件，首题保留空值，选项和自填文字仍�
       (): void => open.mock.calls[0][0].onChoose?.([{ id: "a", title: "预约.csv" }]),
     );
     expect(screen.getByRole("radio", { name: "仅用选中文件" })).toBeChecked();
+    expect(screen.queryByRole("button", { name: /补录经营数据|授权自动整理/ })).toBeNull();
     expect(screen.queryByRole("button", { name: "在地图上标注门店入口" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "提交补充信息" }));
     await screen.findByText("已核对本次预约范围。");
@@ -710,6 +712,7 @@ it("换设备后仍能查看本轮依据并在仅文件范围内继续作答",
     fireEvent.click(await screen.findByText("查看本轮依据（1）"));
     expect(screen.getByText(source.summary)).toBeVisible();
     expect(screen.getByText("沿用原问题范围，仅用选中文件")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /补录经营数据|授权自动整理/ })).toBeNull();
     expect(screen.queryByText("同时使用门店资料")).toBeNull();
     expect(screen.queryByText("在地图上标注门店入口")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "线上" }));
@@ -828,6 +831,7 @@ it("跨店依据按纯文本展示，历史中残留的文件编号不会生成�
     fireEvent.click(await screen.findByText("查看本轮依据（1）"));
     expect(screen.getByText(summary)).toBeVisible();
     expect(screen.queryByRole("link", { name: /原件|查看附件/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /补录经营数据|授权自动整理/ })).toBeNull();
   },
 );
 
@@ -1034,5 +1038,83 @@ it("多题答复合计超过上限时保留原文，提示精简后再提交",
     fireEvent.change(screen.getByRole("textbox", { name: "周四" }), { target: { value: "上午" } });
     fireEvent.click(screen.getByRole("button", { name: "提交补充信息" }));
     expect(await screen.findByText("已核对记录。")).toBeVisible();
+  },
+);
+
+it("分析中断时仍能确认原笔记草案，重试不重发问题，换设备按最新回执显示",
+  /** 混合任务的正文、提案与报告分别回放，确认失败时不据模型文案断言已保存。 */
+  async (): Promise<void> => {
+    const id = crypto.randomUUID(), turnId = crypto.randomUUID();
+    const target = { id: crypto.randomUUID(), revision: 2, title: "东门", body: "东门正常通行" };
+    const proposal: NoteProposal = {
+      id: crypto.randomUUID(), source: "东门临时施工", title: "东门施工", body: "东门施工期间改由西门通行。",
+      digest: "e".repeat(64), status: "pending", expiresAt: new Date(Date.now() + 3600000).toISOString(), target,
+    };
+    const report: ChatReport = { title: "客流周报", summary: "其他指标已核对。", html: false, excel: false, missing: ["html"] };
+    const confirmed: NoteProposal = { ...proposal, status: "confirmed", saved: { id: target.id, revision: 3 } };
+    fetchMock.mockResolvedValueOnce(response(
+      { type: "session", sessionId: id }, { type: "noteProposal", proposal }, { type: "noteProposal", proposal },
+      { type: "error", text: "客流查询中断。", partialText: "其他指标已核对。", report, turnId },
+    )).mockResolvedValueOnce(Response.json({ error: "正在更新，请重试。" }, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ proposal: confirmed }));
+    const page = render(<DiagnosisChat {...props}/>);
+    fireEvent.change(await screen.findByRole("textbox", { name: "想分析的经营问题" }),
+      { target: { value: "记住东门临时施工，再算本周客流" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送经营问题" }));
+    const card = within(await screen.findByRole("region", { name: "经营笔记草案" }));
+    expect(screen.getByRole("button", { name: "补齐缺失文件" })).toBeVisible();
+    expect(card.getByText("东门临时施工")).toBeVisible();
+    expect(card.getByText("原笔记 · 版本 2")).toBeVisible();
+    expect(card.getByText(target.body)).toBeVisible();
+    expect(card.getByText(proposal.body)).toBeVisible();
+    const confirm = card.getByRole("button", { name: "确认保存" });
+    fireEvent.click(confirm);
+    expect(await card.findByRole("alert")).toHaveTextContent("正在更新，请重试。");
+    fireEvent.click(confirm);
+    expect(await card.findByRole("status")).toHaveTextContent("已保存到本店笔记 · 版本 3");
+    expect(screen.getByText("其他指标已核对。")).toBeVisible();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    for (const [url, options] of fetchMock.mock.calls.slice(1)) {
+      expect(url).toBe("/api/merchant/shops/test-store/diagnosis/notes");
+      expect(JSON.parse(String(options?.body))).toEqual({ sessionId: id, proposalId: proposal.id, digest: proposal.digest, decision: "confirm" });
+    }
+    page.unmount();
+    sessionStorage.clear();
+    histories.set(id, { id, kind: "diagnosis", title: "查客流", period: "week", asOf: props.asOf,
+      status: "interrupted", updatedAt: props.asOf, turns: [{ turnId, progress: [], question: "记住东门临时施工，再算本周客流",
+        answer: "其他指标已核对。", error: "客流查询中断。", evidenceScope: "store", noteProposals: [confirmed], report }] });
+    window.history.replaceState({}, "", "?sessionId=" + id);
+    render(<DiagnosisChat {...props}/>);
+    expect(await screen.findByText("已保存到本店笔记 · 版本 3")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "确认保存" })).toBeNull();
+    expect(screen.getByRole("button", { name: "补齐缺失文件" })).toBeVisible();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  },
+);
+
+it("追问与报告互不阻塞，拒绝草案不改变补录回执和待答问题",
+  /** 用追问终态验证各类独立操作不会互相覆盖。 */
+  async (): Promise<void> => {
+    const sessionId = crypto.randomUUID(), turnId = crypto.randomUUID();
+    const proposal: NoteProposal = { id: crypto.randomUUID(), digest: "a".repeat(64), source: "本周延时营业",
+      title: "营业时间", body: "本周延时营业", status: "pending", expiresAt: new Date(Date.now() + 3600000).toISOString() };
+    fetchMock.mockResolvedValueOnce(response(
+      { type: "session", sessionId, supplement: { scope: "晚市", estimated: true, saveToShop: true,
+        metrics: [{ metric: "orders", current: 0 }, { label: "预订", unit: "桌", previous: 2 }] } },
+      { type: "noteProposal", proposal },
+      { type: "clarification", ...clarification("period", ["几点打烊？"]), text: "请核对时间。", turnId,
+        report: { title: "营业概况", html: true, excel: false } },
+    )).mockResolvedValueOnce(Response.json({ proposal: { ...proposal, status: "cancelled" } }));
+    render(<DiagnosisChat {...props}/>);
+    fireEvent.click(await screen.findByRole("button", { name: "最近的经营情况怎么样？" }));
+    fireEvent.click(await screen.findByRole("button", { name: "拒绝保存" }));
+    expect(await screen.findByText("草案已取消，未保存")).toBeVisible();
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({ decision: "reject" });
+    expect(screen.getByRole("textbox", { name: "几点打烊？" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "查看图文报告：营业概况" })).toBeVisible();
+    const supplemental = within(screen.getByRole("region", { name: "本轮补录" }));
+    expect(supplemental.getByText("商家估算 · 已保存到本店")).toBeVisible();
+    expect(supplemental.getAllByText("未填")).toHaveLength(2);
+    expect(supplemental.getByText("0")).toBeVisible();
   },
 );

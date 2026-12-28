@@ -16,6 +16,7 @@ import { runAppServer } from "./app-server.ts";
 
 /** 仅包含执行服务所需的已校验配置。 */
 type WorkerConfig = ReturnType<typeof getB1WorkerConfig>;
+const captureResponse = z.strictObject({ processed: z.boolean() });
 const claimResponse = z.strictObject({ job: jobSchema.nullable() });
 /** 单次查询须覆盖受限的工作簿处理、现场识别和快照导出，仍受单轮总时限约束。 */
 const toolTimeoutMs = 90000;
@@ -30,9 +31,9 @@ function logFailure(stage: string, error: unknown, job?: Job): void {
 /** 领取只发一次。续租和回执遇到传输故障或服务端暂时失败，最多重发一次原请求，禁止改键重试。 */
 async function post(config: WorkerConfig, request: ExecutionRequest, signal?: AbortSignal): Promise<unknown> {
   const body = JSON.stringify(request);
-  const claim = request.op === "claim";
+  const claim = request.op === "claim" || request.op === "capture";
   for (let retry = 0; retry <= (claim ? 0 : 1); retry++) {
-    const timeout = AbortSignal.timeout(claim ? 10000 : 3000);
+    const timeout = AbortSignal.timeout(request.op === "capture" ? 220000 : claim ? 10000 : 3000);
     const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
     let status: number | undefined;
     try {
@@ -188,10 +189,16 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
 }
 
 /** 每个执行槽串行长轮询、执行和清理。服务不可达时有限退避，停止信号唤醒轮询和等待。 */
-async function runSlot(config: WorkerConfig, signal: AbortSignal): Promise<void> {
+async function runSlot(config: WorkerConfig, signal: AbortSignal, task: "capture" | "claim"): Promise<void> {
   let backoff = 0;
   while (!signal.aborted) {
     try {
+      if (task === "capture") {
+        const { processed } = captureResponse.parse(await post(config, { op: "capture" }, signal));
+        if (!processed) await delay(2000, undefined, { signal });
+        backoff = 0;
+        continue;
+      }
       const { job } = claimResponse.parse(await post(config, { op: "claim" }, signal));
       if (job) {
         console.info("[B1] 领取经营分析任务", { runId: job.runId, attempt: job.attempt });
@@ -211,7 +218,8 @@ async function runSlot(config: WorkerConfig, signal: AbortSignal): Promise<void>
 
 /** 按已校验的并发数启动固定任务槽，服务退出前等待所有已领取运行收尾。 */
 export async function runWorker(config: WorkerConfig, signal: AbortSignal): Promise<void> {
-  const slots = [];
-  for (let i = 0; i < config.concurrency; i++) slots.push(runSlot(config, signal));
+  // 独立的整理槽避免慢速提炼阻塞经营问答或续租。
+  const slots = [runSlot(config, signal, "capture")];
+  for (let i = 0; i < config.concurrency; i++) slots.push(runSlot(config, signal, "claim"));
   await Promise.all(slots);
 }

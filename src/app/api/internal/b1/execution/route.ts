@@ -3,10 +3,12 @@ import { timingSafeEqual } from "node:crypto";
 import { getServerRuntimeConfig } from "@/config/runtime";
 import { executionRequest } from "@/domain/b1/execution";
 import { controlRun, pollJob } from "@/server/b1/chat-execution";
+import { processNoteCapture } from "@/server/b1/notes";
 import { boundedBody } from "@/server/request";
 import { ShopError, shopEndpoint } from "@/server/shops/http";
 
 export const runtime = "nodejs";
+export const maxDuration = 240;
 export const dynamic = "force-dynamic";
 
 /** 验证服务身份后解析内部契约，响应只返回当前槽位可见的任务或控制状态。 */
@@ -27,6 +29,7 @@ export function POST(request: Request): Promise<Response> {
       catch { throw new ShopError(400, "执行请求格式无效。"); }
       const command = executionRequest.parse(body);
       if (command.op === "claim") return Response.json({ job: await pollJob(request.signal) });
+      if (command.op === "capture") return Response.json({ processed: await processNoteCapture(request.signal) });
       return Response.json(controlRun(command));
     },
   );

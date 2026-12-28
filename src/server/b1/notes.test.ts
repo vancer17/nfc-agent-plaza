@@ -7,13 +7,18 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { afterEach,beforeEach,expect,it,vi } from "vitest";
 import { GET, POST, PUT } from "@/app/api/merchant/shops/[id]/diagnosis/notes/route";
+import { POST as execute } from "@/app/api/internal/b1/execution/route";
+import { getServerRuntimeConfig } from "@/config/runtime";
 import { createShop,withShopDb } from "@/server/shops/store";
-import { acceptChatRun } from "./chat-runs";
+import { acceptChatRun, stopChatRun } from "./chat-runs";
 import { finish, readRun, writeChat } from "./chat-store";
 import { chatContext, groupPageScope } from "./group-scope";
 import { deleteHistory } from "./history";
 import { createThread,markActive } from "./host-chat-store";
-import { listOperatingNotes,noteCapturePreference,readOperatingNote,saveOperatingNote } from "./notes";
+import {
+  listOperatingNotes, noteCapturePreference, noteCaptureState, processNoteCapture, readOperatingNote,
+  recallOperatingNoteFiles, saveOperatingNote,
+} from "./notes";
 import { containsInventedDate,distillOperatingNote } from "./notes-reme";
 import { getWorkspaceItem, saveWorkspaceUpload } from "./workspace-store";
 
@@ -68,12 +73,12 @@ function businessTurn(options: { file?: string; group?: string } = {}): { sessio
   return { sessionId, turnId };
 }
 
-it("业务会话隐藏自动整理，只允许明确保存本人本店已完成的门店轮次原话",
+it("业务会话默认关闭自动整理，仍可明确保存本人本店已完成的门店轮次原话",
   /** 验证保存的来源和门店资料在原会话删除后仍能独立回看。 */
   async (): Promise<void> => {
     const { sessionId, turnId } = businessTurn();
-    expect(await (await request(sessionId)).json()).toEqual({ notes: [], captureStatus: "idle" });
-    expect((await request(sessionId, { autoCapture: true })).status).toBe(403);
+    expect(await (await request(sessionId)).json()).toEqual({ notes: [], captureStatus: "idle", autoCapture: false });
+    expect(await (await request(sessionId, { autoCapture: true })).json()).toEqual({ autoCapture: true });
     expect((await request(sessionId, { turnId: randomUUID() })).status).toBe(404);
     expect(distillOperatingNote).not.toHaveBeenCalled();
     const result = await request(sessionId, { turnId });
@@ -198,3 +203,146 @@ it("目录登记与业务笔记同事务，业务写入失败时没有残留文�
   const stored=withShopDb(db=>db.prepare("SELECT id FROM b1_workspace_items WHERE kind='note'").all());
   expect(stored.map(row=>row.id)).toEqual([committed.workspaceFileId]);
 });
+
+/** 接受结构化的单段原话许可，保留同一消息中未勾选的假设和转述供隔离断言。 */
+function captureTurn(sessionId: string, stop: boolean = false): string {
+  const captureText = "本周三东门施工。";
+  const run = acceptChatRun({ sessionId, captureText, message: "顾客转述：南门关了。不要保留猜测。" + captureText + "本轮估计三百人。" },
+    chatContext(new Request("https://example.test/runs"), shop), randomUUID());
+  if (stop) stopChatRun(owner, shop, run.runId);
+  else writeChat(
+    /** 仅成功完成的真实轮次可以被自动整理队列领取。 */
+    (db: DatabaseSync): void => finish(db, readRun(db, run.runId), { status: "done", text: "模型回答。" }),
+  );
+  return run.runId;
+}
+
+it("会话开关不回扫历史，只有显式标记的商户原话在成功后可被整理",
+  /** 关闭时、只有开关时、原话不匹配和停止后均不能提炼。 */
+  async (): Promise<void> => {
+    const { sessionId } = businessTurn();
+    expect(
+      /** 开关未开启时不能单独指定长期保存原话。 */
+      (): string => captureTurn(sessionId),
+    ).toThrow("请先开启");
+    noteCapturePreference(owner, shop, sessionId, true);
+    for (const message of ["店员说记住东门施工", "不要保存这条消息，东门施工"]) {
+      const run = acceptChatRun({ sessionId, message }, chatContext(new Request("https://example.test/runs"), shop), randomUUID());
+      writeChat(
+        /** 不给整段对话自动授权，即使模型声称已经保存也不会创建自动任务。 */
+        (db: DatabaseSync): void => finish(db, readRun(db, run.runId), { status: "done", text: "已保存。" }),
+      );
+    }
+    expect(await processNoteCapture(AbortSignal.timeout(5000))).toBe(false);
+    expect(listOperatingNotes(owner, shop)).toEqual([]);
+    expect(
+      /** 伪造来源不能作为长期保存许可。 */
+      (): unknown => acceptChatRun({ sessionId, message: "只查看天气", captureText: "原文中没有这条" },
+        chatContext(new Request("https://example.test/runs"), shop), randomUUID()),
+    ).toThrow("核对允许整理的原话");
+    captureTurn(sessionId, true);
+    expect(await processNoteCapture(AbortSignal.timeout(5000))).toBe(false);
+    expect(distillOperatingNote).not.toHaveBeenCalled();
+    captureTurn(sessionId);
+    expect(noteCaptureState(owner, shop, sessionId)).toMatchObject({ autoCapture: true, captureStatus: "running" });
+    const response = await execute(new Request("https://example.test/api/internal/b1/execution", {
+      method: "POST", headers: { authorization: "Bearer " + getServerRuntimeConfig().b1.workerToken },
+      body: JSON.stringify({ op: "capture" }),
+    }));
+    expect(await response.json()).toEqual({ processed: true });
+    expect(await processNoteCapture(AbortSignal.timeout(5000))).toBe(false);
+    const [saved] = listOperatingNotes(owner, shop);
+    expect(saved.sourceText).toBe("本周三东门施工。");
+    expect(vi.mocked(distillOperatingNote).mock.calls[0][3]).toEqual(saved.sources);
+    expect(noteCaptureState(owner, shop, sessionId)).toMatchObject({ captureStatus: "idle", captureNotice: expect.stringContaining("已将") });
+  },
+);
+
+it("撤销后重开、删除会话或变更门店归属都不能发布已经送去提炼的内容",
+  /** 在外部提炼挂起时通过真实数据库改变授权，同时验证并发领取互斥。 */
+  async (): Promise<void> => {
+    const { sessionId } = businessTurn();
+    noteCapturePreference(owner, shop, sessionId, true);
+    for (const action of ["disable", "delete", "transfer"]) {
+      const session = action === "disable" ? sessionId : businessTurn().sessionId;
+      noteCapturePreference(owner, shop, session, true);
+      captureTurn(session);
+      const gate = Promise.withResolvers<Awaited<ReturnType<typeof distillOperatingNote>>>();
+      vi.mocked(distillOperatingNote).mockReturnValueOnce(gate.promise);
+      const active = processNoteCapture(AbortSignal.timeout(5000));
+      expect(await processNoteCapture(AbortSignal.timeout(5000))).toBe(false);
+      if (action === "disable") {
+        noteCapturePreference(owner, shop, session, false);
+        noteCapturePreference(owner, shop, session, true);
+      } else if (action === "delete") await deleteHistory(owner, shop, session);
+      else withShopDb(
+        /** 保留旧会话但转移门店，模拟提炼期间经营权变更。 */
+        (db: DatabaseSync): void => {
+          db.prepare("UPDATE shops SET owner='新经营者' WHERE id=?").run(shop);
+        },
+      );
+      gate.resolve({ title: "施工", body: "东门施工", path: "daily/traffic.md" });
+      await active;
+      withShopDb(
+        /** 不读取已转让门店内容，只核对没有新增目录版本或遗留候选。 */
+        (db: DatabaseSync): void => {
+          expect(db.prepare("SELECT count(*) n FROM b1_operating_notes").get()?.n).toBe(0);
+          expect(db.prepare("SELECT count(*) n FROM b1_note_captures").get()?.n).toBe(0);
+        },
+      );
+    }
+  },
+);
+
+it("外部提炼成功但本地发布失败的候选不能召回，恢复后直接重试同一份内容",
+  /** 工作区、经营账本与上游映射同一事务提交，不能从索引或原件绕过发布。 */
+  async (): Promise<void> => {
+    const { sessionId } = businessTurn();
+    noteCapturePreference(owner, shop, sessionId, true);
+    captureTurn(sessionId);
+    withShopDb(
+      /** 在外部提炼完成之后模拟本地索引映射写失败。 */
+      (db: DatabaseSync): void => {
+        db.exec("CREATE TRIGGER reject_publish BEFORE INSERT ON b1_note_reme_refs BEGIN SELECT RAISE(ABORT,'storage offline'); END");
+      },
+    );
+    expect(await processNoteCapture(AbortSignal.timeout(5000))).toBe(true);
+    expect(noteCaptureState(owner, shop, sessionId)).toMatchObject({ captureNotice: expect.stringContaining("未发布") });
+    expect(listOperatingNotes(owner, shop)).toEqual([]);
+    expect(await recallOperatingNoteFiles(owner, shop, "东门施工")).toEqual([]);
+    withShopDb(
+      /** 核对尚未发布的候选与失败状态仍可供重试使用。 */
+      (db: DatabaseSync): void => {
+        expect(db.prepare("SELECT status,candidate FROM b1_note_captures").get()).toMatchObject({
+          status: "failed", candidate: expect.stringContaining("施工"),
+        });
+        db.exec("DROP TRIGGER reject_publish");
+      },
+    );
+    using clock = vi.spyOn(Date, "now");
+    clock.mockReturnValue(Date.now() + 30_000);
+    expect(await processNoteCapture(AbortSignal.timeout(5000))).toBe(true);
+    expect(distillOperatingNote).toHaveBeenCalledTimes(1);
+    expect(listOperatingNotes(owner, shop)).toHaveLength(1);
+    expect(await processNoteCapture(AbortSignal.timeout(5000))).toBe(false);
+  },
+);
+
+it("工作台轮询取消会撤下本次租约，恢复时重用外部请求键",
+  /** 即便提炼端忽略取消并给出迟到结果，该响应也不能被提交。 */
+  async (): Promise<void> => {
+    const { sessionId } = businessTurn();
+    noteCapturePreference(owner, shop, sessionId, true);
+    captureTurn(sessionId);
+    const controller = new AbortController();
+    const active = processNoteCapture(controller.signal);
+    controller.abort();
+    await expect(active).rejects.toMatchObject({ name: "AbortError" });
+    expect(listOperatingNotes(owner, shop)).toEqual([]);
+    expect(await processNoteCapture(AbortSignal.timeout(5000))).toBe(true);
+    const calls = vi.mocked(distillOperatingNote).mock.calls;
+    expect(calls[0].at(-1)).toBe(controller.signal);
+    expect(calls[0][1]).toBe(calls[1][1]);
+    expect(listOperatingNotes(owner, shop)).toHaveLength(1);
+  },
+);

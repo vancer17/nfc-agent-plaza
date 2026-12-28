@@ -86,20 +86,29 @@ function visibleRow(db:DatabaseSync,owner:string,shop:string,ctx:WorkspaceContex
   if (!row) throw new ShopError(404,"找不到这份资料，或它仅用于其他会话。");
   return row;
 }
+/** 工作区版本的写入参数。补件可重用报告登记过的业务编号，普通资料由服务端分配。 */
 interface NewItem {
+  id?: string;
   origin:string; title:string; kind:WorkspaceKind; scope:WorkspaceScope; mime:string; bytes:Buffer;
   sessionId?:string; draftId?:string; turnId?:string; sourcePath?:string; sourceNoteId?:string; version?:number;
 }
-export function insertWorkspaceItem(db:DatabaseSync,owner:string,shop:string,value:NewItem):string {
+/** 同一业务来源只登记一次。只允许用摘要一致的内容修复缺失或长度异常的原件。 */
+export function insertWorkspaceItem(db: DatabaseSync, owner: string, shop: string, value: NewItem): string {
   const digest=createHash("sha256").update(value.bytes).digest("hex");
   const existing=db.prepare("SELECT id,digest,title,scope FROM b1_workspace_items WHERE owner=? AND shop=? AND origin=?")
     .get(owner,shop,value.origin);
   if (existing) {
     if (String(existing.digest)!==digest || String(existing.title)!==value.title)
       throw new ShopError(409,"同一份资料版本已保存为不同内容，请重新提交新版本。");
+    if (value.id !== undefined) {
+      if (existing.id !== value.id) throw new ShopError(409, "原件编号与登记不符。");
+      db.prepare(`INSERT INTO b1_workspace_blobs(digest,bytes) VALUES(?,?)
+        ON CONFLICT(digest) DO UPDATE SET bytes=excluded.bytes WHERE length(bytes)<>length(excluded.bytes)`)
+        .run(digest, value.bytes);
+    }
     return String(existing.id);
   }
-  const id=randomUUID();
+  const id = value.id ?? randomUUID();
   db.prepare("INSERT OR IGNORE INTO b1_workspace_blobs(digest,bytes) VALUES(?,?)").run(digest,value.bytes);
   db.prepare(`INSERT INTO b1_workspace_items(id,owner,shop,origin,title,kind,scope,mime,size,digest,version,updatedAt,
       sessionId,draftId,turnId,sourcePath,sourceNoteId) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)

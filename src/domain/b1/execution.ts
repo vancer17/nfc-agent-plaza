@@ -51,6 +51,8 @@ export type RunReport = z.infer<typeof reportSchema>;
 export const executionRequest = z.discriminatedUnion("op", [
   /** 空闲执行槽领取一个可用任务。 */
   z.strictObject({ op: z.literal("claim") }),
+  /** 由工作台领取并提交一项已获明确授权的自动整理任务。 */
+  z.strictObject({ op: z.literal("capture") }),
   /** 由工作台决定是否继续运行。 */
   lease.extend({ op: z.literal("renew") }),
   /** 单个执行槽按发送顺序递增编号，重传时保持原值。 */

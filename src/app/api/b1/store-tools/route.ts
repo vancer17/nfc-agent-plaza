@@ -1,5 +1,5 @@
 /**
- * B1 会话级只读经营工具。MCP 只接收统计参数，经营者、门店和租约由服务端
+ * B1 会话级经营工具。MCP 只接收业务参数，经营者、门店和租约由服务端
  * 根据当前请求头核验。参数或权限错误可以说明原因，底层数据库错误不对外透传。
  */
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -9,10 +9,12 @@ import { z } from "zod";
 import { clarificationTool } from "@/domain/b1/execution";
 import { askSchema } from "@/server/b1/chat-input";
 import { aggregateDatasetSchema, comparePeriodsSchema, describeDatasetSchema } from "@/server/b1/dataset";
+import { proposalSchema } from "@/server/b1/note-proposals";
+import { reportSchema } from "@/server/b1/report-generate";
 import { areaSchema, photoSchema, placeSchema, reviewsSchema, walkSchema } from "@/server/b1/run-field";
 import { openSchema, searchSchema } from "@/server/b1/run-materials";
 import { citeSchema } from "@/server/b1/run-results";
-import { methodSchema, runTool, toolScope, type ReadTool } from "@/server/b1/run-tools";
+import { methodSchema, runTool, toolScope, type RunTool } from "@/server/b1/run-tools";
 import { ShopError } from "@/server/shops/http";
 import {
   businessRecords, compareTraffic, compareRangeSchema, entranceFlow, storeOverview, storeToolHeader, storeToolServer,
@@ -39,7 +41,7 @@ export async function POST(request: Request): Promise<Response> {
   }
 
   /** 单轮工具只走本次授权。旧原生经营凭证仍由已有查询入口独立验证。 */
-  async function reply(extra: ToolMetadata, tool: ReadTool): Promise<CallToolResult> {
+  async function reply(extra: ToolMetadata, tool: RunTool): Promise<CallToolResult> {
     try {
       let text: string;
       if (grant) text = await runTool(grant, extra._meta?.callId, tool, request.signal);
@@ -114,6 +116,13 @@ export async function POST(request: Request): Promise<Response> {
     }));
   }
   if (scope?.single) {
+    server.registerTool("generate_report", {
+      description: "为本轮生成一份可下载的经营报告。使用已核算结果或本轮补录的 resultId。正文沿用报告摘要，有真实明细时同时交付 Excel。只归档到当前会话。",
+      inputSchema: reportSchema,
+    },
+    /** 报告引用由当前授权运行核对，文件和数值全部在服务端生成。 */
+    (input: z.infer<typeof reportSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
+      reply(extra, { kind: "report", name: "经营报告", input }));
     server.registerTool("search_workspace", {
       description: "按标题或笔记正文查找当前可见版本。仅选附件时限定到本轮清单。指定 note 和关键词时，在允许的店内可补充语义搜索。",
       inputSchema: searchSchema, annotations: { readOnlyHint: true },
@@ -174,6 +183,15 @@ export async function POST(request: Request): Promise<Response> {
     /** 照片不接受外部链接。 */
     (input: z.infer<typeof photoSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
       reply(extra, { kind: "photo", name: "现场照片", input }));
+  }
+  if (scope?.proposals) {
+    server.registerTool("propose_operating_note", {
+      description: "经营者本人明确要求记住或更正本店事实时，按本轮原话提出待确认草案。转述、否定、引用和仅本轮资料不得提案。更正须经 open_workspace_file 核对指定笔记的 sourceRefs 中 fileId、version。草案未保存，不影响其他分析。",
+      inputSchema: proposalSchema,
+    },
+    /** 工具不能提供已确认状态或授权经营者身份。 */
+    (input: z.infer<typeof proposalSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
+      reply(extra, { kind: "proposal", name: "笔记草案", input }));
   }
   if (scope?.store && scope.single) {
     server.registerTool("investigate_store_area", {

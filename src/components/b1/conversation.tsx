@@ -7,11 +7,14 @@ import { InputFiles } from "./turn-media";
 import { TurnSources } from "./turn-sources";
 import { ArrowUpRight, ChartNoAxesCombined, ChevronRight, Database, NotebookPen, Square, Terminal } from "lucide-react";
 import { mergeChatSource, type ChatEvent, type ClientRun } from "@/domain/b1/chat";
+import type { NoteProposal } from "@/domain/b1/operating-note";
 import type {ShopMapPin} from "@/domain/shops";
 import type {FieldEvidence,HistoryExchange,ProgressEntry,ProgressItem} from "@/domain/b1/history";
 import type { B1LocationInput, B1Period } from "@/domain/b1/diagnosis";
 import { InactiveComposer, ReplyComposer, bindComposer, clearComposer, type UserInput } from "./chat-composer";
-import { AnswerWithReport } from "./report-card";
+import { ReportCard } from "./report-card";
+import { OperatingNoteCard } from "./operating-note";
+import { SupplementCard } from "./composer-extras";
 import {acceptRun,findRun,getSubmission,PendingReceipt,putSubmission,requestRunStop,submissionKey,watchRun,type Submission} from "./run-client";
 import {SpaceContext,filesLocation,requestUuid,type FileRef,type SpaceLocation} from "./space-context";
 import {chatEndpoint,diagnosisStorage,writeDiagnosisScope,type DiagnosisScope} from "./diagnosis-scope";
@@ -136,6 +139,8 @@ export function Conversation(props:Props):ReactElement {
   const [connectionNotice,setConnectionNotice]=useState("");
   // 游标只与本页内已应用的内容配对，刷新后由服务端历史和完整回放恢复。
   const [unconfirmed,setUnconfirmed]=useState<{ submission: Submission; after: number }>();
+  // 仅在本页明确未受理时恢复对应输入框，已受理和待对账的写入不带到下轮。
+  const [rejected, setRejected] = useState<Pick<UserInput, "supplement" | "captureText"> & { key: string }>();
   const [stopping,setStopping]=useState(false);
   const [recoveryFailed,setRecoveryFailed]=useState(false);
   const recoveryCallback=useRef<()=>void>(()=>{});
@@ -148,6 +153,7 @@ export function Conversation(props:Props):ReactElement {
     const active=new AbortController();
     localConnection.current=active;connectionRef.current=active;activeRun.current=null;
     setBusy(true);setStopping(false);setRunId("");setUnconfirmed(undefined);follow.current=true;
+    setRejected(undefined);
     let sessionId=thread.sessionId,admitted=false,finished=false,wasFailure=false,uncertain=false,userStopped=false;
     const submission: Submission = saved ? { ...saved } : {
       requestId: resume?.requestId ?? requestUuid(), sessionId, runId: resume?.runId,
@@ -168,6 +174,7 @@ export function Conversation(props:Props):ReactElement {
       ...(shopId ? {
         ...(!sessionId ? filesLocation(shopId, draftKey) : {}),
         workspaceFileIds: input.workspaceFileIds, attachmentsOnly: input.attachmentsOnly, location: input.location,
+        supplement: input.supplement, captureText: input.captureText,
       } : {}),
     });
     const replyId = submission.clarificationId;
@@ -178,6 +185,7 @@ export function Conversation(props:Props):ReactElement {
       turnId: prior?.turnId,
       archiveWarning: prior?.archiveWarning,
       fieldEvidence: prior?.fieldEvidence,
+      noteProposals: prior?.noteProposals, supplement: prior?.supplement, report: prior?.report,
       runId: submission.runId,
       question: input?.message ?? prior?.question ?? resume?.question ?? "",
       answer: prior?.answer ?? "", progress: prior?.progress.slice() ?? [], sources: prior?.sources,
@@ -206,6 +214,7 @@ export function Conversation(props:Props):ReactElement {
       turn.evidenceScope = run.evidenceScope;
       turn.attachmentsOnly = run.attachmentsOnly;
       turn.skipped = run.skipped ?? turn.skipped;
+      turn.supplement = run.supplement;
       if(run.workspaceFileIds?.length)turn.workspaceFileIds=run.workspaceFileIds;
       const matching = previous.findIndex(
         /** 正在恢复的历史快照按相同业务运行编号去重。 */
@@ -252,12 +261,23 @@ export function Conversation(props:Props):ReactElement {
           turn.progress = [];
           turn.sources = [];
           turn.fieldEvidence = [];
+          turn.noteProposals = [];
           replaying = false;
         }
         switch(event.type){
           case "session":
+            if (event.supplement) turn.supplement = event.supplement;
             if(event.workspaceFileIds?.length)turn.workspaceFileIds=event.workspaceFileIds;
             break;
+          case "noteProposal": {
+            const proposals = turn.noteProposals ?? [];
+            const index = proposals.findIndex(
+              /** 同一份提案的状态变化只更新原卡，不重复展示。 */
+              (item: NoteProposal): boolean => item.id === event.proposal.id,
+            );
+            turn.noteProposals = index < 0 ? [...proposals, event.proposal] : proposals.with(index, event.proposal);
+            break;
+          }
           case "progress":
             if(event.clearDraft)turn.answer="";
             if(event.text){
@@ -279,13 +299,17 @@ export function Conversation(props:Props):ReactElement {
             if (event.type === "done") turn.report = event.report;
             finished=event.type==="done";break;
           case "clarification": {
-            const { type, text, ...clarification } = event;
+            const { type, text, report, turnId, ...clarification } = event;
+            turn.report = report;
+            turn.turnId = turnId ?? turn.turnId;
             turn.answer = text;
             turn.clarification = clarification;
             finished = type === "clarification";
             break;
           }
           case "error":{
+            turn.report = event.report;
+            turn.turnId = event.turnId ?? turn.turnId;
             turn.answer=event.partialText??turn.answer;
             turn.error=event.text;turn.errorCode=event.code;wasFailure=true;finished=true;userStopped=event.code==="user_stopped";
             if(event.retryClarificationId){
@@ -302,6 +326,9 @@ export function Conversation(props:Props):ReactElement {
     }catch(error){
       if(!current())return false;
       if(admitted || error instanceof PendingReceipt){uncertain=true;setUnconfirmed({submission,after:cursor});}
+      else if (input?.supplement || input?.captureText) {
+        setRejected({ key: composerKey, supplement: input.supplement, captureText: input.captureText });
+      }
       turn.error=error instanceof Error?error.message:"暂时无法读取诊断，请重试。";
       wasFailure=true;
       return false;
@@ -421,22 +448,31 @@ export function Conversation(props:Props):ReactElement {
           (item: FieldEvidence): boolean => item.kind === "photo",
         ));
         const showQuestion=turn.question && !(hasFiles && turn.attachmentsOnly);
-        const showArchive = Boolean(turn.report || (!turn.runId && turn.workspaceFileIds?.length));
+        const showArchive = !turn.runId && Boolean(turn.report || turn.workspaceFileIds?.length);
         return <article className={styles.exchange} key={i} id={turn.turnId?"b1-turn-"+turn.turnId:undefined}>
           {(hasFiles || showQuestion) && <div className={styles.userMessage} aria-label="店主消息">
             <span className={styles.srOnly}>你：</span>
             {hasFiles&&<InputFiles shopId={shopId} location={filesLocation(shopId,draftKey,thread.sessionId)} ids={turn.workspaceFileIds} files={turn.workspaceFiles} active={running} fieldEvidence={legacyEvidence}/>}
             {showQuestion&&<div className={styles.user}>{turn.question}</div>}
+            {shopId && turn.supplement && <SupplementCard supplement={turn.supplement} period={period} asOf={asOf}/>}
           </div>}
           <div className={styles.reply}><div className={styles.author}><ChartNoAxesCombined size={15} aria-hidden/>经营分析助手</div>
             {(running || turn.errorCode || turn.progress.length>0 || turn.elapsedMs!==undefined) && <Process turn={turn} running={running} waiting={Boolean(question && turn===completed)}/>}
             {turn.clarification?<div className={styles.pending}><strong>{turn.answer}</strong>
               {turn.clarification.questions.map((q,j)=><div key={j}>{q!==turn.answer && <p>{q}</p>}{turn.clarification?.descriptions?.[j] && <p>{turn.clarification.descriptions[j]}</p>}</div>)}</div>
-              :turn.answer && (!shopId?<Answer text={turn.answer}/>:<AnswerWithReport
-                report={!running && !turn.error ? turn.report : null}
-                archiving={running} text={turn.answer} shopId={shopId} sessionId={thread.sessionId} turnId={turn.turnId}/>)}
+              :turn.answer && <Answer archiving={running} text={turn.answer} shopId={shopId}
+                sessionId={shopId ? thread.sessionId : undefined} turnId={shopId ? turn.turnId : undefined}/>}
+            {shopId && thread.sessionId && turn.turnId && turn.report && !running && <ReportCard key={turn.turnId}
+              report={turn.report} answer={turn.answer} shopId={shopId} sessionId={thread.sessionId} turnId={turn.turnId}/>}
+            {shopId && thread.sessionId && !running && turn.errorCode !== "user_stopped" && turn.evidenceScope === "store" &&
+              !turn.skipped && !turn.attachmentsOnly && !(unconfirmed && turn.requestId === unconfirmed.submission.requestId) &&
+              turn.noteProposals?.map(
+                /** 仅在本店终态后处理待确认提案，提案失败不影响分析和报告。 */
+                (proposal: NoteProposal): ReactElement | null => thread.sessionId ? <OperatingNoteCard
+                  key={proposal.id} proposal={proposal} shopId={shopId} sessionId={thread.sessionId}/> : null,
+              )}
             {!!turn.sources?.length && <TurnSources sources={turn.sources} shopId={shopId} sessionId={thread.sessionId}/>}
-            {turn.archiveWarning && <p role="status" className={styles.archiveWarning}>{turn.archiveWarning}</p>}
+            {turn.archiveWarning && !turn.report?.missing?.length && <p role="status" className={styles.archiveWarning}>{turn.archiveWarning}</p>}
             {shopId&&space&&thread.sessionId&&!running&&!turn.error&&(turn.turnId||turn.fieldEvidence?.length)&&<div className={styles.sourceActions}>
               {(showArchive || turn.fieldEvidence?.length) ? <button className={styles.evidenceLink} type="button" onClick={
                 /** 现场证据直接来自本轮事件，仅回看已归档的资料时额外查询目录。 */
@@ -446,6 +482,7 @@ export function Conversation(props:Props):ReactElement {
                 })
               }><Database size={13}/>{showArchive ? "本次引用资料" : "查看现场依据"}</button> : null}
               {turn.turnId && turn.evidenceScope === "store" && !turn.skipped && !turn.clarification &&
+                !turn.noteProposals?.length && !turn.supplement &&
                 !turn.attachmentsOnly && turn.answer.trim() && turn.question.trim() &&
                 <button className={styles.evidenceLink} type="button" onClick={
                   /** 仅允许店主主动保存已完成且可写入笔记范围内的本轮原话。 */
@@ -468,7 +505,8 @@ export function Conversation(props:Props):ReactElement {
       <ReplyComposer formId={formId} key={composerKey} storageKey={composerKey} question={question} hasThread={Boolean(thread.turns.length)} getLocation={
         /** 单店文件随草稿或会话绑定，跨店不提供附件目标。 */
         ():SpaceLocation=>shopId?filesLocation(shopId,draftKey,thread.sessionId):{}
-      } shopId={shopId} shopName={shopName} mapPin={mapPin}
+      } shopId={shopId} shopName={shopName} mapPin={mapPin} period={period} asOf={asOf} sessionId={thread.sessionId}
+        rejected={rejected?.key === composerKey ? rejected : undefined}
         inheritedScope={question ? completed?.evidenceScope : undefined}
         address={shopAddress||location?.label} onSend={send}/>)}
   </section>;

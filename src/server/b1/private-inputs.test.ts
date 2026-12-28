@@ -7,7 +7,7 @@ import { diagnosisWindows, type B1Evidence } from "@/domain/b1/evidence";
 import type { B1MeasureInput } from "@/domain/b1/diagnosis";
 import { createShop } from "@/server/shops/store";
 import { validB1Request } from "./validation";
-import { merchantSupplement } from "./chat-supplement";
+import { seedSupplement } from "@/test/b1-supplement";
 import { readB1Inputs, readB1Question, readChatMeasures, listB1Windows, rememberB1Question, removeB1Location, saveB1Input } from "./private-inputs";
 
 let directory: string;
@@ -30,12 +30,12 @@ it("明确保存的经营补录按店及周期重开，保留零值和空缺并�
     const b = evidence(createShop("owner", { name: "乙店", category: "restaurant" }).merchant.id);
     const metric = { label: "预约取消", unit: "笔", current: 10 };
     const detail = { scope: "堂食", estimated: false, saveToShop: true };
-    merchantSupplement(a.shopId, a.period, a.asOf, { ...detail, metrics: [
+    seedSupplement(a.shopId, a.period, a.asOf, { ...detail, metrics: [
       { metric: "orders", previous: 100, current: 0 }, metric,
     ] });
     expect(
       /** 相同店、周期、范围下改用另一单位，原始记录必须保留。 */
-      (): string => merchantSupplement(a.shopId, a.period, a.asOf, {
+      (): void => seedSupplement(a.shopId, a.period, a.asOf, {
         ...detail, metrics: [{ ...metric, unit: "人", current: 20 }],
       }),
     ).toThrow("相同单位");

@@ -16,8 +16,13 @@ export const citeSchema = z.strictObject({
 });
 
 /** 校验回执与本轮文件和页签的绑定。缓存中的数据不能延长原件授权。 */
-function verifyFile(db: DatabaseSync, run: Run, ref: FileRef): void {
-  if (ref.datasetId) {
+function verifyFile(db: DatabaseSync, run: Run, ref: FileRef, archived = false): void {
+  if (archived && !db.prepare(`SELECT 1 FROM b1_workspace_turn_refs t JOIN b1_run_citations c ON c.source=t.item
+    WHERE t.sessionId=? AND t.turnId=? AND t.item=? AND c.run=?`).get(run.session, run.turn_id, ref.fileId, run.id)) {
+    throw new ShopError(403, "缺少原轮次的引用记录。");
+  }
+  // 临时页签在运行结束时释放。补件只使用已登记的原始回执，并复核已读、引用和不可变文件版本。
+  if (ref.datasetId && !archived) {
     const current = datasetRef(db, run, ref.datasetId);
     if (current.fileId !== ref.fileId || current.sheet !== ref.sheet || current.version !== ref.version) {
       throw new ShopError(403, "工作表已失效。");
@@ -26,15 +31,18 @@ function verifyFile(db: DatabaseSync, run: Run, ref: FileRef): void {
 }
 
 const receipt = z.object({
-  status: z.string(), sourceRefs: z.array(z.union([fileRef, z.object({ snapshot: z.string() }), z.object({ evidenceId: z.uuid() })])),
+  status: z.string(), sourceRefs: z.array(z.union([fileRef, z.object({ snapshot: z.string() }), z.object({ supplement: z.uuid() }), z.object({ evidenceId: z.uuid() })])),
 });
 /** 复查先前执行回执的真实来源，禁止根据展示标题或正文链接推断引用。 */
-export function checkReceipt(db: DatabaseSync, run: Run, value: string): { status: string; ids: string[] } {
+export function checkReceipt(db: DatabaseSync, run: Run, value: string, archived = false): { status: string; ids: string[] } {
   const refs = receipt.parse(JSON.parse(value));
   const ids = [];
   for (const ref of refs.sourceRefs) {
+    if ("supplement" in ref && (ref.supplement !== run.turn_id)) {
+      throw new ShopError(403, "该填报不属于本轮。");
+    }
     if ("fileId" in ref) {
-      verifyFile(db, run, ref);
+      verifyFile(db, run, ref, archived);
       ids.push(ref.fileId);
     }
   }
@@ -128,7 +136,7 @@ export function saveResult(
       .run(page.datasetId, run.id, file.fileId, file.version, page.sheet);
   }
   const sourceRefs = files.length || !persistent ? files : evidence ? [{ evidenceId: resultId }] :
-    [{ snapshot: digest(run.id + "-" + run.attempt), asOf: run.as_of }];
+    operation === "supplement" ? [{ supplement: run.turn_id }] : [{ snapshot: digest(run.id + "-" + run.attempt), asOf: run.as_of }];
   const text = JSON.stringify({ ...result, sourceRefs, resultId });
   if (resultId) {
     // 商业地点的评分、人均与营业时间只允许当轮查阅。持久化结果与历史共用同一份受限投影。

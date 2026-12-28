@@ -1,4 +1,6 @@
 /** 商家工作台可读取的对话记录。原生提示、工具结果与运行凭据不进入此契约。 */
+import type { NoteProposal } from "./operating-note";
+import type { Supplement } from "./supplement";
 import type { B1Period } from "./evidence";
 import type { WorkbookReport } from "./workbook";
 import type { ChatReport, ChatSource, Clarification, EvidenceScope, FieldEvidence, ProgressKind } from "./chat";
@@ -40,6 +42,8 @@ export interface HistoryExchange {
   requestId?: string;
   evidenceScope?: EvidenceScope;
   sources?: ChatSource[];
+  noteProposals?: NoteProposal[];
+  supplement?: Supplement;
   report?: ChatReport | null;
   attachmentsOnly?: boolean;
   workspaceFileIds?: string[];

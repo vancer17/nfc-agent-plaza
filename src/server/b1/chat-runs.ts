@@ -4,11 +4,16 @@ import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { getServerRuntimeConfig } from "@/config/runtime";
-import { clarificationSchema, type ClientRun } from "@/domain/b1/chat";
+import { clarificationSchema, type ChatEvent, type ClientRun } from "@/domain/b1/chat";
 import { executionLimits } from "@/domain/b1/execution";
 import type { HistoryExchange } from "@/domain/b1/history";
 import { withShopDb } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
+import { merchantSupplement } from "./chat-supplement";
+import { refreshProposals } from "./note-proposals";
+import { projectReport } from "./run-report";
+import { queueNoteCapture } from "./notes";
+import { saveResult } from "./run-results";
 import { effectiveInput, submissionSchema } from "./chat-input";
 import {
   append, chatSchema, clientView, digest, expireRun, finish, publish, readRun, writeChat, type Run,
@@ -73,14 +78,25 @@ export function acceptChatRun(
       const visible: HistoryExchange = {
         runId: id, requestId, recordedAt: created, question: input.message, answer: "", progress: [],
         attachmentsOnly: input.attachmentsOnly, workspaceFileIds: effective.files, evidenceScope: effective.evidenceScope,
-        skipped: effective.skip,
+        skipped: effective.skip, supplement: input.supplement,
       };
       db.prepare(`INSERT INTO b1_runs(id,owner,scope,request_id,session,turn_id,digest,input,created_at,visible,status,deadline_ms)
         VALUES(?,?,?,?,?,?,?,?,?,?,'accepted',?)`).run(id, owner, scope, requestId, session, turn, hash,
         JSON.stringify(effective), created, JSON.stringify(visible), now.getTime() + 120000);
       db.prepare("UPDATE b1_sessions SET status='running',pending=NULL,updated_at=? WHERE id=?").run(created, session);
-      append(db, id, { type: "session", sessionId: session, workspaceFileIds: effective.files });
+      append(db, id, { type: "session", sessionId: session, supplement: input.supplement, workspaceFileIds: effective.files });
       const run = readRun(db, id);
+      if (effective.captureText) queueNoteCapture(db, run);
+      if (input.supplement) {
+        const entries = merchantSupplement(db, scope, run.period, run.as_of, input.supplement);
+        saveResult(db, run, "supplement", "本轮经营补录", { saveToShop: input.supplement.saveToShop }, {
+          files: [], result: {
+            status: "ready", summary: input.supplement.saveToShop ? "已保存至本店经营资料。" : "仅供本轮分析，未保存至门店。",
+            data: { 经营者填报: entries }, coverage: { 截止: run.as_of }, truncated: false,
+            limitations: input.supplement.estimated ? ["数值由经营者估算。"] : [],
+          },
+        });
+      }
       if (effective.files.length) {
         for (const file of runFiles(db, owner, scope, session, turn)) {
           publish(db, run, { type: "source", source: {
@@ -140,6 +156,19 @@ export async function stopBeforeHistoryDeletion(owner: string, scope: string, se
   throw new ShopError(409, "本轮分析正在停止，请稍后再删除。");
 }
 
+/** 重放保留原始事件顺序和正文。提案可能已确认或失效，报告格式也可能在另一台设备上恢复。 */
+function replayPayload(db: DatabaseSync, runId: string, payload: string): string {
+  const event: ChatEvent = JSON.parse(payload);
+  if (event.type === "noteProposal") {
+    for (const proposal of refreshProposals(db, runId)) {
+      if (proposal.id === event.proposal.id) return JSON.stringify({ type: event.type, proposal });
+    }
+    throw new ShopError(410, "笔记草案已不可用。");
+  }
+  if ("report" in event && event.report) return JSON.stringify({ ...event, report: projectReport(db, runId) });
+  return payload;
+}
+
 /** 根据持久化序号续传，单次读取一页并响应流背压。断开只停止当前订阅。 */
 export function runEvents(owner: string, scope: string, id: string, after: number, signal: AbortSignal): Response {
   if (!Number.isSafeInteger(after) || after < 0) throw new ShopError(400, "无效的诊断事件序号。");
@@ -177,7 +206,7 @@ export function runEvents(owner: string, scope: string, id: string, after: numbe
             let data = "";
             for (const row of db.prepare("SELECT seq,payload FROM b1_run_events WHERE run=? AND seq>? ORDER BY seq LIMIT 32").iterate(id, cursor)) {
               cursor = Number(row.seq);
-              data += "id: " + cursor + "\ndata: " + row.payload + "\n\n";
+              data += "id: " + cursor + "\ndata: " + replayPayload(db, id, String(row.payload)) + "\n\n";
             }
             return { active, data };
           },

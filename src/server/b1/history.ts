@@ -12,6 +12,8 @@ import { stopBeforeHistoryDeletion } from "./chat-runs";
 import { currentScope, isGroupScope } from "./group-scope";
 import { historyTitle } from "./host-chat-store";
 import { reserveTitle, startNaming, titlePendingMs } from "./history-title";
+import { refreshProposals } from "./note-proposals";
+import { projectReport } from "./run-report";
 import { purgeWorkspaceSession } from "./workspace-store";
 
 /** HTTP 管理动作和仓储参数使用同一组允许值。 */
@@ -163,9 +165,11 @@ export function historyDetail(owner: string, scope: string, id: string): History
       const row = readOwned(db, owner, scope, id);
       if (row.kind === "workbook") return workbookDetail(db, row);
       const detail: HistoryDetail = { ...item(row), turns: [] };
-      const runs = db.prepare("SELECT visible FROM b1_runs WHERE session=? AND owner=? AND scope=? ORDER BY seq");
+      const runs = db.prepare("SELECT id,visible FROM b1_runs WHERE session=? AND owner=? AND scope=? ORDER BY seq");
       for (const stored of runs.iterate(id, owner, scope)) {
         const turn: HistoryExchange = JSON.parse(String(stored.visible));
+        if (turn.noteProposals) turn.noteProposals = refreshProposals(db, String(stored.id));
+        if (turn.report) turn.report = projectReport(db, String(stored.id));
         if (turn.clarification) {
           turn.responded = detail.status !== "waiting" || turn.clarification.id !== row.pending_id;
         }

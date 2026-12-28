@@ -11,7 +11,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { POST } from "@/app/api/b1/store-tools/route";
 import { createShop, withShopDb } from "@/server/shops/store";
-import { merchantSupplement } from "./chat-supplement";
+import { seedSupplement } from "@/test/b1-supplement";
 import { openMapAccess } from "./field-investigation";
 import { createThread } from "./host-chat-store";
 import { refreshShopSnapshot } from "./host-snapshot";
@@ -56,7 +56,7 @@ beforeEach(
       },
     );
     for (const [until, amount] of [["2026-12-07T12:00:00.000Z", 300], [asOf, 500]] as const) {
-      merchantSupplement(id, "week", until, {
+      seedSupplement(id, "week", until, {
         scope: "全店", estimated: amount === 300, saveToShop: true,
         metrics: [{ label: "营业额", unit: "元", current: amount }],
       });

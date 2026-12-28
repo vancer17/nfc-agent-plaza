@@ -1,4 +1,6 @@
 /** B1 商户会话的受理、追问和可见事件契约。运行凭证、原生消息与 SSE 序号不进入业务载荷。 */
+import { noteProposalSchema } from "./operating-note";
+import { supplementSchema } from "./supplement";
 import { z } from "zod";
 import type { B1MapResult } from "./map-investigation";
 import type { FieldPhotoEvidence } from "./field-photo";
@@ -112,7 +114,14 @@ export function mergeChatSource(sources: readonly ChatSource[] | undefined, sour
 }
 
 /** 已归档报告的可用格式，预览与下载地址按业务轮次生成。 */
-const reportSchema = z.strictObject({
+export const reportSchema = z.strictObject({
+  artifactId: z.uuid().optional(), version: z.int().positive().optional(), summary: nonblank.optional(),
+  missing: z.array(z.enum([
+    /** 主报告及其派生导出。 */
+    "html",
+    /** 已登记的明细表。 */
+    "xlsx",
+  ])).optional(),
   title: nonblank, fileName: nonblank.optional(), html: z.boolean(), excel: z.boolean(),
   workbookPreview: z.string().regex(/^\/api\/merchant\/shops\/[^/]+\/diagnosis\/workspace\?/).optional(),
 });
@@ -213,11 +222,12 @@ const fieldEvidence: z.ZodType<FieldEvidence> = z.discriminatedUnion("kind", [
 
 /** 只允许持久化并发送可见事件，终态以 done、clarification、error 表达。 */
 export const chatEventSchema = z.discriminatedUnion("type", [
-  z.strictObject({ type: z.literal("session"), sessionId: nonblank, workspaceFileIds: distinctIds.optional() }),
+  z.strictObject({ type: z.literal("session"), sessionId: nonblank, supplement: supplementSchema.optional(), workspaceFileIds: distinctIds.optional() }),
   z.strictObject({
     type: z.literal("progress"), text: z.string(), kind: progressKind.optional(),
     tool: z.string().optional(), clearDraft: z.boolean().optional(),
   }),
+  z.strictObject({ type: z.literal("noteProposal"), proposal: noteProposalSchema }),
   z.strictObject({ type: z.literal("source"), source: sourceSchema }),
   z.strictObject({ type: z.literal("evidence"), text: z.string(), evidence: fieldEvidence }),
   z.strictObject({ type: z.literal("delta"), text: z.string() }),
@@ -226,9 +236,9 @@ export const chatEventSchema = z.discriminatedUnion("type", [
     type: z.literal("done"), text: z.string(), turnId: nonblank.optional(),
     archiveWarning: z.string().optional(), report: reportSchema.nullish(),
   }),
-  clarificationSchema.safeExtend({ type: z.literal("clarification"), text: nonblank }),
+  clarificationSchema.safeExtend({ report: reportSchema.nullish(), turnId: nonblank.optional(), type: z.literal("clarification"), text: nonblank }),
   z.strictObject({
-    type: z.literal("error"), text: nonblank, code: nonblank.optional(),
+    type: z.literal("error"), report: reportSchema.nullish(), turnId: nonblank.optional(), text: nonblank, code: nonblank.optional(),
     retryClarificationId: nonblank.optional(), partialText: z.string().optional(),
   }),
 ]);
@@ -258,6 +268,7 @@ export const clientRunSchema = z.strictObject({
   ]),
   question: z.string(),
   evidenceScope: evidenceScopeSchema,
+  supplement: supplementSchema.optional(),
   attachmentsOnly: z.boolean().optional(),
   skipped: z.boolean().optional(),
   workspaceFileIds: distinctIds.optional(),

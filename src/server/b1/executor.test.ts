@@ -21,7 +21,7 @@ import { clarificationTool, executionRequest, storeToolHeader } from "@/domain/b
 import { createShop, withShopDb } from "@/server/shops/store";
 import { respond } from "@/test/b1-responses";
 import { acceptChatRun, findRun, runEvents, stopChatRun } from "./chat-runs";
-import { merchantSupplement } from "./chat-supplement";
+import { seedSupplement } from "@/test/b1-supplement";
 
 const binary = process.env.B1_CODEX_BINARY;
 const owner = "worker-fixture";
@@ -124,7 +124,7 @@ it.skipIf(!binary).each(["回执丢失", "追问", "主动停止", "租约失效
       vi.stubEnv("B1_WORKER_TOKEN", token);
       vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
       shop = createShop(owner, { name: "云杉茶馆", category: "restaurant" }).merchant.id;
-      merchantSupplement(shop, "week", asOf, {
+      seedSupplement(shop, "week", asOf, {
         scope: "全店", estimated: false, saveToShop: true, metrics: [{ label: "营业额", unit: "元", current: 1736 }],
       });
       const requestId = randomUUID();

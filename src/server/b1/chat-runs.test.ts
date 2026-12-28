@@ -8,6 +8,8 @@ import type { DatabaseSync } from "node:sqlite";
 import ExcelJS from "exceljs";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { GET as getReport } from "@/app/api/merchant/shops/[id]/diagnosis/chat/report/route";
+import { POST as repair } from "@/app/api/merchant/shops/[id]/diagnosis/chat/report/repair/route";
 import { POST as execute } from "@/app/api/internal/b1/execution/route";
 import { POST as submitGroup } from "@/app/api/merchant/diagnosis/chat/runs/route";
 import { GET as groupEvents } from "@/app/api/merchant/diagnosis/chat/runs/[runId]/events/route";
@@ -19,12 +21,12 @@ import { clientRunSchema, clarificationSchema, type Clarification, type ClientRu
 import { clarificationTool, jobSchema, storeToolHeader, type Job, type RunReport } from "@/domain/b1/execution";
 import { createShop, withShopDb } from "@/server/shops/store";
 import * as shopHttp from "@/server/shops/http";
-import { getWorkspaceItem, saveWorkspaceNote, saveWorkspaceUpload } from "./workspace-store";
+import { shareWorkspaceItem, getWorkspaceItem, saveWorkspaceNote, saveWorkspaceUpload } from "./workspace-store";
 import { workspaceTurn } from "./workspace-artifacts";
 import { deleteHistory, historyDetail } from "./history";
 import { findRun } from "./chat-runs";
 import { claimJob } from "./chat-execution";
-import { merchantSupplement } from "./chat-supplement";
+import { seedSupplement } from "@/test/b1-supplement";
 import { cleanupSnapshots } from "./run-snapshot";
 import { guardChatEvents } from "./chat-events-http";
 import { groupPageScope } from "./group-scope";
@@ -235,7 +237,7 @@ it("跨店只读经营查询固定本轮快照，门店增减后目录、调用�
     const asOf = "2026-05-20T04:00:00.000Z";
     /** 指定固定统计时段写入真实门店经营者填报。 */
     function save(id: string, current: number): void {
-      merchantSupplement(id, "week", asOf, {
+      seedSupplement(id, "week", asOf, {
         scope: "全店", estimated: false, saveToShop: true, metrics: [{ metric: "orders", current }],
       });
     }
@@ -258,7 +260,7 @@ it("跨店只读经营查询固定本轮快照，门店增减后目录、调用�
     expect(records).not.toMatch(/外部店铺|912345/);
     save(shop, 654);
     expect(await tool(job.access, "get_business_records")).toBe(records);
-    expect(await tool(job.access)).not.toContain("open_workspace_file");
+    expect(await tool(job.access)).not.toMatch(/open_workspace_file|generate_report|propose_operating_note/);
     expect((await eventsGET(req("/"), params(run.runId))).status).toBe(404);
     const before = await groupEvents(req(path), params(run.runId));
     const reader = before.body!.getReader();
@@ -429,7 +431,7 @@ it("仅附件通过真实 MCP 核对第二页取消率，复用同轮结果并�
     const run = await accept({ draftId, message: "比较两周取消率", workspaceFileIds: [file.id],
       period: "lastWeek", asOf: "2026-12-08T04:00:00.000Z" });
     const job = await claim();
-    expect(await tool(job.access)).not.toMatch(/get_store_overview|investigate_store_area|inspect_field_photo/);
+    expect(await tool(job.access)).not.toMatch(/get_store_overview|investigate_store_area|inspect_field_photo|propose_operating_note/);
     await report(job, 1, started);
     const search = await tool(job.access, "search_workspace", { query: "预约" });
     expect(search).toContain("预约.xlsx");
@@ -459,6 +461,11 @@ it("仅附件通过真实 MCP 核对第二页取消率，复用同轮结果并�
       current: { start: "2026-11-30T00:00:00+08:00", end: "2026-12-07T00:00:00+08:00" },
     })).toBe(result);
     expect(await tool(job.access, "cite_sources", { ids: [resultId, randomUUID()] })).toContain("只能引用");
+    const spec = { title: "预约渠道比较", sections: [{ resultId, chart: "bar" }] };
+    const delivery = await tool(job.access, "generate_report", spec);
+    expect(delivery).toContain("reportId");
+    expect(await tool(job.access, "generate_report", spec)).toEqual(delivery);
+    expect(await tool(job.access, "generate_report", { ...spec, title: "替换报告" })).toContain("已生成");
     expect(await tool(job.access, "cite_sources", { ids: [resultId] })).toContain(file.id);
     await report(job, 2, done);
     expect(await tool(job.access, "compare_periods", args)).toBe("已撤权");
@@ -482,14 +489,62 @@ it("仅附件通过真实 MCP 核对第二页取消率，复用同轮结果并�
         expect(db.prepare("SELECT call_id FROM b1_run_tools WHERE run=?").all(run.runId)).toEqual([]);
       },
     );
+    const { sessionId } = run, turnId = z.uuid().parse(turn.turnId);
+    const htmlId = z.uuid().parse(turn.report?.artifactId);
+    expect(turn.report).toMatchObject({ title: spec.title, version: 1, html: true, excel: true, summary: turn.answer });
+    expect(turn.answer).toContain("7.5%");
+    expect(turn.answer).not.toContain(done.text);
+    const ctx = { params: Promise.resolve({ id: shop }) };
+    /** 以同一条商户下载链接比较生成、修复和删除会话后的每种格式。 */
+    function download(format: string): Promise<Response> {
+      return getReport(req("/?sessionId=" + sessionId + "&turnId=" + turnId + "&format=" + format), ctx);
+    }
+    const html = await (await download("html")).text();
+    expect(html).toContain("7.5%");
+    expect(html).not.toMatch(/982671|892317|98765/);
+    const workbook = Buffer.from(await (await download("xlsx")).arrayBuffer());
+    expect(workbook.subarray(0, 2).toString()).toBe("PK");
     await cleanupSnapshots();
     expect(readdirSync(join(dir, "b1-runs"))).toEqual([]);
+    withShopDb(
+      /** 模拟单个已归档工作簿被移除，确保补件不需要临时页签或运行令牌。 */
+      (db: DatabaseSync): void => {
+        expect(db.prepare("DELETE FROM b1_workspace_items WHERE turnId=? AND title=?").run(turnId, spec.title + ".xlsx").changes).toBe(1);
+      },
+    );
+    expect(historyDetail(owner, shop, sessionId).turns[0].report).toMatchObject({ html: true, excel: false, missing: ["xlsx"] });
+    expect((await download("xlsx")).status).toBe(404);
+    expect(await (await eventsGET(req("/"), params(run.runId))).text()).toContain('"missing":["xlsx"]');
+    expect((await repair(req("/", "POST", { sessionId: randomUUID(), turnId }), ctx)).status).toBe(404);
+    expect((await repair(req("/", "POST", { sessionId, turnId, title: "篡改" }), ctx)).status).toBe(422);
+    for (let i = 0; i < 2; i++) {
+      const response = await repair(req("/", "POST", { sessionId, turnId }), ctx);
+      expect(await response.json()).toEqual({ report: turn.report });
+    }
+    expect(await (await eventsGET(req("/"), params(run.runId))).text()).not.toContain('"missing":["xlsx"]');
+    expect(Buffer.from(await (await download("xlsx")).arrayBuffer()).equals(workbook)).toBe(true);
+    expect(await (await download("html")).text()).toBe(html);
+    withShopDb(
+      /** 截断主报告原件，保留登记及完整工作簿，验证按摘要恢复原 HTML。 */
+      (db: DatabaseSync): void => {
+        db.prepare("UPDATE b1_workspace_blobs SET bytes=? WHERE digest=(SELECT digest FROM b1_workspace_items WHERE id=?)")
+          .run(Buffer.alloc(0), htmlId);
+      },
+    );
+    expect(historyDetail(owner, shop, sessionId).turns[0].report).toMatchObject({
+      html: false, excel: true, fileName: spec.title + ".xlsx", missing: ["html"],
+    });
+    expect((await download("html")).status).toBe(404);
+    expect((await repair(req("/", "POST", { sessionId, turnId }), ctx)).status).toBe(200);
+    expect(await (await download("html")).text()).toBe(html);
+    expect(shareWorkspaceItem(owner, shop, { sessionId }, htmlId).scope).toBe("shop");
     await accept({ sessionId: run.sessionId, message: "再看这份资料", workspaceFileIds: [file.id] });
     const fresh = await claim();
     expect(fresh.prompt).not.toContain(resultId);
     await report(fresh, 1, started);
     expect(await tool(fresh.access, "describe_dataset", { datasetId })).toContain("本轮已打开");
     expect(await tool(fresh.access, "cite_sources", { ids: [resultId] })).toContain("只能引用");
+    expect(await tool(fresh.access, "generate_report", spec)).toContain("本轮");
     await report(fresh, 2, { kind: "failed", reason: "runtime" });
     await accept({ sessionId: run.sessionId, message: "刚才那张表是哪一张？", evidenceScope: "store" });
     const followup = await claim();
@@ -500,8 +555,15 @@ it("仅附件通过真实 MCP 核对第二页取消率，复用同轮结果并�
     await report(followup, 1, started);
     await report(followup, 2, done);
     await deleteHistory(owner, shop, run.sessionId);
+    expect(await (await download("html")).text()).toBe(html);
+    expect((await download("xlsx")).status).toBe(404);
+    expect((await repair(req("/", "POST", { sessionId, turnId }), ctx)).status).toBe(404);
+    expect(
+      /** 共享报告未授权私有附件，不能经报告访问。 */
+      (): unknown => getWorkspaceItem(owner, shop, { via: htmlId }, file.id),
+    ).toThrow();
     withShopDb(
-      /** 所有原件和持久化回执都跟随私有业务会话清除。 */
+      /** 私有原件和持久化回执都跟随业务会话清除。 */
       (db: DatabaseSync): void => {
         expect(db.prepare("SELECT id FROM b1_run_results WHERE id=?").get(resultId)).toBeUndefined();
         expect(db.prepare("SELECT id FROM b1_workspace_items WHERE id=?").get(file.id)).toBeUndefined();
@@ -569,4 +631,91 @@ it("无法提取的原件显示真实限制，再次搜索不覆盖缺口或伪�
     ]);
     expect(workspaceTurn(owner, shop, run.sessionId, turn.turnId ?? "").openedIds).toEqual([ids[2]]);
   }, 15000,
+);
+
+it("补录与受理原子提交，按请求去重，旧请求重放不覆盖后续更正",
+  /** 两期的真实零和缺测保持独立，错误单位及未授权自动整理不得留下部分经营资料。 */
+  async (): Promise<void> => {
+    const ctx = { params: Promise.resolve({ id: shop }) };
+    const common = { message: "核对补录", asOf: "2026-12-08T04:00:00.000Z" };
+    const fill = { scope: "午市", estimated: false, saveToShop: true };
+    const input = { ...common, supplement: { ...fill, metrics: [{ label: "退订", unit: "笔", previous: 3, current: 0 }] } };
+    for (const row of [{ metric: "orders", current: 0.5 }, { metric: "visitors", previous: -1 },
+      { label: "实际进店人数", unit: "人", current: -1 }, { metric: "tables" }]) {
+      expect((await POST(req("/", "POST", { ...common, supplement: { ...fill, metrics: [row] } }), ctx)).status).toBe(422);
+    }
+    const first = await accept(input);
+    const job = await claim();
+    await report(job, 1, started);
+    await report(job, 2, { kind: "failed", reason: "runtime" });
+    expect(historyDetail(owner, shop, first.sessionId).turns[0].supplement).toEqual(input.supplement);
+    const correction = { ...common, supplement: { ...fill, metrics: [{ label: "退订", unit: "笔", current: 7 }] } };
+    expect((await POST(req("/", "POST", correction, first.requestId), ctx)).status).toBe(409);
+    const second = await accept(correction);
+    expect((await accept(input, first.requestId)).runId).toBe(first.runId);
+    const invalid = { ...common, supplement: { ...fill, metrics: [{ metric: "tables", current: 123 }, { label: "退订", unit: "人", previous: 999 }] } };
+    expect((await POST(req("/", "POST", invalid), ctx)).status).toBe(422);
+    expect((await POST(req("/", "POST", { ...input, sessionId: first.sessionId, captureText: "核对补录" }), ctx)).ok).toBe(false);
+    withShopDb(
+      /** 在真实数据库中检查失败的指标、会话和整理授权均已回滚。 */
+      (db: DatabaseSync): void => {
+        expect(db.prepare("SELECT amount FROM b1_chat_measures WHERE shop=? ORDER BY amount").all(shop))
+          .toEqual([{ amount: 3 }, { amount: 7 }]);
+        expect(db.prepare("SELECT count(*) n FROM b1_runs").get()?.n).toBe(2);
+        expect(db.prepare("SELECT count(*) n FROM b1_sessions").get()?.n).toBe(2);
+      },
+    );
+    const next = await claim();
+    expect(next.runId).toBe(second.runId);
+    await report(next, 1, started);
+    const data = await tool(next.access, "get_business_records");
+    expect(data).toContain('"数值":7');
+    await report(next, 2, done);
+  },
+);
+
+it("同轮保留待确认笔记和独立经营报告，未保存补录不进入后续查询，同名报告按版本交付",
+  /** 模型只收到待确认编号。以登记摘要校正虚构转述，验证终态事件、历史和旧版下载。 */
+  async (): Promise<void> => {
+    const message = "记住东门施工，再核对补录并给我一份报告。";
+    const proposal = { source: "东门施工", title: "东门施工", body: "东门施工" };
+    const title = "本店经营汇总";
+    let sessionId: string | undefined;
+    const links = [];
+    for (const current of [27193, 51234]) {
+      const supplement = { scope: "门店", estimated: true, saveToShop: false, metrics: [{ metric: "revenue", current }] };
+      const run: ClientRun = await accept({ sessionId, message, supplement, asOf: "2026-12-08T04:00:00.000Z" });
+      sessionId = run.sessionId;
+      expect(run.supplement).toEqual(supplement);
+      const job = await claim();
+      if (links.length) expect(job.prompt).not.toContain("27193");
+      await report(job, 1, started);
+      const { resultId } = z.object({ resultId: z.uuid() }).parse(JSON.parse(job.prompt).本轮补录);
+      const tools = await tool(job.access);
+      expect(tools).toContain("propose_operating_note");
+      expect(tools).toContain("generate_report");
+      const pending = await tool(job.access, "propose_operating_note", proposal);
+      expect(JSON.parse(pending)).toEqual({ proposalId: expect.any(String), status: "pending" });
+      expect(await tool(job.access, "propose_operating_note", proposal)).toBe(pending);
+      expect(await tool(job.access, "get_business_records")).not.toMatch(/27193|51234/);
+      const receipt = await tool(job.access, "generate_report", { title, sections: [{ resultId }] });
+      expect(receipt).toContain(String(current));
+      await report(job, 2, { kind: "delta", text: "错报99999" });
+      await report(job, 3, { kind: "done", text: "错报99999" });
+      const final = historyDetail(owner, shop, sessionId).turns.at(-1);
+      expect(final?.noteProposals).toMatchObject([{ ...proposal, status: "pending" }]);
+      expect(final?.report).toMatchObject({ title, summary: final?.answer, version: links.length + 1 });
+      expect(final?.answer).toContain(String(current));
+      const stream = await (await eventsGET(req("/"), params(run.runId))).text();
+      expect(stream.match(/"type":"noteProposal"/g)).toHaveLength(1);
+      expect(stream).not.toContain("错报99999");
+      expect(stream).toContain('"report":{');
+      links.push("/?format=html&sessionId=" + sessionId + "&turnId=" + final?.turnId);
+    }
+    const ctx = { params: Promise.resolve({ id: shop }) };
+    const first = await (await getReport(req(links[0]), ctx)).text();
+    expect(first).toContain("27193");
+    expect(first).not.toContain("51234");
+    expect(await (await getReport(req(links[1]), ctx)).text()).toContain("51234");
+  },
 );

@@ -1,9 +1,9 @@
 /** 门店资料浏览、会话引用与经营笔记；权限和产物版本由服务端确定。 */
 "use client";
 
-import {useEffect,useRef,useState,type ReactElement} from "react";
+import {useCallback,useEffect,useRef,useState,type ReactElement} from "react";
 import {ArrowLeft,Check,ChevronRight,Database,Download,FileChartColumn,FileSpreadsheet,FileText,FolderOpen,ImageIcon,NotebookPen,Paperclip,Search,Upload} from "lucide-react";
-import type { NoteCaptureState } from "@/domain/b1/history";
+import { CaptureSetting } from "./operating-note";
 import type {WorkspaceItem} from "@/domain/b1/workspace";
 import {FieldEvidenceList} from "./field-evidence";
 import {acceptedFiles,uploadWorkspaceFile} from "./workspace-upload";
@@ -156,8 +156,7 @@ export function FileSpace({endpoint,request,onClose,attach,onOpenEvidence}:{
   const [loading,setLoading]=useState(true),[revision,setRevision]=useState(0);
   const [retryAction,setRetryAction]=useState<(()=>void)|null>(null);
   const [referenceNames,setReferenceNames]=useState<Record<string,string>>({});
-  const [autoCapture,setAutoCapture]=useState<boolean|null>(null),[captureNotice,setCaptureNotice]=useState(""),[readNotice,setReadNotice]=useState("");
-  const [captureStatus,setCaptureStatus]=useState<NoteCaptureState["captureStatus"]>("idle");
+  const [readNotice,setReadNotice]=useState("");
   const input=useRef<HTMLInputElement>(null),uploadIds=useRef(new WeakMap<File,string>()),failedFiles=useRef<File[]>([]);
   const loc=locationQuery(request).toString(),base=endpoint+"/workspace";
   useEffect(()=>{
@@ -183,57 +182,16 @@ export function FileSpace({endpoint,request,onClose,attach,onOpenEvidence}:{
     },query?140:0);
     return ()=>{clearTimeout(delay);controller.abort();};
   },[base,loc,scope,query,revision,request.mode,sources,request.turnId]);
-  useEffect(
-    /** 仅查询当前会话的笔记设置和状态，缺少能力时隐藏自动整理开关。 */
-    (): void | (() => void) => {
-      if (!request.sessionId || category !== "note" || picking) return;
-      const controller = new AbortController();
-      const url = endpoint + "/notes?" + new URLSearchParams({ sessionId: request.sessionId });
-      void json<NoteCaptureState>(url, { signal: controller.signal }).then(
-        /** 已切换会话的迟到响应不能覆盖当前任务。 */
-        (body: NoteCaptureState): void => {
-          if (controller.signal.aborted) return;
-          setAutoCapture(body.autoCapture ?? null);
-          setCaptureNotice(body.captureNotice ?? "");
-          setCaptureStatus(body.captureStatus);
-        },
-      ).catch(
-        /** 读取失败时停止轮询，避免页面反复请求。 */
-        (error: unknown): void => {
-          if (controller.signal.aborted) return;
-          setCaptureStatus("idle");
-          setError(reason(error));
-        },
+  const refresh = useCallback(
+    /** 文件操作或笔记整理完成后更新列表。 */
+    (): void => {
+      setLoading(true);
+      setRevision(
+        /** 让当前目录查询失效。 */
+        (value: number): number => value + 1,
       );
-      /** 退出笔记页时释放请求。 */
-      return (): void => controller.abort();
-    }, [endpoint, request.sessionId, category, picking, revision],
+    }, [],
   );
-  useEffect(
-    /** 只根据明确的运行状态轮询，文案变化不影响业务动作。 */
-    (): void | (() => void) => {
-      if (category !== "note" || picking || !request.sessionId || captureStatus !== "running") return;
-      const timer = window.setTimeout(
-        /** 刷新已授权的当前会话资料。 */
-        (): void => setRevision(
-          /** 触发下一轮状态读取。 */
-          (value: number): number => value + 1,
-        ),
-        5000,
-      );
-      /** 任务结束、切换会话或关闭面板时撤销刷新。 */
-      return (): void => window.clearTimeout(timer);
-    }, [category, picking, request.sessionId, captureStatus, revision],
-  );
-  const refresh=()=>{setLoading(true);setRevision(n=>n+1);};
-  async function toggleCapture(){
-    if(!request.sessionId||autoCapture===null)return;
-    setBusy("正在更新…");setError("");setRetryAction(null);
-    try{
-      const result=await json<{autoCapture:boolean}>(endpoint+"/notes",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionId:request.sessionId,autoCapture:!autoCapture})});
-      setAutoCapture(result.autoCapture);
-    }catch(e){setError(reason(e));setRetryAction(()=>toggleCapture);}finally{setBusy("");}
-  }
   function toggle(item:FileRef){
     setNotice("");setError("");
     if(selected.some(x=>x.id===item.id))setSelected(selected.filter(x=>x.id!==item.id));
@@ -329,9 +287,8 @@ export function FileSpace({endpoint,request,onClose,attach,onOpenEvidence}:{
     <input type="file" hidden multiple ref={input} accept={acceptedFiles} aria-label="选择上传的资料文件" onChange={e=>{const files=Array.from(e.target.files||[]);e.target.value="";void upload(files);}}/>
     <div className={styles.filters} aria-label="文件用途">{(["all","upload","note","result","process"] as const).map(k=>
       <button key={k} type="button" aria-pressed={category===k} onClick={()=>{setCategory(k);setNotice("");}}>{k==="all"?"全部":labels[k]}</button>)}</div>
-    {category==="note"&&request.sessionId&&!picking&&autoCapture!==null&&<label className={styles.capture}>
-      <input type="checkbox" checked={autoCapture} disabled={!!busy} onChange={()=>void toggleCapture()}/>自动将本会话的经营信息整理为门店笔记</label>}
-    {category==="note"&&captureNotice&&<p className={styles.caption} role="status">{captureNotice}</p>}
+    {category==="note" && request.sessionId && !picking &&
+      <CaptureSetting endpoint={endpoint} sessionId={request.sessionId} onSettled={refresh}/>}
     {status}
     {loading?<p className={styles.empty} role="status">正在读取资料…</p>:visible.length?
       <div className={styles.list}>{visible.map(item=><FileRow key={item.id} item={item} checked={picking?selected.some(x=>x.id===item.id):undefined}

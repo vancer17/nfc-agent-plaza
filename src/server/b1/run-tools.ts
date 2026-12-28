@@ -1,4 +1,4 @@
-/** B1 只读业务工具。凭证绑定单次运行，查询前、异步完成后及缓存命中时复查授权，禁止按问句推断权限。 */
+/** B1 会话业务工具。凭证绑定单次运行，查询前、异步完成后及缓存命中时复查授权，禁止按问句推断权限。 */
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -13,6 +13,9 @@ import { digest, finish, publish, writeChat, type Run } from "./chat-store";
 import { aggregateDatasetSchema, comparePeriodsSchema, describeDatasetSchema } from "./dataset";
 import { datasetDefaults, datasetResultSchema } from "./dataset-schema";
 import { isGroupScope } from "./group-scope";
+import { proposalSchema, proposeNote, refreshProposals } from "./note-proposals";
+import type { ReportInput } from "./report-generate";
+import { prepareReport, reportReceipt } from "./run-report";
 import { runField, type FieldTool } from "./run-field";
 import {
   analyzeMaterial, datasetRef, openMaterial, openSchema, readOriginal, searchMaterials, searchSchema,
@@ -38,6 +41,7 @@ interface ToolScope {
   tables: boolean;
   photos: boolean;
   skip: boolean;
+  proposals: boolean;
 }
 
 /** 在派发前允许发现能力，跨店仅有经营数据，附件模式依据真实文件类型收窄。 */
@@ -56,13 +60,13 @@ export function toolScope(token: string): ToolScope {
           photos ||= file.mime.startsWith("image/");
         }
       }
-      return { store, single, tables, photos, skip: input.skip };
+      return { store, single, tables, photos, skip: input.skip, proposals: store && single && !input.skip && !input.attachmentsOnly };
     },
   );
 }
 
 /** 参数均从对应的严格 Schema 推导，调用编号和短期授权由执行服务单独传入。 */
-export type ReadTool = { name: string } & (
+export type RunTool = { name: string } & (
   | { kind: "store"; operation: string; input: object; execute: () => string }
   | { kind: "file"; input: z.infer<typeof openSchema> }
   | { kind: "search"; input: z.infer<typeof searchSchema> }
@@ -72,6 +76,8 @@ export type ReadTool = { name: string } & (
   | { kind: "method"; input: z.infer<typeof methodSchema> }
   | { kind: "cite"; input: z.infer<typeof citeSchema> }
   | { kind: "ask"; input: z.infer<typeof askSchema> }
+  | { kind: "proposal"; input: z.infer<typeof proposalSchema> }
+  | { kind: "report"; input: ReportInput }
   | FieldTool
 );
 
@@ -79,7 +85,7 @@ const container = z.union([z.array(z.unknown()), z.record(z.string(), z.unknown(
 const storeResult = datasetResultSchema.extend({ data: container, coverage: container.optional(), truncated: z.boolean().default(false) });
 
 /** 固定工具和不可变参数决定同轮复用键。将默认窗口与可省参数显式化，避免重复计算。 */
-function parameters(run: Run, tool: ReadTool): object {
+function parameters(run: Run, tool: RunTool): object {
   if (tool.kind === "file") return { offset: 0, ...tool.input };
   if (tool.kind !== "compare_periods" && tool.kind !== "aggregate_dataset") return tool.input;
   /** 端点按 UTC 归一。实际按北京日粒度裁剪的窗口保存在 coverage。 */
@@ -100,10 +106,19 @@ function parameters(run: Run, tool: ReadTool): object {
 type Commit = (db: DatabaseSync, run: Run) => string;
 
 /** 执行耗时处理时不持有数据库写锁。按工具类型读取最少的原件、工作表或经营快照。 */
-async function compute(token: string, run: Run, tool: ReadTool, signal: AbortSignal): Promise<Commit> {
+async function compute(token: string, run: Run, tool: RunTool, signal: AbortSignal): Promise<Commit> {
   const { kind, name } = tool;
   const args = parameters(run, tool);
   if (kind === "ask") throw new ShopError(409, "追问已结束本轮。");
+  if (kind === "report") return prepareReport(token, tool.input, signal);
+  if (kind === "proposal") {
+    /** 草案与可见卡片同事务发布，提交决定始终由商户登录入口处理。 */
+    return (db: DatabaseSync, current: Run): string => {
+      const proposal = proposeNote(db, current, tool.input);
+      publish(db, current, { type: "noteProposal", proposal });
+      return JSON.stringify({ proposalId: proposal.id, status: proposal.status });
+    };
+  }
   if (kind === "cite") {
     /** 引用只记录实际已读来源，不触发读取。 */
     return (db: DatabaseSync, current: Run): string => citeSources(db, current, tool.input.ids);
@@ -152,7 +167,7 @@ async function compute(token: string, run: Run, tool: ReadTool, signal: AbortSig
 }
 
 /** 本轮工具调用按编号防重放，按不可变输入复用。目录搜索随可见资料变化，仅同一调用重试时复用。 */
-export async function runTool(token: string, callId: unknown, tool: ReadTool, signal: AbortSignal): Promise<string> {
+export async function runTool(token: string, callId: unknown, tool: RunTool, signal: AbortSignal): Promise<string> {
   if (typeof callId !== "string" || !callId.trim() || callId.length > 200) throw new ShopError(422, "缺少本轮工具调用标识。");
   signal.throwIfAborted();
   const pending = writeChat(
@@ -179,6 +194,14 @@ export async function runTool(token: string, callId: unknown, tool: ReadTool, si
         .run(run.id, callId, hash, cached?.result ?? null);
       if (cached) {
         if (tool.kind === "cite") return citeSources(db, run, tool.input.ids);
+        if (tool.kind === "report") return reportReceipt(db, run, tool.input);
+        if (tool.kind === "proposal") {
+          const { proposalId } = z.object({ proposalId: z.uuid() }).parse(JSON.parse(String(cached.result)));
+          for (const card of refreshProposals(db, run.id)) {
+            if (card.id === proposalId) return JSON.stringify({ proposalId, status: card.status });
+          }
+          throw new ShopError(410, "草案已失效。");
+        }
         if (tool.kind !== "method") checkReceipt(db, run, String(cached.result));
         return String(cached.result);
       }
