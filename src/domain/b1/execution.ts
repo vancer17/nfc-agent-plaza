@@ -1,0 +1,64 @@
+/** B1 执行进程和工作台之间的私有协议。只把本轮所需的提示和短期凭证交给执行进程。 */
+import { z } from "zod";
+
+/** 单轮工具的独立凭证头，不接受执行票据。 */
+export const storeToolHeader = "X-B1-Store-Access";
+/** 暂停本轮并把待答事项交给工作台的业务工具。 */
+export const clarificationTool = "ask_clarification";
+
+/** 硬上限同时约束执行进程和业务服务，避免断联后无限占用资源。 */
+export const executionLimits = {
+  /** 派发前可重领的总尝试次数。 */
+  attempts: 3,
+  /** 单轮实际工具调用上限。 */
+  tools: 12,
+  /** 模型收到的单份工具返回体字节数。 */
+  receiptBytes: 32768,
+  /** 从领取到子进程退出的单轮时限。 */
+  timeoutMs: 150000,
+} as const;
+
+const lease = z.strictObject({
+  runId: z.uuid(), attempt: z.int().positive(), ticket: z.string().regex(/^[0-9a-f]{64}$/),
+});
+
+/** Web 按当前授权组装任务。工具仅使用独立的工具凭证，不能持有执行票据。 */
+export const jobSchema = lease.extend({
+  prompt: z.string().min(1), instructions: z.string().min(1), access: z.string().regex(/^run_[0-9a-f]{64}$/),
+});
+/** 经过校验的一次任务领取结果。 */
+export type Job = z.infer<typeof jobSchema>;
+
+/** 可重复提交的执行事实，业务终态由工作台原子决定。 */
+export const reportSchema = z.discriminatedUnion("kind", [
+  /** 代理发出请求之前登记临时线程，避免失租重放。 */
+  z.strictObject({ kind: z.literal("started"), thread: z.string().min(1).max(160), turn: z.string().min(1).max(160) }),
+  /** 已确认属于最终回答的正文分片。 */
+  z.strictObject({ kind: z.literal("delta"), text: z.string().min(1).max(32768) }),
+  /** 原生回合的累计模型用量。 */
+  z.strictObject({ kind: z.literal("usage"), input: z.int().nonnegative(), output: z.int().nonnegative() }),
+  /** 子进程成功终结后才接收最终正文。 */
+  z.strictObject({ kind: z.literal("done"), text: z.string().trim().min(1).max(32768) }),
+  /** 执行异常以有限原因码回传，不写入原始模型错误。 */
+  z.strictObject({ kind: z.literal("failed"), reason: z.enum(["timeout", "runtime", "shutdown"]) }),
+  /** 中止已生效或子进程已回收。 */
+  z.strictObject({ kind: z.literal("stopped") }),
+]);
+/** 内部进度和终态回执，不能由浏览器指定。 */
+export type RunReport = z.infer<typeof reportSchema>;
+
+/** 领取不接受门店参数。续租和回执始终绑定同一票据、运行与尝试代次。 */
+export const executionRequest = z.discriminatedUnion("op", [
+  /** 空闲执行槽领取一个可用任务。 */
+  z.strictObject({ op: z.literal("claim") }),
+  /** 由工作台决定是否继续运行。 */
+  lease.extend({ op: z.literal("renew") }),
+  /** 单个执行槽按发送顺序递增编号，重传时保持原值。 */
+  lease.extend({ op: z.literal("report"), eventKey: z.int().positive().max(4096), event: reportSchema }),
+]);
+/** 内部任务请求，不包含任何可由模型修改的授权字段。 */
+export type ExecutionRequest = z.infer<typeof executionRequest>;
+/** 续租和回执的控制结果，停止中仍需要进程确认退出。 */
+export const controlSchema = z.strictObject({ state: z.enum(["running", "stopping", "closed"]) });
+/** 服务端返回的运行指令。 */
+export type Control = z.infer<typeof controlSchema>;

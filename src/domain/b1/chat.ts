@@ -1,0 +1,224 @@
+/** B1 商户会话的受理、追问和可见事件契约。运行凭证、原生消息与 SSE 序号不进入业务载荷。 */
+import { z } from "zod";
+import type { B1MapResult } from "./map-investigation";
+import type { FieldPhotoEvidence } from "./field-photo";
+import type { ReviewEvidence } from "./reviews";
+
+/** 经营问题和整组追问答复合成的可见消息上限。 */
+export const chatMessageLimit = 4000;
+/** 单题可补充的文字上限，不包括该题已选标签。 */
+export const responseTextLimit = 1200;
+
+const nonblank = z.string().regex(/\S/);
+const timestamp = z.iso.datetime({ offset: true });
+const distinctIds = z.array(nonblank).refine(
+  /** 在同一题或同一组问题中拒绝重复编号，保证每个选择可唯一定位。 */
+  (ids: string[]): boolean => new Set(ids).size === ids.length,
+);
+
+/** 本轮查阅范围由服务端结合当前授权校验，独立于是否附带文字。 */
+export const evidenceScopeSchema = z.enum([
+  /** 当前门店或跨店集合。 */
+  "store",
+  /** 仅本轮选定、获准的文件。 */
+  "selectedFiles",
+]);
+/** 浏览器选择和运行回执共用的资料范围。 */
+export type EvidenceScope = z.infer<typeof evidenceScopeSchema>;
+
+/** 单题回答按业务编号绑定，保留空值以表示此题未答。 */
+export const responseSchema = z.strictObject({
+  questionId: nonblank,
+  choiceIds: distinctIds,
+  text: z.string().max(responseTextLimit),
+});
+/** 经营者对一个问题的选择和文字补充。 */
+export type ClarificationResponse = z.infer<typeof responseSchema>;
+
+const questions = z.strictObject({
+  id: nonblank,
+  expiresAt: timestamp,
+  questions: z.array(nonblank).min(1),
+  questionIds: distinctIds,
+  descriptions: z.array(z.string()).optional(),
+  choices: z.array(z.array(nonblank)),
+  choiceIds: z.array(distinctIds),
+  multiSelect: z.array(z.boolean()),
+});
+/** 待答事项中的每题及每个候选项必须有对应编号，防止下标错位导致误答。 */
+export const clarificationSchema = questions.refine(
+  /** 检查问题、说明、选项和选择方式能否按题一一配对。 */
+  (value: z.infer<typeof questions>): boolean => {
+    const count = value.questions.length;
+    if (value.questionIds.length !== count || value.multiSelect.length !== count ||
+        value.choices.length !== count || value.choiceIds.length !== count ||
+        (value.descriptions && value.descriptions.length !== count)) return false;
+    for (const [i, labels] of value.choices.entries()) {
+      if (labels.length !== value.choiceIds[i].length) return false;
+    }
+    return true;
+  },
+);
+/** SSE 和历史记录可直接恢复的待答事项。 */
+export type Clarification = z.infer<typeof clarificationSchema>;
+
+/** 已核验的商户可见依据，摘要只供展示。 */
+const sourceSchema = z.strictObject({ id: nonblank, name: nonblank, summary: nonblank });
+/** 单次读取在历史和当前轮次内共用的依据摘要。 */
+export type ChatSource = z.infer<typeof sourceSchema>;
+
+/** 已归档报告的可用格式，预览与下载地址按业务轮次生成。 */
+const reportSchema = z.strictObject({
+  title: nonblank, fileName: nonblank.optional(), html: z.boolean(), excel: z.boolean(),
+  workbookPreview: z.string().regex(/^\/api\/merchant\/shops\/[^/]+\/diagnosis\/workspace\?/).optional(),
+});
+/** 会话只展示服务端已确认的报告。 */
+export type ChatReport = z.infer<typeof reportSchema>;
+
+/** 公开的进度条目类别，不承载工具原始参数。 */
+const progressKind = z.enum([
+  /** 工具执行。 */
+  "tool",
+  /** 已公开的计划。 */
+  "plan",
+  /** 分析阶段。 */
+  "stage",
+]);
+/** 会话实况与历史中进度条目的展示方式。 */
+export type ProgressKind = z.infer<typeof progressKind>;
+
+/** 单店现场资料的公开形态由各自领域定义。 */
+export type FieldEvidence = B1MapResult | FieldPhotoEvidence | ReviewEvidence;
+const point = z.object({ lng: z.number(), lat: z.number(), name: z.string() });
+const reference = z.object({ source: z.string(), id: z.string() });
+const place = point.extend({
+  ...reference.shape, address: z.string(), distanceMeters: z.number().optional(),
+  floor: z.string().optional(), needsReview: z.boolean().optional(), references: z.array(reference),
+});
+const strings = z.array(z.string());
+/** 在消息流边界核验现场资料，缺少图片、路线或评价的必需字段时拒绝整帧。 */
+const fieldEvidence: z.ZodType<FieldEvidence> = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("photo"), photoId: nonblank, url: nonblank, uploadedAt: z.string(),
+    status: z.enum([
+      /** 照片已核对。 */
+      "analyzed",
+      /** 本轮无法核对。 */
+      "unavailable",
+    ]), limitations: strings, visibleText: strings,
+    observations: z.array(z.object({
+      text: z.string(), box: z.tuple([z.number(), z.number(), z.number(), z.number()]).nullable(),
+    })),
+  }),
+  z.object({
+    kind: z.literal("reviews"), label: z.string(), datasetId: nonblank, observedAt: z.string(),
+    fileName: z.string(), shopName: z.string(), url: nonblank, total: z.number(), written: z.number(),
+    dated: z.number(), start: z.string().nullable(), end: z.string().nullable(), duplicates: z.number(),
+    otherStore: z.number(), omitted: z.number(), draft: z.number(), anonymousRows: z.number(),
+    sources: z.array(z.object({ name: z.string(), count: z.number() })),
+    additionalSources: z.number(), namedStore: z.boolean(),
+  }),
+  z.object({
+    kind: z.literal("map"), status: z.enum([
+      /** 已核对完整结果。 */
+      "ready",
+      /** 仅部分点位可用。 */
+      "partial",
+      /** 等待商户补充位置。 */
+      "needs_input",
+      /** 本轮无法读取。 */
+      "unavailable",
+    ]),
+    label: z.string(), source: z.string(), observedAt: z.string(), crs: z.literal("gcj02"),
+    center: point.optional(), places: z.array(place), matchedStore: place.optional(),
+    route: z.object({
+      origin: point, destination: point, source: z.string(), distanceMeters: z.number(),
+      durationSeconds: z.number(), path: z.array(z.tuple([z.number(), z.number()])),
+    }).optional(),
+    details: z.array(z.object({
+      reference, name: z.string(), address: z.string().optional(), category: z.string().optional(),
+      rating: z.number().optional(), averagePrice: z.number().optional(), openingHours: z.string().optional(),
+      limitations: strings,
+    })).optional(),
+    walks: z.array(z.object({
+      origin: z.string(), source: z.string().optional(), distanceMeters: z.number().optional(),
+      durationSeconds: z.number().optional(), note: z.string().optional(),
+    })).optional(),
+    locationQuery: z.object({ address: z.string(), scope: z.string() }).optional(),
+    locationIssue: z.object({
+      code: z.enum([
+        /** 地址尚未提供。 */
+        "missing_address",
+        /** 查询未匹配。 */
+        "no_match",
+        /** 存在多个可能的位置。 */
+        "ambiguous",
+        /** 只能定位到片区。 */
+        "coarse",
+        /** 服务本轮不可用。 */
+        "service_unavailable",
+      ]),
+      address: z.string(), scope: z.string(), source: z.string(),
+    }).optional(),
+    radiusMeters: z.number(), keyword: z.string(), notes: strings,
+    counts: z.object({
+      raw: z.number(), unique: z.number(), ambiguous: z.number(), removed: z.number(), merged: z.number(),
+    }).optional(),
+  }),
+]);
+
+/** 只允许持久化并发送可见事件，终态以 done、clarification、error 表达。 */
+export const chatEventSchema = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("session"), sessionId: nonblank, workspaceFileIds: distinctIds.optional() }),
+  z.strictObject({
+    type: z.literal("progress"), text: z.string(), kind: progressKind.optional(),
+    tool: z.string().optional(), clearDraft: z.boolean().optional(),
+  }),
+  z.strictObject({ type: z.literal("source"), source: sourceSchema }),
+  z.strictObject({ type: z.literal("evidence"), text: z.string(), evidence: fieldEvidence }),
+  z.strictObject({ type: z.literal("delta"), text: z.string() }),
+  z.strictObject({ type: z.literal("answer"), text: z.string(), turnId: nonblank, archiveWarning: z.string().optional() }),
+  z.strictObject({
+    type: z.literal("done"), text: z.string(), turnId: nonblank.optional(),
+    archiveWarning: z.string().optional(), report: reportSchema.nullish(),
+  }),
+  clarificationSchema.safeExtend({ type: z.literal("clarification"), text: nonblank }),
+  z.strictObject({
+    type: z.literal("error"), text: nonblank, code: nonblank.optional(),
+    retryClarificationId: nonblank.optional(), partialText: z.string().optional(),
+  }),
+]);
+/** 单店、跨店及恢复订阅共用的可见业务事件。 */
+export type ChatEvent = z.infer<typeof chatEventSchema>;
+
+/** 受理回执与按请求或会话查询共用的运行视图。 */
+export const clientRunSchema = z.strictObject({
+  runId: nonblank,
+  sessionId: nonblank,
+  requestId: nonblank,
+  status: z.enum([
+    /** 已受理，等待领取。 */
+    "accepted",
+    /** 正在分析。 */
+    "running",
+    /** 已申请停止，等待确认。 */
+    "stopping",
+    /** 回答已提交。 */
+    "done",
+    /** 本轮结束，等待补充。 */
+    "waiting",
+    /** 本轮中断。 */
+    "failed",
+    /** 已确认手动停止。 */
+    "stopped",
+  ]),
+  question: z.string(),
+  evidenceScope: evidenceScopeSchema,
+  attachmentsOnly: z.boolean().optional(),
+  skipped: z.boolean().optional(),
+  workspaceFileIds: distinctIds.optional(),
+  createdAt: timestamp.optional(),
+  turnId: nonblank.optional(),
+});
+/** 商户侧按业务编号订阅和停止的运行记录。 */
+export type ClientRun = z.infer<typeof clientRunSchema>;

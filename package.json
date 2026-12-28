@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "next dev",
+    "b1:worker": "node scripts/b1-worker/run.mts",
     "monitor:install": "node scripts/monitor/install.mjs",
     "monitor:setup": "node --env-file-if-exists=.env.local scripts/monitor/setup.mjs",
     "monitor:migrate": "node --env-file-if-exists=.env.local scripts/monitor/migrate.mjs",

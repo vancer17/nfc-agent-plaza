@@ -1,6 +1,6 @@
 /** 经营诊断正文按 Markdown 原样排版；文件链接只映射到本轮已授权的预览与下载。 */
 "use client";
-import {Children,createContext,isValidElement,useContext,useEffect,useState,type ReactNode} from "react";
+import {Children,createContext,isValidElement,useContext,useEffect,useState,type ReactElement,type ReactNode} from "react";
 import Markdown,{type Components} from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {PhotoViewer,mediaEndpoint,type TurnMedia} from "./turn-media";
@@ -15,7 +15,7 @@ function textLabel(children:ReactNode):string {
     isValidElement<{children?:ReactNode}>(node)?textLabel(node.props.children):"").join("");
 }
 
-type Address={shopId?:string;sessionId?:string;turnId?:string;legacy?:boolean};
+type Address={shopId?:string;sessionId?:string;turnId?:string};
 const MarkdownAddress=createContext<Address>({shopId:""});
 // 组件类型保持稳定，避免链接和预览在状态更新期间重新挂载。
 const elements:Components={
@@ -24,22 +24,23 @@ const elements:Components={
     const path=typeof src==="string"?registeredPath(src):undefined;
     return path&&isPublicArtifact(path)&&turnId?<InlineAttachment reference={{path,label:alt||path.split("/").at(-1)!}}/>:<span>{alt}</span>;
   },
-  a:function AnswerLink({href,children}){
-    const {legacy,shopId,sessionId,turnId}=useContext(MarkdownAddress),path=registeredPath(href);
+  /** 有权查看且绑定业务轮次才能解析附件链接，否则仅保留标签。 */
+  a:function AnswerLink({href,children}: { href?: string; children?: ReactNode }):ReactElement{
+    const {shopId,turnId}=useContext(MarkdownAddress),path=registeredPath(href);
     if(path){
       if(!isPublicArtifact(path))return <span>{children}</span>;
       if(shopId&&turnId)return <InlineAttachment reference={{path,label:textLabel(children)||path}}>{children}</InlineAttachment>;
-      const legacyTarget=legacy&&shopId&&sessionId?"/api/merchant/shops/"+encodeURIComponent(shopId)+"/diagnosis/chat/artifact?"+new URLSearchParams({sessionId,path}):undefined;
-      return legacyTarget?<a href={legacyTarget} target="_blank" rel="noreferrer">{children}</a>:<span>{children}</span>;
+      return <span>{children}</span>;
     }
     const target=safeLink(href);
     if(target==="#b1-data" || target==="#b1-traffic")return <a href={target}>{children}</a>;
     return target?<a href={target} target="_blank" rel="noreferrer">{children}</a>:<span>{children}</span>;
   },
 };
-export function Answer({text,shopId,sessionId,turnId,legacy=false,archiving=false}:Address&{
+/** 以已授权的单店轮次为边界显示正文和资料链接。 */
+export function Answer({text,shopId,sessionId,turnId,archiving=false}:Address&{
   text:string;archiving?:boolean;
-}){
+}):ReactElement{
   const endpoint=shopId?mediaEndpoint(shopId):"";
   const url=endpoint&&sessionId&&turnId&&text.includes("#artifact:")?endpoint+"?"+new URLSearchParams({view:"turn-media",sessionId,turnId}):"";
   const [data,setData]=useState<{url:string;manifest?:TurnMedia;failed?:boolean}>();
@@ -70,7 +71,7 @@ export function Answer({text,shopId,sessionId,turnId,legacy=false,archiving=fals
 
   return <AnswerMedia.Provider value={{manifest,archiving,failed:!!current?.failed,retrying,errors:errorPaths,
     refresh:()=>setRefresh(n=>n+1),retry,open:setOpened}}>
-    <MarkdownAddress.Provider value={{shopId,sessionId,turnId,legacy}}>
+    <MarkdownAddress.Provider value={{shopId,sessionId,turnId}}>
       <div className={styles.markdown}><Markdown remarkPlugins={[[remarkGfm,{singleTilde:false}]]} components={elements}>{text}</Markdown></div>
     </MarkdownAddress.Provider>
     {opened&&("file" in opened?<FilePreview key={opened.file.id} item={opened.file} onClose={()=>setOpened(undefined)}/>:

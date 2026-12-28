@@ -2,6 +2,8 @@
 /** 使用实际 SQLite、HTTP 路由及 Host 文件回执验证资料作用域、版本和原生工具租约。 */
 import { createHash,randomUUID } from "node:crypto";
 import { mkdtempSync,rmSync } from "node:fs";
+import type { DatabaseSync } from "node:sqlite";
+import { writeChat } from "./chat-store";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beforeEach,afterEach,expect,it,vi } from "vitest";
@@ -16,7 +18,7 @@ import { mapFromNative,openMapAccess,resumedWorkspaceRestriction } from "./field
 import { historyDetail } from "./history";
 import { captureWorkspaceTurn,workspaceTurn } from "./workspace-artifacts";
 import { searchNativeWorkspace,openNativeWorkspaceFile } from "./workspace-host";
-import { bindWorkspaceDraft,getWorkspaceAttachments,getWorkspaceItem,linkWorkspaceInputs,linkWorkspaceRecall,listWorkspace,purgeWorkspaceSession,
+import { bindWorkspaceDraft,getWorkspaceAttachments,getWorkspaceItem,bindRunFiles,linkWorkspaceRecall,listWorkspace,purgeWorkspaceSession,
   releaseWorkspaceDraft,saveWorkspaceNote,saveWorkspaceUpload,shareWorkspaceItem } from "./workspace-store";
 
 vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
@@ -87,7 +89,10 @@ it("同名后轮覆写不会更改旧报告；只分享成果时可在删除会�
     return new Response(new URL(url).searchParams.get("path")===report?"<p>首次报告</p>":"scope,orders\n周末,13");
   });vi.stubGlobal("fetch",net);
   const input=await saveWorkspaceUpload(owner,shop,{sessionId:thread.id},new File(["raw"],"预约明细.txt"),"session",randomUUID());
-  linkWorkspaceInputs(owner,shop,thread.id,"turn1",[input.id]);
+  writeChat(
+    /** 将样本文件作为本轮输入，沿用真实受理的版本归属校验。 */
+    (db: DatabaseSync): void => bindRunFiles(db, owner,shop,thread.id,"turn1",[input.id]),
+  );
   await captureWorkspaceTurn(owner,shop,thread.id,"turn1",[report,data],signal);
   const captured=workspaceTurn(owner,shop,thread.id,"turn1"),published=captured.items.find(item=>item.kind==="result")!;
   expect(captured.inputIds).toEqual([input.id]);expect(published.sourceIds).not.toContain(input.id);
@@ -257,18 +262,24 @@ it("限定附件时只列选中的固定版本、限制打开及地图调用；�
   expect(resumedWorkspaceRestriction(next,owner,shop)).toBeUndefined();
 });
 
-it("正文引用缺失派生副本仍可交付其余文件；原始附件单列，仅重试缺项，恢复后补齐引用",async()=>{
+it("正文引用缺失派生副本仍可交付其余文件；原始附件单列，仅重试缺项，恢复后补齐引用",
+/** 旧文件目录可补齐缺失依赖，但原生会话不会因此重新出现在业务历史中。 */
+async (): Promise<void> => {
   const t=makeSession(),signal=new AbortController().signal,turn="strict-case";
   const raw="data/raw/预约记录.csv",detail="data/processed/预约汇总.csv",report="预约报告.html",refs=[report,detail,raw];
   const original=await saveWorkspaceUpload(owner,shop,{sessionId:t.id},new File(["实际上传的字节"],"预约记录.csv"),"session",randomUUID());
-  linkWorkspaceInputs(owner,shop,t.id,turn,[original.id]);
+  writeChat(
+    /** 将样本文件作为本轮输入，沿用真实受理的版本归属校验。 */
+    (db: DatabaseSync): void => bindRunFiles(db, owner,shop,t.id,turn,[original.id]),
+  );
   const body=refs.map(path=>"["+path+"](#artifact:"+path+")").join("\n");
   const answer=body+"\n\n本轮资料尚未归档。可在「查看依据」重试。";
   withShopDb(db=>db.prepare("INSERT INTO b1_history_turns(session,lease,native,visible) VALUES(?,?,?,?)").run(t.id,t.lease,turn,JSON.stringify({answer})));
   releaseThread(t);
   withShopDb(db=>db.prepare("UPDATE b1_history_meta SET status='done' WHERE session=?").run(t.id));
-  const historyAnswer=async()=>(await historyDetail(owner,shop,t.id,signal)).turns.at(-1)!.answer;
-  expect(await historyAnswer()).toBe(answer);
+  /** 尝试从业务历史访问旧会话，资料补齐前后都应拒绝。 */
+  const readOldSession = (): void => { historyDetail(owner, shop, t.id); };
+  expect(readOldSession).toThrow(expect.objectContaining({ status: 404 }));
   let missing=true,reportBody="正式版";
   const requests:string[]=[];
   const manifest=refs.map(path=>({path,chat_id:turn,id:path}));
@@ -282,7 +293,6 @@ it("正文引用缺失派生副本仍可交付其余文件；原始附件单列�
   }));
   expect(await captureWorkspaceTurn(owner,shop,t.id,turn,refs,signal)).toEqual({archivedCount:2,missingCount:1});
   const first=workspaceTurn(owner,shop,t.id,turn);
-  expect(await historyAnswer()).toBe(body+"\n\n部分文件未能归档。可在「查看本次依据」查看缺失文件并重试。");
   const finalized=first.items.find(item=>item.kind==="result")!;
   expect(first.inputIds).toEqual([original.id]);
   expect(first.sourceIds).not.toContain(original.id);expect(first.unavailable).toEqual([{path:raw,reason:"原生会话已无此文件"}]);
@@ -295,10 +305,7 @@ it("正文引用缺失派生副本仍可交付其余文件；原始附件单列�
   missing=false;requests.length=0;
   const recovered=await(await GET(req(ev),context())).json();
   expect(requests).toEqual([raw]);expect(recovered.unavailable).toEqual([]);expect(recovered.items).toHaveLength(3);
-  expect(await historyAnswer()).toBe(body);
-  const preserved=answer+"（店主自己的备注）";
-  withShopDb(db=>db.prepare("UPDATE b1_history_turns SET visible=? WHERE session=? AND native=?").run(JSON.stringify({answer:preserved}),t.id,turn));
-  expect(await historyAnswer()).toBe(preserved);
+  expect(readOldSession).toThrow(expect.objectContaining({ status: 404 }));
   const saved=workspaceTurn(owner,shop,t.id,turn),fixed=saved.items.find(item=>item.kind==="result")!;
   expect(fixed.id).toBe(finalized.id);expect(fixed.version).toBe(1);
   expect(Buffer.from(await(await GET(req(fixed.downloadUrl),context())).arrayBuffer())).toEqual(Buffer.from("正式版"));
@@ -353,7 +360,10 @@ it("正文中的原图副本按本轮输入与内容版本还原，内容改变�
   const bytes=new Uint8Array([137,80,78,71,13,10,26,10,1]);
   const input=await saveWorkspaceUpload(owner,shop,{sessionId:t.id},new File([bytes],"门头.png"),"session",randomUUID());
   const privateFile=await saveWorkspaceUpload(owner,shop,{sessionId:other.id},new File([bytes],"其他会话.png"),"session",randomUUID());
-  linkWorkspaceInputs(owner,shop,t.id,turn,[input.id]);
+  writeChat(
+    /** 将样本文件作为本轮输入，沿用真实受理的版本归属校验。 */
+    (db: DatabaseSync): void => bindRunFiles(db, owner,shop,t.id,turn,[input.id]),
+  );
   const paths=["uploads/"+input.id+".png","uploads/"+input.id+"-1.png","uploads/"+privateFile.id+".png"];
   const answer=paths.map(path=>"[查看原图](#artifact:"+path+")").join("、");
   withShopDb(db=>db.prepare("INSERT INTO b1_history_turns(session,lease,native,visible) VALUES(?,?,?,?)").run(t.id,t.lease,turn,JSON.stringify({answer})));

@@ -1,6 +1,6 @@
 /** 断线后重新打开资料面板，用原请求核对笔记的真实保存结果。 */
 import {afterEach,expect,it,vi} from "vitest";
-import {fireEvent,render,screen,waitFor} from "@testing-library/react";
+import {act,fireEvent,render,screen,waitFor} from "@testing-library/react";
 import {FileSpace} from "./file-space";
 
 afterEach(()=>{vi.unstubAllGlobals();sessionStorage.clear();});
@@ -44,3 +44,41 @@ it("回看检索过的笔记时区分明确引用，固定版本并显示当时�
   expect(screen.getByRole("link",{name:"打开来源会话"}).getAttribute("href")).toContain("sessionId=earlier#b1-turn-before");
   expect(read.mock.calls.some(([url])=>String(url).includes("notes?id=abc&revision=2"))).toBe(true);
 });
+
+it("整理状态控制轮询，只有提示文案不启动任务，未提供开关时不显示自动整理",
+  /** 状态和文案故意相反，验证读取依据来自服务端状态字段。 */
+  async (): Promise<void> => {
+    vi.useFakeTimers();
+    try {
+      let reads = 0;
+      vi.stubGlobal("fetch",
+        /** 提供一次运行中、一次已完成的笔记状态。 */
+        async (url: RequestInfo | URL): Promise<Response> => {
+          if (!String(url).includes("/notes?")) return Response.json({ items: [] });
+          return Response.json(++reads === 1 ?
+            { captureStatus: "running", captureNotice: "稍后查看" } :
+            { captureStatus: "idle", captureNotice: "目前没有正在整理的笔记" });
+        },
+      );
+      render(<FileSpace endpoint="/shop/diagnosis" request={{ mode: "browse", sessionId: "s" }} onClose={vi.fn()}/>);
+      await act(
+        /** 进入笔记分类并等待首次读取完成。 */
+        async (): Promise<void> => { fireEvent.click(screen.getByRole("button", { name: "经营笔记" })); },
+      );
+      expect(reads).toBe(1);
+      await act(
+        /** 运行中的整理触发一次续查。 */
+        async (): Promise<void> => { await vi.advanceTimersByTimeAsync(5000); },
+      );
+      expect(screen.getByText("目前没有正在整理的笔记")).toBeVisible();
+      expect(screen.queryByRole("checkbox")).toBeNull();
+      await act(
+        /** 已结束任务不再触发查询。 */
+        async (): Promise<void> => { await vi.advanceTimersByTimeAsync(10000); },
+      );
+      expect(reads).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);

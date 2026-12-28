@@ -1,15 +1,26 @@
 // @vitest-environment node
 /** 经营笔记故障重试、权限与并存的新旧版本在隔离数据库中验证。 */
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync,rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { afterEach,beforeEach,expect,it,vi } from "vitest";
+import { GET, POST, PUT } from "@/app/api/merchant/shops/[id]/diagnosis/notes/route";
 import { createShop,withShopDb } from "@/server/shops/store";
+import { acceptChatRun } from "./chat-runs";
+import { finish, readRun, writeChat } from "./chat-store";
+import { chatContext, groupPageScope } from "./group-scope";
+import { deleteHistory } from "./history";
 import { createThread,markActive } from "./host-chat-store";
-import { captureRequestedNote,captureSuggestedNote,isOperatingNoteOnlyRequest,listOperatingNotes,noteCapturePreference,readOperatingNote,saveOperatingNote } from "./notes";
+import { listOperatingNotes,noteCapturePreference,readOperatingNote,saveOperatingNote } from "./notes";
 import { containsInventedDate,distillOperatingNote } from "./notes-reme";
+import { getWorkspaceItem, saveWorkspaceUpload } from "./workspace-store";
 
+vi.mock("@/server/merchant-context",
+  /** 用隔离门店的经营者登录，门店归属和会话授权仍由真实数据库判定。 */
+  (): Promise<typeof import("@/test/merchant-context")> => import("@/test/merchant-context"),
+);
 vi.mock("./notes-reme",async orig=>({...await orig<typeof import("./notes-reme")>(),distillOperatingNote:vi.fn(),searchReMe:vi.fn().mockResolvedValue([])}));
 const owner="验收经营者";
 let path:string,shop:string;
@@ -22,6 +33,128 @@ beforeEach(()=>{
     title:"门店观察",body:sources.at(-1)!.text,path:"daily/2026-12-09/notes.md"}));
 });
 afterEach(()=>{rmSync(path,{recursive:true,force:true});vi.unstubAllEnvs()});
+
+/** 从经营者界面使用的接口读取整理状态，或提交明确的设置及保存动作。 */
+function request(sessionId: string, action?: { autoCapture: boolean } | { turnId: string }, target: string = shop): Promise<Response> {
+  const origin = "https://example.test";
+  const path = origin + "/api/merchant/shops/" + target + "/diagnosis/notes";
+  const method = !action ? "GET" : "autoCapture" in action ? "PUT" : "POST";
+  const req = new Request(action ? path : path + "?sessionId=" + sessionId, {
+    method, headers: { Origin: origin },
+    body: action && JSON.stringify({ sessionId, ...action, ...(method === "POST" ? { requestId: randomUUID() } : {}) }),
+  });
+  return ({ GET, PUT, POST })[method](req, { params: Promise.resolve({ id: target }) });
+}
+
+/** 通过实际受理和收尾事务保存一轮，故意修改展示字段以证明权限与来源依赖持久化输入。 */
+function businessTurn(options: { file?: string; group?: string } = {}): { sessionId: string; turnId: string } {
+  vi.stubEnv("B1_WORKER_TOKEN", randomBytes(32).toString("hex"));
+  vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
+  const req = new Request("https://example.test/runs?scopeKey=" + options.group);
+  const scope = chatContext(req, options.group ? undefined : shop);
+  const { sessionId, runId } = acceptChatRun({
+    message: "周末施工影响东门通行。", workspaceFileIds: options.file ? [options.file] : [],
+  }, scope, randomUUID());
+  const turnId = writeChat(
+    /** 已完成轮次的展示问题和范围被篡改后，不能用于扩大授权或改写原话。 */
+    (db: DatabaseSync): string => {
+      const run = readRun(db, runId);
+      finish(db, run, { status: "done", text: "模型答复不作为经营者原话。" });
+      db.prepare("UPDATE b1_runs SET visible=json_set(visible,'$.question','错误内容','$.evidenceScope','store') WHERE id=?")
+        .run(runId);
+      return run.turn_id;
+    },
+  );
+  return { sessionId, turnId };
+}
+
+it("业务会话隐藏自动整理，只允许明确保存本人本店已完成的门店轮次原话",
+  /** 验证保存的来源和门店资料在原会话删除后仍能独立回看。 */
+  async (): Promise<void> => {
+    const { sessionId, turnId } = businessTurn();
+    expect(await (await request(sessionId)).json()).toEqual({ notes: [], captureStatus: "idle" });
+    expect((await request(sessionId, { autoCapture: true })).status).toBe(403);
+    expect((await request(sessionId, { turnId: randomUUID() })).status).toBe(404);
+    expect(distillOperatingNote).not.toHaveBeenCalled();
+    const result = await request(sessionId, { turnId });
+    expect(result.status).toBe(200);
+    expect(await result.json()).toMatchObject({ note: {
+      sourceSessionId: sessionId, sourceTurnId: turnId, sourceText: "周末施工影响东门通行。",
+    } });
+    const saved = listOperatingNotes(owner, shop)[0];
+    await deleteHistory(owner, shop, sessionId);
+    expect((await request(sessionId)).status).toBe(404);
+    expect(readOperatingNote(owner, shop, saved.id)).toEqual(saved);
+    expect(getWorkspaceItem(owner, shop, {}, saved.workspaceFileId).scope).toBe("shop");
+  },
+);
+
+it("笔记入口拒绝跨店、他店、其他经营者及仅附件轮次，拒绝后不调用提炼服务",
+  /** 为同一经营者创建两个真实门店，核对业务范围与本轮授权各自生效。 */
+  async (): Promise<void> => {
+    const other = createShop(owner, { category: "restaurant", name: "另一店" }).merchant.id;
+    const group = groupPageScope(owner, [{ id: shop }, { id: other }]).clientKey;
+    const all = businessTurn({ group });
+    expect((await request(all.sessionId)).status).toBe(404);
+    expect((await request(all.sessionId, { turnId: all.turnId })).status).toBe(404);
+    const file = await saveWorkspaceUpload(owner, shop, {}, new File(["门店观察"], "记录.txt"), "shop", randomUUID());
+    const restricted = businessTurn({ file: file.id });
+    expect((await request(restricted.sessionId, { turnId: restricted.turnId })).status).toBe(403);
+    expect((await request(restricted.sessionId, undefined, other)).status).toBe(404);
+    vi.stubEnv("DEMO_MERCHANT_OWNER", "其他经营者");
+    expect((await request(restricted.sessionId)).status).toBe(404);
+    expect(distillOperatingNote).not.toHaveBeenCalled();
+  },
+);
+
+it("提炼期间删除业务会话时，原请求不能在会话删除后发布门店笔记",
+  /** 让外部提炼在来源删除之后完成，验证写入事务确实重查来源。 */
+  async (): Promise<void> => {
+    const { sessionId, turnId } = businessTurn();
+    vi.mocked(distillOperatingNote).mockImplementationOnce(
+      /** 在模型挂起期间从真实业务仓储删除原会话。 */
+      async (): ReturnType<typeof distillOperatingNote> => {
+        await deleteHistory(owner, shop, sessionId);
+        return { title: "施工", body: "周末施工", path: "daily/traffic.md" };
+      },
+    );
+    expect((await request(sessionId, { turnId })).status).toBe(404);
+    expect(listOperatingNotes(owner, shop)).toEqual([]);
+  },
+);
+
+it("旧会话整理状态按实际租约返回，关闭再开启不会发布旧候选",
+  /** 同一任务覆盖默认拒绝、显式授权、在途撤销及同请求重放。 */
+  async (): Promise<void> => {
+    vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
+    const session = createThread({ owner, shop, datasource: "test", period: "week" }, "test-" + randomUUID());
+    const message = "周末施工影响东门通行。";
+    markActive(session, "in-flight", { question: message, answer: "", progress: [] });
+    const draft = { sessionId: session.id, turnId: "in-flight", requestId: randomUUID(), automatic: true };
+    expect(await (await request(session.id)).json()).toMatchObject({ captureStatus: "idle", autoCapture: false });
+    await expect(saveOperatingNote(owner, shop, draft)).rejects.toMatchObject({ status: 403 });
+    expect(distillOperatingNote).not.toHaveBeenCalled();
+    noteCapturePreference(owner, shop, session.id, true);
+    const gate = Promise.withResolvers<Awaited<ReturnType<typeof distillOperatingNote>>>();
+    vi.mocked(distillOperatingNote).mockReturnValueOnce(gate.promise);
+    const pending = saveOperatingNote(owner, shop, draft);
+    expect(await (await request(session.id)).json()).toMatchObject({ captureStatus: "running", autoCapture: true });
+    {
+      using clock = vi.spyOn(Date, "now");
+      clock.mockReturnValue(Date.now() + 300_000);
+      expect(await (await request(session.id)).json()).toMatchObject({
+        captureStatus: "idle", captureNotice: expect.stringContaining("未能整理完成"),
+      });
+    }
+    noteCapturePreference(owner, shop, session.id, false);
+    noteCapturePreference(owner, shop, session.id, true);
+    gate.resolve({ title: "东门通行", body: message, path: "daily/traffic.md" });
+    await pending;
+    expect(await saveOperatingNote(owner, shop, draft)).toBeNull();
+    expect(await (await request(session.id)).json()).toEqual({ notes: [], captureStatus: "idle", autoCapture: true });
+    expect(distillOperatingNote).toHaveBeenCalledTimes(1);
+  },
+);
 
 it("提炼失败不入目录；同请求可重试，旧版可查看，陈旧更正和其他经营者无法改写",async()=>{
   const request={requestId:randomUUID(),text:"店主猜测施工与取消增加有关，尚未核实"};
@@ -42,56 +175,12 @@ it("提炼失败不入目录；同请求可重试，旧版可查看，陈旧更�
   expect(distillOperatingNote).toHaveBeenCalledTimes(3);
 });
 
-it("默认不自动记录会话；明确启用后仍尊重临时使用及否定，来源回到正确的门店轮次",async()=>{
-  const session=createThread({owner,shop,datasource:"test",period:"week"},"test-"+randomUUID());
-  const message="这周起东门修路，部分预约已经改期。";
-  markActive(session,"test-turn",{question:message,answer:"",progress:[]});
-  await captureSuggestedNote(owner,shop,session.id,"test-turn",message);
-  expect(listOperatingNotes(owner,shop)).toEqual([]);
-  noteCapturePreference(owner,shop,session.id,true);
-  expect(await captureRequestedNote(owner,shop,session.id,"test-turn","不要记下来")).toBe("");
-  await captureSuggestedNote(owner,shop,session.id,"test-turn","仅限当前会话使用");
-  expect(distillOperatingNote).not.toHaveBeenCalled();
-  await captureSuggestedNote(owner,shop,session.id,"test-turn",message);
-  expect(listOperatingNotes(owner,shop)[0]).toMatchObject({sourceSessionId:session.id,sourceTurnId:"test-turn",sourceText:message});
-  expect(()=>noteCapturePreference("陌生经营者",shop,session.id,true)).toThrow();
-});
 it("保留相对时间，识别与原话无关的具体日历日期",()=>{
   const src=[{text:"本周三才开始",at:"2026-12-09T03:00:00Z",sessionId:null,turnId:null}];
   expect(containsInventedDate("12月7日已开工",src)).toBe(true);
   expect(containsInventedDate("本周三，2026-12-07开始",src)).toBe(true);
   expect(containsInventedDate("本周三才开始",src)).toBe(false);
   expect(containsInventedDate("2026/12/9开始",[{...src[0],text:"施工是在2026年12月09日开始的。"}])).toBe(false);
-});
-
-it("纯记事直接完成，混合诊断、询问和临时更正维持正常对话",()=>{
-  expect(isOperatingNoteOnlyRequest("请保存为经营笔记：上周末预约取消较多。只需保存这条笔记。")).toBe(true);
-  expect(isOperatingNoteOnlyRequest("更正上次那条：东门施工本周三才开始")).toBe(true);
-  for (const s of ["东门施工需要记下来吗？","别记下来","我是否应该保存经营笔记","记下来了没有？",
-    "更正：刚才说错了","记住东门施工，顺便分析周末取消情况","请分析预约率，再把观察整理成经营笔记",
-    "记下来：周末顾客减少。请生成一份报告","记一下东门施工，帮我看看附近有没有停车场"])
-    expect(isOperatingNoteOnlyRequest(s),s).toBe(false);
-});
-
-it("已在途的自动提炼遇到关闭即撤销，重新开启也不发布旧候选",async()=>{
-  const session=createThread({owner,shop,datasource:"test",period:"week"},"test-"+randomUUID());
-  const message="周末施工会影响东门通行。";
-  markActive(session,"in-flight",{question:message,answer:"",progress:[]});
-  noteCapturePreference(owner,shop,session.id,true);
-  let release!:()=>void;
-  const gate=new Promise<void>(resolve=>{release=resolve});
-  vi.mocked(distillOperatingNote).mockImplementationOnce(async()=>{
-    await gate;
-    return {title:"东门通行",body:message,path:"daily/2026-12-09/traffic.md"};
-  });
-  const pending=captureSuggestedNote(owner,shop,session.id,"in-flight",message);
-  expect(distillOperatingNote).toHaveBeenCalledTimes(1);
-  noteCapturePreference(owner,shop,session.id,false);
-  noteCapturePreference(owner,shop,session.id,true);
-  release();await pending;
-  expect(listOperatingNotes(owner,shop)).toEqual([]);
-  await captureSuggestedNote(owner,shop,session.id,"in-flight",message);
-  expect(distillOperatingNote).toHaveBeenCalledTimes(1);
 });
 
 it("目录登记与业务笔记同事务，业务写入失败时没有残留文件，再试整笔提交",async()=>{

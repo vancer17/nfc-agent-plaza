@@ -7,7 +7,8 @@ import { diagnosisWindows, type B1Evidence } from "@/domain/b1/evidence";
 import type { B1MeasureInput } from "@/domain/b1/diagnosis";
 import { createShop } from "@/server/shops/store";
 import { validB1Request } from "./validation";
-import { readB1Inputs, readB1Question, listB1Windows, rememberB1Question, removeB1Location, saveB1Input } from "./private-inputs";
+import { merchantSupplement } from "./chat-supplement";
+import { readB1Inputs, readB1Question, readChatMeasures, listB1Windows, rememberB1Question, removeB1Location, saveB1Input } from "./private-inputs";
 
 let directory: string;
 const end = new Date("2026-09-08T04:00:00Z");
@@ -21,6 +22,32 @@ beforeEach(() => {
   vi.stubEnv("SHOP_DATA_DIR",directory);
 });
 afterEach(() => { vi.unstubAllEnvs(); rmSync(directory,{recursive:true,force:true}); });
+
+it("明确保存的经营补录按店及周期重开，保留零值和空缺并拒绝单位变化",
+  /** 直接通过经营资料读写接口复核两类指标，不启动对话服务。 */
+  (): void => {
+    const a = evidence(createShop("owner", { name: "甲店", category: "restaurant" }).merchant.id);
+    const b = evidence(createShop("owner", { name: "乙店", category: "restaurant" }).merchant.id);
+    const metric = { label: "预约取消", unit: "笔", current: 10 };
+    const detail = { scope: "堂食", estimated: false, saveToShop: true };
+    merchantSupplement(a.shopId, a.period, a.asOf, { ...detail, metrics: [
+      { metric: "orders", previous: 100, current: 0 }, metric,
+    ] });
+    expect(
+      /** 相同店、周期、范围下改用另一单位，原始记录必须保留。 */
+      (): string => merchantSupplement(a.shopId, a.period, a.asOf, {
+        ...detail, metrics: [{ ...metric, unit: "人", current: 20 }],
+      }),
+    ).toThrow("相同单位");
+    expect(readChatMeasures(a)).toEqual([
+      { scope: "堂食", label: "已支付订单", unit: "单", previous: 100, current: 0, estimated: false },
+      { scope: "堂食", ...metric, previous: null, estimated: false },
+    ]);
+    expect(listB1Windows(a.shopId)).toEqual([{ period: "week", asOf: a.asOf, kinds: ["chat"] }]);
+    expect(readChatMeasures(evidence(a.shopId, new Date(end.getTime() + 60000)))).toEqual([]);
+    expect(listB1Windows(b.shopId)).toEqual([]);
+  },
+);
 
 it("相同补数幂等，更正需匹配版本，其他店和不等长窗口均没有这笔经营资料", () => {
   const a = evidence(createShop("owner-a",{name:"诊断样本甲",category:"restaurant"}).merchant.id);

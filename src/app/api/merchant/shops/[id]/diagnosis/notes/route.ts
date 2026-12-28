@@ -1,6 +1,6 @@
 /** 当前门店的经营笔记、原话引用和本会话自动提炼选择。 */
 import { z } from "zod";
-import { readOperatingNote, listOperatingNotes, noteCaptureNotice, noteCapturePreference, saveOperatingNote } from "@/server/b1/notes";
+import { readOperatingNote, listOperatingNotes, noteCaptureState, noteCapturePreference, saveOperatingNote } from "@/server/b1/notes";
 import { readShopJson, sameShopOrigin, shopEndpoint, shopIdentity, ShopError } from "@/server/shops/http";
 import { requireOwnedShop } from "@/server/shops/store";
 
@@ -21,20 +21,24 @@ async function access(request:Request,ctx:Context) {
   requireOwnedShop(owner,shop);
   return {owner,shop};
 }
-export function GET(request:Request,ctx:Context) {
-  return shopEndpoint(async()=>{
-    const {owner,shop}=await access(request,ctx);
-    const p=new URL(request.url).searchParams;
-    const id=p.get("id"),sessionId=p.get("sessionId");
-    if (id) {
-      const rev=p.get("revision");
-      const parsed=z.coerce.number().int().positive().safeParse(rev);
-      if (rev!==null && !parsed.success) throw new ShopError(422,"笔记版本无效。");
-      return Response.json({note:readOperatingNote(owner,shop,id,rev&&parsed.success?parsed.data:undefined)});
-    }
-    return Response.json({notes:listOperatingNotes(owner,shop,(p.get("q") || "").slice(0,400)),
-      ...(sessionId?{autoCapture:noteCapturePreference(owner,shop,sessionId),captureNotice:noteCaptureNotice(owner,shop,sessionId)}:{})});
-  });
+/** 查阅单店笔记或版本，指定会话时先核对来源并按实际能力返回整理进度。 */
+export function GET(request: Request, ctx: Context): Promise<Response> {
+  return shopEndpoint(
+    /** 仅列表响应包含轮询状态，不通过提示文案推断任务是否在运行。 */
+    async (): Promise<Response> => {
+      const { owner, shop } = await access(request, ctx);
+      const p = new URL(request.url).searchParams;
+      const id = p.get("id"), session = p.get("sessionId");
+      const state = session === null ? { captureStatus: "idle" } : noteCaptureState(owner, shop, session);
+      if (id) {
+        const rev = p.get("revision");
+        const parsed = z.coerce.number().int().positive().safeParse(rev);
+        if (rev !== null && !parsed.success) throw new ShopError(422, "笔记版本无效。");
+        return Response.json({ note: readOperatingNote(owner, shop, id, rev && parsed.success ? parsed.data : undefined) });
+      }
+      return Response.json({ notes: listOperatingNotes(owner, shop, (p.get("q") || "").slice(0, 400)), ...state });
+    },
+  );
 }
 export function POST(request:Request,ctx:Context) {
   return shopEndpoint(async()=>{

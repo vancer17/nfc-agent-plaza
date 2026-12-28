@@ -13,7 +13,6 @@ const nextConfig: NextConfig = {
     "/api/generate": ["./src/server/a1/review-writing/*.md"],
     "/api/b2/tasks/*/messages": ["./src/server/b2/review-reply/**/*"],
     "/api/b1/map-tools": ["./third-party/site-selection/poi_candidates.py", "./third-party/site-selection/LICENSE", "./third-party/site-selection/NOTICE"],
-    "/api/merchant/shops/*/diagnosis/chat": ["./scripts/b1-field-photo/read_photo.py", "./third-party/site-selection/poi_candidates.py", "./third-party/site-selection/LICENSE", "./third-party/site-selection/NOTICE"],
   },
   experimental: {
     agentUpgrade: false,

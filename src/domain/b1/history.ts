@@ -1,15 +1,19 @@
 /** 商家工作台可读取的对话记录。原生提示、工具结果与运行凭据不进入此契约。 */
 import type { B1Period } from "./evidence";
 import type { WorkbookReport } from "./workbook";
-import type { B1MapResult } from "./map-investigation";
-import type { FieldPhotoEvidence } from "./field-photo";
+import type { ChatReport, ChatSource, Clarification, EvidenceScope, FieldEvidence, ProgressKind } from "./chat";
 
-import type { ReviewEvidence } from './reviews';
+export type { FieldEvidence, ProgressKind } from "./chat";
 
-export type FieldEvidence = B1MapResult | FieldPhotoEvidence | ReviewEvidence;
+/** 会话的笔记整理状态。未提供自动整理能力时省略开关，任务状态单独控制刷新。 */
+export interface NoteCaptureState {
+  captureStatus: "running" | "idle";
+  autoCapture?: boolean;
+  captureNotice?: string;
+}
 
+/** 服务端可见的经营会话状态，不涉及单次执行租约。 */
 export type HistoryStatus = "running" | "waiting" | "done" | "interrupted" | "expired" | "legacy";
-export type ProgressKind = "tool" | "plan" | "stage";
 export interface ProgressEntry {
   kind: ProgressKind;
   text: string;
@@ -29,10 +33,14 @@ export interface HistoryItem {
   archivedAt?: string;
   titlePending?: boolean;
 }
+/** 已获授权的业务轮次，保留可展示的结果、追问和资料范围。 */
 export interface HistoryExchange {
   recordedAt?: string;
   runId?: string;
   requestId?: string;
+  evidenceScope?: EvidenceScope;
+  sources?: ChatSource[];
+  report?: ChatReport | null;
   attachmentsOnly?: boolean;
   workspaceFileIds?: string[];
   fieldEvidence?: FieldEvidence[];
@@ -41,8 +49,9 @@ export interface HistoryExchange {
   progress: ProgressItem[];
   elapsedMs?: number;
   error?: string;
+  errorCode?: string;
   archiveWarning?: string;
-  clarification?: {id?: string; questions: string[]; descriptions?: string[]; choices?: string[][]; multiSelect?: boolean[]; expiresAt?: string};
+  clarification?: Clarification;
   responded?: boolean;
   turnId?: string;
   skipped?: boolean;

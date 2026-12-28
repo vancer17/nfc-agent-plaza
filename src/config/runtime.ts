@@ -301,6 +301,8 @@ export function getServerRuntimeConfig() {
       },
     },
     b1: {
+      /** Web 和 B1 执行进程独享的服务身份，只取自密钥环境。 */
+      workerToken: workerToken() ?? null,
       hostUrl: (env("B1_HOST_URL") ?? file.b1.hostUrl ?? "http://127.0.0.1:8766").replace(/\/+$/, ""),
       token: env("QWENPAW_DATA_API_TOKEN") ?? null,
       hostShopId: env("B1_HOST_SHOP_ID") ?? file.b1.hostShopId ?? null,
@@ -385,4 +387,38 @@ export function getA2LianjingConfig() {
 /** 供测试在修改同一路径的配置文件内容后清除内存缓存。 */
 export function resetRuntimeConfigCache(): void {
   cachedFile = undefined;
+}
+
+/** 所有 B1 执行进程共享的并发上限，单进程槽位也受此约束。 */
+export const b1MaxConcurrency = 4;
+
+/** 校验执行服务身份，未安装执行进程时保留其他业务的读取能力。 */
+function workerToken(): string | undefined {
+  return z.string().regex(/^[A-Za-z0-9_.~+/=-]{32,256}$/).optional().parse(env("B1_WORKER_TOKEN"));
+}
+
+/** 内部服务与模型地址不允许携带认证参数，明文 HTTP 仅用于本机受控回环。 */
+function executionUrl(name: string): URL {
+  const url = new URL(z.url().parse(env(name)));
+  if (url.username || url.password || url.search || url.hash ||
+      (url.protocol !== "https:" && !(url.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(url.hostname)))) {
+    throw new Error(name + " 需要 HTTPS 或本地回环地址");
+  }
+  return url;
+}
+
+/** 独立的 B1 执行入口配置。执行进程无需加载 Web 的业务库、旧 Host 或其他 AI 密钥。 */
+export function getB1WorkerConfig(): {
+  origin: string; token: string; binary: string; concurrency: number; model: string; baseUrl: string; apiKey: string;
+} {
+  const web = executionUrl("B1_EXECUTION_URL");
+  if (web.pathname !== "/") throw new Error("B1_EXECUTION_URL 应为工作台内部源站");
+  return {
+    origin: web.origin, token: z.string().parse(workerToken()),
+    binary: z.string().refine(isAbsolute).parse(env("B1_CODEX_BINARY")),
+    concurrency: envInteger("B1_WORKER_CONCURRENCY", 2, 1, b1MaxConcurrency),
+    model: z.string().min(1).max(128).parse(env("B1_RESPONSES_MODEL")),
+    baseUrl: executionUrl("B1_RESPONSES_URL").href.replace(/\/+$/, ""),
+    apiKey: z.string().min(1).parse(env("B1_RESPONSES_API_KEY")),
+  };
 }

@@ -116,6 +116,7 @@ export function scanTraffic(source: DatabaseSync, root: string, shop: string, st
 
 /** 一个机位同一标定口径下的原始量累加器。只在读出指标时除以总有效秒数。 */
 class Total {
+  private readonly zone: boolean;
   private previous?: number;
   private interrupted = false;
   valid = 0;
@@ -128,7 +129,9 @@ class Total {
   uncertain = 0;
 
   /** 指定区域或门线口径，使空序列和非本类指标保持未知。 */
-  constructor(private zone: boolean) {}
+  constructor(zone: boolean) {
+    this.zone = zone;
+  }
 
   /** 累加一段观测。仅在未按小时或同期筛选的原序列中检查采集中断。 */
   add(row: TrafficBucket, continuous: boolean = false): void {

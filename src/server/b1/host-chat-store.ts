@@ -1,16 +1,22 @@
-/** 原生会话授权映射，以及工作台实际发送和展示的逐轮记录。 */
+/** B1 历史管理与旧资料授权。原生会话表保留至既有资料和工具完成迁移，不作为业务问答的历史来源。 */
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { B1Period } from "@/domain/b1/evidence";
 import type { HistoryExchange, HistoryStatus } from "@/domain/b1/history";
 import { ShopError } from "@/server/shops/http";
 import { withShopDb } from "@/server/shops/store";
-import { reserveTitle,startNaming } from "./history-title";
-import type { PendingClarification } from "./host-chat-events";
 
+/** 旧资料绑定使用的经营者、门店、原生数据源与统计周期。 */
 export interface HostScope { owner: string; shop: string; datasource: string; period: B1Period; asOf?: string }
+/** 旧工具只凭租约、活动任务和追问编号限定授权，无需读取原生的提问或事件。 */
 export interface HostThread {
-  workerTicket?:string; id: string; upstream: string; active: string; asOf: string; lease: string; pending: PendingClarification | null;
+  workerTicket?: string;
+  id: string;
+  upstream: string;
+  active: string;
+  asOf: string;
+  lease: string;
+  pending: { id: string } | null;
 }
 /** 在门店库中建立会话及从属表。经营授权每会话仅保存一份摘要，追问通过原生任务和问题 ID 共同绑定。 */
 export function historySchema(db: DatabaseSync): void {
@@ -40,19 +46,38 @@ export function historySchema(db: DatabaseSync): void {
       pinned_at TEXT, archived_at TEXT, deleted_at TEXT);`);
 }
 
-export function transaction<T>(db:DatabaseSync, fn:()=>T) {
+/** 同步执行一次门店库写入，成功提交结果，发生异常时回滚全部变更。 */
+export function transaction<T>(db: DatabaseSync, fn: () => T): T {
   db.exec("BEGIN IMMEDIATE");
   try { const value=fn(); db.exec("COMMIT"); return value; }
   catch(error) { db.exec("ROLLBACK"); throw error; }
 }
+/** 按门店和数据源创建旧资料所属的会话，并签发独立的工具租约。 */
 export function createThread(scope: HostScope, upstream: string): HostThread {
-  return withShopDb(db=>{ historySchema(db); return transaction(db,()=>reserveHostThread(db,scope,undefined,upstream)); });
+  return withShopDb(
+    /** 同一连接内准备旧资料表并写入会话。 */
+    (db: DatabaseSync): HostThread => {
+      historySchema(db);
+      return transaction(db,
+        /** 新建绑定，不继承其他会话的权限。 */
+        (): HostThread => reserveHostThread(db, scope, undefined, upstream),
+      );
+    },
+  );
 }
 
+/** 重新申请已存在的资料会话租约，不能覆盖其他仍在使用的租约。 */
 export function claimThread(scope: HostScope, id: string): HostThread {
-  return withShopDb(db=>{ historySchema(db); return transaction(db,()=>reserveHostThread(db,scope,id)); });
+  return withShopDb(
+    /** 旧会话须先存在，再按原经营范围重取租约。 */
+    (db: DatabaseSync): HostThread => transaction(db,
+      /** 在写锁内校验范围和原租约。 */
+      (): HostThread => reserveHostThread(db, scope, id),
+    ),
+  );
 }
 
+/** 在调用方事务内创建或领取旧资料会话，只取续授权所需的原生追问编号。 */
 export function reserveHostThread(db:DatabaseSync,scope:HostScope,existing?:string,upstream=""):HostThread {
   const now=Date.now(), lease=randomUUID();
   if (!existing) {
@@ -65,34 +90,37 @@ export function reserveHostThread(db:DatabaseSync,scope:HostScope,existing?:stri
   const filter="id=? AND owner=? AND shop=? AND datasource=? AND period=? AND (? IS NULL OR as_of=?)";
   const keys=[existing,scope.owner,scope.shop,scope.datasource,scope.period,scope.asOf??null,scope.asOf??null];
   const row=db.prepare(`UPDATE b1_host_sessions SET lease=?,until_ms=? WHERE ${filter} AND until_ms<=?
-    RETURNING upstream,active,as_of,pending`).get(lease,now+16*60000,...keys,now);
+    RETURNING upstream,active,as_of,json_extract(pending,'$.id') AS pending_id`).get(lease,now+16*60000,...keys,now);
   if (!row) {
     if (!db.prepare(`SELECT 1 FROM b1_host_sessions WHERE ${filter}`).get(...keys)) throw new ShopError(404,"找不到当前门店和周期的对话。");
     throw new ShopError(409,"这一对话正在分析，请等待当前回答或停止后重试。");
   }
   return {id:existing,lease,asOf:String(row.as_of),upstream:String(row.upstream),active:String(row.active),
-    pending:row.pending ? JSON.parse(String(row.pending)) as PendingClarification : null};
+    pending: typeof row.pending_id === "string" ? { id: row.pending_id } : null };
 }
 
-export function historyTitle(question:string) {
+/** 取首问第一行作为默认标题，限制为 72 个字符并保留完整码点。 */
+export function historyTitle(question: string): string {
   return Array.from(question.trim().split(/\r?\n/)[0] || "经营诊断").slice(0,72).join("");
 }
 
-export function markActive(thread:HostThread, active:string, exchange:HistoryExchange, replyTo?:string) {
-  const first=withShopDb(db => transaction(db,()=>{
-    if(thread.workerTicket && !db.prepare("SELECT 1 FROM b1_chat_runs WHERE ticket=? AND lease=?").get(thread.workerTicket,thread.lease)) throw new ShopError(409,"诊断已由其他工作进程接管。");
-    const fresh=db.prepare("SELECT 1 FROM b1_history_meta WHERE session=? AND status='empty'").get(thread.id);
-    const update=db.prepare("UPDATE b1_host_sessions SET active=?,pending=NULL WHERE id=? AND lease=?")
-      .run(active,thread.id,thread.lease);
-    if (!update.changes) throw new ShopError(409,"当前请求已经结束，请重新打开会话。");
-    db.prepare(`INSERT INTO b1_history_meta(session,title,updated_at,status,legacy) VALUES(?,?,?,'running',1)
-      ON CONFLICT(session) DO UPDATE SET title=CASE WHEN title='' THEN excluded.title ELSE title END,
-      updated_at=excluded.updated_at,status='running'`).run(thread.id,historyTitle(exchange.question),new Date().toISOString());
-    db.prepare(`INSERT INTO b1_history_turns(session,lease,native,reply_to,visible) VALUES(?,?,?,?,?) ON CONFLICT(lease) DO UPDATE SET native=excluded.native,reply_to=excluded.reply_to,visible=excluded.visible`)
-      .run(thread.id,thread.lease,active,replyTo||null,JSON.stringify(exchange));
-    return Boolean(fresh) && reserveTitle(db,thread.id);
-  }));
-  if (first) startNaming(thread.id,"diagnosis",exchange.question);
+/** 将原生轮次登记为旧经营笔记的可核对来源，不再为实验会话生成标题或发布目录项。 */
+export function markActive(thread: HostThread, active: string, exchange: HistoryExchange): void {
+  withShopDb(
+    /** 只在持有旧会话当前租约时保存来源。 */
+    (db: DatabaseSync): void => transaction(db,
+      /** 原生任务与可引用的轮次原话须同时落库。 */
+      (): void => {
+        const { id, lease, workerTicket } = thread;
+        const update = db.prepare("UPDATE b1_host_sessions SET active=?,pending=NULL WHERE id=? AND lease=? AND until_ms>?")
+          .run(active, id, lease, Date.now());
+        if (!update.changes || !holdsWorkerLease(db, id, lease, workerTicket)) throw new ShopError(409, "当前请求已经结束，请重新打开会话。");
+        db.prepare("UPDATE b1_history_meta SET status='running' WHERE session=?").run(id);
+        db.prepare("INSERT INTO b1_history_turns(session,lease,native,visible) VALUES(?,?,?,?)")
+          .run(id, lease, active, JSON.stringify(exchange));
+      },
+    ),
+  );
   thread.active = active;
   thread.pending = null;
 }
@@ -118,7 +146,7 @@ export function holdsWorkerLease(db: DatabaseSync, session: string, lease: strin
 
 /** 同一事务内释放本轮租约、关闭经营授权并记录结果。只有有效追问可以在原生任务续答时重新授权。 */
 export function releaseThread(
-  thread: HostThread, pending: PendingClarification | null = null, exchange?: HistoryExchange, status?: HistoryStatus,
+  thread: HostThread, pending: HostThread["pending"] = null, exchange?: HistoryExchange, status?: HistoryStatus,
 ): void {
   withShopDb(
     /** 将任务归属检查和会话收尾放在同一连接中，避免撤销新进程的权限。 */

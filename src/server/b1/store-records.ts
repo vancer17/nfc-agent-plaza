@@ -3,7 +3,7 @@
  * 按原始区间的填报。只统计完整落入查询窗口的资料，不按时长分摊或补零。
  */
 import type { DatabaseSync } from "node:sqlite";
-import { beijingOffsetMs, type B1Window } from "@/domain/b1/evidence";
+import { beijingOffsetMs, formatDiagnosisWindow, type B1Window } from "@/domain/b1/evidence";
 import { result, shopQuery } from "./store-snapshot";
 
 /** 对外回执用 UTC 精确标明可统计的左闭右开区间，空值表示没有完整的汇总单位。 */
@@ -42,6 +42,7 @@ export function readBusinessRecords(
   const datedTasks = db.prepare("SELECT 1 FROM pragma_table_info('task_activity') WHERE name='local_submit_date'").get();
   if (clippedHour) limitations.push("点位访问只能按北京时间完整小时统计，不足一小时的边界未计入。");
   if (clippedDay) limitations.push("反馈、会员和评价任务只有按日汇总，未计入不完整的北京时间自然日。");
+  const visitSummary: string[] = [];
   let observed = 0;
   for (const [id, name] of shops) {
     const sources = new Set<string>();
@@ -56,12 +57,15 @@ export function readBusinessRecords(
       });
     }
     if (hourly) {
+      let count = 0;
       for (const row of shopQuery(db, "entry_activity", id, "point_label,SUM(entry_visits) total",
         "(local_date,local_hour)>=(?,?) AND (local_date,local_hour)<(?,?) GROUP BY point_label",
         [...localKey(hourly.开始), ...localKey(hourly.结束)])) {
         sources.add("点位访问");
+        count += Number(row.total);
         visits.push({ 门店: name, 点位: row.point_label, 访问次数: row.total });
       }
+      if (sources.has("点位访问")) visitSummary.push(name + " " + count + " 次");
     }
     if (daily) {
       const dates = [localKey(daily.开始)[0], localKey(daily.结束)[0]];
@@ -93,8 +97,14 @@ export function readBusinessRecords(
   if (undated) limitations.push("旧快照缺少评价提交日期，仅可核对启动数，请刷新快照后再查提交数。");
   const partial = undated || observed < shops.size || (clippedHour && visits.length > 0)
     || (clippedDay && feedback.length + members.length + tasks.length > 0);
-  return result(!observed ? "unavailable" : partial ? "partial" : "ready",
-    !observed ? "该时段没有可核实的经营记录。" : partial ? "仅部分时段或门店有可统计的记录。" : "已读取该时段的经营记录。",
+  let summary = !observed ? "该时段没有可核实的经营记录。" : partial ? "仅部分时段或门店有可统计的记录。" : "已读取该时段的经营记录。";
+  if (hourly && visitSummary.length) {
+    const range = formatDiagnosisWindow({ start: hourly.开始, end: hourly.结束 });
+    const more = visitSummary.length > 4 ? "等 " + visitSummary.length + " 家门店" : "";
+    summary += range + "，点位访问为" + visitSummary.slice(0, 4).join("、") + more + "。";
+    if (clippedHour) summary += "不足一小时的边界未计入。";
+  }
+  return result(!observed ? "unavailable" : partial ? "partial" : "ready", summary,
     { 经营者填报: measures, 点位访问: visits, 顾客反馈: feedback, 会员: members, 评价任务: tasks }, limitations,
     { 查询时段: { 开始: window.start, 结束: window.end }, 点位访问: hourly, 按日汇总: daily, 门店: stores },
   );

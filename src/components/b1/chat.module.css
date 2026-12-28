@@ -1,3 +1,4 @@
+/* B1 经营诊断会话、资料范围与回答证据的响应式布局。 */
 .card { min-width:0; overflow:hidden; border:1px solid #d7e2f1; border-radius:14px; background:#fff; color:var(--ink); }
 .header,.author,.new,.controls,.steps summary,.wait,.clarify h3,.controls a { display:flex; align-items:center; gap:.45rem; }
 .header { padding:.8rem 1.35rem; border-bottom:1px solid #e4ebf5; font-size:.9rem; }
@@ -187,3 +188,15 @@
   .chatFrame .controls .skip,.chatFrame .controls .continue { padding:.42rem .45rem; }
 }
 .sourceActions{display:flex;align-items:center;gap:.75rem;flex-wrap:wrap}
+.scopePicker,.scopeHint { margin:.55rem .85rem .1rem; color:#496481; font-size:.8rem; }
+.scopePicker { display:flex; align-items:center; flex-wrap:wrap; gap:.25rem 1rem; min-width:0; padding:0; border:0; }
+.scopePicker label { display:inline-flex; align-items:center; gap:.32rem; min-height:1.8rem; cursor:pointer; }
+.scopePicker input { margin:0; accent-color:#3769b7; }
+.scopePicker label:has(input:checked) { color:#254e88; font-weight:550; }
+.answerGroup legend { margin-bottom:.3rem; color:#354f73; font-size:.85rem; line-height:1.45; overflow-wrap:anywhere; }
+.sources { margin:.65rem 0 .4rem; border:1px solid #dfe8f4; border-radius:.6rem; background:#f8fafc; color:#354f73; }
+.sources summary { cursor:pointer; font-size:.8rem; padding:.54rem .72rem; font-weight:550; }
+.sources dl { display:grid; gap:.52rem; border-top:1px solid #dfe8f4; padding:.6rem .75rem; margin:0; }
+.sources dt,.sources dd { font-size:.82rem; margin:0; line-height:1.55; overflow-wrap:anywhere; }
+.sources dt { font-weight:600; color:#27456a; }
+.sources dd { white-space:pre-wrap; color:#526680; }

@@ -6,7 +6,8 @@ import { z } from "zod";
 import type { WorkspaceItem, WorkspaceKind, WorkspaceScope } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
 import { requireOwnedShop, withShopDb } from "@/server/shops/store";
-import { historySchema, transaction } from "./host-chat-store";
+import { chatSchema } from "./chat-store";
+import { transaction } from "./host-chat-store";
 
 import { workspaceFileLimit, workspaceMimes } from "@/domain/b1/workspace";
 export { workspaceFileLimit, workspaceMimes };
@@ -18,8 +19,9 @@ interface Meta {
 }
 const columns = "id,title,kind,scope,mime,size,version,updatedAt,sessionId,draftId,turnId,sourcePath,sourceNoteId,digest";
 
-export function workspaceSchema(db:DatabaseSync) {
-  historySchema(db);
+/** 在当前连接初始化工作区、业务会话及文件来源关系。 */
+export function workspaceSchema(db: DatabaseSync): void {
+  chatSchema(db);
   db.exec(`CREATE TABLE IF NOT EXISTS b1_workspace_blobs(digest TEXT PRIMARY KEY,bytes BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS b1_workspace_items(
       id TEXT PRIMARY KEY,owner TEXT NOT NULL,shop TEXT NOT NULL REFERENCES shops(id),origin TEXT NOT NULL,
@@ -56,11 +58,13 @@ function validContext(ctx:WorkspaceContext) {
   for (const id of [ctx.sessionId,ctx.draftId,ctx.via]) if (id !== undefined && !z.uuid().safeParse(id).success)
     throw new ShopError(422,"请选择有效的经营会话或草稿。");
 }
-function assertSession(db:DatabaseSync,owner:string,shop:string,id:string) {
-  if (!db.prepare(`SELECT 1 FROM b1_host_sessions WHERE id=? AND owner=? AND shop=?
+/** 验证资料归属。保留已有共享成果依赖的原始来源，直至资料退役完成。 */
+function assertSession(db: DatabaseSync, owner: string, shop: string, id: string): void {
+  if (!db.prepare(`SELECT 1 FROM b1_sessions WHERE id=? AND owner=? AND scope=?
+    UNION ALL SELECT 1 FROM b1_host_sessions WHERE id=? AND owner=? AND shop=?
     UNION ALL SELECT 1 FROM b1_workbook_history w WHERE w.id=? AND w.owner=? AND w.shop=?
     AND NOT EXISTS(SELECT 1 FROM b1_session_management g WHERE g.session=w.id AND g.deleted_at IS NOT NULL)`)
-    .get(id,owner,shop,id,owner,shop)) throw new ShopError(404,"未找到当前门店的会话。");
+    .get(id,owner,shop,id,owner,shop,id,owner,shop)) throw new ShopError(404,"未找到当前门店的会话。");
 }
 function toItem(db:DatabaseSync,shop:string,row:Meta,ctx:WorkspaceContext): WorkspaceItem {
   const query = new URLSearchParams({id:row.id});
@@ -162,7 +166,7 @@ export async function saveWorkspaceUpload(owner:string,shop:string,ctx:Workspace
   });
 }
 /** 调用者持有写事务时，资料认领与轮次受理一起提交或回滚。 */
-export function bindWorkspaceDraftIn(db:DatabaseSync,owner:string,shop:string,draftId:string,sessionId:string) {
+export function bindWorkspaceDraftIn(db: DatabaseSync, owner: string, shop: string, draftId: string, sessionId: string): void {
   validContext({draftId,sessionId});
   workspaceSchema(db);
   assertSession(db,owner,shop,sessionId);
@@ -176,14 +180,6 @@ export function bindWorkspaceDraft(owner:string,shop:string,draftId:string,sessi
   withShopDb(db=>transaction(db,()=>bindWorkspaceDraftIn(db,owner,shop,draftId,sessionId)));
 }
 
-export function linkWorkspaceInputs(owner:string,shop:string,sessionId:string,turnId:string,ids:string[]) {
-  requireOwnedShop(owner,shop);
-  withShopDb(db=>{workspaceSchema(db); transaction(db,()=>{
-    assertSession(db,owner,shop,sessionId);
-    const insert=db.prepare("INSERT OR IGNORE INTO b1_workspace_inputs(sessionId,turnId,item) VALUES(?,?,?)");
-    for (const id of new Set(ids)) {visibleRow(db,owner,shop,{sessionId},id);insert.run(sessionId,turnId,id);}
-  });});
-}
 export function shareWorkspaceItem(owner:string,shop:string,ctx:WorkspaceContext,id:string) {
   requireOwnedShop(owner,shop); validContext(ctx);
   return withShopDb(db=>{workspaceSchema(db); return transaction(db,()=>{
@@ -286,4 +282,42 @@ export function linkWorkspaceRecall(owner:string,shop:string,sessionId:string,tu
       insert.run(sessionId,turnId,id);
     }
   });});
+}
+
+/** 在受理事务内复核不可变文件版本并登记该轮提供的资料，越店或越会话时整轮回滚。 */
+export function bindRunFiles(
+  db: DatabaseSync, owner: string, shop: string, sessionId: string, turnId: string, ids: string[],
+): void {
+  workspaceSchema(db);
+  assertSession(db, owner, shop, sessionId);
+  const insert = db.prepare("INSERT INTO b1_workspace_inputs(sessionId,turnId,item) VALUES(?,?,?)");
+  for (const id of ids) {
+    visibleRow(db, owner, shop, { sessionId }, id);
+    insert.run(sessionId, turnId, id);
+  }
+}
+
+/** 仅查询本轮实际选中的可见版本。目录不读取文件内容，正文预览限制字节数并登记实际读取的版本。 */
+export function runFiles(db: DatabaseSync, owner: string, shop: string, sessionId: string, turnId: string, id?: string):
+  { id: string; title: string; version: number; text?: string; truncated?: boolean }[] {
+  const items = [];
+  const selected = db.prepare(`SELECT item FROM b1_workspace_inputs WHERE sessionId=? AND turnId=?
+    AND (? IS NULL OR item=?) ORDER BY rowid`).all(sessionId, turnId, id ?? null, id ?? null);
+  for (const row of selected) {
+    const file = visibleRow(db, owner, shop, { sessionId }, String(row.item));
+    const info = { id: file.id, title: file.title, version: file.version };
+    if (!id) items.push(info);
+    else {
+      if (!file.mime.startsWith("text/") && file.mime !== "application/json") {
+        throw new ShopError(422, "这份文件暂不支持文本预览，请选用 CSV 或纯文本。");
+      }
+      const limit = 12000;
+      const bytes = db.prepare("SELECT substr(bytes,1,?) content FROM b1_workspace_blobs WHERE digest=?").get(limit, file.digest)?.content;
+      if (!(bytes instanceof Uint8Array)) throw new ShopError(410, "当前版本原件不可用。");
+      db.prepare("INSERT OR IGNORE INTO b1_workspace_turn_refs(sessionId,turnId,item) VALUES(?,?,?)")
+        .run(sessionId, turnId, file.id);
+      items.push({ ...info, text: new TextDecoder().decode(bytes, { stream: file.size > limit }), truncated: file.size > limit });
+    }
+  }
+  return items;
 }

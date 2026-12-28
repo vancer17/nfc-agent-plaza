@@ -1,0 +1,34 @@
+/**
+ * B1 测试专用的本地 Responses 事件流。模拟两次模型请求，覆盖过程说明、
+ * 一次动态工具请求和最终正文，不访问实际模型。
+ */
+import type { ServerResponse } from "node:http";
+
+/** 写入一次模型事件流，先输出一条过程说明和工具请求，下一次才给出明确的最终回答。 */
+export function respond(
+  response: ServerResponse, first: boolean, toolName: string = "get_records",
+  args: Record<string, unknown> = {}, answer: string = "本期预约17笔。",
+): void {
+  response.writeHead(200, { "Content-Type": "text/event-stream" });
+  /** 每个事件都按真实 Responses 的命名事件与 JSON 数据行编码。 */
+  function send(type: string, value: object): void {
+    response.write("event: " + type + "\ndata: " + JSON.stringify({ type, ...value }) + "\n\n");
+  }
+  const id = first ? "r1" : "r2", output = [];
+  send("response.created", { response: { id, status: "in_progress", output: [] } });
+  const text = first ? "处理中" : answer;
+  const item = { type: "message", id: "m" + id, role: "assistant", phase: first ? "commentary" : "final_answer" };
+  send("response.output_item.added", { output_index: 0, item: { ...item, status: "in_progress", content: [] } });
+  send("response.output_text.delta", { item_id: item.id, output_index: 0, content_index: 0, delta: text });
+  output.push({ ...item, status: "completed", content: [{ type: "output_text", text }] });
+  send("response.output_item.done", { output_index: 0, item: output[0] });
+  if (first) {
+    const tool = { type: "function_call", id: "f", name: toolName, call_id: "c", arguments: JSON.stringify(args) };
+    send("response.output_item.added", { output_index: 1, item: { ...tool, arguments: "" } });
+    send("response.output_item.done", { output_index: 1, item: tool });
+    output.push(tool);
+  }
+  const usage = { input_tokens: 10, output_tokens: 5, total_tokens: 15 };
+  send("response.completed", { response: { id, status: "completed", output, usage } });
+  response.end();
+}

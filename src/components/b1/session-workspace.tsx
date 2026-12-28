@@ -1,11 +1,13 @@
 /** 经营诊断的会话切换和地址恢复，保持门店范围与工作台导航一致。 */
 "use client";
 
-import { useCallback, useContext, useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
+import { useCallback, useContext, useEffect, useImperativeHandle, useRef, useState, type ReactElement, type Ref } from "react";
 import { Database, FileSpreadsheet, FolderOpen } from "lucide-react";
+import { clarificationSchema } from "@/domain/b1/chat";
 import type { HistoryDetail, HistoryItem } from "@/domain/b1/history";
 import type { B1Period } from "@/domain/b1/evidence";
-import { cachedThread, chatStorageKey, Conversation, type ConversationProps, type Thread } from "./conversation";
+import { getSubmission, submissionKey } from "./run-client";
+import { Conversation, type ConversationProps, type Thread } from "./conversation";
 import { HistoryButton, SessionNavigation, type HistoryAction } from "./session-navigation";
 import { WorkbookResult } from "./workbook-analysis";
 import {SpaceContext,filesLocation} from "./space-context";
@@ -40,7 +42,8 @@ function storeLast(shop:string,value:string){
 }
 type DraftWindow = {draft:string;period:B1Period;asOf:string};
 function draftWindowKey(storage:string){return "b1:last-draft:v1:"+storage;}
-function readDraftWindow(storage:string){
+/** 恢复未发送草稿和待对账请求，不使用旧协议中可重发的问题载荷。 */
+function readDraftWindow(storage:string): DraftWindow | undefined {
   try{
     const saved=JSON.parse(sessionStorage.getItem(draftWindowKey(storage))||"null") as DraftWindow|null;
     if(saved && /^[a-z0-9-]{1,80}$/.test(saved.draft) && (saved.period==="week"||saved.period==="lastWeek") &&
@@ -48,7 +51,7 @@ function readDraftWindow(storage:string){
       // 空草稿每次回到页面时取最新统计时刻，只有未发出的内容或请求需要恢复旧窗口。
       const prefix=storage+":new:"+saved.draft;
       const key="b1:composer:v2:"+prefix+":message";
-      if(sessionStorage.getItem(key) || sessionStorage.getItem(key+":uploads") || sessionStorage.getItem("b1:run:v1:"+prefix))return saved;
+      if(sessionStorage.getItem(key) || sessionStorage.getItem(key+":uploads") || getSubmission(submissionKey(storage,"new:"+saved.draft)))return saved;
     }
   }catch{/* 无法读取历史草稿时创建新诊断。 */}
 }
@@ -75,7 +78,8 @@ function updateAddress(storage:string,shopId:string|undefined,period:B1Period,as
 function historyEntry(item:HistoryItem,all:HistoryItem[]){
   return [item,...all.filter(row=>row.id!==item.id)].sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt));
 }
-export function DiagnosisChat(props:Props) {
+/** 按门店和窗口管理获准的会话、资料入口和未完成的请求。 */
+export function DiagnosisChat(props:Props):ReactElement {
   const {shopId,period,asOf,chatRef,onActiveSessionChange,onSelectWindow,onNewTopic,onOpenWorkbook}=props;
   const space=useContext(SpaceContext);
   const storage=diagnosisStorage(props);
@@ -138,7 +142,9 @@ export function DiagnosisChat(props:Props) {
   const switchArchive=useCallback((value:boolean)=>{
     archiveRef.current=value;setArchiveView(value);void refreshList();
   },[refreshList]);
-  const select=useCallback(async(target:string|HistoryDetail,push=true,initial=false)=>{
+  const select=useCallback(
+    /** 只恢复与当前选择相同的业务会话，读取失败时保留原有页面和订阅。 */
+    async(target:string|HistoryDetail,push:boolean=true,initial:boolean=false):Promise<void>=>{
     const wasGenerating=Boolean(connection.current&&!connection.current.signal.aborted);
     const seq=++version.current;detailRequest.current?.abort();
     const controller=new AbortController();detailRequest.current=controller;
@@ -152,18 +158,18 @@ export function DiagnosisChat(props:Props) {
         if(!res.ok)throw new Error(res.status===409?changedScope:res.status===404?"这条会话不存在，或不属于当前门店范围。":"未能读取这条会话，请重试。");
         detail=(await res.json() as {session:HistoryDetail}).session;
       }else detail=target;
-      if(!detail?.id || !Array.isArray(detail.turns))throw new Error("这条会话暂时无法读取。");
+      if(!detail?.id || detail.id !== targetId || !Array.isArray(detail.turns))throw new Error("这条会话暂时无法读取。");
+      for (const turn of detail.turns) {
+        if (turn.clarification && !clarificationSchema.safeParse(turn.clarification).success) {
+          throw new Error("这条会话的追问信息不完整，请刷新后重试。");
+        }
+      }
       if(!alive.current || version.current!==seq)return;
       if(deletedIds.current.has(detail.id))throw new Error("这条会话已删除。");
       const updated=latestManagement.current.get(detail.id);
       if(updated && updated!==previousManagement)detail={...detail,...updated};
       if(archiveRef.current!==Boolean(detail.archivedAt))switchArchive(Boolean(detail.archivedAt));
-      let turns=detail.turns;
-      // 经过服务端授权后，旧会话可取回本标签页留下的前台消息。
-      if(detail.status==="legacy"){
-        const cache=cachedThread(chatStorageKey(storage,detail.period));
-        if(cache?.sessionId===detail.id && cache.asOf===detail.asOf && cache.turns.length>turns.length)turns=cache.turns;
-      }
+      const turns=detail.turns;
       setItems(old=>historyEntry(detail,old));
       choose({key:seq,id:detail.id,period:detail.period,asOf:detail.asOf,
         thread:{sessionId:detail.id,asOf:detail.asOf,turns},detail},push,initial);
@@ -173,7 +179,7 @@ export function DiagnosisChat(props:Props) {
         if(initial){setUnavailable(true);setInitializing(false);}
       }
     }finally{if(alive.current&&seq===version.current){setLoading(false);if(wasGenerating)void refreshList();}}
-  },[choose,refreshList,storage,url,switchArchive]);
+  },[choose,refreshList,url,switchArchive]);
   const start=useCallback((nextPeriod:B1Period,nextAsOf:string,push=true,draft=newDraftId(),initial=false)=>{
     if(archiveRef.current)switchArchive(false);
     detailRequest.current?.abort();const seq=++version.current;
@@ -183,7 +189,9 @@ export function DiagnosisChat(props:Props) {
   // 旧链接、历史和草稿各自恢复原窗口，只有新建诊断才从当前时间开始。
   const newCurrent=useCallback((push=true)=>start("week",new Date().toISOString(),push),[start]);
   useImperativeHandle(chatRef,()=>({openSession:target=>void select(target)}),[select]);
-  useEffect(()=>{
+  useEffect(
+    /** 首次载入与前进后退都重新通过授权的历史接口恢复会话。 */
+    (): (() => void) => {
     alive.current=true;
     const initial=selectedRef.current,seq=version.current;
     let ended=false;
@@ -191,12 +199,10 @@ export function DiagnosisChat(props:Props) {
     const params=new URL(window.location.href).searchParams;
     const explicit=params.get("sessionId");
     const last=readLast(storage);
-    const legacy=cachedThread(chatStorageKey(storage,initial.period));
     // 单独打开经营依据时按链接的时段查看，不自动套用上一次对话的日期。
     const directPanel=window.location.hash.startsWith("#b1-");
     const restoreRecent=!directPanel&&!params.has("period")&&!params.has("asOf");
-    const candidate=explicit || (restoreRecent && last!=="new"?last:null) ||
-      (!directPanel&&last===null&&legacy?.asOf===initial.asOf?legacy.sessionId:null);
+    const candidate=explicit || (restoreRecent && last!=="new"?last:null);
     const saved=!explicit && restoreRecent && last==="new"?readDraftWindow(storage):undefined;
     const blankDraft=params.get("draft");
     if(!explicit && blankDraft && /^[a-z0-9-]{1,80}$/.test(blankDraft)){
@@ -224,7 +230,9 @@ export function DiagnosisChat(props:Props) {
     return ()=>{ended=true;alive.current=false;detailRequest.current?.abort();window.removeEventListener("popstate",pop);};
   },[shopId,storage,refreshList,select,start]);
 
-  const removeLocal=useCallback((id:string)=>{
+  const removeLocal=useCallback(
+    /** 会话删除后同时清除页面订阅、草稿和恢复编号。 */
+    (id:string):void=>{
     deletedIds.current.add(id);latestManagement.current.delete(id);
     ++listVersion.current;setListing(false);
     if(selectedRef.current.id===id){
@@ -232,12 +240,12 @@ export function DiagnosisChat(props:Props) {
       newCurrent(false);
     }
     setItems(rows=>rows.filter(row=>row.id!==id));
-    // 历史和正文从服务端读取，标签页草稿、附件及旧版会话快照也随删除清理。
+    // 标签页只保留本地草稿、附件和运行编号，历史正文由服务端管理。
     try{
       const prefix="b1:composer:v2:"+storage+":"+id+":";
       for(let index=sessionStorage.length-1;index>=0;index--){
         const key=sessionStorage.key(index);
-        if(key==="b1:run:v1:"+storage+":"+id || key?.startsWith(prefix) || (key?.startsWith("b1:chat:v1:"+storage+":") && cachedThread(key)?.sessionId===id))sessionStorage.removeItem(key);
+        if(key===submissionKey(storage,id) || key?.startsWith(prefix))sessionStorage.removeItem(key);
       }
       if(readLast(storage)===id)storeLast(storage,"new");
     }catch{/* 禁用标签页存储时只需更新当前页面。 */}

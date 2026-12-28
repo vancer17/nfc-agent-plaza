@@ -1,4 +1,4 @@
-/** 经营诊断只读工具授权。仅 Host 收到明文，工作台按会话租约、执行进程和实时门店集合解析快照。 */
+/** 经营诊断只读工具授权。工作台按本轮凭证和实时门店归属核准快照，既有原生工具单独验证旧凭证。 */
 import "server-only";
 import { createHash, randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
@@ -7,12 +7,12 @@ import { ShopError } from "@/server/shops/http";
 import { withShopDb } from "@/server/shops/store";
 import { currentRunScope, groupBindingKey, runContext } from "./group-scope";
 import { holdsWorkerLease, type HostThread } from "./host-chat-store";
+import { authorizedRun, storeContext } from "./run-snapshot";
 import { groupBinding, shopBinding } from "./host-datasource";
 
 /** 工作台在 Host 中注册的只读经营工具服务名。 */
 export const storeToolServer = "b1_store";
-/** 由 Host 注入经营工具请求的独立凭证头，禁止用作地图或资料凭证。 */
-export const storeToolHeader = "X-B1-Store-Access";
+export { storeToolHeader } from "@/domain/b1/execution";
 
 /** 已通过当前轮授权的快照读取范围。跨店绑定键可以对应固定集合或当前经营者。 */
 export interface StoreContext {
@@ -49,6 +49,10 @@ export function openStoreAccess(
 
 /** 每次经营工具读取前，用独立摘要核对活跃租约，再从当前门店归属和绑定解析可读范围。 */
 export function nativeStoreContext(token: string | null): StoreContext {
+  if (token?.startsWith("run_")) return withShopDb(
+    /** 业务轮次使用只属于本次尝试的授权快照。 */
+    (db: DatabaseSync): StoreContext => storeContext(authorizedRun(db, token)),
+  );
   if (!token || !/^[a-f0-9]{64}$/.test(token)) throw new ShopError(403, "此工具需要当前经营会话授权。");
   const digest = createHash("sha256").update(token).digest("hex");
   return withShopDb(

@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { withShopDb } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
 import type { B1Input, B1SavedWindow, B1View } from "@/domain/b1/diagnosis";
-import type { B1Evidence } from "@/domain/b1/evidence";
+import { beijingOffsetMs, type B1Evidence } from "@/domain/b1/evidence";
 
 function prepare(db: DatabaseSync): void {
   db.exec(`CREATE TABLE IF NOT EXISTS b1_inputs (
@@ -64,12 +64,15 @@ export function saveB1Input(evidence: B1Evidence, input: B1Input): B1Input {
 
 /** 模型调用才占用 B1 演示预算，上海自然日内原子计次。 */
 export function reserveB1Generation(): boolean {
-  const day = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
-  return withShopDb(db => {
-    db.exec("CREATE TABLE IF NOT EXISTS b1_model_usage (day TEXT PRIMARY KEY, used INTEGER NOT NULL)");
-    return Number(db.prepare(`INSERT INTO b1_model_usage(day,used) VALUES(?,1)
-      ON CONFLICT(day) DO UPDATE SET used=used+1 WHERE used<200`).run(day).changes) === 1;
-  });
+  return withShopDb(reserveGenerationIn);
+}
+
+/** 在当前写事务内占用一次同库模型预算，派发检查点失败时一并回滚。 */
+export function reserveGenerationIn(db: DatabaseSync): boolean {
+  const day = new Date(Date.now() + beijingOffsetMs).toISOString().slice(0, 10);
+  db.exec("CREATE TABLE IF NOT EXISTS b1_model_usage (day TEXT PRIMARY KEY, used INTEGER NOT NULL)");
+  return Number(db.prepare(`INSERT INTO b1_model_usage(day,used) VALUES(?,1)
+    ON CONFLICT(day) DO UPDATE SET used=used+1 WHERE used<200`).run(day).changes) === 1;
 }
 
 export interface PendingB1Question {

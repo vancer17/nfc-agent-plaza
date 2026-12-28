@@ -1,0 +1,226 @@
+// @vitest-environment node
+/**
+ * B1 独立执行服务联调。在临时业务库运行真实调度和 MCP 路由，另起 Node 工作进程和
+ * 隔离的 Codex。模型服务只在本机生成合成响应，测试不读取任何外部密钥或商户环境。
+ */
+import { spawn } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import { text } from "node:stream/consumers";
+import { setTimeout as delay } from "node:timers/promises";
+import { expect, it, vi } from "vitest";
+import { z } from "zod";
+import { POST as execute } from "@/app/api/internal/b1/execution/route";
+import { POST as tools } from "@/app/api/b1/store-tools/route";
+import { clarificationTool, executionRequest, storeToolHeader } from "@/domain/b1/execution";
+import { createShop, withShopDb } from "@/server/shops/store";
+import { respond } from "@/test/b1-responses";
+import { acceptChatRun, findRun, runEvents, stopChatRun } from "./chat-runs";
+import { merchantSupplement } from "./chat-supplement";
+
+const binary = process.env.B1_CODEX_BINARY;
+const owner = "worker-fixture";
+const asOf = "2025-01-08T03:04:00.000Z";
+
+it.skipIf(!binary).each(["回执丢失", "追问", "主动停止", "租约失效", "服务退出"])("真实工作进程、沙箱和业务路由 · %s",
+  /** 对照数据库中的填报、工具授权和持久化事件，验证重传、等待与运行中停止都能收尾。 */
+  async (scenario: string): Promise<void> => {
+    if (!binary) throw new Error("需提供隔离进程的程序路径");
+    const dir = await mkdtemp(join(tmpdir(), "b1-executor-"));
+    const scratch = join(dir, "scratch");
+    const token = randomBytes(32).toString("hex"), apiKey = randomBytes(32).toString("hex");
+    const requests: string[] = [], reports: string[] = [], failures: unknown[] = [], tasks: Promise<void>[] = [];
+    let started: string | undefined, retried = false, access = "", ticket = "", runId = "", shop = "", calls = 0;
+    const dispatched = Promise.withResolvers<void>(), disconnected = Promise.withResolvers<void>();
+    const answer = "本期营业额为 1736 元。";
+
+    /** 本地 HTTP 桥原样传递请求头和请求体给业务路由，仅用合成事件流代替外部模型。 */
+    async function dispatch(input: IncomingMessage, response: ServerResponse): Promise<void> {
+      const body = await text(input);
+      const headers = new Headers();
+      for (let i = 0; i < input.rawHeaders.length; i += 2) headers.append(input.rawHeaders[i], input.rawHeaders[i + 1]);
+      const path = input.url;
+      if (path === "/v1/responses") {
+        if (headers.get("authorization") !== "Bearer " + apiKey || headers.has(storeToolHeader) ||
+            body.includes(token) || (access && body.includes(access)) || (ticket && body.includes(ticket))) {
+          throw new Error("模型凭证或上下文隔离失败");
+        }
+        requests.push(body);
+        if (scenario === "主动停止" || scenario === "租约失效" || scenario === "服务退出") {
+          response.once("close", disconnected.resolve);
+          response.writeHead(200, { "Content-Type": "text/event-stream" });
+          response.flushHeaders();
+          if (scenario === "主动停止") stopChatRun(owner, shop, runId);
+          if (scenario === "租约失效") {
+            withShopDb(
+              /** 已派发的任务失租，后续续约不能恢复原权限。 */
+              (db: DatabaseSync): void => {
+                db.prepare("UPDATE b1_runs SET until_ms=0 WHERE id=?").run(runId);
+              },
+            );
+          }
+          dispatched.resolve();
+        } else if (scenario === "追问") {
+          respond(response, true, clarificationTool, {
+            title: "需要核对比较范围", questions: [{ question: "哪天开始？", choices: [], multiSelect: false }],
+          });
+        } else respond(response, requests.length === 1, "get_business_records", {}, answer);
+        return;
+      }
+      const closed = new AbortController();
+      response.on("close",
+        /** 执行进程关闭长轮询时一并结束当前路由，避免测试结束后仍访问临时库。 */
+        (): void => { if (!response.writableFinished) closed.abort(); },
+      );
+      const request = new Request("http://127.0.0.1" + path, { method: "POST", headers, body, signal: closed.signal });
+      let reply: Response;
+      if (path === "/api/internal/b1/execution") {
+        if (headers.has(storeToolHeader)) throw new Error("运行调度不应收到工具凭证");
+        const command = executionRequest.parse(JSON.parse(body));
+        reply = await execute(request);
+        if (command.op === "report") {
+          ticket = command.ticket;
+          reports.push(command.event.kind);
+          if (scenario === "回执丢失" && command.event.kind === "started" && reply.ok) {
+            if (!started) {
+              started = body;
+              // 数据库已经提交，模拟只有调用方丢失回执。
+              response.writeHead(503).end();
+              return;
+            }
+            retried = started === body && requests.length === 0;
+          }
+        }
+      } else if (path === "/api/b1/store-tools") {
+        access = headers.get(storeToolHeader) ?? "";
+        if (!access || headers.has("authorization") || body.includes(token) || (ticket && body.includes(ticket))) {
+          throw new Error("经营凭证隔离失败");
+        }
+        if (body.includes('"tools/call"')) calls++;
+        reply = await tools(request);
+      } else throw new Error("发现非预期的出站请求");
+      response.writeHead(reply.status, Object.fromEntries(reply.headers));
+      response.end(Buffer.from(await reply.arrayBuffer()));
+    }
+
+    const server = createServer(
+      /** 跟踪桥接任务，任何未预期的路由错误均令用例失败。 */
+      (request: IncomingMessage, response: ServerResponse): void => {
+        tasks.push(dispatch(request, response).catch(
+          /** 记录本地错误后结束当前连接。 */
+          (error: unknown): void => { failures.push(error); response.destroy(); },
+        ));
+      },
+    );
+    try {
+      await mkdir(scratch);
+      vi.stubEnv("PLAZA_CONFIG_FILE", undefined);
+      vi.stubEnv("SHOP_DATA_DIR", join(dir, "data"));
+      vi.stubEnv("B1_WORKER_TOKEN", token);
+      vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
+      shop = createShop(owner, { name: "云杉茶馆", category: "restaurant" }).merchant.id;
+      merchantSupplement(shop, "week", asOf, {
+        scope: "全店", estimated: false, saveToShop: true, metrics: [{ label: "营业额", unit: "元", current: 1736 }],
+      });
+      const requestId = randomUUID();
+      const run = acceptChatRun({ message: "请核对本期填报的营业额", asOf }, { owner, scope: shop, shopIds: [shop] }, requestId);
+      runId = run.runId;
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("本地测试端点不可用");
+      const origin = "http://127.0.0.1:" + address.port;
+      const worker = spawn(process.execPath, ["scripts/b1-worker/run.mts"], {
+        timeout: 20000, killSignal: "SIGKILL",
+        env: {
+          NODE_ENV: "test", TMPDIR: scratch, HOME: scratch, PATH: "/usr/bin:/bin",
+          B1_WORKER_TOKEN: token, B1_EXECUTION_URL: origin, B1_WORKER_CONCURRENCY: "1", B1_CODEX_BINARY: binary,
+          B1_RESPONSES_URL: origin + "/v1", B1_RESPONSES_MODEL: "qwen3.5-plus", B1_RESPONSES_API_KEY: apiKey,
+        },
+      });
+      const exit = once(worker, "close");
+      const logs = Promise.all([text(worker.stdout), text(worker.stderr)]);
+      let events: string;
+      try {
+        if (scenario === "服务退出") {
+          await Promise.race([dispatched.promise, delay(5000, undefined, { ref: false })]);
+          worker.kill("SIGTERM");
+        }
+        events = await runEvents(owner, shop, runId, 0, AbortSignal.timeout(12000)).text();
+        if (scenario === "主动停止" || scenario === "租约失效" || scenario === "服务退出") {
+          const closed = await Promise.race([disconnected.promise, delay(4000, "超时", { ref: false })]);
+          expect(closed).toBeUndefined();
+        }
+      } finally {
+        if (!worker.killed) worker.kill("SIGTERM");
+        const [status] = await exit;
+        const output = (await logs).join("");
+        if (output.includes(token) || output.includes(apiKey) || (access && output.includes(access)) ||
+            (ticket && output.includes(ticket))) throw new Error("日志出现凭证");
+        expect(status, output).toBe(0);
+      }
+      expect(failures).toEqual([]);
+      expect(await readdir(scratch)).toEqual([]);
+      expect(events).not.toMatch(/处理中|run_[a-f0-9]{64}|client_metadata|tool_hash/);
+      const stored = findRun(owner, shop, "request_id", requestId);
+      if (scenario === "回执丢失") {
+        expect(retried).toBe(true);
+        expect(requests).toHaveLength(2);
+        const { input } = z.object({ input: z.array(z.object({
+          type: z.string(), call_id: z.string().optional(), output: z.string().optional(),
+        })) }).parse(JSON.parse(requests[1]));
+        const receipt = input.find(
+          /** 只检查与本次工具调用编号关联的回执，不从提示、回答或任意正文中搜索数字。 */
+          (item: typeof input[number]): boolean => item.type === "function_call_output" && item.call_id === "c",
+        );
+        expect(JSON.parse(receipt?.output ?? "null")).toMatchObject({
+          data: { 经营者填报: [{ 门店: "云杉茶馆", 指标: "营业额", 数值: 1736 }] },
+        });
+        expect(calls).toBe(1);
+        expect(stored?.status).toBe("done");
+        expect(events).toContain('"type":"source"');
+        expect(events).toContain('"type":"delta","text":"' + answer + '"');
+        expect(events).toContain('"type":"done","text":"' + answer + '"');
+        const totals = withShopDb(
+          /** 读取当前运行的累计用量，排除把逐次累计值再次相加的错误。 */
+          (db: DatabaseSync): unknown => db.prepare("SELECT input_tokens,output_tokens FROM b1_runs WHERE id=?").get(runId),
+        );
+        expect(totals).toEqual({ input_tokens: 20, output_tokens: 10 });
+      } else if (scenario === "追问") {
+        expect(requests).toHaveLength(1);
+        expect(calls).toBe(1);
+        expect(stored?.status).toBe("waiting");
+        expect(events).toContain("哪天开始？");
+        expect(reports).not.toContain("done");
+        expect(reports).not.toContain("failed");
+      } else if (scenario === "主动停止") {
+        expect(requests).toHaveLength(1);
+        expect(calls).toBe(0);
+        expect(stored?.status).toBe("stopped");
+        expect(reports.at(-1)).toBe("stopped");
+        expect(events).toContain("user_stopped");
+      } else {
+        expect(requests).toHaveLength(1);
+        expect(calls).toBe(0);
+        expect(stored?.status).toBe("failed");
+        expect(reports).toEqual(scenario === "租约失效" ? ["started"] : ["started", "failed"]);
+        expect(events).toContain(scenario === "租约失效" ? "lease_lost" : "shutdown");
+      }
+      const revoked = await tools(new Request(origin + "/api/b1/store-tools", {
+        method: "POST", headers: { [storeToolHeader]: access }, body: "{}",
+      }));
+      expect(revoked.status).toBe(403);
+    } finally {
+      const closed = server[Symbol.asyncDispose]();
+      server.closeAllConnections();
+      await Promise.all([closed, ...tasks]);
+      vi.unstubAllEnvs();
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+  25000,
+);

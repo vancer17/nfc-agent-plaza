@@ -39,6 +39,11 @@ COPY --from=builder /app/public ./public
 COPY --from=builder /app/scripts ./scripts
 COPY --from=builder /app/third-party ./third-party
 COPY --from=builder /app/src/config ./src/config
+# B1 按轮生成只读快照，Node 子进程从源码加载导出函数及门店和监控领域定义。
+COPY --from=builder /app/src/domain/b1/evidence.ts /app/src/domain/b1/shop-location.ts /app/src/domain/b1/traffic.ts ./src/domain/b1/
+COPY --from=builder /app/src/domain/monitor.ts /app/src/domain/monitor-analytics.ts /app/src/domain/monitor-tree.ts /app/src/domain/shop-map.ts /app/src/domain/traffic-display.ts ./src/domain/
+COPY --from=builder /app/src/server/b1/group-snapshot.ts /app/src/server/b1/host-snapshot.ts /app/src/server/b1/traffic.ts ./src/server/b1/
+COPY --from=builder /app/src/server/monitor/display.ts ./src/server/monitor/
 COPY --from=builder /app/src/server/a1/review-writing ./src/server/a1/review-writing
 COPY --from=builder /app/src/server/b2/review-reply ./src/server/b2/review-reply
 COPY --from=node-deps /usr/local/bin/node /usr/local/bin/node

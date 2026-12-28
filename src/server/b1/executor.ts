@@ -1,0 +1,217 @@
+/**
+ * B1 执行进程。每个任务槽独立长轮询、续租和回传，只有服务端可改变业务状态。
+ * 服务身份、运行票据、单轮工具授权和模型凭据分别用于各自的连接。
+ */
+import { setTimeout as delay } from "node:timers/promises";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
+import type { getB1WorkerConfig } from "../../config/runtime.ts";
+import {
+  clarificationTool, controlSchema, executionLimits, jobSchema, reportSchema, storeToolHeader,
+  type Control, type ExecutionRequest, type Job, type RunReport,
+} from "../../domain/b1/execution.ts";
+import { runAppServer } from "./app-server.ts";
+
+/** 仅包含执行服务所需的已校验配置。 */
+type WorkerConfig = ReturnType<typeof getB1WorkerConfig>;
+const claimResponse = z.strictObject({ job: jobSchema.nullable() });
+/** 首次调用可能需要生成经营快照，留出快照导出和回执传输时间。 */
+const toolTimeoutMs = 20000;
+
+/** 记录运行归属和有限堆栈。外部错误正文可能包含原始资料，不写入日志。 */
+function logFailure(stage: string, error: unknown, job?: Job): void {
+  console.error("[B1] " + stage, { runId: job?.runId, attempt: job?.attempt,
+    error: error instanceof Error ? error.name : "unknown",
+    frames: error instanceof Error ? error.stack?.match(/^ +at .+$/gm)?.slice(0, 5) : undefined });
+}
+
+/** 领取只发一次。续租和回执遇到传输故障或服务端暂时失败，最多重发一次原请求，禁止改键重试。 */
+async function post(config: WorkerConfig, request: ExecutionRequest, signal?: AbortSignal): Promise<unknown> {
+  const body = JSON.stringify(request);
+  const claim = request.op === "claim";
+  for (let retry = 0; retry <= (claim ? 0 : 1); retry++) {
+    const timeout = AbortSignal.timeout(claim ? 10000 : 3000);
+    const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    let status: number | undefined;
+    try {
+      const response = await fetch(config.origin + "/api/internal/b1/execution", {
+        method: "POST", body, redirect: "error", signal: deadline,
+        headers: { Authorization: "Bearer " + config.token, "Content-Type": "application/json" },
+      });
+      if (response.ok) return await response.json();
+      status = response.status;
+      await response.body?.cancel();
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (claim || retry) throw error;
+    }
+    if (status && (claim || retry || status < 500)) throw new Error("执行请求被拒绝，HTTP " + status);
+    await delay(150, undefined, { signal });
+  }
+  throw new Error("执行服务未确认运行请求");
+}
+
+/** 仅连接受控经营工具端点。SDK 的可选独立推送通道不适用于这里的无状态 POST 路由。 */
+async function connectTools(client: Client, origin: string, access: string, signal: AbortSignal): Promise<void> {
+  const url = new URL("/api/b1/store-tools", origin);
+  const transport = new StreamableHTTPClientTransport(url, {
+    requestInit: { headers: { [storeToolHeader]: access }, redirect: "error" },
+    /** 工具请求只走绑定地址，租约结束时连同上游 HTTP 请求一并中止。 */
+    fetch: async (target: string | URL, init?: RequestInit): Promise<Response> => {
+      if (String(target) !== url.href || init?.method !== "POST") return new Response(null, { status: 405 });
+      const signals = [signal, AbortSignal.timeout(toolTimeoutMs)];
+      if (init.signal) signals.push(init.signal);
+      return fetch(url, { ...init, redirect: "error", signal: AbortSignal.any(signals) });
+    },
+  });
+  await client.connect(transport, { signal, timeout: toolTimeoutMs });
+}
+
+/** 持有单轮租约运行受控工具和模型。仅在进程退出后提交终态，等待追问或失租则停止回传。 */
+export async function executeJob(config: WorkerConfig, job: Job, shutdown: AbortSignal): Promise<void> {
+  const { runId, attempt, ticket } = job;
+  const lease = { runId, attempt, ticket };
+  const control: Control = { state: "running" };
+  const stop = new AbortController(), timeout = AbortSignal.timeout(executionLimits.timeoutMs);
+  const signal = AbortSignal.any([shutdown, timeout, stop.signal]);
+  const client = new Client({ name: "b1-worker", version: "1" });
+  let eventKey = 0, pending = "", lastSent = 0;
+  let sending: Promise<unknown> | undefined;
+
+  /** 续租和业务回执都可撤销本轮权限，迟到的继续运行通知不能逆转正在停止的状态。 */
+  function apply(next: Control): void {
+    if (next.state === "running" || control.state === "closed") return;
+    control.state = next.state;
+    stop.abort();
+  }
+
+  /** 按发送顺序分配事件键。工作台无法确认时停止后续派发，等待持久化租约回收。 */
+  async function report(event: RunReport, active?: AbortSignal): Promise<void> {
+    active?.throwIfAborted();
+    const validated = reportSchema.parse(event);
+    try {
+      // 已分配的回执键必须对账完毕，停止信号不能把在途请求截断并跳到下一个键。
+      sending = post(config, { ...lease, op: "report", eventKey: ++eventKey, event: validated });
+      apply(controlSchema.parse(await sending));
+    } catch (error) {
+      logFailure("运行回执未确认", error, job);
+      apply({ state: "closed" });
+      throw error;
+    } finally {
+      sending = undefined;
+    }
+  }
+
+  /** 同一个租约只会有一个续租请求在途，网络异常时及时停用工具和子进程。 */
+  async function renew(): Promise<void> {
+    try {
+      while (!signal.aborted) {
+        await delay(1000, undefined, { signal });
+        const response = await post(config, { ...lease, op: "renew" }, signal);
+        apply(controlSchema.parse(response));
+      }
+    } catch (error) {
+      if (!signal.aborted) {
+        logFailure("续租失败，已终止运行", error, job);
+        apply({ state: "closed" });
+      }
+    }
+  }
+
+  /** 首片即时送达，后续合并相邻短片，减少逐字请求和事件写入。 */
+  async function flush(): Promise<void> {
+    if (!pending) return;
+    const text = pending;
+    pending = "";
+    await report({ kind: "delta", text }, signal);
+    lastSent = Date.now();
+  }
+
+  const heartbeat = renew();
+  let terminal: RunReport;
+  try {
+    await connectTools(client, config.origin, job.access, signal);
+    const listed = await client.listTools(undefined, { signal, timeout: toolTimeoutMs });
+    if (listed.nextCursor) throw new Error("本轮经营工具目录不完整");
+    const tools = [];
+    for (const { name, description, inputSchema } of listed.tools) {
+      if (!description) throw new Error("经营工具缺少说明");
+      tools.push({ name, description, inputSchema });
+    }
+    const text = await runAppServer({
+      binary: config.binary, model: config.model, baseUrl: config.baseUrl, apiKey: config.apiKey,
+      instructions: job.instructions, prompt: job.prompt, tools, signal,
+      /** 工作台必须先确认派发检查点，之后代理才会发送首个模型请求。 */
+      started: async (thread: string, turn: string): Promise<void> => report({ kind: "started", thread, turn }, signal),
+      /** 接收已确认的可见回答，按时间或字符数合并后回传。 */
+      delta: async (text: string): Promise<void> => {
+        pending += text;
+        if (pending.length >= 128 || Date.now() - lastSent >= 100) await flush();
+      },
+      /** 仅转发受控清单中的调用，业务 MCP 自行校验参数和权限。追问已落库时不再启动下一次模型请求。 */
+      call: async (callId: string, name: string, args: unknown): Promise<{ success: boolean; text: string }> => {
+        const input = z.record(z.string(), z.unknown()).safeParse(args);
+        if (!input.success) return { success: false, text: "请使用对象形式的工具参数。" };
+        const receipt = CallToolResultSchema.parse(await client.callTool({
+          name, arguments: input.data, _meta: { callId },
+        }, undefined, { signal, timeout: toolTimeoutMs }));
+        const block = receipt.content[0];
+        if (block?.type !== "text" || receipt.content.length !== 1) throw new Error("经营工具回执格式无效");
+        if (name === clarificationTool && !receipt.isError) apply({ state: "closed" });
+        if (Buffer.byteLength(block.text) > executionLimits.receiptBytes) return { success: false, text: "本次结果过大，请缩小查询范围。" };
+        return { success: !receipt.isError, text: block.text };
+      },
+      /** 登记原生线程累计用量，先交付前序正文以保持事件顺序。 */
+      usage: async (input: number, output: number): Promise<void> => {
+        await flush();
+        await report({ kind: "usage", input, output }, signal);
+      },
+    });
+    await flush();
+    terminal = reportSchema.parse({ kind: "done", text });
+  } catch (error) {
+    if (!signal.aborted) logFailure("经营分析执行失败", error, job);
+    terminal = { kind: "failed", reason: shutdown.aborted ? "shutdown" : timeout.aborted ? "timeout" : "runtime" };
+  } finally {
+    stop.abort();
+    await heartbeat;
+    await client.close();
+    // 反向调用可能在中断的同时结束，等待已发送的回执完成有限重传后再确定终态。
+    if (sending) await Promise.allSettled([sending]);
+  }
+  if (control.state === "closed") return;
+  if (control.state === "stopping") terminal = { kind: "stopped" };
+  await report(terminal);
+  if (terminal.kind !== "stopped" && control.state === "stopping") await report({ kind: "stopped" });
+}
+
+/** 每个执行槽串行长轮询、执行和清理。服务不可达时有限退避，停止信号唤醒轮询和等待。 */
+async function runSlot(config: WorkerConfig, signal: AbortSignal): Promise<void> {
+  let backoff = 0;
+  while (!signal.aborted) {
+    try {
+      const { job } = claimResponse.parse(await post(config, { op: "claim" }, signal));
+      if (job) {
+        console.info("[B1] 领取经营分析任务", { runId: job.runId, attempt: job.attempt });
+        await executeJob(config, job, signal);
+        console.info("[B1] 经营分析任务已回收", { runId: job.runId, attempt: job.attempt });
+      } else await delay(200, undefined, { signal });
+      backoff = 0;
+    } catch (error) {
+      if (signal.aborted) return;
+      if (!backoff) logFailure("任务服务异常，稍后重试", error);
+      backoff = Math.min(10000, backoff ? backoff * 2 : 1000);
+      try { await delay(backoff, undefined, { signal }); }
+      catch (cause) { if (!signal.aborted) throw cause; }
+    }
+  }
+}
+
+/** 按已校验的并发数启动固定任务槽，服务退出前等待所有已领取运行收尾。 */
+export async function runWorker(config: WorkerConfig, signal: AbortSignal): Promise<void> {
+  const slots = [];
+  for (let i = 0; i < config.concurrency; i++) slots.push(runSlot(config, signal));
+  await Promise.all(slots);
+}

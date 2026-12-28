@@ -1,48 +1,28 @@
 /** 将单轮正式报告与正文合并呈现，并复用已授权的预览和导出入口。 */
 "use client";
 
-import { useContext, useEffect, useRef, useState, type ComponentProps } from "react";
+import { useContext, useEffect, useRef, useState, type ComponentProps, type ReactElement } from "react";
 import { Download, ExternalLink, FileChartColumn, FileSpreadsheet, X } from "lucide-react";
+import type { ChatReport } from "@/domain/b1/chat";
 import { ReportPreviewContext } from "./detail-pane";
 import { Answer } from "./answer";
 import styles from "./report-card.module.css";
 
-interface Report {
-  title:string; html:boolean; excel:boolean;
-  paths?:string[]; fileName?:string; workbookPreview?:string;
-}
-function reportUrl(shopId:string,sessionId:string,turnId:string,answer:string) {
-  const params=new URLSearchParams({sessionId,turnId});
-  for(const match of answer.matchAll(/\]\(<?#artifact:([^) >\s]+)>?\)/g)){
-    try {
-      const path=decodeURIComponent(match[1]);
-      if(/\.(html?|csv|xlsx)$/i.test(path) && path.length<=512 && params.toString().length<4500)params.append("ref",path);
-    } catch { /* 损坏的历史引用可从已登记目录核对。 */ }
-  }
-  return "/api/merchant/shops/"+encodeURIComponent(shopId)+"/diagnosis/chat/report?"+params;
-}
-
-export function AnswerWithReport({enableReport,...props}:ComponentProps<typeof Answer>&{enableReport:boolean;shopId:string}){
-  const base=enableReport && props.sessionId && props.turnId?reportUrl(props.shopId,props.sessionId,props.turnId,props.text):"";
-  const [data,setData]=useState<{url:string;report:Report|null;failed?:boolean}>();
-  const [retry,setRetry]=useState(0);
-  useEffect(()=>{
-    if(!base)return;
-    const controller=new AbortController();
-    fetch(base,{signal:controller.signal,cache:"no-store"}).then(async res=>{
-      if(!res.ok)throw new Error("report");
-      const body=await res.json() as {report?:Report|null};
-      if(!controller.signal.aborted)setData({url:base,report:body.report??null});
-    }).catch(()=>{if(!controller.signal.aborted)setData({url:base,report:null,failed:true});});
-    return ()=>controller.abort();
-  },[base,retry]);
-  const current=data?.url===base?data:undefined;
+/** 正式报告由完成事件或历史明确指定，正文链接不再决定主报告或额外请求。 */
+export function AnswerWithReport({
+  report, ...props
+}: ComponentProps<typeof Answer> & { report?: ChatReport | null; shopId: string }): ReactElement {
+  const { shopId, sessionId, turnId } = props;
+  const base = sessionId && turnId
+    ? "/api/merchant/shops/" + encodeURIComponent(shopId) + "/diagnosis/chat/report?" + new URLSearchParams({ sessionId, turnId })
+    : "";
   return <><Answer {...props}/>
-    {current?.failed&&<button type="button" className={styles.retry} onClick={()=>setRetry(n=>n+1)}>重新读取本轮报告</button>}
-    {current?.report&&<ReportCard report={current.report} base={base}/>}</>;
+    {report && base && (report.html || report.excel) && <ReportCard report={report} base={base}/>}
+  </>;
 }
 
-function ReportCard({base,report}:{base:string;report:Report}) {
+/** 仅显示当前已归档格式的预览与下载入口。 */
+function ReportCard({base,report}:{base:string;report:ChatReport}):ReactElement {
   const openPreview=useContext(ReportPreviewContext);
   const dialog=useRef<HTMLDialogElement>(null);
   const [open,setOpen]=useState(false);
