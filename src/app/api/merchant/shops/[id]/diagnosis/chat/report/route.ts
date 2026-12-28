@@ -1,8 +1,8 @@
 /** 商户的单轮报告与按需导出。每个格式使用同一份登记产物以及相同的门店、会话和轮次授权。 */
 import { shopEndpoint, shopIdentity, ShopError } from "@/server/shops/http";
-import { boundedReportFile, downloadName, listReportFiles, ownedArtifactPrefix, safeArtifactPath, selectReport } from "@/server/b1/report-files";
-import { imageMimeFromBytes } from "@/server/b1/image-mime";
-import { archivedReport } from "@/server/b1/workspace-artifacts";
+import { z } from "zod";
+import { workspaceMimes } from "@/domain/b1/workspace";
+import { downloadName } from "@/server/b1/report-files";
 import { renderReport, reportCsp, staticReportCsp, responsiveReport } from "@/server/b1/report-render";
 import { registeredReport } from "@/server/b1/run-report";
 import { isNativeWorkbook, reportWorkbook } from "@/server/b1/report-workbook";
@@ -29,7 +29,7 @@ async function deliver(
     title + "." + format);
 }
 
-/** 业务轮次以本地登记为准，只有旧会话可以按历史清单查找兼容产物。 */
+/** 业务轮次与共享成果只按本地登记读取。报告预览、打印和文档转换使用同一份原件。 */
 export function GET(request: Request, context: {params: Promise<{id: string}>}): Promise<Response> {
   return shopEndpoint(
     /** 先校验经营者与轮次，未登记的格式不尝试猜测其他路径。 */
@@ -39,75 +39,23 @@ export function GET(request: Request, context: {params: Promise<{id: string}>}):
       const query = new URL(request.url).searchParams;
       const sessionId = query.get("sessionId") || "";
       const turn = query.get("turnId") || "";
-      if (!/^[\w-]{1,160}$/.test(turn)) throw new ShopError(400, "分析轮次无效。");
+      if (!z.uuid().safeParse(sessionId).success || !/^[\w-]{1,160}$/.test(turn)) {
+        throw new ShopError(400, "分析会话或轮次无效。");
+      }
       const format = query.get("format") || "meta";
-      const current = registeredReport(owner, shop, sessionId, turn);
-      if (current) {
-        const { report } = current;
-        if (format === "meta") return Response.json({ report });
-        if (!report) throw new ShopError(404, "本轮没有已登记的报告。");
-        if (format === "xlsx") {
-          const bytes = current.read("xlsx");
-          if (!isNativeWorkbook(bytes)) throw new ShopError(422, "已登记的工作簿损坏，请修复后下载。");
-          return attachment(bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", report.title + "·经营明细.xlsx");
-        }
-        if (!["html", "pdf", "docx"].includes(format)) throw new ShopError(404, "没有这种格式的报告。");
-        return deliver(report.title, current.read("html").toString("utf8"), format, request.signal, staticReportCsp);
-      }
-      const saved = archivedReport(owner,shop,sessionId,turn);
-      const prefix = saved ? "" : ownedArtifactPrefix(owner,shop,sessionId);
-      const files = saved?.files ?? await listReportFiles(prefix,request.signal);
-      /** 仅历史文件允许从已绑定的原生目录补读。 */
-      const read = async(file:typeof files[number],limit?:number): Promise<Buffer> => saved ? saved.read(file,limit) : boundedReportFile(prefix,file,request.signal,limit);
-      if (format === "image") {
-        const path = query.get("path");
-        const file = files.find(
-          /** 图片只在同一原生轮次内按已登记的安全相对路径匹配。 */
-          (f: typeof files[number]): boolean => f.chat_id === turn && safeArtifactPath(path) && f.path === path && /\.(png|jpe?g|webp)$/i.test(path),
-        );
-        if (!file) throw new ShopError(404, "本轮没有这张图。");
-        const bytes = await read(file);
-        const mime=imageMimeFromBytes(bytes);
-        return new Response(new Uint8Array(bytes), {headers: {"Content-Type": mime, "Content-Security-Policy": "sandbox"}});
-      }
-      const report = selectReport(files, turn, query.getAll("ref").filter(safeArtifactPath));
-      if (format === "meta") {
-        if (!report) return Response.json({report:null});
-        const primary=report.html??report.nativeWorkbook!;
-        const workbook=saved?.files.find(
-          /** 预览地址只对应已入库的同版本文件。 */
-          (file: typeof saved.files[number]): boolean => file.path === report.nativeWorkbook?.path,
-        );
-        const workbookPreview=workbook?"/api/merchant/shops/"+encodeURIComponent(shop)+"/diagnosis/workspace?"+
-          new URLSearchParams({id:workbook.id,sessionId,format:"preview",...(workbook.via?{via:workbook.via}:{})}):undefined;
-        return Response.json({report:{title:report.title,fileName:primary.path.split("/").at(-1),html:Boolean(report.html),
-          excel:Boolean(report.nativeWorkbook||report.data.length),workbookPreview,
-          paths:[report.html?.path,report.nativeWorkbook?.path].filter(Boolean)}});
-      }
-      if (!report) throw new ShopError(404, "本轮没有可下载的经营报告。");
+      if (!["meta", "xlsx", "html", "pdf", "docx"].includes(format)) throw new ShopError(404, "没有这种格式的报告。");
+      const source = format === "meta" || format === "xlsx" ? format : "html";
+      const { report, body, legacy } = registeredReport(owner, shop, sessionId, turn, source, request.signal);
+      if (format === "meta") return Response.json({ report });
+      if (!report || !body) throw new ShopError(404, "本轮没有已登记的报告。");
+      const data = Array.isArray(body) ? await reportWorkbook(body, request.signal) : body;
       if (format === "xlsx") {
-        let bytes: Buffer | undefined;
-        if (report.nativeWorkbook) {
-          const native = await read(report.nativeWorkbook);
-          if (isNativeWorkbook(native)) bytes = native;
-          else if (!report.data.length) throw new ShopError(422, "已登记的工作表格式无效，无法导出 Excel。");
-        }
-        if (!bytes && report.data.length) {
-          const sources = [];
-          let remaining = 24 * 1024 * 1024;
-          for (const file of report.data) {
-            const csv = await read(file, remaining);
-            remaining -= csv.length;
-            sources.push({path: file.path, csv});
-          }
-          bytes = await reportWorkbook(sources, request.signal);
-        }
-        if (!bytes) throw new ShopError(404, "本轮报告没有可核对的工作表。");
-        return attachment(bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", report.title + "·经营明细.xlsx");
+        if (!isNativeWorkbook(data)) throw new ShopError(422, "已登记的工作簿损坏，请修复后下载。");
+        return attachment(data, workspaceMimes[".xlsx"], report.title + "·经营明细.xlsx");
       }
-      if (!["html", "pdf", "docx"].includes(format) || !report.html) throw new ShopError(404, "没有这种格式的报告。");
-      const html = responsiveReport((await read(report.html)).toString("utf8"));
-      return deliver(report.title, html, format, request.signal, reportCsp);
+      const html = data.toString("utf8");
+      return deliver(report.title, legacy ? responsiveReport(html) : html, format, request.signal,
+        legacy ? reportCsp : staticReportCsp);
     },
   );
 }

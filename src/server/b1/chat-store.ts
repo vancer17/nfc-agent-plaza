@@ -7,7 +7,7 @@ import { executionLimits } from "@/domain/b1/execution";
 import type { HistoryExchange } from "@/domain/b1/history";
 import { withShopDb } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
-import { historySchema, transaction } from "./host-chat-store";
+import { historySchema, transaction } from "./history-store";
 import { currentScope } from "./group-scope";
 
 /** 保留独立工作簿及管理表。业务会话不引用旧 Host 线程，也不导入旧任务。 */
@@ -133,7 +133,7 @@ export function publish(db: DatabaseSync, run: Run, event: Extract<ChatEvent, { 
     if (visible.answer.length + event.text.length > 32768) throw new ShopError(413, "回答超过本轮长度限制。");
     visible.answer += event.text;
   } else if (event.type === "progress") {
-    visible.progress.push({ kind: event.kind ?? "stage", text: event.text, tool: event.tool });
+    visible.progress.push({ kind: event.kind, text: event.text });
   } else if (event.type === "noteProposal") {
     (visible.noteProposals ??= []).push(event.proposal);
   } else if (event.type === "evidence") {

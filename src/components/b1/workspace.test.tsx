@@ -26,13 +26,17 @@ beforeAll(()=>{
 afterAll(()=>{
   if(needsDialog){Reflect.deleteProperty(HTMLDialogElement.prototype,"showModal");Reflect.deleteProperty(HTMLDialogElement.prototype,"close");}
 });
-beforeEach(()=>{
+beforeEach(
+  /** 只提供本例使用的会话、草稿和经营依据。 */
+  (): void => {
   sessionStorage.clear();record=undefined;
   history.replaceState({},"",page);
   push.mockReset();
   requests.length=0;chat.length=0;
   vi.stubGlobal("ResizeObserver",class {observe(){} disconnect(){}});
-  vi.stubGlobal("fetch",async (input:string)=>{
+  vi.stubGlobal("fetch",
+    /** 返回经营者已获授权的业务历史和本期门店资料。 */
+    async (input: string): Promise<Response> => {
     const url=new URL(input,location.href);
     if(url.pathname.endsWith("/chat/history")){
       chat.push(url);
@@ -43,7 +47,7 @@ beforeEach(()=>{
     requests.push(url);
     const period=url.searchParams.get("period")==="lastWeek"?"lastWeek":"week";
     const shopId=url.pathname.split("/").at(-2);
-    return Response.json({answer:null,inputs:{cash:null,staffing:null,location:null},tables:{cash:[],staffing:[]},
+    return Response.json({inputs:{cash:null,staffing:null,location:null},tables:{cash:[],staffing:[]},
       evidence:{shopId,period,asOf,...diagnosisWindows(period,new Date(asOf)),facts:[],coverage:[],
         traffic:shopId===other.id?undefined:{status:"ready",windowSeconds:1200,series:[]}}});
   });

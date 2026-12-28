@@ -15,15 +15,15 @@ import { createShop, withShopDb } from "@/server/shops/store";
 
 export const fieldOwner = "field-owner";
 
-/** 构造一次独立运行所需的店铺环境，不依赖原生数据源、模型服务或线上目录。 */
+/** 构造一次独立运行所需的店铺环境，不依赖模型服务或线上目录。 */
 export function fieldShop(): { shop: string; close: () => void } {
   const dir = mkdtempSync(join(tmpdir(), "b1-run-field-"));
   vi.stubEnv("SHOP_DATA_DIR", dir);
   vi.stubEnv("DEMO_MERCHANT_OWNER", fieldOwner);
   vi.stubEnv("B1_WORKER_TOKEN", randomBytes(32).toString("hex"));
   vi.stubEnv("B1_OSM_FALLBACK", "0");
-  for (const key of ["QWENPAW_DATA_API_TOKEN", "B1_HOST_SHOP_ID", "B1_HOST_BINDINGS", "B1_AMAP_WEB_KEY",
-    "AMAP_WEB_SERVICE_KEY", "AMAP_MAPS_API_KEY", "B1_TENCENT_MAP_KEY", "TENCENT_MAP_KEY", "B1_HOST_SNAPSHOT_SOCKET"]) {
+  for (const key of ["B1_AMAP_WEB_KEY",
+    "AMAP_WEB_SERVICE_KEY", "AMAP_MAPS_API_KEY", "B1_TENCENT_MAP_KEY", "TENCENT_MAP_KEY"]) {
     vi.stubEnv(key, "");
   }
   const shop = createShop(fieldOwner, { name: "样例餐厅一店", category: "restaurant" }).merchant.id;

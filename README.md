@@ -103,7 +103,7 @@ npm run dev -- --hostname 127.0.0.1
 
 可要求助手用本轮计算结果制作经营报告。报告卡提供预览、PDF 和 Word，有真实明细时可下载 Excel。资料空间中可按文件保存至本店。权限、版本与缺件恢复见[写入与报告交付](docs/b1-multi-shop.md#写入与报告交付)。
 
-工作台负责 SQLite、授权与会话历史。独立执行进程通过 stdio 启动隔离的 Codex App Server，并把本轮已授权的工具调用转发至工作台 MCP。安装条件、密钥配置、启动与验证见[经营诊断执行服务与数据范围](docs/b1-multi-shop.md)。未配置执行服务时仍可查看经营依据。新会话历史不导入原生 Host 实验线程。
+工作台负责 SQLite、授权与会话历史。独立执行进程通过 stdio 启动隔离的 Codex App Server，并把本轮已授权的工具调用转发至工作台 MCP。安装条件、密钥配置、启动与验证见[经营诊断执行服务与数据范围](docs/b1-multi-shop.md)。未配置执行服务时仍可查看经营依据。实验会话不导入新目录，清理方式见[会话退役](docs/b1-retirement.md)。
 
 ## B2 评价回复
 
@@ -161,14 +161,10 @@ npm run build
 - `src/server/a1/review-writing/SKILL.md` 维护写作与换稿指引，`src/domain/a1/schema.ts` 定义草稿契约，`src/config/industry-facts.ts` 仅保留演示和历史样例词库。
 - `src/domain/agent-catalog.ts` 维护广场中的 Agent 信息、状态和入口。
 
-### 门店位置与既有 B1 工具
+### 门店位置与现场资料
 
-下列 Host 注册方式和现场资料服务用于维护既有工具和专业方法。当前经营会话的工具范围见[经营诊断执行服务](docs/b1-multi-shop.md)。
+地图、评价、照片及[专业分析方法](docs/b1-multi-shop.md#资料与计算)由工作台按单轮授权提供给执行服务。地图与视觉服务凭据只交给工作台。
 
-- 使用 QwenPaw-Data 原生 MCP 管理接口注册地图、资料和经营数据工具。先在运行脚本的环境中导出 `B1_HOST_URL` 和 `QWENPAW_DATA_API_TOKEN`，再运行 `python3 scripts/b1-field-tools/register.py`。默认 MCP 地址为 `http://127.0.0.1:8781/api/b1/map-tools` 和 `http://127.0.0.1:8781/api/b1/store-tools`，分别对应 `b1_maps` 与 `b1_store`。脚本不自动加载 `.env.local`。
-- `b1_store` 提供门店概况、区域客流、周期对比、入口进出和经营记录查询，由模型根据问题自主选择，不要求固定工作流。同目录的 `map-tools.Caddyfile` 默认仅监听回环地址，转发两个 MCP 的 POST 请求到本机 3000 端口；可用 `B1_WEB_PORT` 调整上游端口。用户级 systemd 示例 `nfc-b1-map-tools.service` 假定 Caddy 位于 `/usr/bin/caddy`、仓库位于 `$HOME/nfc-agent-plaza`，安装前请核对本地路径。
-- 若执行工作区位于独立容器，需在本地 Caddy 配置副本中将站点地址与 `bind` 同步改为受控的网桥地址，限制为工作区可访问，并使用 `register.py --url` 指定 Host 与容器均可达的 MCP 完整地址。在工作区确认 `tools/list` 和实际地图回执。地图 Web 服务密钥只配置在 Next 服务端。
-- 在同一环境运行 `python3 scripts/b1-field-tools/register_methods.py` 安装或更新 B1 的口碑与引流分析方法。脚本会从专用 Host 回读启用状态和正文。上游版本、使用的章节和许可随 `scripts/b1-field-tools/methods` 保存。
 - 配置域名受限的百度浏览器 AK（`B1_BAIDU_MAP_AK`）后，门店选点使用百度地图与官方输入提示组件。服务端使用随应用发布的 `@vant/area-data` 识别城市与区县。登记地址只写了区名时可自动补全所属城市，未写城市时在设备定位成功后按坐标反查城市，存在同名区县时由经营者补充城市。候选地点显示区域与地址，纯文字提示可继续检索。入口经百度坐标转换服务转为 GCJ-02 保存。经营者重新打开时，门店预览和 B1 均使用同一条位置记录。浏览器 AK 须开通 JSAPI、地理编码、地点检索和坐标转换，后台地点检索使用单独的服务授权。
 - 店主可在「门店管理 → 门店资料 → 地图位置」标注入口。首次打开时搜索栏为空，地图尝试显示设备位置。门店登记的城市可独立于设备位置切换。输入店名、地址或附近地标后，从候选列表中选择，再点选或拖动至顾客实际进门的位置。调整已保存的入口时优先显示原图钉。移除标注后须保存门店资料才会生效。点击「确认门店入口」回到资料页，保存门店后，位置预览与 B1 诊断共用这个入口。经营诊断也支持为个别会话临时选点。
 - 从「添加资料 → 导入顾客评价」选择 CSV 或 XLSX，至少提供评价内容或逐条评分。可再提供评价 ID、门店、来源和日期。导入的数据限当前门店及会话，依据面板支持按引用核对原文。
@@ -181,8 +177,8 @@ npm run build
 
 ## Docker Compose 部署
 
-生产部署支持使用预构建镜像和 Docker Compose 统一编排工作台、连镜、独立 PostgreSQL、监控网关、采流、转码、视觉、局域网 RTSP、ONVIF 与可选 B1 隧道。部署参数、站点配置、密钥挂载和从现有 systemd 栈迁移的步骤见 [Docker Compose 部署说明](deploy/README.md)。
+生产部署支持使用预构建镜像和 Docker Compose 统一编排工作台、连镜、独立 PostgreSQL、监控网关、采流、转码、视觉、局域网 RTSP、ONVIF 与可选 B1 执行服务。部署参数、站点配置、密钥挂载和从现有 systemd 栈迁移的步骤见 [Docker Compose 部署说明](deploy/README.md)。
 
 ## 许可与依赖
 
-本项目原创部分采用 [MIT 许可](LICENSE)。引入的补丁、分析方法和独立运行组件各自保留上游条款与署名。部署或分发前请核对 [连镜](third-party/lianjing/README.md)、[OpenChatCut 与 Remotion](third-party/openchatcut/README.md)、[cuttingfloor 与模型](scripts/a2-cutout/README.md)、[QwenPaw-Data](scripts/b1-host-policy/README.md) 和[选址分析方法](third-party/site-selection/README.md)的版本与许可。
+本项目原创部分采用 [MIT 许可](LICENSE)。引入的补丁、分析方法和独立运行组件各自保留上游条款与署名。部署或分发前请核对 [连镜](third-party/lianjing/README.md)、[OpenChatCut 与 Remotion](third-party/openchatcut/README.md)、[cuttingfloor 与模型](scripts/a2-cutout/README.md)、[Codex](https://github.com/openai/codex/tree/rust-v0.180.0) 和[选址分析方法](third-party/site-selection/README.md)的版本与许可。

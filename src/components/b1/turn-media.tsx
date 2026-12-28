@@ -1,30 +1,26 @@
+/** B1 本轮附件和原图浏览。仅展示已授权工作区文件，不通过正文或现场分析反推附件。 */
 /* eslint-disable @next/next/no-img-element -- 这些同源 URL 按当前经营者身份读取不可公开缓存的归档。 */
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactElement } from "react";
 import { ChevronLeft, ChevronRight, Download, FileSpreadsheet, FileText, ImageOff, X, ZoomIn, ZoomOut } from "lucide-react";
-import type { FieldEvidence } from "@/domain/b1/history";
 import type { WorkspaceItem } from "@/domain/b1/workspace";
 import type { FileRef,SpaceLocation } from "./space-context";
 import css from "./turn-media.module.css";
 
 export interface Photo {id:string;title:string;role:string;url:string;downloadUrl:string}
-export interface TurnMedia {
-  captured:boolean;
-  links:{path:string;item:WorkspaceItem|null}[];
-  gaps:{path:string;reason:string}[];
-}
 type DisplayItem=Pick<WorkspaceItem,"id"|"title"|"mime"|"url"|"downloadUrl">&{kind?:WorkspaceItem["kind"]};
-export const imageMime=(item:DisplayItem)=>["image/png","image/jpeg","image/webp"].includes(item.mime);
-export const mediaEndpoint=(shopId:string)=>"/api/merchant/shops/"+encodeURIComponent(shopId)+"/diagnosis/workspace";
-export function photoOf(item:DisplayItem,title=item.title):Photo {
-  const label=title+" "+item.title;
-  let role="引用图片";
-  if(!item.kind)role="引用图片";
-  else if(item.kind==="upload")role="用户原图";
-  else if(/标注|框选|现状定位/.test(title))role="标注图";
-  else if(/示意|改造版式/.test(label))role="示意图";
-  else if(/标注|框选/.test(item.title))role="标注图";
-  return {id:item.id,title,role,url:item.url,downloadUrl:item.downloadUrl};
+/** 判断工作区文件是否支持当前图片查看器。 */
+function imageMime(item: DisplayItem): boolean {
+  return ["image/png", "image/jpeg", "image/webp"].includes(item.mime);
+}
+/** 按当前门店定位已授权附件，不使用模型给出的地址。 */
+export function mediaEndpoint(shopId: string): string {
+  return "/api/merchant/shops/" + encodeURIComponent(shopId) + "/diagnosis/workspace";
+}
+/** 图片身份只来自上传文件或被经营者选入的引用，不能靠标题猜测。 */
+function photoOf(item: DisplayItem): Photo {
+  return { id: item.id, title: item.title, role: item.kind === "upload" ? "用户原图" : "引用图片",
+    url: item.url, downloadUrl: item.downloadUrl };
 }
 export function AttachmentIcon({name}:{name:string}){
   const Icon=/\.(csv|xlsx?)$/i.test(name)?FileSpreadsheet:FileText;
@@ -71,7 +67,10 @@ export function PhotoViewer({photos,id,onClose}:{photos:Photo[];id:string;onClos
       {photos.length>1&&<button type="button" disabled={index>=photos.length-1} onClick={()=>move(1)} aria-label="下一张"><ChevronRight/></button>}</div>
   </dialog>;
 }
-export function InputFiles({shopId,location,ids=[],files=[],fieldEvidence=[],active=false}:{shopId:string;location:SpaceLocation;ids?:string[];files?:FileRef[];active?:boolean;fieldEvidence?:FieldEvidence[]}){
+/** 按受理回执中的文件编号读取附件。仅在提交尚未完成时有限重试。 */
+export function InputFiles({ shopId, location, ids = [], files = [], active = false }: {
+  shopId: string; location: SpaceLocation; ids?: string[]; files?: FileRef[]; active?: boolean;
+}): ReactElement | null {
   const [loaded,setLoaded]=useState<{key:string;items:WorkspaceItem[];failed?:boolean}>();
   const [opened,setOpened]=useState<string>(),[reload,setReload]=useState(0);
   const query=new URLSearchParams({...location,view:"input-files",ids:ids.join(",")});
@@ -108,14 +107,8 @@ export function InputFiles({shopId,location,ids=[],files=[],fieldEvidence=[],act
   });
   const byId=new Map((ready?.items??optimistic).map(item=>[item.id,item]));
   const items:DisplayItem[]=ids.flatMap(id=>{const item=byId.get(id);return item?[item]:[];});
-  // 旧的现场照片记录使用本轮专属端点，没有工作区版本编号。
-  if(!items.some(imageMime) && (!ids.length || ready))for(const field of fieldEvidence){
-    if(field.kind!=="photo"||!location.sessionId||!field.url.includes("/diagnosis/chat/photo?"))continue;
-    const url="/api/merchant/shops/"+encodeURIComponent(shopId)+"/diagnosis/chat/photo?"+new URLSearchParams({sessionId:location.sessionId,photoId:field.photoId});
-    items.push({id:field.photoId,title:"现场照片",kind:"upload",mime:"image/jpeg",url,downloadUrl:url});
-  }
-  const photos=items.filter(imageMime).map(item=>photoOf(item));
-  if(!ids.length && !photos.length)return null;
+  const photos = items.filter(imageMime).map(photoOf);
+  if (!ids.length) return null;
   return <div className={css.inputFiles} aria-label="本条消息的附件" role="group">
     {!!items.length&&<div className={css.historyStrip}>{items.map(item=>imageMime(item)?
       <PhotoButton key={item.id+(ready?"-bound":"-pending")} photo={photoOf(item)} onOpen={setOpened}/>:

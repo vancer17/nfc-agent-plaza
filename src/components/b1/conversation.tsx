@@ -9,7 +9,7 @@ import { ArrowUpRight, ChartNoAxesCombined, ChevronRight, Database, NotebookPen,
 import { mergeChatSource, type ChatEvent, type ClientRun } from "@/domain/b1/chat";
 import type { NoteProposal } from "@/domain/b1/operating-note";
 import type {ShopMapPin} from "@/domain/shops";
-import type {FieldEvidence,HistoryExchange,ProgressEntry,ProgressItem} from "@/domain/b1/history";
+import type {FieldEvidence,HistoryExchange,ProgressEntry} from "@/domain/b1/history";
 import type { B1LocationInput, B1Period } from "@/domain/b1/diagnosis";
 import { InactiveComposer, ReplyComposer, bindComposer, clearComposer, type UserInput } from "./chat-composer";
 import { ReportCard } from "./report-card";
@@ -49,31 +49,20 @@ function duration(ms?:number) {
   const seconds=Math.max(1,Math.round(ms/1000));
   return seconds<60?seconds+" 秒":Math.floor(seconds/60)+" 分 "+(seconds%60)+" 秒";
 }
-type TimelineItem =
-  | {kind:"stage"|"plan";text:string}
-  | {kind:"tool";items:{text:string;tool?:string}[]}
-  | {kind:"legacy";items:string[]};
-function progressTimeline(progress:ProgressItem[]):TimelineItem[] {
-  const timeline:TimelineItem[]=[];
-  for(const raw of progress){
-    if(typeof raw==="string"){
-      if(!raw)continue;
-      const last=timeline.at(-1);
-      if(last?.kind==="legacy")last.items.push(raw);
-      else timeline.push({kind:"legacy",items:[raw]});
-      continue;
-    }
-    if(!raw.text)continue;
-    if(raw.kind==="tool"){
-      const last=timeline.at(-1);
-      if(last?.kind==="tool")last.items.push({text:raw.text,tool:raw.tool});
-      else timeline.push({kind:"tool",items:[{text:raw.text,tool:raw.tool}]});
-    }else timeline.push({kind:raw.kind,text:raw.text});
+/** 阶段保留原顺序，仅连续工具记录组成可折叠分组。 */
+type TimelineItem = { kind: "stage"; text: string } | { kind: "tool"; items: string[] };
+
+/** 将当前业务事件与历史进度整理为相同的显示结构。 */
+function progressTimeline(progress: ProgressEntry[]): TimelineItem[] {
+  const timeline: TimelineItem[] = [];
+  for (const { kind, text } of progress) {
+    if (!text) continue;
+    const last = timeline.at(-1);
+    if (kind !== "tool") timeline.push({ kind, text });
+    else if (last?.kind === "tool") last.items.push(text);
+    else timeline.push({ kind, items: [text] });
   }
   return timeline;
-}
-function progressText(item:ProgressItem|undefined){
-  return typeof item==="string"?item:item?.text;
 }
 /** 展示服务端公开的过程和已确认的终态，只依据业务码识别手动停止。 */
 function Process({turn,running,waiting}:{turn:Exchange;running:boolean;waiting:boolean}):ReactElement{
@@ -81,16 +70,24 @@ function Process({turn,running,waiting}:{turn:Exchange;running:boolean;waiting:b
   const timeline=progressTimeline(turn.progress);
   return <details className={styles.steps} open={running}>
     <summary><ChevronRight size={15} aria-hidden/>{phase}{!running && turn.elapsedMs!==undefined && <span> · {duration(turn.elapsedMs)}</span>}</summary>
-    {timeline.length>0?<div className={styles.progressTimeline}>{timeline.map((item,index)=>{
-      if(item.kind==="tool"||item.kind==="legacy"){
-        const active=item.kind==="tool"&&running&&index===timeline.length-1;
+    {timeline.length ? <div className={styles.progressTimeline}>{timeline.map(
+      /** 运行中只有最后一个工具分组仍可能追加步骤。 */
+      (item: TimelineItem, index: number): ReactElement => {
+        if (item.kind !== "tool") {
+          return <p className={styles.stageProgress} key={index}>{item.text}</p>;
+        }
+        const active = running && index === timeline.length - 1;
         return <details className={styles.toolGroup} key={index}>
-          <summary><Terminal size={14} aria-hidden/><span>{item.kind==="legacy"?"历史分析步骤 · "+item.items.length+" 项":active?"正在执行 "+item.items.length+" 个分析步骤":"已执行 "+item.items.length+" 个分析步骤"}</span><ChevronRight size={14} aria-hidden/></summary>
-          <ol>{item.items.map((step,i)=><li key={i}>{typeof step==="string"?step:step.text}</li>)}</ol>
+          <summary><Terminal size={14} aria-hidden/>
+            <span>{active ? "正在执行 " : "已执行 "}{item.items.length} 个分析步骤</span><ChevronRight size={14} aria-hidden/>
+          </summary>
+          <ol>{item.items.map(
+            /** 同名操作也逐条保留。 */
+            (step: string, i: number): ReactElement => <li key={i}>{step}</li>,
+          )}</ol>
         </details>;
-      }
-      return <p className={item.kind==="plan"?styles.planProgress:styles.stageProgress} key={index}>{item.text}</p>;
-    })}</div>:running && !turn.answer && <p role="status">正在提交问题…</p>}
+      },
+    )}</div> : running && !turn.answer && <p role="status">正在提交问题…</p>}
   </details>;
 }
 /** 单店和跨店共用消息订阅，离开页面只释放本组件的连接。 */
@@ -179,11 +176,9 @@ export function Conversation(props:Props):ReactElement {
     });
     const replyId = submission.clarificationId;
     let draftToClear=replyId&&sessionId?"b1:composer:v2:"+storage+":"+sessionId+":"+replyId:composerKey;
-    let retryQuestion=false;
     let cursor = prior ? after : 0;
     const turn: Exchange = {
       turnId: prior?.turnId,
-      archiveWarning: prior?.archiveWarning,
       fieldEvidence: prior?.fieldEvidence,
       noteProposals: prior?.noteProposals, supplement: prior?.supplement, report: prior?.report,
       runId: submission.runId,
@@ -279,10 +274,9 @@ export function Conversation(props:Props):ReactElement {
             break;
           }
           case "progress":
-            if(event.clearDraft)turn.answer="";
             if(event.text){
-              const entry:ProgressEntry={kind:event.kind??"stage",text:event.text,...(event.tool?{tool:event.tool}:{})};
-              if(entry.kind==="tool"||progressText(turn.progress.at(-1))!==entry.text)turn.progress.push(entry);
+              const entry: ProgressEntry = { kind: event.kind, text: event.text };
+              if(entry.kind==="tool"||turn.progress.at(-1)?.text!==entry.text)turn.progress.push(entry);
             }
             break;
           case "source":
@@ -295,7 +289,6 @@ export function Conversation(props:Props):ReactElement {
             // 两种事件均携带正文快照，归档阶段的空确认不能擦除已展示的回答。
             turn.answer=event.text||turn.answer;
             turn.turnId=event.turnId??turn.turnId;
-            turn.archiveWarning=event.archiveWarning??turn.archiveWarning;
             if (event.type === "done") turn.report = event.report;
             finished=event.type==="done";break;
           case "clarification": {
@@ -312,10 +305,6 @@ export function Conversation(props:Props):ReactElement {
             turn.turnId = event.turnId ?? turn.turnId;
             turn.answer=event.partialText??turn.answer;
             turn.error=event.text;turn.errorCode=event.code;wasFailure=true;finished=true;userStopped=event.code==="user_stopped";
-            if(event.retryClarificationId){
-              const index=previous.findLastIndex(t=>t.clarification?.id===event.retryClarificationId);
-              if(index>=0){previous[index]={...previous[index],responded:false};retryQuestion=true;}
-            }
             break;
           }
         }
@@ -335,7 +324,7 @@ export function Conversation(props:Props):ReactElement {
     }finally{
       if(current()){
         if(!uncertain)turn.elapsedMs=Math.max(0,Date.now()-started);
-        if(finished && !retryQuestion && (!wasFailure||userStopped))clearComposer(draftToClear);
+        if(finished && (!wasFailure||userStopped))clearComposer(draftToClear);
         if(!uncertain && (finished || !admitted)){
           putSubmission(scopeKey,null);
           if(sessionId)putSubmission(submissionKey(storage,sessionId),null);
@@ -343,7 +332,7 @@ export function Conversation(props:Props):ReactElement {
         show();connectionRef.current=null;localConnection.current=null;activeRun.current=null;
         setBusy(false);setRunId("");setStopping(false);setConnectionNotice("");
         if(sessionId&&!uncertain)onThread(sessionId,previous[0]?.question||turn.question,
-          wasFailure?(retryQuestion || (question&&!admitted)?"waiting":"interrupted"):turn.clarification?"waiting":"done");
+          wasFailure?(question&&!admitted?"waiting":"interrupted"):turn.clarification?"waiting":"done");
       }
     }
   }
@@ -441,18 +430,12 @@ export function Conversation(props:Props):ReactElement {
         /** 在同一视图呈现历史和正在订阅的轮次，操作只依赖业务回执。 */
         (turn:Exchange,i:number):ReactElement=>{
         const running=busy && i===thread.turns.length-1;
-        // 只有未绑定运行编号的旧照片缺少附件记录。新运行检索的照片不能放进店主原话。
-        const legacyEvidence = turn.runId ? undefined : turn.fieldEvidence;
-        const hasFiles = !!shopId && Boolean(turn.workspaceFileIds?.length || legacyEvidence?.some(
-          /** 从原有现场记录恢复旧轮次的上传照片。 */
-          (item: FieldEvidence): boolean => item.kind === "photo",
-        ));
+        const hasFiles = !!shopId && Boolean(turn.workspaceFileIds?.length);
         const showQuestion=turn.question && !(hasFiles && turn.attachmentsOnly);
-        const showArchive = !turn.runId && Boolean(turn.report || turn.workspaceFileIds?.length);
         return <article className={styles.exchange} key={i} id={turn.turnId?"b1-turn-"+turn.turnId:undefined}>
           {(hasFiles || showQuestion) && <div className={styles.userMessage} aria-label="店主消息">
             <span className={styles.srOnly}>你：</span>
-            {hasFiles&&<InputFiles shopId={shopId} location={filesLocation(shopId,draftKey,thread.sessionId)} ids={turn.workspaceFileIds} files={turn.workspaceFiles} active={running} fieldEvidence={legacyEvidence}/>}
+            {hasFiles&&<InputFiles shopId={shopId} location={filesLocation(shopId,draftKey,thread.sessionId)} ids={turn.workspaceFileIds} files={turn.workspaceFiles} active={running}/>}
             {showQuestion&&<div className={styles.user}>{turn.question}</div>}
             {shopId && turn.supplement && <SupplementCard supplement={turn.supplement} period={period} asOf={asOf}/>}
           </div>}
@@ -460,8 +443,7 @@ export function Conversation(props:Props):ReactElement {
             {(running || turn.errorCode || turn.progress.length>0 || turn.elapsedMs!==undefined) && <Process turn={turn} running={running} waiting={Boolean(question && turn===completed)}/>}
             {turn.clarification?<div className={styles.pending}><strong>{turn.answer}</strong>
               {turn.clarification.questions.map((q,j)=><div key={j}>{q!==turn.answer && <p>{q}</p>}{turn.clarification?.descriptions?.[j] && <p>{turn.clarification.descriptions[j]}</p>}</div>)}</div>
-              :turn.answer && <Answer archiving={running} text={turn.answer} shopId={shopId}
-                sessionId={shopId ? thread.sessionId : undefined} turnId={shopId ? turn.turnId : undefined}/>}
+              : turn.answer && <Answer text={turn.answer}/>}
             {shopId && thread.sessionId && turn.turnId && turn.report && !running && <ReportCard key={turn.turnId}
               report={turn.report} answer={turn.answer} shopId={shopId} sessionId={thread.sessionId} turnId={turn.turnId}/>}
             {shopId && thread.sessionId && !running && turn.errorCode !== "user_stopped" && turn.evidenceScope === "store" &&
@@ -472,15 +454,11 @@ export function Conversation(props:Props):ReactElement {
                   key={proposal.id} proposal={proposal} shopId={shopId} sessionId={thread.sessionId}/> : null,
               )}
             {!!turn.sources?.length && <TurnSources sources={turn.sources} shopId={shopId} sessionId={thread.sessionId}/>}
-            {turn.archiveWarning && !turn.report?.missing?.length && <p role="status" className={styles.archiveWarning}>{turn.archiveWarning}</p>}
             {shopId&&space&&thread.sessionId&&!running&&!turn.error&&(turn.turnId||turn.fieldEvidence?.length)&&<div className={styles.sourceActions}>
-              {(showArchive || turn.fieldEvidence?.length) ? <button className={styles.evidenceLink} type="button" onClick={
-                /** 现场证据直接来自本轮事件，仅回看已归档的资料时额外查询目录。 */
-                (): void => space.open({
-                  mode: "sources", sessionId: thread.sessionId, turnId: showArchive ? turn.turnId : undefined,
-                  fieldEvidence: turn.fieldEvidence,
-                })
-              }><Database size={13}/>{showArchive ? "本次引用资料" : "查看现场依据"}</button> : null}
+              {!!turn.fieldEvidence?.length && <button className={styles.evidenceLink} type="button" onClick={
+                /** 现场记录由当前轮次直接展示，文件依据与报告另行按业务编号回看。 */
+                (): void => space.open({ mode: "sources", sessionId: thread.sessionId, fieldEvidence: turn.fieldEvidence })
+              }><Database size={13}/>查看现场依据</button>}
               {turn.turnId && turn.evidenceScope === "store" && !turn.skipped && !turn.clarification &&
                 !turn.noteProposals?.length && !turn.supplement &&
                 !turn.attachmentsOnly && turn.answer.trim() && turn.question.trim() &&

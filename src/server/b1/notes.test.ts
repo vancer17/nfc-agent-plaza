@@ -14,7 +14,6 @@ import { acceptChatRun, stopChatRun } from "./chat-runs";
 import { finish, readRun, writeChat } from "./chat-store";
 import { chatContext, groupPageScope } from "./group-scope";
 import { deleteHistory } from "./history";
-import { createThread,markActive } from "./host-chat-store";
 import {
   listOperatingNotes, noteCapturePreference, noteCaptureState, processNoteCapture, readOperatingNote,
   recallOperatingNoteFiles, saveOperatingNote,
@@ -84,12 +83,13 @@ it("业务会话默认关闭自动整理，仍可明确保存本人本店已完�
     const result = await request(sessionId, { turnId });
     expect(result.status).toBe(200);
     expect(await result.json()).toMatchObject({ note: {
-      sourceSessionId: sessionId, sourceTurnId: turnId, sourceText: "周末施工影响东门通行。",
+      sources: [{ sessionId, turnId, text: "周末施工影响东门通行。" }],
     } });
     const saved = listOperatingNotes(owner, shop)[0];
     await deleteHistory(owner, shop, sessionId);
     expect((await request(sessionId)).status).toBe(404);
-    expect(readOperatingNote(owner, shop, saved.id)).toEqual(saved);
+    expect(readOperatingNote(owner, shop, saved.id)).toEqual({ ...saved,
+      sources: [{ ...saved.sources[0], sessionId: null, turnId: null }] });
     expect(getWorkspaceItem(owner, shop, {}, saved.workspaceFileId).scope).toBe("shop");
   },
 );
@@ -125,39 +125,6 @@ it("提炼期间删除业务会话时，原请求不能在会话删除后发布�
     );
     expect((await request(sessionId, { turnId })).status).toBe(404);
     expect(listOperatingNotes(owner, shop)).toEqual([]);
-  },
-);
-
-it("旧会话整理状态按实际租约返回，关闭再开启不会发布旧候选",
-  /** 同一任务覆盖默认拒绝、显式授权、在途撤销及同请求重放。 */
-  async (): Promise<void> => {
-    vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
-    const session = createThread({ owner, shop, datasource: "test", period: "week" }, "test-" + randomUUID());
-    const message = "周末施工影响东门通行。";
-    markActive(session, "in-flight", { question: message, answer: "", progress: [] });
-    const draft = { sessionId: session.id, turnId: "in-flight", requestId: randomUUID(), automatic: true };
-    expect(await (await request(session.id)).json()).toMatchObject({ captureStatus: "idle", autoCapture: false });
-    await expect(saveOperatingNote(owner, shop, draft)).rejects.toMatchObject({ status: 403 });
-    expect(distillOperatingNote).not.toHaveBeenCalled();
-    noteCapturePreference(owner, shop, session.id, true);
-    const gate = Promise.withResolvers<Awaited<ReturnType<typeof distillOperatingNote>>>();
-    vi.mocked(distillOperatingNote).mockReturnValueOnce(gate.promise);
-    const pending = saveOperatingNote(owner, shop, draft);
-    expect(await (await request(session.id)).json()).toMatchObject({ captureStatus: "running", autoCapture: true });
-    {
-      using clock = vi.spyOn(Date, "now");
-      clock.mockReturnValue(Date.now() + 300_000);
-      expect(await (await request(session.id)).json()).toMatchObject({
-        captureStatus: "idle", captureNotice: expect.stringContaining("未能整理完成"),
-      });
-    }
-    noteCapturePreference(owner, shop, session.id, false);
-    noteCapturePreference(owner, shop, session.id, true);
-    gate.resolve({ title: "东门通行", body: message, path: "daily/traffic.md" });
-    await pending;
-    expect(await saveOperatingNote(owner, shop, draft)).toBeNull();
-    expect(await (await request(session.id)).json()).toEqual({ notes: [], captureStatus: "idle", autoCapture: true });
-    expect(distillOperatingNote).toHaveBeenCalledTimes(1);
   },
 );
 
@@ -252,7 +219,7 @@ it("会话开关不回扫历史，只有显式标记的商户原话在成功后�
     expect(await response.json()).toEqual({ processed: true });
     expect(await processNoteCapture(AbortSignal.timeout(5000))).toBe(false);
     const [saved] = listOperatingNotes(owner, shop);
-    expect(saved.sourceText).toBe("本周三东门施工。");
+    expect(saved.sources.at(-1)?.text).toBe("本周三东门施工。");
     expect(vi.mocked(distillOperatingNote).mock.calls[0][3]).toEqual(saved.sources);
     expect(noteCaptureState(owner, shop, sessionId)).toMatchObject({ captureStatus: "idle", captureNotice: expect.stringContaining("已将") });
   },

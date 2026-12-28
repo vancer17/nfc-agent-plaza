@@ -15,7 +15,7 @@ const child = spawn(process.execPath, [require.resolve("next/dist/bin/next"), "d
     ...process.env, SHOP_DATA_DIR: join(root, "shops"), A2_DATA_DIR: join(root, "a2"), ALIBABA_API_KEY: "",
     B2_LLM_API_KEY: "fixture", B2_LLM_BASE_URL: baseUrl, B2_LLM_MODEL: "test-b2",
     DEMO_MERCHANT_OWNER: "demo-e2e-merchant", DEMO_CONTENT_OWNER: "demo-e2e-content",
-    B1_WORKER_TOKEN: "", B1_HOST_SHOP_ID: "", B1_HOST_DATASOURCE_ID: "", QWENPAW_DATA_API_TOKEN: "", B1_REME_SHOP_ID: "",
+    B1_WORKER_TOKEN: "", B1_RESPONSES_API_KEY: "", B1_REME_SHOP_ID: "",
     B1_BAIDU_MAP_AK: "",
     A2_LIANJING_ENV_FILE: join(root, "no-live-account.env"),
     A2_LIANJING_BASE_URL: "", A2_LIANJING_USERNAME: "", A2_LIANJING_PASSWORD: "",

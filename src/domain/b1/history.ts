@@ -3,9 +3,9 @@ import type { NoteProposal } from "./operating-note";
 import type { Supplement } from "./supplement";
 import type { B1Period } from "./evidence";
 import type { WorkbookReport } from "./workbook";
-import type { ChatReport, ChatSource, Clarification, EvidenceScope, FieldEvidence, ProgressKind } from "./chat";
+import type { ChatEvent, ChatReport, ChatSource, Clarification, EvidenceScope, FieldEvidence } from "./chat";
 
-export type { FieldEvidence, ProgressKind } from "./chat";
+export type { FieldEvidence } from "./chat";
 
 /** 会话的笔记整理状态。未提供自动整理能力时省略开关，任务状态单独控制刷新。 */
 export interface NoteCaptureState {
@@ -15,13 +15,9 @@ export interface NoteCaptureState {
 }
 
 /** 服务端可见的经营会话状态，不涉及单次执行租约。 */
-export type HistoryStatus = "running" | "waiting" | "done" | "interrupted" | "expired" | "legacy";
-export interface ProgressEntry {
-  kind: ProgressKind;
-  text: string;
-  tool?: string;
-}
-export type ProgressItem = string | ProgressEntry;
+export type HistoryStatus = "running" | "waiting" | "done" | "interrupted" | "expired";
+/** 会话进度直接沿用实时事件中的公开字段。 */
+export type ProgressEntry = Pick<Extract<ChatEvent, { type: "progress" }>, "kind" | "text">;
 export interface HistoryItem {
   id: string;
   kind: "diagnosis" | "workbook";
@@ -50,11 +46,10 @@ export interface HistoryExchange {
   fieldEvidence?: FieldEvidence[];
   question: string;
   answer: string;
-  progress: ProgressItem[];
+  progress: ProgressEntry[];
   elapsedMs?: number;
   error?: string;
   errorCode?: string;
-  archiveWarning?: string;
   clarification?: Clarification;
   responded?: boolean;
   turnId?: string;

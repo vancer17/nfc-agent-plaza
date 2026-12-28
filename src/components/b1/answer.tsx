@@ -1,80 +1,30 @@
-/** 经营诊断正文按 Markdown 原样排版；文件链接只映射到本轮已授权的预览与下载。 */
+/** B1 经营回答保留 Markdown 排版。文件与报告统一由授权的资料和报告卡打开。 */
 "use client";
-import {Children,createContext,isValidElement,useContext,useEffect,useState,type ReactElement,type ReactNode} from "react";
-import Markdown,{type Components} from "react-markdown";
-import remarkGfm from "remark-gfm";
-import {PhotoViewer,mediaEndpoint,type TurnMedia} from "./turn-media";
-import {AnswerMedia,FilePreview,InlineAttachment,type OpenedAttachment} from "./answer-attachments";
-import {isPublicArtifact,registeredPath} from "./answer-layout";
-import styles from "./chat.module.css";
-function safeLink(href?:string) {
-  return href && (/^https?:\/\//i.test(href) || /^\/merchant(?:[/?#]|$)/.test(href) || href==="#b1-data" || href==="#b1-traffic")?href:undefined;
-}
-function textLabel(children:ReactNode):string {
-  return Children.toArray(children).map(node=>typeof node==="string"||typeof node==="number"?String(node):
-    isValidElement<{children?:ReactNode}>(node)?textLabel(node.props.children):"").join("");
-}
 
-type Address={shopId?:string;sessionId?:string;turnId?:string};
-const MarkdownAddress=createContext<Address>({shopId:""});
-// 组件类型保持稳定，避免链接和预览在状态更新期间重新挂载。
-const elements:Components={
-  img:function AnswerImage({src,alt}){
-    const {turnId}=useContext(MarkdownAddress);
-    const path=typeof src==="string"?registeredPath(src):undefined;
-    return path&&isPublicArtifact(path)&&turnId?<InlineAttachment reference={{path,label:alt||path.split("/").at(-1)!}}/>:<span>{alt}</span>;
+import type { ReactElement, ReactNode } from "react";
+import Markdown, { type Components } from "react-markdown";
+import remarkGfm from "remark-gfm";
+import styles from "./chat.module.css";
+
+/** 只开放工作台锚点、商户页面和普通网页，不从模型正文加载图片或查找附件。 */
+const elements: Components = {
+  /** 保留图片说明，不请求正文指定的外部资源。 */
+  img({ alt }: { alt?: string }): ReactElement {
+    return <span>{alt}</span>;
   },
-  /** 有权查看且绑定业务轮次才能解析附件链接，否则仅保留标签。 */
-  a:function AnswerLink({href,children}: { href?: string; children?: ReactNode }):ReactElement{
-    const {shopId,turnId}=useContext(MarkdownAddress),path=registeredPath(href);
-    if(path){
-      if(!isPublicArtifact(path))return <span>{children}</span>;
-      if(shopId&&turnId)return <InlineAttachment reference={{path,label:textLabel(children)||path}}>{children}</InlineAttachment>;
-      return <span>{children}</span>;
+  /** 经营依据留在当前页，未知协议或内部文件路径只呈现文本。 */
+  a({ href, children }: { href?: string; children?: ReactNode }): ReactElement {
+    if (href === "#b1-data" || href === "#b1-traffic") return <a href={href}>{children}</a>;
+    if (href && (/^https?:\/\//i.test(href) || /^\/merchant(?:[/?#]|$)/.test(href))) {
+      return <a href={href} target="_blank" rel="noreferrer">{children}</a>;
     }
-    const target=safeLink(href);
-    if(target==="#b1-data" || target==="#b1-traffic")return <a href={target}>{children}</a>;
-    return target?<a href={target} target="_blank" rel="noreferrer">{children}</a>:<span>{children}</span>;
+    return <span>{children}</span>;
   },
 };
-/** 以已授权的单店轮次为边界显示正文和资料链接。 */
-export function Answer({text,shopId,sessionId,turnId,archiving=false}:Address&{
-  text:string;archiving?:boolean;
-}):ReactElement{
-  const endpoint=shopId?mediaEndpoint(shopId):"";
-  const url=endpoint&&sessionId&&turnId&&text.includes("#artifact:")?endpoint+"?"+new URLSearchParams({view:"turn-media",sessionId,turnId}):"";
-  const [data,setData]=useState<{url:string;manifest?:TurnMedia;failed?:boolean}>();
-  const [refresh,setRefresh]=useState(0),[opened,setOpened]=useState<OpenedAttachment>(),[retrying,setRetrying]=useState<string[]>([]);
-  const [errorPaths,setErrorPaths]=useState<string[]>([]);
-  useEffect(()=>{
-    if(!url || archiving)return;
-    const controller=new AbortController();
-    fetch(url,{cache:"no-store",signal:controller.signal}).then(async r=>{if(!r.ok)throw Error();return await r.json();}).then((manifest:TurnMedia)=>{
-      if(!Array.isArray(manifest.links)||!Array.isArray(manifest.gaps))throw Error();
-      if(!controller.signal.aborted)setData({url,manifest});
-    }).catch(()=>{if(!controller.signal.aborted)setData({url,failed:true});});
-    return ()=>controller.abort();
-  },[url,archiving,refresh]);
-  const current=data?.url===url?data:undefined,manifest=current?.manifest;
-  async function retry(path:string){
-    setRetrying(old=>[...old,path]);setErrorPaths(old=>old.filter(other=>other!==path));
-    try {
-      const response=await fetch(endpoint,{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"retry-file",sessionId,turnId,path})});
-      if(!response.ok)throw Error();
-      const next=await response.json() as TurnMedia;
-      // 并发重查仅合并本项，较早返回的清单不能覆盖另一个已恢复的文件。
-      setData(old=>{const prev=old?.url===url?old.manifest:undefined;if(!prev)return {url,manifest:next};
-        return {url,manifest:{...prev,links:prev.links.map(link=>link.path===path?next.links.find(value=>value.path===path)??link:link),
-          gaps:[...prev.gaps.filter(gap=>gap.path!==path),...next.gaps.filter(gap=>gap.path===path)]}};});
-    }catch{setErrorPaths(old=>[...old,path]);}finally{setRetrying(old=>old.filter(other=>other!==path));}
-  }
 
-  return <AnswerMedia.Provider value={{manifest,archiving,failed:!!current?.failed,retrying,errors:errorPaths,
-    refresh:()=>setRefresh(n=>n+1),retry,open:setOpened}}>
-    <MarkdownAddress.Provider value={{shopId,sessionId,turnId}}>
-      <div className={styles.markdown}><Markdown remarkPlugins={[[remarkGfm,{singleTilde:false}]]} components={elements}>{text}</Markdown></div>
-    </MarkdownAddress.Provider>
-    {opened&&("file" in opened?<FilePreview key={opened.file.id} item={opened.file} onClose={()=>setOpened(undefined)}/>:
-      <PhotoViewer key={opened.id} photos={opened.photos} id={opened.id} onClose={()=>setOpened(undefined)}/>)}
-  </AnswerMedia.Provider>;
+/** 明确双波浪线才是删除线，避免改变日期、时段及数值区间。 */
+export function Answer({ text }: { text: string }): ReactElement {
+  return <div className={styles.markdown}>
+    <Markdown remarkPlugins={[[remarkGfm, { singleTilde: false }]]} components={elements}>{text}</Markdown>
+  </div>;
 }

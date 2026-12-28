@@ -3,12 +3,11 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import type { NoteSource } from "@/domain/b1/operating-note";
 import { shopDataRoot } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
 import { getServerRuntimeConfig } from "@/config/runtime";
 
-/** 本地已逐字核对的经营者来源。外部提炼仅取得文本和时间，不使用本地会话编号。 */
-export type NoteSource={text:string;at:string|null;sessionId:string|null;turnId:string|null};
 const responseSchema=z.object({success:z.boolean(),answer:z.unknown(),metadata:z.record(z.string(),z.unknown()).optional()});
 export function remeShopEnabled(shop:string) {
   return shop===getServerRuntimeConfig().b1.remeShopId;

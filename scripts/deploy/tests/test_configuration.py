@@ -108,7 +108,7 @@ class ConfigurationTests(unittest.TestCase):
         """核验数据库、工作台、连镜初始化和普通账号检查分别收到的字段与凭据。"""
         marker = self.base / "shell-was-executed"
         token = f"synthetic-private-token=$(touch {marker})#literal"
-        self.write_secrets(f"ALIBABA_API_KEY={self.key}\nQWENPAW_DATA_API_TOKEN={token}\n")
+        self.write_secrets(f"ALIBABA_API_KEY={self.key}\nB1_TENCENT_MAP_KEY={token}\n")
         self.configure()
         self.assertFalse(marker.exists())
         stored = self.read_env(self.credentials)
@@ -119,7 +119,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assertTrue(app["A2_LIANJING_USERNAME"])
         self.assertTrue(app["A2_LIANJING_PASSWORD"] == stored["A2_LIANJING_PASSWORD"])
         web = self.read_env(self.output / "web.env")
-        self.assertTrue(web == {**app, "ALIBABA_API_KEY": self.key, "QWENPAW_DATA_API_TOKEN": token})
+        self.assertTrue(web == {**app, "ALIBABA_API_KEY": self.key, "B1_TENCENT_MAP_KEY": token})
         init = self.read_env(self.output / "lianjing-init.env")
         admin = init.pop("A2_LIANJING_ADMIN_USERNAME")
         self.assertTrue(admin and admin != app["A2_LIANJING_USERNAME"])
@@ -137,6 +137,57 @@ class ConfigurationTests(unittest.TestCase):
         models = (self.output / "lianjing.json").read_text(encoding="utf-8")
         self.assertTrue(json.loads(models)["videoModel"])
         self.assertFalse(any(value in models for value in (*stored.values(), self.key, token)))
+
+    def test_execution_credentials_and_disable(self) -> None:
+        """启用前检查独立凭据与受信端点，关闭后工作台和旧派生文件均不再留有调度授权。"""
+        original = self.config.read_bytes()
+        config = yaml.safe_load(original)
+        execution = {"baseUrl": "https://example.org/v1", "model": "probe"}
+        config["b1"]["execution"] = execution
+        self.config.write_text(yaml.safe_dump(config))
+        self.configure("--check", error="profile")
+        self.configure("--check", "--b1", error="B1_WORKER_TOKEN")
+        token = "d" * 64
+        base = f"ALIBABA_API_KEY={self.key}\nB1_WORKER_TOKEN={token}\n"
+        self.write_secrets(base)
+        self.configure("--b1", error="B1_RESPONSES_API_KEY")
+        self.write_secrets(base + f"B1_RESPONSES_API_KEY={token}\n")
+        self.configure("--b1", error="独立生成")
+        self.write_secrets(base + f"B1_RESPONSES_API_KEY={self.key}\n")
+        self.configure("--b1", error="百炼地址")
+        self.write_secrets(base + "B1_RESPONSES_API_KEY=synthetic-private-execution\n")
+        self.configure("--check", "--b1")
+        self.assert_no_outputs()
+        self.configure("--b1")
+        worker = self.output / "b1-worker.env"
+        settings = self.output / "b1-worker.json"
+        self.assertEqual(stat.S_IMODE(worker.stat().st_mode), 0o600)
+        self.assertEqual(json.loads(settings.read_bytes()), {**execution, "concurrency": 2})
+        self.assertTrue(self.read_env(worker) == {
+            "B1_WORKER_TOKEN": token, "B1_RESPONSES_API_KEY": "synthetic-private-execution",
+        })
+        web = self.read_env(self.output / "web.env")
+        self.assertNotIn("B1_RESPONSES_API_KEY", web)
+        self.assertTrue(web["B1_WORKER_TOKEN"] == token)
+        self.config.write_bytes(original)
+        self.configure("--b1", error="profile")
+        self.configure()
+        self.assertEqual(worker.read_bytes(), b"")
+        self.assertEqual(json.loads(settings.read_bytes()), {})
+        self.assertNotIn("B1_WORKER_TOKEN", self.read_env(self.output / "web.env"))
+
+    def test_invalid_execution_policy(self) -> None:
+        """非法模型根地址、越界并发和旧配置均在生成凭据前拒绝。"""
+        config = yaml.safe_load(self.config.read_bytes())
+        valid = {"baseUrl": "https://example.org/v1", "model": "test"}
+        for change in ({"baseUrl": "http://example.org/v1"}, {"model": " "}, {"concurrency": 5}, {"token": "bad"}):
+            config["b1"] = {"execution": {**valid, **change}}
+            self.config.write_text(yaml.safe_dump(config))
+            self.configure("--b1", error="b1.execution")
+        config["b1"] = {"hostUrl": "http://127.0.0.1"}
+        self.config.write_text(yaml.safe_dump(config))
+        self.configure(error="b1")
+        self.assert_no_outputs()
 
     def test_existing_requires_original_private_credentials(self) -> None:
         """已有库不允许新建内部口令，损坏或权限过宽的旧凭据也不能自动修复或覆盖。"""

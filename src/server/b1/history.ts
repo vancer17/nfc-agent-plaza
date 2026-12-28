@@ -10,11 +10,11 @@ import { ShopError } from "@/server/shops/http";
 import { chatSchema, writeChat } from "./chat-store";
 import { stopBeforeHistoryDeletion } from "./chat-runs";
 import { currentScope, isGroupScope } from "./group-scope";
-import { historyTitle } from "./host-chat-store";
+import { historyTitle } from "./history-store";
 import { reserveTitle, startNaming, titlePendingMs } from "./history-title";
 import { refreshProposals } from "./note-proposals";
 import { projectReport } from "./run-report";
-import { purgeWorkspaceSession } from "./workspace-store";
+import { purgeWorkspaceSession } from "./workspace-purge";
 
 /** HTTP 管理动作和仓储参数使用同一组允许值。 */
 export const historyAction = z.enum([

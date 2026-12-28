@@ -8,7 +8,7 @@ import { noteProposalSchema } from "@/domain/b1/operating-note";
 import { supplementSchema } from "@/domain/b1/supplement";
 import type { HistoryDetail, HistoryItem } from "@/domain/b1/history";
 import type { B1Period } from "@/domain/b1/evidence";
-import { getSubmission, submissionKey } from "./run-client";
+import { getSubmission, retireExperimentalRuns, submissionKey } from "./run-client";
 import { Conversation, type ConversationProps, type Thread } from "./conversation";
 import { HistoryButton, SessionNavigation, type HistoryAction } from "./session-navigation";
 import { WorkbookResult } from "./workbook-analysis";
@@ -161,6 +161,13 @@ export function DiagnosisChat(props:Props):ReactElement {
       let detail:HistoryDetail;
       if(typeof target==="string"){
         const res=await fetch(chatRequest(url,{sessionId:target}),{cache:"no-store",signal:controller.signal});
+        // 仅隐式恢复时放弃已失效的最近会话。显式地址错误仍展示，网络故障保留恢复机会。
+        if (initial && (res.status === 404 || res.status === 400) && !new URL(window.location.href).searchParams.has("sessionId") &&
+            alive.current && version.current === seq && !controller.signal.aborted) {
+          const { period, asOf } = selectedRef.current;
+          choose({ key: seq, draft: newDraftId(), period, asOf, thread: { asOf, turns: [] } }, false, true);
+          return;
+        }
         if(!res.ok)throw new Error(res.status===409?changedScope:res.status===404?"这条会话不存在，或不属于当前门店范围。":"未能读取这条会话，请重试。");
         detail=(await res.json() as {session:HistoryDetail}).session;
       }else detail=target;
@@ -212,6 +219,7 @@ export function DiagnosisChat(props:Props):ReactElement {
     const entries=Promise.resolve().then(()=>ended?[]:refreshList());
     const params=new URL(window.location.href).searchParams;
     const explicit=params.get("sessionId");
+    retireExperimentalRuns(storage);
     const last=readLast(storage);
     // 单独打开经营依据时按链接的时段查看，不自动套用上一次对话的日期。
     const directPanel=window.location.hash.startsWith("#b1-");

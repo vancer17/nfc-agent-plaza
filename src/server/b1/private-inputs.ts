@@ -75,34 +75,6 @@ export function reserveGenerationIn(db: DatabaseSync): boolean {
     ON CONFLICT(day) DO UPDATE SET used=used+1 WHERE used<200`).run(day).changes) === 1;
 }
 
-export interface PendingB1Question {
-  callId: string;
-  topic: "staffing" | "cash" | "location";
-  text: string;
-  reason: string;
-}
-
-/** 保存模型实际发出的非执行型工具调用，响应跨 HTTP 请求时可关联到同一授权门店和时间窗。 */
-export function rememberB1Question(evidence: B1Evidence, question: PendingB1Question) {
-  withShopDb(db => {
-    db.exec(`CREATE TABLE IF NOT EXISTS b1_questions (id TEXT PRIMARY KEY, shop TEXT NOT NULL REFERENCES shops(id),
-      window TEXT NOT NULL, data TEXT NOT NULL, created INTEGER NOT NULL)`);
-    db.prepare("DELETE FROM b1_questions WHERE created < ?").run(Date.now() - 7 * 86400_000);
-    db.prepare("INSERT INTO b1_questions(id,shop,window,data,created) VALUES(?,?,?,?,?)")
-      .run(question.callId, evidence.shopId, windowKey(evidence), JSON.stringify(question), Date.now());
-  });
-}
-
-export function readB1Question(evidence: B1Evidence, callId: string): PendingB1Question {
-  return withShopDb(db => {
-    const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='b1_questions'").get();
-    const row = exists && db.prepare("SELECT data FROM b1_questions WHERE id=? AND shop=? AND window=? AND created>=?")
-      .get(callId, evidence.shopId, windowKey(evidence), Date.now() - 7 * 86400_000);
-    if (!row) throw new ShopError(409,"此追问对应的门店或周期已更改，请重新开始诊断。");
-    return JSON.parse(String(row.data)) as PendingB1Question;
-  });
-}
-
 /** 清除保存的店址和坐标，只保留版本戳，防止旧标签页误删后来重新登记的地址。 */
 export function removeB1Location(shopId: string, revision: number): void {
   withShopDb(db => {

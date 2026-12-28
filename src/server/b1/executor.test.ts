@@ -6,7 +6,7 @@
 import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -134,12 +134,22 @@ it.skipIf(!binary).each(["回执丢失", "追问", "主动停止", "租约失效
       const address = server.address();
       if (!address || typeof address === "string") throw new Error("本地测试端点不可用");
       const origin = "http://127.0.0.1:" + address.port;
+      // 回执丢失场景走生产挂载方式，其他场景继续覆盖独立开发入口。
+      const mounted = scenario === "回执丢失";
+      const secrets = join(dir, "worker.env"), settings = join(dir, "worker.json");
+      if (mounted) {
+        await writeFile(secrets, "B1_WORKER_TOKEN=" + token + "\nB1_RESPONSES_API_KEY=" + apiKey + "\n", { mode: 0o600 });
+        await writeFile(settings, JSON.stringify({ baseUrl: origin + "/v1", model: "qwen3.5-plus", concurrency: 1 }));
+      }
       const worker = spawn(process.execPath, ["scripts/b1-worker/run.mts"], {
         timeout: 20000, killSignal: "SIGKILL",
         env: {
           NODE_ENV: "test", TMPDIR: scratch, HOME: scratch, PATH: "/usr/bin:/bin",
-          B1_WORKER_TOKEN: token, B1_EXECUTION_URL: origin, B1_WORKER_CONCURRENCY: "1", B1_CODEX_BINARY: binary,
-          B1_RESPONSES_URL: origin + "/v1", B1_RESPONSES_MODEL: "qwen3.5-plus", B1_RESPONSES_API_KEY: apiKey,
+          B1_EXECUTION_URL: origin, B1_CODEX_BINARY: binary,
+          ...(mounted ? { PLAZA_SECRET_ENV_FILE: secrets, B1_WORKER_CONFIG_FILE: settings } : {
+            B1_WORKER_TOKEN: token, B1_WORKER_CONCURRENCY: "1", B1_RESPONSES_URL: origin + "/v1",
+            B1_RESPONSES_MODEL: "qwen3.5-plus", B1_RESPONSES_API_KEY: apiKey,
+          }),
         },
       });
       const exit = once(worker, "close");
@@ -164,7 +174,7 @@ it.skipIf(!binary).each(["回执丢失", "追问", "主动停止", "租约失效
         expect(status, output).toBe(0);
       }
       expect(failures).toEqual([]);
-      expect(await readdir(scratch)).toEqual([]);
+      expect(await readdir(scratch)).toEqual(mounted ? ["b1-heartbeat"] : []);
       expect(events).not.toMatch(/处理中|run_[a-f0-9]{64}|client_metadata|tool_hash/);
       const stored = findRun(owner, shop, "request_id", requestId);
       if (scenario === "回执丢失") {

@@ -74,9 +74,9 @@ interface ComposerProps {
 }
 const subscribeHydration=()=>()=>{};
 /** 未开通时只呈现输入区，不初始化上传、附件监听或草稿提交。 */
-export function InactiveComposer({allShops=false}:{allShops?:boolean}){
+export function InactiveComposer({allShops=false}:{allShops?:boolean}): ReactElement {
   return <div className={styles.composer+" "+styles.inactive}>
-    <textarea disabled rows={2} aria-label="想分析的经营问题" placeholder={allShops?"暂未开通跨店诊断":"当前门店暂未开通智能诊断"}/>
+    <textarea disabled rows={2} aria-label="想分析的经营问题" placeholder={allShops ? "跨店诊断暂不可用，仍可查看历史与经营依据。" : "智能诊断暂不可用，仍可查看历史、资料和报告。"}/>
     <div className={styles.controls}>
       {!allShops&&<button type="button" disabled className={spaceStyle.add}><Plus size={16} aria-hidden/>添加文件</button>}
       <button type="button" disabled className={styles.send} aria-label="发送经营问题"><ArrowUp size={18} aria-hidden/></button>

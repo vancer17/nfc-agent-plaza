@@ -12,7 +12,6 @@ import { detectMedia, encodePhoto, probe, requireVisual, withMediaSlot } from "@
 import { ShopError } from "@/server/shops/http";
 import { withShopDb } from "@/server/shops/store";
 import { writeChat } from "./chat-store";
-import { shopDatasourceId } from "./host-datasource";
 import { reserveGenerationIn } from "./private-inputs";
 import { referencedFile, type FieldFile } from "./run-field-store";
 
@@ -138,7 +137,7 @@ export async function inspectFieldPhoto(
   }
 }
 
-/** 仅按当前会话引用回看照片。旧原生照片在旧资料退役前仍需核对原数据源绑定。 */
+/** 仅按当前会话引用回看照片。 */
 export function readFieldPhoto(scope: Scope, photoId: string): Response {
   if (!z.uuid().safeParse(photoId).success || !z.uuid().safeParse(scope.sessionId).success) throw new ShopError(400, "现场照片链接格式无效。");
   const { owner, shop, sessionId } = scope;
@@ -146,14 +145,8 @@ export function readFieldPhoto(scope: Scope, photoId: string): Response {
     /** 不允许仅凭工作区文件编号直接下载其他会话的照片。 */
     (db: DatabaseSync): Uint8Array | undefined => {
       const exists = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?");
-      let row;
-      if (exists.get("b1_photo_versions") && referencedFile(db, owner, shop, sessionId, "photo", photoId, photoId)) {
-        row = db.prepare("SELECT image FROM b1_photo_versions WHERE file=?").get(photoId);
-      } else if (exists.get("b1_field_photos")) {
-        row = db.prepare(`SELECT p.image FROM b1_field_photos p JOIN b1_host_sessions s ON s.id=p.session
-          JOIN shops h ON h.id=s.shop AND h.owner=s.owner WHERE p.id=? AND s.id=? AND s.shop=? AND s.owner=? AND s.datasource=?`)
-          .get(photoId, sessionId, shop, owner, shopDatasourceId(shop) ?? null);
-      }
+      if (!exists.get("b1_photo_versions") || !referencedFile(db, owner, shop, sessionId, "photo", photoId, photoId)) return;
+      const row = db.prepare("SELECT image FROM b1_photo_versions WHERE file=?").get(photoId);
       return row?.image instanceof Uint8Array ? row.image : undefined;
     },
   );

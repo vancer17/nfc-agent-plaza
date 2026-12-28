@@ -67,8 +67,7 @@
 .steps li { white-space:pre-line; line-height:1.58; }
 .steps p { margin:.5rem 0; }
 .progressTimeline { display:flex; flex-direction:column; gap:.35rem; margin:.45rem 0 .15rem; }
-.stageProgress,.planProgress { margin:.22rem 0 !important; white-space:pre-line; }
-.planProgress { color:#405d84; font-weight:520; }
+.stageProgress { margin:.22rem 0 !important; white-space:pre-line; }
 .stageProgress { color:#61748c; }
 .toolGroup { border:1px solid #e0e8f2; border-radius:.5rem; background:#f8fafc; }
 .toolGroup > summary { gap:.42rem; padding:.4rem .55rem; color:#516780; }
@@ -115,7 +114,6 @@
 
 .markdown details { color:#58718c; font-size:.79rem; margin-top:.75rem; }
 .markdown details summary { cursor:pointer; }
-.archiveWarning { font-size:.84rem; color:#865410; margin:.55rem 0; overflow-wrap:anywhere; }
 
 /* 本店历史与会话共享剩余宽度；历史收起时正文保持易读的行长。 */
 .chatFrame { display:flex; position:relative; min-width:0; min-height:0; height:100%; overflow:hidden; background:white; color:#20354e; }

@@ -189,11 +189,46 @@ export async function repairReport(address: Address, signal: AbortSignal): Promi
   );
 }
 
-/** 读请求只交付经本店核实的格式。保留旧会话已有的独立读取路径。 */
-interface Delivery { report: ChatReport | null; read: (format: Format) => Buffer }
+/** 当前业务轮次或已经保存的门店报告。历史明细只接受同轮显式关联的归档版本。 */
+interface Delivery {
+  report: ChatReport | null;
+  html?: string;
+  xlsx?: string;
+  legacy?: boolean;
+  csv?: { id: string; title: string }[];
+}
+
+/** 仅服务于仍存在的历史共享报告，最后一份退出后移除。没有明确关系的同名文件不能作为明细。 */
+function archivedReport(db: DatabaseSync, address: Address): Delivery {
+  const { owner, shop, sessionId, turnId } = address;
+  const originals = db.prepare(`SELECT i.id,i.title,i.mime,i.version FROM b1_workspace_items i
+    JOIN b1_workspace_blobs b ON b.digest=i.digest AND length(b.bytes)=i.size
+    WHERE owner=? AND shop=? AND sessionId=? AND turnId=? AND scope='shop' AND kind='result'
+      AND sourcePath IS NOT NULL AND mime IN ('text/html',?) ORDER BY mime='text/html' DESC LIMIT 2`)
+    .all(owner, shop, sessionId, turnId, workspaceMimes[".xlsx"]);
+  const [first, second] = originals;
+  if (!first) throw new ShopError(404, "未在门店资料中找到这份报告。");
+  if (second?.mime === first.mime) throw new ShopError(409, "本轮保存了多份成果，请在门店资料中按版本打开。");
+  const html = first.mime === "text/html" ? String(first.id) : undefined;
+  let xlsx = html ? undefined : String(first.id);
+  const csv: { id: string; title: string }[] = [];
+  if (html) {
+    const linked = db.prepare(`SELECT i.id,i.title,i.mime FROM b1_workspace_sources e
+      JOIN b1_workspace_items i ON i.id=e.source JOIN b1_workspace_blobs b ON b.digest=i.digest AND length(b.bytes)=i.size
+      WHERE e.item=? AND i.owner=? AND i.shop=? AND i.turnId=? AND i.sourcePath IS NOT NULL
+        AND ((i.mime=? AND i.kind='result') OR (i.mime='text/csv' AND i.kind='process')) ORDER BY e.rowid`);
+    for (const file of linked.iterate(html, owner, shop, turnId, workspaceMimes[".xlsx"])) {
+      if (file.mime === "text/csv") csv.push({ id: String(file.id), title: String(file.title) });
+      else if (!xlsx) xlsx = String(file.id);
+      else throw new ShopError(409, "报告关联了多份工作簿，请在门店资料中按版本打开。");
+    }
+  }
+  return { html, xlsx, csv, legacy: true, report: { title: String(first.title).replace(/\.(html?|xlsx)$/i, ""),
+    version: Number(first.version), artifactId: html, html: Boolean(html), excel: Boolean(xlsx || csv.length) } };
+}
 
 /** 复查原会话或显式保存到本店的版本。保存一份报告不会延长另一种格式的可见期。 */
-function lookup(db: DatabaseSync, address: Address): { report: ChatReport | null; html?: string; xlsx?: string } | null {
+function lookup(db: DatabaseSync, address: Address): Delivery {
   const run = ownedRun(db, address);
   if (run) {
     const report = projectReport(db, run.id);
@@ -211,7 +246,7 @@ function lookup(db: DatabaseSync, address: Address): { report: ChatReport | null
     if (db.prepare("SELECT 1 FROM b1_sessions WHERE id=? AND owner=? AND scope=?").get(sessionId, owner, shop)) {
       throw new ShopError(404, "本次会话中找不到该轮报告。");
     }
-    return null;
+    return archivedReport(db, address);
   }
   let html, xlsx;
   for (const file of files) {
@@ -222,27 +257,36 @@ function lookup(db: DatabaseSync, address: Address): { report: ChatReport | null
     artifactId: html, version: Number(files[0].version), html: Boolean(html), excel: Boolean(xlsx) } };
 }
 
-/** 返回业务轮次的真实交付清单，下载时重新鉴权，防止在查阅与读取之间撤销权限或删除会话。 */
-export function registeredReport(owner: string, shop: string, sessionId: string, turnId: string): Delivery | null {
-  const address = { owner, shop, sessionId, turnId };
+/** 下载原件或受限的归档明细，元数据请求不加载正文。 */
+interface ReportFile { report: ChatReport | null; legacy?: boolean; body?: Buffer | { path: string; csv: Buffer }[] }
+
+/** 查询与读取使用同一连接，不接受客户端提供的路径。格式转换在连接释放后进行。 */
+export function registeredReport(
+  owner: string, shop: string, sessionId: string, turnId: string, format: Format | "meta", signal: AbortSignal,
+): ReportFile {
   return withShopDb(
-    /** 只有未命中业务轮次或共享成果时才允许交给已有的历史报告入口。 */
-    (db: DatabaseSync): Delivery | null => {
+    /** 先验证门店、轮次与关联版本，仅下载时加载实际字节。 */
+    (db: DatabaseSync): ReportFile => {
       workspaceSchema(db);
-      const initial = lookup(db, address);
-      if (!initial) return null;
-      /** 每个格式必须对应同一份登记原件。 */
-      const read = (format: Format): Buffer => {
-        return withShopDb(
-          /** 原件不可用时返回缺件提示，不读取同名文件。 */
-          (current: DatabaseSync): Buffer => {
-            const id = lookup(current, address)?.[format];
-            if (!id || id !== initial[format]) throw new ShopError(404, "本轮没有可下载的该格式，缺失文件可在原会话补齐。");
-            return workspaceBytesIn(current, owner, shop, { sessionId }, id);
-          },
-        );
-      };
-      return { report: initial.report, read };
+      const delivery = lookup(db, { owner, shop, sessionId, turnId });
+      const { report, legacy, html, csv } = delivery;
+      if (format === "meta") return { report };
+      const id = delivery[format];
+      const ctx = legacy && html ? { via: html } : { sessionId };
+      if (id) return { report, legacy, body: workspaceBytesIn(db, owner, shop, ctx, id) };
+      if (format === "xlsx" && csv?.length) {
+        const sources = [];
+        let remaining = 24 * 1024 * 1024;
+        for (const file of csv) {
+          signal.throwIfAborted();
+          const bytes = workspaceBytesIn(db, owner, shop, ctx, file.id);
+          remaining -= bytes.length;
+          if (remaining < 0) throw new ShopError(413, "报告明细过大，请在门店资料中下载原件。");
+          sources.push({ path: file.title, csv: bytes });
+        }
+        return { report, legacy, body: sources };
+      }
+      throw new ShopError(404, "本轮没有可下载的该格式，缺失文件可在原会话补齐。");
     },
   );
 }

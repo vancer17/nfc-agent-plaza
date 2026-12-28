@@ -97,7 +97,7 @@ it("混合任务的取数失败不吞掉草案，重新登录确认仍按展示�
     const replay = await runEvents(fieldOwner, shop, job.runId, 0, AbortSignal.timeout(2000)).text();
     expect(replay).toContain('"status":"confirmed"');
     expect(replay).not.toContain('"status":"pending"');
-    expect(saved).toMatchObject({ title: card.title, body: card.body, sourceText: source, sourceSessionId: job.sessionId });
+    expect(saved).toMatchObject({ title: card.title, body: card.body, sources: [{ text: source, sessionId: job.sessionId }] });
     expect((await (await decide(job, card)).json())).toEqual(receipt);
     expect((await decide(job, card, { decision: "reject" })).status).toBe(409);
     expect(listOperatingNotes(fieldOwner, shop)).toHaveLength(1);
@@ -105,7 +105,8 @@ it("混合任务的取数失败不吞掉草案，重新登录确认仍按展示�
     await deleteHistory(fieldOwner, shop, job.sessionId);
     expect((await decide(job, card)).status).toBe(404);
     expect(getWorkspaceAttachments(fieldOwner, shop, {}, [saved.workspaceFileId])[0].bytes.toString()).toBe(card.body);
-    expect(readOperatingNote(fieldOwner, shop, saved.id)).toEqual(saved);
+    expect(readOperatingNote(fieldOwner, shop, saved.id)).toEqual({ ...saved,
+      sources: [{ ...saved.sources[0], sessionId: null, turnId: null }] });
     expect(await recallOperatingNoteFiles(fieldOwner, shop, "东门施工")).toEqual([saved.workspaceFileId]);
   },
 );
@@ -134,8 +135,8 @@ it("更正必须打开目标的当前版本，竞争提交后旧草案不可覆�
     finishField(right);
     expect((await decide(left, card)).status).toBe(200);
     const revised = readOperatingNote(fieldOwner, shop, old.id);
-    expect(revised).toMatchObject({ revision: 2, title: edit.title, body: edit.body, sourceText: edit.source });
-    expect(revised.sources).toHaveLength(2);
+    expect(revised).toMatchObject({ revision: 2, title: edit.title, body: edit.body,
+      sources: [old.sources[0], { text: edit.source, sessionId: left.sessionId }] });
     expect(revised.workspaceFileId).not.toBe(old.workspaceFileId);
     expect(preview(right).status).toBe("superseded");
     expect((await decide(right, preview(right))).status).toBe(409);

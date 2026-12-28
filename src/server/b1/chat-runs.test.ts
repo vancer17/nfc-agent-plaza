@@ -21,8 +21,7 @@ import { clientRunSchema, clarificationSchema, type Clarification, type ClientRu
 import { clarificationTool, jobSchema, storeToolHeader, type Job, type RunReport } from "@/domain/b1/execution";
 import { createShop, withShopDb } from "@/server/shops/store";
 import * as shopHttp from "@/server/shops/http";
-import { shareWorkspaceItem, getWorkspaceItem, saveWorkspaceNote, saveWorkspaceUpload } from "./workspace-store";
-import { workspaceTurn } from "./workspace-artifacts";
+import { shareWorkspaceItem, getWorkspaceItem, insertWorkspaceNote, workspaceSchema, saveWorkspaceUpload } from "./workspace-store";
 import { deleteHistory, historyDetail } from "./history";
 import { findRun } from "./chat-runs";
 import { claimJob } from "./chat-execution";
@@ -56,6 +55,17 @@ afterEach(
     rmSync(dir, { recursive: true, force: true });
   },
 );
+
+/** 以实际资料版本写入接口创建可检索的笔记，测试不依赖笔记整理服务。 */
+function seedNote(note: Parameters<typeof insertWorkspaceNote>[3]): { id: string } {
+  return withShopDb(
+    /** 在隔离门店库中登记可供当前业务轮次复查的版本。 */
+    (db: DatabaseSync): { id: string } => {
+      workspaceSchema(db);
+      return { id: insertWorkspaceNote(db, owner, shop, note) };
+    },
+  );
+}
 
 /** 组装来自工作台页面的请求，默认按一次独立提交分配业务编号。 */
 function req(path: string, method = "GET", data?: object, requestId: string = randomUUID()): Request {
@@ -427,7 +437,7 @@ it("仅附件通过真实 MCP 核对第二页取消率，复用同轮结果并�
     book.addWorksheet("公式页").addRows([["公式"], [{ formula: "1+1", result: 2 }]]);
     const file = await saveWorkspaceUpload(owner, shop, { draftId },
       new File([await book.xlsx.writeBuffer()], "预约.xlsx"), "session", randomUUID());
-    saveWorkspaceNote(owner, shop, { noteId: randomUUID(), title: "预约秘密", revision: 1, markdown: "892317" });
+    seedNote({ noteId: randomUUID(), title: "预约秘密", revision: 1, markdown: "892317" });
     const run = await accept({ draftId, message: "比较两周取消率", workspaceFileIds: [file.id],
       period: "lastWeek", asOf: "2026-12-08T04:00:00.000Z" });
     const job = await claim();
@@ -476,12 +486,15 @@ it("仅附件通过真实 MCP 核对第二页取消率，复用同轮结果并�
     ]);
     expect(turn.sources?.[2].details?.join(" ")).toContain("2.5");
     expect(turn.sources?.[0].limitations?.join(" ")).toContain("公式页");
-    expect(workspaceTurn(owner, shop, run.sessionId, turn.turnId ?? "")).toMatchObject({
-      inputIds: [file.id], openedIds: [file.id], sourceIds: [file.id],
-    });
     withShopDb(
       /** 归档结果可复核，单次调用缓存和原始工作表引用均已撤销。 */
       (db: DatabaseSync): void => {
+        for (const table of ["b1_workspace_inputs", "b1_workspace_turn_refs"]) {
+          expect(db.prepare("SELECT item FROM " + table + " WHERE sessionId=? AND turnId=?")
+            .all(run.sessionId, turn.turnId ?? "")).toEqual([{ item: file.id }]);
+        }
+        expect(db.prepare("SELECT source FROM b1_run_citations WHERE run=? AND source=?")
+          .get(run.runId, file.id)).toEqual({ source: file.id });
         expect(db.prepare("SELECT sum(used) n FROM b1_model_usage").get()?.n).toBe(1);
         expect(db.prepare("SELECT operation FROM b1_run_results WHERE run=? ORDER BY rowid").all(run.runId))
           .toEqual([{ operation: "describe_dataset" }, { operation: "compare_periods" }]);
@@ -576,14 +589,14 @@ it("读取资料后修订笔记，重放相同调用也不能取回未授权旧�
   /** 搜索、正文、明确引用和缓存分别检查最新可见版本；查阅方法不塑造经营证据。 */
   async (): Promise<void> => {
     const note = { noteId: randomUUID(), title: "营业说明", revision: 1, markdown: "旧版营业时间" };
-    const file = saveWorkspaceNote(owner, shop, note);
+    const file = seedNote(note);
     const run = await accept({ message: "核对营业说明" });
     const job = await claim();
     await report(job, 1, started);
     expect(await tool(job.access, "search_workspace", { query: "营业说明" })).toContain(file.id);
     const open = { id: file.id };
     expect(await tool(job.access, "open_workspace_file", open, "doc")).toContain("旧版营业时间");
-    const current = saveWorkspaceNote(owner, shop, { ...note, revision: 2, markdown: "新版营业时间" });
+    const current = seedNote({ ...note, revision: 2, markdown: "新版营业时间" });
     expect(await tool(job.access, "open_workspace_file", open, "doc")).toContain("请选择");
     expect(await tool(job.access, "open_workspace_file", open)).toContain("请选择");
     expect(await tool(job.access, "cite_sources", { ids: [file.id] })).toContain("请选择");
@@ -595,10 +608,7 @@ it("读取资料后修订笔记，重放相同调用也不能取回未授权旧�
     }
     await report(job, 2, done);
     const [turn] = historyDetail(owner, shop, run.sessionId).turns;
-    expect(workspaceTurn(owner, shop, run.sessionId, turn.turnId ?? "")).toMatchObject({
-      openedIds: expect.arrayContaining([file.id, current.id]), sourceIds: [],
-    });
-    expect(turn.sources).toHaveLength(2);
+    expect(turn.sources).toMatchObject([{ id: file.id, stage: "read" }, { id: current.id, stage: "read" }]);
   },
 );
 
@@ -627,9 +637,8 @@ it("无法提取的原件显示真实限制，再次搜索不覆盖缺口或伪�
     const [turn] = historyDetail(owner, shop, run.sessionId).turns;
     expect(turn.sources).toMatchObject([
       { stage: "searched", limitations: [expect.any(String)] }, { stage: "searched", limitations: [expect.any(String)] },
-      { stage: "read", truncated: true },
+      { id: ids[2], stage: "read", truncated: true },
     ]);
-    expect(workspaceTurn(owner, shop, run.sessionId, turn.turnId ?? "").openedIds).toEqual([ids[2]]);
   }, 15000,
 );
 

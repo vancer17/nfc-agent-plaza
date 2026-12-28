@@ -1,5 +1,5 @@
 # Agent Plaza 非敏感运行策略。部署时复制到 /etc/nfc-agent-plaza/config/plaza.yaml。
-# 私密字段由 secrets/plaza.env、设备来源与 SSH 身份文件分别保管。容器路径由 Compose 统一挂载。
+# 私密字段由 secrets/plaza.env 与设备来源文件分别保管。容器路径由 Compose 统一挂载。
 
 ai:
   # A1 到店评价模型。API Key 由私密 env 文件提供。
@@ -14,7 +14,7 @@ ai:
     videoBaseUrl: https://dashscope.aliyuncs.com
   # A2 剪辑意图；省略时沿用 A1。
   a2Edit: {}
-  # B1 经营诊断；省略时沿用 A1。
+  # B1 独立报表问数，省略时沿用 A1。
   b1: {}
   # B1 现场照片视觉模型。
   b1Vision:
@@ -24,53 +24,14 @@ ai:
     model: qwen-plus
 
 b1:
-  # 默认经 b1 profile 的 SSH 本地转发访问远端 Host。
-  hostUrl: http://127.0.0.1:18766
-  # 可选 ReMe 记忆服务端口。
+  # 诊断问答按需启用。启用前须同时配置两项 B1 执行凭据。
+  # execution:
+  #   baseUrl: https://dashscope.aliyuncs.com/compatible-mode/v1
+  #   model: qwen3.5-plus
+  #   concurrency: 2
+  # 本地记忆服务仅对显式指定的原门店开放。
+  # remeShopId: <门店标识>
   remePort: 2379
-  # 启用 B1 隧道时同时配置以下两项和对应数据源绑定。
-  #   sshConfig: |
-  #     Host b1-host
-  #       HostName 192.168.10.44
-  #       User codexcli
-  #       Port 22
-  #       IdentityFile /run/secrets/b1-tunnel-identity
-  #       UserKnownHostsFile /run/secrets/b1-known-hosts
-  #       IdentitiesOnly yes
-  #       StrictHostKeyChecking yes
-  #       ExitOnForwardFailure yes
-  #       BatchMode yes
-  #       ServerAliveInterval 12
-  #       ServerAliveCountMax 3
-  #       ConnectTimeout 6
-  #       # 将远端 B1 Host 映射到工作台回环端口。
-  #       LocalForward 127.0.0.1:18766 127.0.0.1:8766
-  #       # 将本机工作台映射到远端回环端口。
-  #       RemoteForward 127.0.0.1:18767 127.0.0.1:3189
-  #   snapshot:
-  #     sockets:
-  #       upload:
-  #         path: /run/plaza-b1/upload.sock
-  #         destination: codexcli@192.168.10.44
-  #         identity: /run/secrets/b1-tunnel-identity
-  #         knownHosts: /run/secrets/b1-known-hosts
-  #         remoteUser: vancer
-  #         receiver: /home/vancer/nfc-agent-plaza-integrations/b1-data/example/receive_snapshot.py
-  #         database: /home/vancer/nfc-agent-plaza-integrations/b1-data/example/store.sqlite
-  #         scope: replace-shop-id
-  #         datasourceId: replace-datasource-id
-  #       group:
-  #         path: /run/plaza-b1/group.sock
-  #         destination: codexcli@192.168.10.44
-  #         identity: /run/secrets/b1-tunnel-identity
-  #         knownHosts: /run/secrets/b1-known-hosts
-  #         remoteUser: vancer
-  #         receiver: /home/vancer/nfc-agent-plaza-integrations/b1-data/example/receive_snapshot.py
-  #         database: /home/vancer/nfc-agent-plaza-integrations/b1-data/example/store.sqlite
-  #         scope: replace-owner-group
-  #         datasourceId: replace-group-datasource-id
-  #         args: [--owner-group]
-
 
 maps:
   # 未配置国内地图密钥时是否允许 Photon 备用搜索。

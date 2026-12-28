@@ -12,11 +12,10 @@ import { z } from "zod";
 import { POST } from "@/app/api/b1/store-tools/route";
 import { createShop, withShopDb } from "@/server/shops/store";
 import { seedSupplement } from "@/test/b1-supplement";
-import { openMapAccess } from "./field-investigation";
-import { createThread } from "./host-chat-store";
-import { refreshShopSnapshot } from "./host-snapshot";
-import { prepareHostShop } from "./host-datasource";
-import { businessRecords, storeOverview, storeToolHeader, storeToolServer } from "./store-tools";
+import { storeToolHeader } from "@/domain/b1/execution";
+import { startStore } from "@/test/b1-store";
+import { refreshShopSnapshot } from "./shop-snapshot";
+import { businessRecords, storeOverview } from "./store-tools";
 
 const owner = "window-owner";
 const asOf = "2026-12-08T03:04:00.000Z";
@@ -24,15 +23,12 @@ let dir: string, file: string, token: string, id: string;
 
 beforeEach(
   /** 填入已知访问和逐日资料，并保存两次部分重叠的营业额补录，按真实链路导出。 */
-  async (): Promise<void> => {
+  (): void => {
     dir = mkdtempSync(join(tmpdir(), "b1-records-"));
-    file = join(dir, "store.sqlite");
     vi.stubEnv("PLAZA_CONFIG_FILE", undefined);
     vi.stubEnv("SHOP_DATA_DIR", dir);
-    vi.stubEnv("B1_HOST_SHOP_ID", undefined);
     const shop = createShop(owner, { name: "本店", category: "restaurant" });
     id = shop.merchant.id;
-    vi.stubEnv("B1_HOST_BINDINGS", JSON.stringify({ shops: { [id]: { datasourceId: "records", dataFile: file } } }));
     withShopDb(
       /** 用原始 UTC 时刻生成多天跨午夜的资料，包含会话截止之后的同日访问。 */
       (db: DatabaseSync): void => {
@@ -61,11 +57,8 @@ beforeEach(
         metrics: [{ label: "营业额", unit: "元", current: amount }],
       });
     }
-    const datasource = await prepareHostShop(shop);
-    const thread = createThread({ owner, shop: id, datasource, period: "week", asOf }, "");
-    const headers = openMapAccess(thread, false, "看经营记录")["X-QwenPaw-Data-Mcp-Headers"];
-    const access = z.record(z.string(), z.record(z.string(), z.string())).parse(JSON.parse(headers));
-    token = z.string().min(1).parse(new Headers(access[storeToolServer]).get(storeToolHeader));
+    ({ token, file } = startStore(owner, [id], asOf));
+    refreshShopSnapshot(join(dir, "shops.sqlite"), file, id, owner);
   },
 );
 
@@ -155,14 +148,12 @@ it("即使门店令牌有效，快照被替换为其他门店时也不能查询"
   },
 );
 
-it("升级已有快照后，周日启动且周一提交的任务只在覆盖提交日的窗口计入完成数",
-  /** 保留旧快照作对照，确认刷新前提交数未知，刷新后按开始日和提交日两个条件核算。 */
+it("周日启动且周一提交的任务只在覆盖提交日的窗口计入完成数",
+  /** 先核实当天完成的任务，再将同一份反馈改为跨周提交，验证按两个日期共同核算。 */
   (): void => {
-    using snapshot = new DatabaseSync(file);
-    snapshot.exec("ALTER TABLE task_activity DROP COLUMN local_submit_date");
     const start = "2026-12-06T00:00+08:00", end = "2026-12-07T00:00+08:00";
     expect(JSON.parse(businessRecords(token, { start, end }))).toMatchObject({
-      status: "partial", data: { 评价任务: [{ 已开始: 1, 已提交评价: null }] },
+      data: { 评价任务: [{ 已开始: 1, 已提交评价: 1 }] },
     });
     withShopDb(
       /** 将原始反馈时间调整到窗口的排他终点，模拟跨周提交。 */
@@ -171,7 +162,7 @@ it("升级已有快照后，周日启动且周一提交的任务只在覆盖提�
           .run("2026-12-06T16:00:00.000Z", "2026-12-06T03:00:00Z0");
       },
     );
-    refreshShopSnapshot(join(dir, "shops.sqlite"), file, id);
+    refreshShopSnapshot(join(dir, "shops.sqlite"), file, id, owner);
     expect(JSON.parse(businessRecords(token, { start, end }))).toMatchObject({
       data: { 评价任务: [{ 已开始: 1, 已提交评价: 0 }], 顾客反馈: [] },
     });
@@ -186,7 +177,7 @@ async function queryRecords(args: Record<string, string>): Promise<{ isError?: b
   const response = await POST(new Request("http://localhost/api/b1/store-tools", {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", [storeToolHeader]: token },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_business_records", arguments: args } }),
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { _meta: { callId: crypto.randomUUID() }, name: "get_business_records", arguments: args } }),
   }));
   return z.object({ result: z.object({
     isError: z.boolean().optional(), content: z.array(z.object({ text: z.string() })),

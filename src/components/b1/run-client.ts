@@ -19,6 +19,17 @@ const retries = 3;
 const requestTimeoutMs = 20_000;
 const lookupSchema = z.strictObject({ run: clientRunSchema.nullable() });
 
+/** 旧实验仅在本标签页留下可重发请求体。按当前门店范围撤销续传键，完全不解析载荷。 */
+export function retireExperimentalRuns(storage: string): void {
+  try {
+    const prefix = "b1:run:v1:" + storage + ":";
+    for (let index = sessionStorage.length - 1; index >= 0; index--) {
+      const key = sessionStorage.key(index);
+      if (key?.startsWith(prefix)) sessionStorage.removeItem(key);
+    }
+  } catch { /* 当前协议始终只读业务编号，禁用标签页存储时不会重发。 */ }
+}
+
 /** 区分单店和跨店的会话或草稿，不续读旧版可重发的消息体。 */
 export function submissionKey(storage: string, scope: string): string {
   return "b1:run:v2:" + storage + ":" + scope;

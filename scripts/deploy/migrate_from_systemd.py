@@ -33,7 +33,7 @@ _STATE = Path("/var/lib/nfc-agent-plaza")
 # 允许进入 plaza.env 的外部凭据。历史地图键名只在迁移时折叠。
 _SECRETS = (
     "ALIBABA_API_KEY", "B1_BAIDU_MAP_AK", "B1_AMAP_WEB_KEY", "B1_TENCENT_MAP_KEY",
-    "QWENPAW_DATA_API_TOKEN", "B1_VISION_API_KEY", "B2_LLM_API_KEY",
+    "B1_VISION_API_KEY", "B2_LLM_API_KEY",
 )
 _ALIASES = {
     "AMAP_WEB_SERVICE_KEY": "B1_AMAP_WEB_KEY",
@@ -54,9 +54,6 @@ _FIELDS = {
     "B2_LLM_MODEL": "ai.b2.model",
     "B2_LLM_TIMEOUT_MS": "ai.b2.timeoutMs",
     "B2_LLM_MAX_STEPS": "ai.b2.maxSteps",
-    "B1_HOST_URL": "b1.hostUrl",
-    "B1_HOST_SHOP_ID": "b1.hostShopId",
-    "B1_HOST_DATASOURCE_ID": "b1.hostDatasourceId",
     "B1_REME_SHOP_ID": "b1.remeShopId",
     "B1_REME_PORT": "b1.remePort",
     "B1_OSM_FALLBACK": "maps.osmFallback",
@@ -215,59 +212,6 @@ def _monitor(legacy: Path, config: dict[str, Any], secrets: Path, state: Path) -
             _write(state / "runtime" / relative, (legacy / relative).read_bytes())
 
 
-def _socket(path: str) -> str:
-    """仅重映射既有 B1 套接字，拒绝容器中未挂载的路径。"""
-    for name in ("upload", "group"):
-        target = f"/run/plaza-b1/{name}.sock"
-        if path in (target, f"/run/plaza-b1-{name}.sock"):
-            return target
-    raise MigrationError("B1 快照 socket 未映射")
-
-
-def _unique(entries: list[tuple[str, Any]]) -> dict[str, Any]:
-    """拒绝 JSON 中被后一个同名键遮蔽的数据源。"""
-    data = dict(entries)
-    if len(data) != len(entries):
-        raise MigrationError("B1_HOST_BINDINGS 含重复键")
-    return data
-
-
-def _bindings(env: dict[str, str], legacy_data: Path, b1: dict[str, Any]) -> None:
-    """保留单店与所有门店各自的绑定，导出文件严格位于实际复制的数据卷内。"""
-    root = legacy_data / "b1"
-    files: set[str] = set()
-    datasources: set[str] = set()
-
-    def path(value: str, source: str) -> str:
-        """将已确认归属的旧文件映射到容器卷，不允许跨范围共用数据源。"""
-        original = Path(value)
-        if not original.is_absolute() or not original.resolve().is_relative_to(root) or original.resolve() == root:
-            raise MigrationError("B1 数据文件不在旧 data/b1 目录内")
-        target = "/var/lib/plaza/b1-data/" + str(original.resolve().relative_to(root))
-        if target in files or not source or source in datasources:
-            raise MigrationError("B1 数据文件或 datasourceId 缺失、重复")
-        files.add(target)
-        datasources.add(source)
-        return target
-
-    if "B1_HOST_DATA_FILE" in env:
-        b1["hostDataFile"] = path(env["B1_HOST_DATA_FILE"], env.get("B1_HOST_DATASOURCE_ID", ""))
-    if "B1_HOST_SNAPSHOT_SOCKET" in env:
-        b1["hostSnapshotSocket"] = _socket(env["B1_HOST_SNAPSHOT_SOCKET"])
-    if "B1_HOST_BINDINGS" in env:
-        bindings = json.loads(env["B1_HOST_BINDINGS"], object_pairs_hook=_unique)
-        if not isinstance(bindings, dict) or bindings.keys() - {"shops", "groups"}:
-            raise MigrationError("B1_HOST_BINDINGS 必须是 shops/groups 对象")
-        for group in bindings.values():
-            for entry in group.values():
-                if not isinstance(entry, dict) or entry.keys() - {"dataFile", "datasourceId", "socket"}:
-                    raise MigrationError("B1_HOST_BINDINGS 含无效数据源字段")
-                entry["dataFile"] = path(entry["dataFile"], entry["datasourceId"])
-                if "socket" in entry:
-                    entry["socket"] = _socket(entry["socket"])
-        b1["hostBindings"] = bindings
-
-
 def _field(name: str, value: str) -> str | int | bool:
     """按消费字段解析原环境字符串，拒绝把含凭据的 URL 放入可读配置。"""
     if name.endswith(("_PORT", "_TIMEOUT_MS", "_MAX_STEPS", "_TTL_HOURS")):
@@ -286,10 +230,9 @@ def _field(name: str, value: str) -> str | int | bool:
 
 
 def _config(args: argparse.Namespace, env: dict[str, str], legacy: Path) -> dict[str, Any]:
-    """复用交付模板映射已有业务选项，去除模板中的示例绑定与占位端点。"""
+    """复用交付模板映射已有业务选项，跳过旧会话接入配置和专用快照。"""
     result = load_yaml(_ROOT / "deploy/config/plaza.example.yaml")
     result["monitor"]["site"] = _site(legacy, args.shop_id)
-    result["b1"] = {key: val for key, val in result.get("b1", {}).items() if key in ("hostUrl", "remePort")}
     for name, target in _FIELDS.items():
         if name not in env:
             continue
@@ -298,26 +241,6 @@ def _config(args: argparse.Namespace, env: dict[str, str], legacy: Path) -> dict
         for parent in parents:
             current = current.setdefault(parent, {})
         current[field] = _field(name, env[name])
-    b1 = result["b1"]
-    _bindings(env, legacy / "data", b1)
-    if args.ssh_config:
-        text = args.ssh_config.read_text(encoding="utf-8")
-        if "PRIVATE KEY" in text or not text.strip():
-            raise MigrationError("SSH 配置不能包含私钥或为空")
-        b1["sshConfig"] = text
-    if args.snapshot_config:
-        snapshot = load_yaml(args.snapshot_config)
-        for listener in snapshot["sockets"].values():
-            allowed = {
-                "path", "destination", "identity", "knownHosts", "remoteUser", "receiver", "database",
-                "scope", "datasourceId", "args",
-            }
-            if listener.keys() - allowed:
-                raise MigrationError("B1 snapshot 含不支持的字段")
-            listener["path"] = _socket(listener["path"])
-            listener["identity"] = "/run/secrets/b1-tunnel-identity"
-            listener["knownHosts"] = "/run/secrets/b1-known-hosts"
-        b1["snapshot"] = snapshot
     return result
 
 
@@ -444,14 +367,7 @@ def _export(args: argparse.Namespace, legacy: Path, config: Path, state: Path, e
     _write(secrets / "plaza.env", "".join(f"{name}={value}\n" for name, value in credentials.items()).encode())
     if "ALIBABA_API_KEY" not in credentials:
         print("待补充 secrets/plaza.env 的 ALIBABA_API_KEY")
-    for source, filename in ((args.identity, "identity"), (args.known_hosts, "known_hosts")):
-        if source:
-            _write(secrets / "b1" / filename, source.read_bytes())
-    if not all((args.identity, args.known_hosts, args.ssh_config, args.snapshot_config)):
-        print("未完整提供 B1 SSH 身份、主机指纹、隧道与快照参数，请在启用 b1 前补齐")
     databases = _copy_data(data, state / "shop-data", {data / "b1", data / "monitor/config.json"})
-    if (data / "b1").is_dir():
-        databases += _copy_data(data / "b1", state / "b1-data")
     for source, target in (
         (args.a2_data, "a2-data"), (args.models, "models/monitor"),
         (args.a2_occ, "a2-occ"), (args.a2_cutout, "a2-cutout"),
@@ -544,7 +460,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--shop-id")
     parser.add_argument("--web-env", type=Path)
     parser.add_argument("--service-env", type=Path, action="append", default=[])
-    for option in ("identity", "known-hosts", "ssh-config", "snapshot-config", "a2-data", "a2-occ", "a2-cutout", "models"):
+    for option in ("a2-data", "a2-occ", "a2-cutout", "models"):
         parser.add_argument("--" + option, type=Path)
     parser.add_argument("--dry-run", action="store_true", help="仅导出到隔离目录，不要求停止旧服务")
     args = parser.parse_args(argv)

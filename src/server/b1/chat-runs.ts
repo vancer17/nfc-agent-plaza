@@ -19,7 +19,7 @@ import {
   append, chatSchema, clientView, digest, expireRun, finish, publish, readRun, writeChat, type Run,
 } from "./chat-store";
 import { currentScope, type chatContext } from "./group-scope";
-import { historyTitle } from "./host-chat-store";
+import { historyTitle } from "./history-store";
 import { validAsOf, validPeriod } from "./validation";
 import { bindRunFiles, bindWorkspaceDraftIn, runFiles } from "./workspace-store";
 

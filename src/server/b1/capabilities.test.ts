@@ -1,5 +1,5 @@
 // @vitest-environment node
-/** 工作台按执行服务身份和独立单表配置开放能力，旧 Host 配置不参与业务问答判断。 */
+/** 工作台按执行服务身份和独立单表配置开放能力。 */
 import { randomBytes } from "node:crypto";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { diagnosisCapabilities } from "./capabilities";
@@ -10,7 +10,6 @@ beforeEach(
   (): void => {
     for (const name of [
       "ALIBABA_API_KEY", "A1_LLM_BASE_URL", "A1_LLM_MODEL", "A1_LLM_TIMEOUT_MS", "B1_WORKER_TOKEN",
-      "B1_HOST_DATASOURCE_ID", "B1_HOST_DATA_FILE", "B1_HOST_SHOP_ID", "B1_HOST_BINDINGS", "QWENPAW_DATA_API_TOKEN",
     ]) vi.stubEnv(name, undefined);
   },
 );
@@ -20,18 +19,13 @@ afterEach(
   (): void => { vi.unstubAllEnvs(); },
 );
 
-it("旧 Host 已配置时不能替代执行服务，无 Host 绑定时也能开启单店与跨店问答",
+it("配置执行身份后开启单店与跨店问答",
   /** 使用同一页面门店集合检查执行身份与范围键，页面仅接收业务能力。 */
   (): void => {
     const stores = [{ id: "one" }, { id: "two" }];
-    vi.stubEnv("QWENPAW_DATA_API_TOKEN", "unused");
-    vi.stubEnv("B1_HOST_SHOP_ID", "one");
-    vi.stubEnv("B1_HOST_DATASOURCE_ID", "unused");
-    vi.stubEnv("B1_HOST_DATA_FILE", "/unused.sqlite");
     expect(diagnosisCapabilities("one")).toEqual({ chatEnabled: false, workbookEnabled: false });
     const first = groupPageScope("owner", stores);
     expect(first.chatEnabled).toBe(false);
-    vi.stubEnv("QWENPAW_DATA_API_TOKEN", undefined);
     vi.stubEnv("B1_WORKER_TOKEN", randomBytes(32).toString("hex"));
     expect(diagnosisCapabilities("two")).toEqual({ chatEnabled: true, workbookEnabled: false });
     expect(groupPageScope("owner", stores.reverse())).toEqual({ chatEnabled: true, clientKey: first.clientKey });

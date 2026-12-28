@@ -3,22 +3,18 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import type { NoteCaptureState } from "@/domain/b1/history";
+import { noteSourcesSchema, type NoteSource, type OperatingNote } from "@/domain/b1/operating-note";
 import { withShopDb, requireOwnedShop } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
 import { contextSchema } from "./chat-input";
 import { chatSchema, digest, readRun, writeChat, type Run } from "./chat-store";
 import { currentScope, isGroupScope } from "./group-scope";
-import { transaction } from "./host-chat-store";
-import { distillOperatingNote, remeShopEnabled, searchReMe, type NoteSource } from "./notes-reme";
-import { insertWorkspaceNote,saveWorkspaceNote,workspaceSchema } from "./workspace-store";
+import { transaction } from "./history-store";
+import { distillOperatingNote, remeShopEnabled, searchReMe } from "./notes-reme";
+import { insertWorkspaceNote, workspaceSchema } from "./workspace-store";
 
-/** 经营者可以回查的已发布版本，包含该版全部原话和不可变的资料空间编号。 */
-export interface OperatingNote {
-  id:string;title:string;body:string;revision:number;sourceText:string;sourceAt:string|null;
-  sourceSessionId:string|null;sourceTurnId:string|null;updatedAt:string;workspaceFileId:string;
-  sources:NoteSource[];
-}
-interface Draft {text?:string;sessionId?:string;turnId?:string;requestId:string;id?:string;revision?:number;automatic?:boolean}
+/** 商户手工保存已有消息或直接填写原话，可按版本更正此前笔记。 */
+interface Draft {text?:string;sessionId?:string;turnId?:string;requestId:string;id?:string;revision?:number}
 /** 工作区索引与原话都以本地发布记录为准。外部提炼路径不进入商户回执。 */
 const recordSchema = z.object({
   id: z.uuid(), version: z.int().positive(), title: z.string(), body: z.string(),
@@ -35,23 +31,19 @@ export function noteSchema(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS b1_note_reme_refs(owner TEXT NOT NULL,shop TEXT NOT NULL,id TEXT NOT NULL,version INTEGER NOT NULL,path TEXT NOT NULL,PRIMARY KEY(owner,shop,id,version));
     CREATE INDEX IF NOT EXISTS b1_note_reme_path ON b1_note_reme_refs(owner,shop,path);
     CREATE TABLE IF NOT EXISTS b1_note_jobs(owner TEXT NOT NULL,shop TEXT NOT NULL,request_key TEXT NOT NULL,
-    fingerprint TEXT NOT NULL,created TEXT NOT NULL,lease INTEGER NOT NULL,status TEXT NOT NULL,session TEXT,automatic INTEGER NOT NULL DEFAULT 0,
+    fingerprint TEXT NOT NULL,created TEXT NOT NULL,lease INTEGER NOT NULL,status TEXT NOT NULL,session TEXT,
     PRIMARY KEY(owner,shop,request_key));
     CREATE TABLE IF NOT EXISTS b1_note_consent(owner TEXT NOT NULL,shop TEXT NOT NULL,session TEXT NOT NULL,enabled INTEGER NOT NULL,
     PRIMARY KEY(owner,shop,session));`);
-  if (!db.prepare("SELECT 1 FROM pragma_table_info('b1_note_jobs') WHERE name='automatic'").get())
-    db.exec("ALTER TABLE b1_note_jobs ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0");
 }
 
-/** 仅接受经营者当前单店的业务会话或仍有效的旧资料来源，不按成员店匹配跨店会话。 */
-function checkSession(db: DatabaseSync, owner: string, shop: string, session: string): "business" | "legacy" {
+/** 只核对当前用户的单店业务会话，失效的历史引用不能授予保存或设置权限。 */
+function checkSession(db: DatabaseSync, owner: string, shop: string, session: string): void {
   chatSchema(db);
-  if (db.prepare(`SELECT 1 FROM b1_sessions s LEFT JOIN b1_session_management m ON m.session=s.id
-    WHERE s.owner=? AND s.scope=? AND s.id=? AND m.deleted_at IS NULL`).get(owner, shop, session)) return "business";
-  const row=db.prepare(`SELECT 1 FROM b1_host_sessions s LEFT JOIN b1_session_management m ON m.session=s.id
-    WHERE s.owner=? AND s.shop=? AND s.id=? AND m.deleted_at IS NULL`).get(owner,shop,session);
-  if (!row) throw new ShopError(404,"未找到当前门店的来源会话。");
-  return "legacy";
+  if (!db.prepare(`SELECT 1 FROM b1_sessions s LEFT JOIN b1_session_management m ON m.session=s.id
+    WHERE s.owner=? AND s.scope=? AND s.id=? AND m.deleted_at IS NULL`).get(owner, shop, session)) {
+    throw new ShopError(404, "未找到当前门店的来源会话。");
+  }
 }
 
 /** 仅认可本轮经营者的连续原文。追问展示文字可能含模型选项，须在本次新增的自由答复中另行查实。 */
@@ -74,38 +66,41 @@ export function verifiedQuote(db: DatabaseSync, run: Run, text: string): NoteSou
   return { text, at: run.created_at, sessionId: run.session, turnId: run.turn_id };
 }
 
-/** 手工保存只取经营者原话，业务轮次按持久化输入授权，旧资料保留原有消息引用。 */
-function turnSource(db:DatabaseSync,owner:string,shop:string,d:Draft):NoteSource {
+/** 手工保存只取经营者原话，消息引用必须仍属当前单店的已完成轮次。 */
+function turnSource(db: DatabaseSync, owner: string, shop: string, d: Draft): NoteSource {
   if (!d.sessionId) {
-    if (!d.text?.trim()) throw new ShopError(422,"请填写经营笔记原文。");
-    return {text:d.text.trim(),at:new Date().toISOString(),sessionId:null,turnId:null};
+    if (!d.text?.trim()) throw new ShopError(422, "请填写经营笔记原文。");
+    return { text: d.text.trim(), at: new Date().toISOString(), sessionId: null, turnId: null };
   }
-  if (checkSession(db, owner, shop, d.sessionId) === "business") {
-    const row = db.prepare(`SELECT input,created_at FROM b1_runs
-      WHERE owner=? AND scope=? AND session=? AND turn_id=? AND status='done'`)
-      .get(owner, shop, d.sessionId, d.turnId ?? null);
-    if (!row || !d.turnId) throw new ShopError(404, "来源消息不存在，请重新打开本店会话。");
-    const input = contextSchema.parse(JSON.parse(String(row.input)));
-    if (d.automatic || input.evidenceScope !== "store" || input.skip || input.attachmentsOnly) {
-      throw new ShopError(403, "本轮资料范围不允许保存为经营笔记。");
-    }
-    return { text: input.message, sessionId: d.sessionId, turnId: d.turnId, at: String(row.created_at) };
+  checkSession(db, owner, shop, d.sessionId);
+  const row = db.prepare(`SELECT input,created_at FROM b1_runs
+    WHERE owner=? AND scope=? AND session=? AND turn_id=? AND status='done'`)
+    .get(owner, shop, d.sessionId, d.turnId ?? null);
+  if (!row || !d.turnId) throw new ShopError(404, "来源消息不存在，请重新打开本店会话。");
+  const input = contextSchema.parse(JSON.parse(String(row.input)));
+  if (input.evidenceScope !== "store" || input.skip || input.attachmentsOnly) {
+    throw new ShopError(403, "本轮资料范围不允许保存为经营笔记。");
   }
-  const rows=db.prepare("SELECT visible FROM b1_history_turns WHERE session=? AND native=? ORDER BY seq DESC")
-    .all(d.sessionId,d.turnId || "");
-  for (const row of rows) {
-    const turn=JSON.parse(String(row.visible)) as {question:string;recordedAt?:string};
-    if (turn.question && (!d.text || d.text===turn.question)) return {
-      text:turn.question,sessionId:d.sessionId,turnId:d.turnId || null,at:turn.recordedAt || null};
-  }
-  throw new ShopError(404,"来源消息不存在，请重新打开本店会话。");
+  return { text: input.message, sessionId: d.sessionId, turnId: d.turnId, at: String(row.created_at) };
 }
 
-/** 对外回执使用最新一条来源作为摘要，同时保留全部更正记录。 */
-function note(row:RecordRow):OperatingNote {
-  const sources=JSON.parse(row.sources) as NoteSource[],last=sources.at(-1)!;
-  return {id:row.id,title:row.title,body:row.body,revision:row.version,updatedAt:row.created,workspaceFileId:row.workspace_id,
-    sourceText:last.text,sourceSessionId:last.sessionId,sourceTurnId:last.turnId,sourceAt:last.at,sources};
+/** 保留历次原话和时间。只对本店仍可访问的业务轮次返回跳转编号，绝不改写原始账本。 */
+function visibleNotes(db: DatabaseSync, owner: string, shop: string, rows: RecordRow[]): OperatingNote[] {
+  const available = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='b1_runs' AND type='table'").get();
+  const linked = available && db.prepare(`SELECT 1 FROM b1_runs r JOIN b1_sessions s ON s.id=r.session
+    WHERE s.id=? AND s.owner=? AND s.scope=? AND r.owner=s.owner AND r.scope=s.scope AND r.turn_id=?`);
+  const notes: OperatingNote[] = [];
+  for (const row of rows) {
+    const sources = noteSourcesSchema.parse(JSON.parse(row.sources));
+    for (const source of sources) {
+      if (source.sessionId && source.turnId && linked?.get(source.sessionId, owner, shop, source.turnId)) continue;
+      source.sessionId = null;
+      source.turnId = null;
+    }
+    notes.push({ id: row.id, title: row.title, body: row.body, revision: row.version, updatedAt: row.created,
+      workspaceFileId: row.workspace_id, sources });
+  }
+  return notes;
 }
 
 /** 仅在调用方已核对范围的同一连接上读取本店最后发布的版本。 */
@@ -113,18 +108,6 @@ function latest(db:DatabaseSync,owner:string,shop:string,id:string): RecordRow |
   const row = db.prepare("SELECT * FROM b1_operating_notes WHERE owner=? AND shop=? AND id=? ORDER BY version DESC LIMIT 1")
     .get(owner, shop, id);
   return row && recordSchema.parse(row);
-}
-
-function publish(owner:string,shop:string,row:RecordRow) {
-  const current=note(row);
-  if (!current.workspaceFileId) {
-    const item=saveWorkspaceNote(owner,shop,{noteId:current.id,revision:current.revision,title:current.title,
-      markdown:current.body,sessionId:current.sourceSessionId || undefined,turnId:current.sourceTurnId || undefined});
-    current.workspaceFileId=item.id;
-    withShopDb(db=>db.prepare("UPDATE b1_operating_notes SET workspace_id=? WHERE owner=? AND shop=? AND id=? AND version=?")
-      .run(item.id,owner,shop,row.id,row.version));
-  }
-  return current;
 }
 
 /** 一次发布实际使用的正文和原话。只有外部提炼成功的版本才具备索引路径。 */
@@ -162,7 +145,8 @@ type Submission = { saved: RecordRow } | { skipped: true } | {
 export async function saveOperatingNote(owner:string,shop:string,d:Draft):Promise<OperatingNote|null> {
   requireOwnedShop(owner,shop);
   if (!remeShopEnabled(shop)) throw new ShopError(503,"这家门店尚未接入经营笔记服务。");
-  const fingerprint=digest(JSON.stringify([d.id||"",d.revision||0,d.sessionId||"",d.turnId||"",d.text||"",!!d.automatic]));
+  // 最后一位沿用既有手工请求摘要中的自动标志，避免已发布请求在升级后重放时失配。
+  const fingerprint=digest(JSON.stringify([d.id||"",d.revision||0,d.sessionId||"",d.turnId||"",d.text||"",false]));
   const start=withShopDb(
     /** 在业务库登记待提炼的来源和版本。 */
     (db: DatabaseSync): Submission => {
@@ -180,21 +164,20 @@ export async function saveOperatingNote(owner:string,shop:string,d:Draft):Promis
           const current=d.id?latest(db,owner,shop,d.id):undefined;
           if (d.id && !current) throw new ShopError(404,"本店没有这条经营笔记。");
           if (current && current.version!==d.revision) throw new ShopError(409,"经营笔记已有新版本，请刷新后再更正。");
-          if (d.automatic && (!d.sessionId || !consent(db, owner, shop, d.sessionId))) throw new ShopError(403, "本会话未允许自动整理。");
           const source=turnSource(db,owner,shop,d);
           const created=old?String(old.created):new Date().toISOString();
           if (!source.sessionId) source.at=created;
-          const sources:NoteSource[]=current?JSON.parse(current.sources):[];
+          const sources = current ? noteSourcesSchema.parse(JSON.parse(current.sources)) : [];
           sources.push(source);
           const lease=Date.now()+240000;
-          db.prepare(`INSERT INTO b1_note_jobs(owner,shop,request_key,fingerprint,created,lease,status,session,automatic) VALUES(?,?,?,?,?,?,'running',?,?) ON CONFLICT(owner,shop,request_key)
-            DO UPDATE SET status='running',lease=excluded.lease`).run(owner,shop,d.requestId,fingerprint,created,lease,d.sessionId||null,Number(!!d.automatic));
+          db.prepare(`INSERT INTO b1_note_jobs(owner,shop,request_key,fingerprint,created,lease,status,session) VALUES(?,?,?,?,?,?,'running',?) ON CONFLICT(owner,shop,request_key)
+            DO UPDATE SET status='running',lease=excluded.lease`).run(owner,shop,d.requestId,fingerprint,created,lease,d.sessionId||null);
           return {created,sources,id:d.id || randomUUID(),version:(current?.version || 0)+1,lease} as const;
         },
       );
     },
   );
-  if ("saved" in start) return publish(owner,shop,start.saved);
+  if ("saved" in start) return readOperatingNote(owner,shop,start.saved.id,start.saved.version);
   if ("skipped" in start) return null;
   try {
     // 完整商家来源保留在账本，长笔记每轮只送上一版摘要及最近更正，避免重放所有历史。
@@ -204,7 +187,7 @@ export async function saveOperatingNote(owner:string,shop:string,d:Draft):Promis
     ) : undefined;
     const input:NoteSource[]=prior && start.sources.length>6?
       [{text:"此前笔记（经营者最新更正优先）："+prior.body,at:prior.created,sessionId:null,turnId:null},...start.sources.slice(-2)] : start.sources;
-    const result=await distillOperatingNote(shop,digest(owner+":"+shop+":"+d.requestId),start.created,input,!d.automatic);
+    const result=await distillOperatingNote(shop,digest(owner+":"+shop+":"+d.requestId),start.created,input,true);
     const saved=withShopDb(
       /** 外部提炼结束后重新取得连接，不跨网络请求持有事务。 */
       (db: DatabaseSync): RecordRow | undefined => transaction(db,
@@ -212,9 +195,7 @@ export async function saveOperatingNote(owner:string,shop:string,d:Draft):Promis
         (): RecordRow | undefined => {
           const still=db.prepare("SELECT lease,status FROM b1_note_jobs WHERE owner=? AND shop=? AND request_key=?")
             .get(owner,shop,d.requestId);
-          if (d.automatic && still?.status==="skipped") return undefined;
           if (still?.status!=="running" || Number(still.lease)!==start.lease) throw new ShopError(409,"笔记提交状态已变化，请刷新。");
-          if (d.automatic && (!d.sessionId || !consent(db,owner,shop,d.sessionId))) throw new ShopError(409,"本会话已关闭自动整理。");
           if (!currentScope(db, owner, shop)) throw new ShopError(404, "未找到当前门店。");
           if (d.sessionId && turnSource(db, owner, shop, d).text !== start.sources.at(-1)?.text)
             throw new ShopError(409, "来源消息已变化，请重新保存。");
@@ -225,7 +206,7 @@ export async function saveOperatingNote(owner:string,shop:string,d:Draft):Promis
         },
       ),
     );
-    return saved?publish(owner,shop,saved):null;
+    return saved ? readOperatingNote(owner,shop,saved.id,saved.version) : null;
   } catch (error) {
     withShopDb(
       /** 仅将本次仍在持有的租约置为失败，避免影响新请求。 */
@@ -254,15 +235,13 @@ export function noteCapturePreference(owner: string, shop: string, session: stri
         /** 关闭选择与取消在途提炼任务同事务提交。 */
         (): boolean => {
           if (!currentScope(db, owner, shop)) throw new ShopError(404, "未找到当前门店。");
-          const business = checkSession(db, owner, shop, session) === "business";
-          if (business) captureSchema(db);
+          checkSession(db, owner, shop, session);
+          captureSchema(db);
           if (enabled && !remeShopEnabled(shop)) throw new ShopError(503,"这家门店尚未接入经营笔记服务。");
           db.prepare("INSERT INTO b1_note_consent VALUES(?,?,?,?) ON CONFLICT(owner,shop,session) DO UPDATE SET enabled=excluded.enabled")
             .run(owner,shop,session,Number(enabled));
           // 即使稍后再开启，在这次关闭前已送去整理的内容也不能回流到门店资料。
-          if (!enabled) db.prepare("UPDATE b1_note_jobs SET status='skipped',lease=0 WHERE owner=? AND shop=? AND session=? AND automatic=1 AND status='running'")
-            .run(owner,shop,session);
-          if (business && !enabled) db.prepare(`DELETE FROM b1_note_captures WHERE status!='published'
+          if (!enabled) db.prepare(`DELETE FROM b1_note_captures WHERE status!='published'
             AND run IN (SELECT id FROM b1_runs WHERE session=? AND owner=? AND scope=?)`).run(session, owner, shop);
           return consent(db,owner,shop,session);
         },
@@ -273,18 +252,17 @@ export function noteCapturePreference(owner: string, shop: string, session: stri
 /** 经营者按笔记编号查看本店已发布的指定版本，默认使用最新版。 */
 export function readOperatingNote(owner:string,shop:string,id:string,revision?:number): OperatingNote {
   requireOwnedShop(owner,shop);
-  const item = withShopDb(
+  return withShopDb(
     /** 指定版本不存在时不能改用其他版。 */
-    (db: DatabaseSync): RecordRow | undefined => {
+    (db: DatabaseSync): OperatingNote => {
       noteSchema(db);
-      if (revision === undefined) return latest(db, owner, shop, id);
-      const row = db.prepare("SELECT * FROM b1_operating_notes WHERE owner=? AND shop=? AND id=? AND version=?")
-        .get(owner, shop, id, revision);
-      return row && recordSchema.parse(row);
+      const row = revision === undefined ? latest(db, owner, shop, id)
+        : db.prepare("SELECT * FROM b1_operating_notes WHERE owner=? AND shop=? AND id=? AND version=?")
+          .get(owner, shop, id, revision);
+      if (!row) throw new ShopError(404, "未找到本店的经营笔记。");
+      return visibleNotes(db, owner, shop, [recordSchema.parse(row)])[0];
     },
   );
-  if (!item) throw new ShopError(404,"未找到本店的经营笔记。");
-  return publish(owner,shop,item);
 }
 
 const segmenter=new Intl.Segmenter("zh-CN",{granularity:"word"});
@@ -308,7 +286,7 @@ export function listOperatingNotes(owner:string,shop:string,q: string = ""):Oper
       const rows = db.prepare(`SELECT n.* FROM b1_operating_notes n WHERE owner=? AND shop=? AND version=(
         SELECT MAX(p.version) FROM b1_operating_notes p WHERE p.owner=n.owner AND p.shop=n.shop AND p.id=n.id)
         ${where} ORDER BY ${order} created DESC LIMIT 50`).all(owner, shop, ...words, ...words);
-      return z.array(recordSchema).parse(rows).map(note);
+      return visibleNotes(db, owner, shop, z.array(recordSchema).parse(rows));
     },
   );
 }
@@ -375,35 +353,24 @@ export function noteCaptureState(owner: string, shop: string, session: string): 
   return withShopDb(
     /** 同一会话有多个任务时优先返回仍在执行的任务，否则报告最近一次的结果。 */
     (db: DatabaseSync): NoteCaptureState => {
-      const business = checkSession(db, owner, shop, session) === "business";
+      checkSession(db, owner, shop, session);
       noteSchema(db);
       const autoCapture = consent(db, owner, shop, session);
       const now = Date.now();
-      if (business) {
-        if (!autoCapture) return { captureStatus: "idle", ...(remeShopEnabled(shop) && { autoCapture }) };
-        captureSchema(db);
-        const capture = db.prepare(`SELECT c.status,c.attempt,c.lease FROM b1_note_captures c
-          JOIN b1_runs r ON r.id=c.run WHERE r.session=? AND r.owner=? AND r.scope=?
-          ORDER BY (c.status IN ('queued','running','failed') AND (c.attempt<? OR (c.status='running' AND c.lease>?))) DESC,
-          r.seq DESC LIMIT 1`).get(session, owner, shop, captureLimits.attempts, now);
-        if (capture?.status === "queued" || capture?.status === "running" || capture?.status === "failed") {
-          const retry = Number(capture.attempt) < captureLimits.attempts || (capture.status === "running" && Number(capture.lease) > now);
-          return { autoCapture, captureStatus: retry ? "running" : "idle",
-            captureNotice: !retry ? "本次经营笔记尚未发布，可从原话重新保存。"
-              : capture.status === "failed" ? "经营笔记尚未发布，等待重试。" : "正在整理已授权的经营原话。" };
-        }
-        if (capture?.status === "skipped") return { autoCapture, captureStatus: "idle", captureNotice: "本次未提炼到可保存的经营事实。" };
-        if (capture?.status === "published") return { autoCapture, captureStatus: "idle", captureNotice: "已将授权原话整理为新的经营笔记。" };
-        return { autoCapture, captureStatus: "idle" };
+      if (!autoCapture) return { captureStatus: "idle", ...(remeShopEnabled(shop) && { autoCapture }) };
+      captureSchema(db);
+      const capture = db.prepare(`SELECT c.status,c.attempt,c.lease FROM b1_note_captures c
+        JOIN b1_runs r ON r.id=c.run WHERE r.session=? AND r.owner=? AND r.scope=?
+        ORDER BY (c.status IN ('queued','running','failed') AND (c.attempt<? OR (c.status='running' AND c.lease>?))) DESC,
+        r.seq DESC LIMIT 1`).get(session, owner, shop, captureLimits.attempts, now);
+      if (capture?.status === "queued" || capture?.status === "running" || capture?.status === "failed") {
+        const retry = Number(capture.attempt) < captureLimits.attempts || (capture.status === "running" && Number(capture.lease) > now);
+        return { autoCapture, captureStatus: retry ? "running" : "idle",
+          captureNotice: !retry ? "本次经营笔记尚未发布，可从原话重新保存。"
+            : capture.status === "failed" ? "经营笔记尚未发布，等待重试。" : "正在整理已授权的经营原话。" };
       }
-      const last = db.prepare(`SELECT status,lease FROM b1_note_jobs WHERE owner=? AND shop=? AND session=?
-        ORDER BY (status='running' AND lease>?) DESC, created DESC LIMIT 1`).get(owner, shop, session, now);
-      if (last?.status === "running" && Number(last.lease) > now) {
-        return { autoCapture, captureStatus: "running", captureNotice: "正在整理本次会话的经营笔记。" };
-      }
-      if (last?.status === "failed" || last?.status === "running") {
-        return { autoCapture, captureStatus: "idle", captureNotice: "此前的一条经营笔记未能整理完成，可从原消息再次保存。" };
-      }
+      if (capture?.status === "skipped") return { autoCapture, captureStatus: "idle", captureNotice: "本次未提炼到可保存的经营事实。" };
+      if (capture?.status === "published") return { autoCapture, captureStatus: "idle", captureNotice: "已将授权原话整理为新的经营笔记。" };
       return { autoCapture, captureStatus: "idle" };
     },
   );

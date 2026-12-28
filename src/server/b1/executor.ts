@@ -15,7 +15,10 @@ import {
 import { runAppServer } from "./app-server.ts";
 
 /** 仅包含执行服务所需的已校验配置。 */
-type WorkerConfig = ReturnType<typeof getB1WorkerConfig>;
+type WorkerConfig = ReturnType<typeof getB1WorkerConfig> & {
+  /** 仅在工作台确认任务领取请求或续租后更新健康状态。 */
+  heartbeat?(): void;
+};
 const captureResponse = z.strictObject({ processed: z.boolean() });
 const claimResponse = z.strictObject({ job: jobSchema.nullable() });
 /** 单次查询须覆盖受限的工作簿处理、现场识别和快照导出，仍受单轮总时限约束。 */
@@ -112,6 +115,7 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
         await delay(1000, undefined, { signal });
         const response = await post(config, { ...lease, op: "renew" }, signal);
         apply(controlSchema.parse(response));
+        config.heartbeat?.();
       }
     } catch (error) {
       if (!signal.aborted) {
@@ -200,6 +204,7 @@ async function runSlot(config: WorkerConfig, signal: AbortSignal, task: "capture
         continue;
       }
       const { job } = claimResponse.parse(await post(config, { op: "claim" }, signal));
+      config.heartbeat?.();
       if (job) {
         console.info("[B1] 领取经营分析任务", { runId: job.runId, attempt: job.attempt });
         await executeJob(config, job, signal);

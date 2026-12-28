@@ -7,7 +7,7 @@ import {diagnosisWindows} from "@/domain/b1/evidence";
 import {EvidencePanel} from "./evidence-panel";
 
 const time=new Date("2026-12-08T03:15:00Z");
-const view:B1View={answer:null,inputs:{cash:null,staffing:null,location:null},tables:{cash:[],staffing:[]},
+const view:B1View={inputs:{cash:null,staffing:null,location:null},tables:{cash:[],staffing:[]},
   chatMeasures:[{label:"午市订单",scope:"堂食",unit:"单",current:0,previous:null,estimated:true}],
   evidence:{shopId:"synthetic",period:"week",asOf:time.toISOString(),...diagnosisWindows("week",time),
     facts:[{id:"visits",kind:"visits",label:"点位访问次数",value:0,previous:0,unit:"次",

@@ -7,12 +7,11 @@ import { z } from "zod";
 import { diagnosisWeekMs, diagnosisWindows, formatDiagnosisWindow, type B1Window } from "@/domain/b1/evidence";
 import { trafficPeriod } from "@/domain/traffic-display";
 import { ShopError } from "@/server/shops/http";
-import type { StoreContext } from "./store-access";
+import type { StoreContext } from "./run-snapshot";
 import { result, shopQuery, withStoreSnapshot } from "./store-snapshot";
 import { readBusinessRecords } from "./store-records";
 import * as traffic from "./store-traffic";
 
-export { storeToolHeader, storeToolServer } from "./store-access";
 
 const instant = z.union([z.iso.datetime({ offset: true }), z.iso.datetime({ offset: true, precision: -1 })]);
 
@@ -91,7 +90,7 @@ const labels = new Map<string, string>([
 ]);
 
 /** 返回本轮可查门店与分店数据来源。跨店只提供经营信息，不读取地址和定位资料。 */
-export function storeOverview(token: string | null): string {
+export function storeOverview(token: string): string {
   return withStoreSnapshot(token,
     /** 从已核对归属的快照读取概况，分别标注会话截止与快照生成时刻。 */
     (db: DatabaseSync, shops: ReadonlyMap<string, string>, context: StoreContext): string => {
@@ -135,7 +134,7 @@ export function storeOverview(token: string | null): string {
 }
 
 /** 按本轮有效窗口查询区域观测，可同时返回分时统计。 */
-export function trafficSummary(token: string | null, input: z.infer<typeof trafficRangeSchema>): string {
+export function trafficSummary(token: string, input: z.infer<typeof trafficRangeSchema>): string {
   return withStoreSnapshot(token,
     /** 将归属已验证的快照和完整时间参数交给区域统计。 */
     (db: DatabaseSync, shops: ReadonlyMap<string, string>, context: StoreContext): string =>
@@ -144,7 +143,7 @@ export function trafficSummary(token: string | null, input: z.infer<typeof traff
 }
 
 /** 在同一授权快照内比较两个可对齐时段的完整观测。 */
-export function compareTraffic(token: string | null, input: z.infer<typeof compareRangeSchema>): string {
+export function compareTraffic(token: string, input: z.infer<typeof compareRangeSchema>): string {
   return withStoreSnapshot(token,
     /** 在读取客流序列之前拒绝时段错配。 */
     (db: DatabaseSync, shops: ReadonlyMap<string, string>, context: StoreContext): string => {
@@ -155,7 +154,7 @@ export function compareTraffic(token: string | null, input: z.infer<typeof compa
 }
 
 /** 查询指定窗口内各入口独立观测到的过线人次。 */
-export function entranceFlow(token: string | null, input: z.infer<typeof timeRangeSchema>): string {
+export function entranceFlow(token: string, input: z.infer<typeof timeRangeSchema>): string {
   return withStoreSnapshot(token,
     /** 复核时段后将本轮授权门店交给入口统计。 */
     (db: DatabaseSync, shops: ReadonlyMap<string, string>, context: StoreContext): string =>
@@ -164,7 +163,7 @@ export function entranceFlow(token: string | null, input: z.infer<typeof timeRan
 }
 
 /** 按每个来源实际能提供的时间粒度读取本轮门店的经营记录。 */
-export function businessRecords(token: string | null, input: z.infer<typeof timeRangeSchema>): string {
+export function businessRecords(token: string, input: z.infer<typeof timeRangeSchema>): string {
   return withStoreSnapshot(token,
     /** 在当前读事务内按规范化时段筛选经营来源。 */
     (db: DatabaseSync, shops: ReadonlyMap<string, string>, context: StoreContext): string =>

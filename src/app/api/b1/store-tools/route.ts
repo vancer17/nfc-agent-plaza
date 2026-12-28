@@ -6,7 +6,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { clarificationTool } from "@/domain/b1/execution";
+import { clarificationTool, storeToolHeader } from "@/domain/b1/execution";
 import { askSchema } from "@/server/b1/chat-input";
 import { aggregateDatasetSchema, comparePeriodsSchema, describeDatasetSchema } from "@/server/b1/dataset";
 import { proposalSchema } from "@/server/b1/note-proposals";
@@ -17,7 +17,7 @@ import { citeSchema } from "@/server/b1/run-results";
 import { methodSchema, runTool, toolScope, type RunTool } from "@/server/b1/run-tools";
 import { ShopError } from "@/server/shops/http";
 import {
-  businessRecords, compareTraffic, compareRangeSchema, entranceFlow, storeOverview, storeToolHeader, storeToolServer,
+  businessRecords, compareTraffic, compareRangeSchema, entranceFlow, storeOverview,
   timeRangeSchema, trafficRangeSchema, trafficSummary,
 } from "@/server/b1/store-tools";
 
@@ -29,24 +29,23 @@ interface ToolMetadata { _meta?: { callId?: unknown; [key: string]: unknown } }
 
 /** 在当前 HTTP 请求内注册经营查询并处理一条无状态 MCP 请求，结束时释放传输连接。 */
 export async function POST(request: Request): Promise<Response> {
-  const server = new McpServer({ name: storeToolServer, version: "1.0.0" });
-  const token = request.headers.get(storeToolHeader);
-
-  const grant = token?.startsWith("run_") ? token : undefined;
+  const token = request.headers.get(storeToolHeader) ?? "";
+  if (!/^run_[0-9a-f]{64}$/.test(token) || request.headers.has("origin") || request.headers.has("cookie")) {
+    return new Response(null, { status: 403 });
+  }
   let scope;
-  try { scope = grant ? toolScope(grant) : undefined; }
+  try { scope = toolScope(token); }
   catch (error) {
     if (error instanceof ShopError) return new Response(null, { status: error.status });
     throw error;
   }
 
-  /** 单轮工具只走本次授权。旧原生经营凭证仍由已有查询入口独立验证。 */
+  const server = new McpServer({ name: "b1_store", version: "1.0.0" });
+
+  /** 目录与实际调用分别复核当前尝试的授权。 */
   async function reply(extra: ToolMetadata, tool: RunTool): Promise<CallToolResult> {
     try {
-      let text: string;
-      if (grant) text = await runTool(grant, extra._meta?.callId, tool, request.signal);
-      else if (tool.kind === "store") text = tool.execute();
-      else throw new ShopError(403, "本轮工具授权无效。");
+      const text = await runTool(token, extra._meta?.callId, tool, request.signal);
       return { content: [{ type: "text", text }] };
     } catch (error) {
       if (!(error instanceof ShopError)) {
@@ -59,7 +58,7 @@ export async function POST(request: Request): Promise<Response> {
     }
   }
 
-  if (!scope || scope.store) {
+  if (scope.store) {
     server.registerTool("get_store_overview", {
       description: "查看授权门店、本轮统计截止时间、默认时段和各店可用的数据类型。快照生成时间与统计截止时间可能不同。",
       inputSchema: z.strictObject({}), annotations: { readOnlyHint: true },
@@ -115,7 +114,7 @@ export async function POST(request: Request): Promise<Response> {
       execute: (): string => businessRecords(token, input),
     }));
   }
-  if (scope?.single) {
+  if (scope.single) {
     server.registerTool("generate_report", {
       description: "为本轮生成一份可下载的经营报告。使用已核算结果或本轮补录的 resultId。正文沿用报告摘要，有真实明细时同时交付 Excel。只归档到当前会话。",
       inputSchema: reportSchema,
@@ -145,7 +144,7 @@ export async function POST(request: Request): Promise<Response> {
     (input: z.infer<typeof methodSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
       reply(extra, { kind: "method", name: "分析方法", input }));
   }
-  if (scope?.tables) {
+  if (scope.tables) {
     server.registerTool("describe_dataset", {
       description: "按 datasetId 取得工作表的字段编号、类型、全页缺失概况和少量短样本。样本不能代替整页统计。",
       inputSchema: describeDatasetSchema, annotations: { readOnlyHint: true },
@@ -175,7 +174,7 @@ export async function POST(request: Request): Promise<Response> {
     (input: z.infer<typeof reviewsSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
       reply(extra, { kind: "reviews", name: "评价样本", input }));
   }
-  if (scope?.photos) {
+  if (scope.photos) {
     server.registerTool("inspect_field_photo", {
       description: "按文件版本检查现场照片。仅选附件时只能使用已有的同版识别结果。新识别只对允许同时使用门店资料且已明确选中的照片开放。",
       inputSchema: photoSchema, annotations: { readOnlyHint: true },
@@ -184,7 +183,7 @@ export async function POST(request: Request): Promise<Response> {
     (input: z.infer<typeof photoSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
       reply(extra, { kind: "photo", name: "现场照片", input }));
   }
-  if (scope?.proposals) {
+  if (scope.proposals) {
     server.registerTool("propose_operating_note", {
       description: "经营者本人明确要求记住或更正本店事实时，按本轮原话提出待确认草案。转述、否定、引用和仅本轮资料不得提案。更正须经 open_workspace_file 核对指定笔记的 sourceRefs 中 fileId、version。草案未保存，不影响其他分析。",
       inputSchema: proposalSchema,
@@ -193,7 +192,7 @@ export async function POST(request: Request): Promise<Response> {
     (input: z.infer<typeof proposalSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
       reply(extra, { kind: "proposal", name: "笔记草案", input }));
   }
-  if (scope?.store && scope.single) {
+  if (scope.store && scope.single) {
     server.registerTool("investigate_store_area", {
       description: "核查本店或经营者明确提供的地点、周边与步行路线。默认终点为本店，地点样本不能证明客流。",
       inputSchema: areaSchema, annotations: { readOnlyHint: true },
@@ -216,16 +215,14 @@ export async function POST(request: Request): Promise<Response> {
     (input: z.infer<typeof walkSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
       reply(extra, { kind: "walk", name: "步行路线", input }));
   }
-  if (scope) {
-    server.registerTool("cite_sources", {
-      description: "标记本次结论实际采用的结果或正文。只接受本轮可用的 resultId 或实读文件 id，引用计算结果会同时标注原件。",
-      inputSchema: citeSchema,
-    },
-    /** 引用由真实读取和计算记录验证。 */
-    (input: z.infer<typeof citeSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
-      reply(extra, { kind: "cite", name: "回答依据", input }));
-  }
-  if (scope && !scope.skip) {
+  server.registerTool("cite_sources", {
+    description: "标记本次结论实际采用的结果或正文。只接受本轮可用的 resultId 或实读文件 id，引用计算结果会同时标注原件。",
+    inputSchema: citeSchema,
+  },
+  /** 引用由真实读取和计算记录验证。 */
+  (input: z.infer<typeof citeSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
+    reply(extra, { kind: "cite", name: "回答依据", input }));
+  if (!scope.skip) {
     server.registerTool(clarificationTool, {
       description: "关键条件缺失并且无法从授权资料核实时向经营者提问。本轮结束，答案将在新的轮次中提供。",
       inputSchema: askSchema,

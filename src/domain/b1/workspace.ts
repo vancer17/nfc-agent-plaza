@@ -32,7 +32,6 @@ export interface WorkspaceItem {
   updatedAt: string;
   sessionId: string | null;
   turnId: string | null;
-  sourcePath: string | null;
   sourceNoteId: string | null;
   sourceIds: string[];
   url: string;

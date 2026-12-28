@@ -3,6 +3,12 @@ name: 发布容器镜像
 
 on:
   workflow_dispatch:
+    inputs:
+      scope:
+        description: 预构建范围
+        type: choice
+        default: all
+        options: [all, b1]
   push:
     branches: ["release/**"]
     tags: ["v*"]
@@ -22,21 +28,13 @@ env:
 
 jobs:
   publish:
-    name: ${{ matrix.image }}
+    name: plaza-${{ matrix.service }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - image: plaza-web
-            dockerfile: deploy/docker/web.Dockerfile
-          - image: plaza-monitor
-            dockerfile: deploy/docker/monitor.Dockerfile
-          - image: plaza-lianjing
-            dockerfile: deploy/docker/lianjing.Dockerfile
-          - image: plaza-tunnel
-            dockerfile: deploy/docker/tunnel.Dockerfile
+        service: ${{ fromJSON(inputs.scope == 'b1' && '["web","b1-worker"]' || '["web","monitor","lianjing","b1-worker"]') }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -55,14 +53,24 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: ${{ matrix.dockerfile }}
+          file: deploy/docker/${{ matrix.service }}.Dockerfile
           platforms: linux/amd64
           # 发布分支先交付可校验的离线包，正式标签再推送镜像仓库。
-          push: ${{ startsWith(github.ref, 'refs/tags/') }}
-          tags: ${{ env.IMAGE_REPOSITORY }}/${{ matrix.image }}:${{ github.sha }}
-          outputs: ${{ !startsWith(github.ref, 'refs/tags/') && 'type=docker,dest=/tmp/image.tar' || '' }}
-          cache-from: type=gha,scope=${{ matrix.image }}
-          cache-to: type=gha,scope=${{ matrix.image }},mode=max
+          push: ${{ startsWith(github.ref, 'refs/tags/') && matrix.service != 'b1-worker' }}
+          tags: ${{ env.IMAGE_REPOSITORY }}/plaza-${{ matrix.service }}:${{ github.sha }}
+          outputs: ${{ (matrix.service == 'b1-worker' || !startsWith(github.ref, 'refs/tags/')) && 'type=docker,dest=/tmp/image.tar' || '' }}
+          cache-from: type=gha,scope=plaza-${{ matrix.service }}
+          cache-to: type=gha,scope=plaza-${{ matrix.service }},mode=max
+      - name: 在无外网、无密钥的执行镜像中验证原生沙箱和工具续答
+        if: matrix.service == 'b1-worker'
+        run: |
+          docker load -i /tmp/image.tar
+          docker run --rm --network none --read-only --cap-drop ALL --pids-limit 512 \
+            --security-opt no-new-privileges --security-opt seccomp=deploy/config/b1-worker-seccomp.json \
+            --tmpfs /tmp:rw,noexec,nosuid,size=256m "${IMAGE_REPOSITORY}/plaza-b1-worker:${GITHUB_SHA}" --probe
+      - name: 仅在沙箱验证成功后推送正式执行镜像
+        if: matrix.service == 'b1-worker' && startsWith(github.ref, 'refs/tags/')
+        run: docker push "${IMAGE_REPOSITORY}/plaza-b1-worker:${GITHUB_SHA}"
       - name: 生成离线包和校验摘要
         if: "!startsWith(github.ref, 'refs/tags/')"
         run: |
@@ -72,7 +80,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: "!startsWith(github.ref, 'refs/tags/')"
         with:
-          name: ${{ matrix.image }}-${{ github.sha }}
+          name: plaza-${{ matrix.service }}-${{ github.sha }}
           path: |
             /tmp/image.tar.gz
             /tmp/image.sha256

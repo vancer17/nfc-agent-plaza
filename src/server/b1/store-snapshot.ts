@@ -4,8 +4,9 @@
  */
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
 import { ShopError } from "@/server/shops/http";
-import type { tables } from "./host-snapshot";
-import { nativeStoreContext, type StoreContext } from "./store-access";
+import type { tables } from "./shop-snapshot";
+import { withShopDb } from "@/server/shops/store";
+import { authorizedRun, storeContext, type StoreContext } from "./run-snapshot";
 
 /** 依据快照主表的绑定键区分单店和跨店，即使当前经营者只有一家店也按真实结构查询。 */
 function groupedSnapshot(db: DatabaseSync): boolean {
@@ -22,10 +23,13 @@ export function displayLabel(name: string, used: Set<string>): string {
 
 /** 从当前租约解析门店，验证快照的归属和完整集合后，将只读连接、名称与会话范围交给本次查询。 */
 export function withStoreSnapshot(
-  token: string | null,
+  token: string,
   read: (db: DatabaseSync, shops: ReadonlyMap<string, string>, context: StoreContext) => string,
 ): string {
-  const context = nativeStoreContext(token);
+  const context = withShopDb(
+    /** 读取前再次核对租约、数据范围与实时归属。 */
+    (db: DatabaseSync): StoreContext => storeContext(authorizedRun(db, token)),
+  );
   const db = new DatabaseSync(context.dataFile, { readOnly: true });
   try {
     db.exec("PRAGMA query_only=ON; BEGIN");
@@ -51,7 +55,7 @@ export function withStoreSnapshot(
 /** 按快照类型限定行的门店归属，逐行产出已选字段，避免把整个监控明细表装入内存。 */
 export function shopQuery(
   db: DatabaseSync,
-  table: Exclude<keyof typeof tables, "store_profile" | "metric_definitions">,
+  table: Exclude<keyof typeof tables, "store_profile">,
   shopId: string,
   select: string,
   tail: string,

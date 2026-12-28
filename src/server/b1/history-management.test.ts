@@ -37,12 +37,12 @@ const origin = "https://example.test";
 let directory: string, shop: string;
 
 beforeEach(
-  /** 每例单独建库，默认关闭模型、执行进程与旧 Host 凭证。 */
+  /** 每例单独建库，默认关闭模型与执行进程。 */
   (): void => {
     directory = mkdtempSync(join(tmpdir(), "b1-session-management-"));
     vi.stubEnv("SHOP_DATA_DIR", directory);
     vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
-    for (const name of ["ALIBABA_API_KEY", "QWENPAW_DATA_API_TOKEN", "B1_WORKER_TOKEN"]) vi.stubEnv(name, "");
+    for (const name of ["ALIBABA_API_KEY", "B1_WORKER_TOKEN"]) vi.stubEnv(name, "");
     shop = createShop(owner, { name: "历史管理测试", category: "restaurant" }).merchant.id;
     vi.stubGlobal("fetch", vi.fn());
     generate.mockReset();
@@ -113,7 +113,7 @@ function workbookInput(): Parameters<typeof saveWorkbookHistory>[0] {
 }
 
 it("按业务轮次序号恢复追问，只有当前未过期的问题可继续回答",
-  /** 不启动 Host 或执行进程，验证已答、待答和过期状态。 */
+  /** 不启动执行进程，验证已答、待答和过期状态。 */
   async (): Promise<void> => {
     const { id } = sessionFixture({ waiting: true });
     const detail = await (await request("GET", "?sessionId=" + id)).json();
@@ -138,6 +138,10 @@ it("业务目录忽略旧实验会话，管理动作不改变业务时间或回�
     writeChat(
       /** 在同一门店植入旧会话、历史和管理记录，校验新旧目录隔离。 */
       (db: DatabaseSync): void => {
+        expect(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='b1_host_sessions'").get()).toBeUndefined();
+        db.exec(`CREATE TABLE b1_host_sessions(id TEXT PRIMARY KEY,owner TEXT,shop TEXT,datasource TEXT,period TEXT,as_of TEXT,upstream TEXT);
+          CREATE TABLE b1_history_meta(session TEXT,title TEXT,updated_at TEXT,status TEXT);
+          CREATE TABLE b1_history_turns(session TEXT,lease TEXT,native TEXT,visible TEXT)`);
         db.prepare(`INSERT INTO b1_host_sessions(id,owner,shop,datasource,period,as_of,upstream)
           VALUES(?,?,?,'source','week',?,'old')`).run(old, owner, shop, asOf);
         db.prepare("INSERT INTO b1_history_meta(session,title,updated_at,status) VALUES(?,'旧话题',?,'done')").run(old, asOf);

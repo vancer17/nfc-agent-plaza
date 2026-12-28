@@ -2,25 +2,18 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { dirname } from "node:path";
-import { fillShopSnapshot, tables, upgradeTaskActivity, writeSnapshot } from "./host-snapshot";
+import { createSnapshotTables, fillShopSnapshot, tables, writeSnapshot } from "./shop-snapshot";
 
 const APPLICATION_ID = 0x42314752;
-/** 跨店分析只开放经营维度，单店的位置资料和相册不进入共享分析文件。 */
-const explanation = "跨店概况只提供名称、业态、营业时间和快照生成时间。跨店分析时以 shop_id 关联 store_profile 并按门店区分所有指标，不能按同名点位、机位或区域合并。先核对各店 coverage 和有效时段，缺测不得补零，跨店均值须按有效分母加权。";
-
+/** 按经营者与完整门店集合固定跨店范围，授权变化时旧范围失效。 */
 export function groupScopeKey(owner: string, shopIds: readonly string[]): string {
   const signature = JSON.stringify([owner, [...shopIds].sort()]);
   return "all-" + createHash("sha256").update(signature).digest("hex").slice(0, 32);
 }
 
-/** 数据源可明确绑定经营者。会话仍使用随门店集合变化的 groupScopeKey。 */
-export function ownerGroupKey(owner: string): string {
-  return "owner-" + createHash("sha256").update(JSON.stringify(["owner", owner])).digest("hex").slice(0, 32);
-}
-
 /** 在单次读事务内复核经营者与完整门店集合，按各店归属导出匿名经营汇总。 */
 export function refreshGroupSnapshot(
-  sourceFile: string, targetFile: string, shopIds: string[], scopeKey: string, bindingKey: string = scopeKey,
+  sourceFile: string, targetFile: string, shopIds: string[], scopeKey: string,
 ): void {
   if (!scopeKey.trim() || !shopIds.length || new Set(shopIds).size !== shopIds.length || shopIds.some(
     /** 拒绝缺失的门店标识，避免导出不完整集合。 */
@@ -42,35 +35,27 @@ export function refreshGroupSnapshot(
       )) {
         throw new Error("经营者的门店范围已变更，请刷新后重试。");
       }
-      if (groupScopeKey(owner, shopIds) !== scopeKey || (bindingKey !== scopeKey && bindingKey !== ownerGroupKey(owner))) {
+      if (groupScopeKey(owner, shopIds) !== scopeKey) {
         throw new Error("分析门店范围与数据源不匹配。");
       }
 
       // 临时表在本连接中优先于 main 同名表。单店导出器只写临时表，主库提交前统一补齐维度。
-      for (const [table, fields] of Object.entries(tables)) {
-        const prefix = table === "store_profile" ? "scope_key TEXT NOT NULL, "
-          : table === "metric_definitions" ? "" : "shop_id TEXT NOT NULL, ";
-        target.exec(`CREATE TABLE IF NOT EXISTS main.${table} (${prefix}${fields});
-          CREATE TEMP TABLE ${table} (${fields})`);
-      }
-      if (target.prepare("SELECT 1 FROM main.store_profile WHERE scope_key<>? LIMIT 1").get(bindingKey)) {
+      createSnapshotTables(target, true);
+      for (const [table, fields] of Object.entries(tables)) target.exec(`CREATE TEMP TABLE ${table} (${fields})`);
+      if (target.prepare("SELECT 1 FROM main.store_profile WHERE scope_key<>? LIMIT 1").get(scopeKey)) {
         throw new Error("分析数据文件已绑定其他门店范围。");
       }
-      upgradeTaskActivity(target);
       for (const table of Object.keys(tables)) target.exec(`DELETE FROM main.${table}`);
       for (const shopId of shopIds) {
         for (const table of Object.keys(tables)) target.exec(`DELETE FROM temp.${table}`);
         fillShopSnapshot(source, target, dirname(sourceFile), shopId, now);
         target.prepare(`INSERT INTO main.store_profile(scope_key,shop_id,shop_name,category,business_hours,refreshed_at_utc)
-          SELECT ?,shop_id,shop_name,category,business_hours,refreshed_at_utc FROM temp.store_profile`).run(bindingKey);
+          SELECT ?,shop_id,shop_name,category,business_hours,refreshed_at_utc FROM temp.store_profile`).run(scopeKey);
         for (const table of Object.keys(tables)) {
-          if (table === "store_profile" || table === "metric_definitions" || table === "photo_inventory") continue;
+          if (table === "store_profile") continue;
           target.prepare(`INSERT INTO main.${table} SELECT ?, * FROM temp.${table}`).run(shopId);
         }
       }
-      target.exec(`INSERT INTO main.metric_definitions SELECT * FROM temp.metric_definitions
-        WHERE table_name NOT IN ('store_profile','photo_inventory')`);
-      target.prepare("INSERT INTO main.metric_definitions VALUES ('store_profile',?)").run(explanation);
     },
   );
 }

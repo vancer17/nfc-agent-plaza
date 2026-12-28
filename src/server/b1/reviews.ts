@@ -88,7 +88,7 @@ async function prepareReviews(
 
 /** 模型取样和经营者核对共用完全相同的检索口径。指定日期时自动排除日期未知的行。 */
 function readPage(
-  db: DatabaseSync, table: "b1_review_samples" | "b1_review_rows", dataset: string, query: z.infer<typeof filters>,
+  db: DatabaseSync, dataset: string, query: z.infer<typeof filters>,
 ): Matches {
   const { q, source, from, to, page = 1 } = query;
   if (from && to && from > to) throw new ShopError(422, "请核对评价检索的日期范围。");
@@ -98,7 +98,7 @@ function readPage(
   if (source) { conditions.push("source=?"); values.push(source); }
   if (from) { conditions.push("day>=?"); values.push(from); }
   if (to) { conditions.push("day<=?"); values.push(to); }
-  const where = " FROM " + table + " WHERE " + conditions.join(" AND ");
+  const where = " FROM b1_review_samples WHERE " + conditions.join(" AND ");
   const counts = db.prepare("SELECT COUNT(*) n, COUNT(day) dated, COUNT(NULLIF(text,'')) written" + where).get(...values);
   const rows: ReviewRecord[] = [];
   const pageRows = db.prepare("SELECT ref,source,channel,day,stars,text,platform_id_present" + where + " ORDER BY seq LIMIT ? OFFSET ?");
@@ -120,7 +120,7 @@ export async function reviewSamples(
     /** 分页读取时重查文件的实际可见性。 */
     (db: DatabaseSync): Matches => {
       file.check(db);
-      return readPage(db, "b1_review_samples", dataset.id, query);
+      return readPage(db, dataset.id, query);
     },
   );
   const params = new URLSearchParams({ sessionId: session, datasetId: dataset.id });
@@ -147,7 +147,7 @@ export async function reviewSamples(
     data: { sheet: dataset.sheet, counts: dataset.counts, matches: page }, limitations };
 }
 
-/** 以当前经营者、单店、业务会话和已核对的样本编号查阅完整原文。旧样本只在原资料退役前可读。 */
+/** 以当前经营者、单店、业务会话和已核对的样本编号查阅完整原文。 */
 export function readReviewPage(scope: Scope, params: URLSearchParams): ReviewPage {
   const { session, owner, shop } = scope;
   const id = params.get("datasetId") ?? "";
@@ -158,18 +158,14 @@ export function readReviewPage(scope: Scope, params: URLSearchParams): ReviewPag
     throw new ShopError(422, "请核对评价检索日期、关键词或页码。");
   }
   return withShopDb(
-    /** 旧样本只能通过对应的原生归属核对，不允许跨会话或凭编号直接访问。 */
+    /** 按原件编号与本轮已登记的评价回执核对，禁止跨会话转用样本。 */
     (db: DatabaseSync): ReviewPage => {
       const exists = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?");
       const row = exists.get("b1_review_versions") && db.prepare("SELECT file FROM b1_review_versions WHERE id=?").get(id);
-      let matches: Matches;
-      if (row && referencedFile(db, owner, shop, session, "reviews", id, String(row.file))) {
-        matches = readPage(db, "b1_review_samples", id, query.data);
-      } else if (exists.get("b1_review_files") && db.prepare(`SELECT 1 FROM b1_review_files f
-        JOIN b1_host_sessions s ON s.id=f.session JOIN shops h ON h.id=s.shop AND h.owner=s.owner
-        WHERE f.id=? AND s.id=? AND s.owner=? AND s.shop=?`).get(id, session, owner, shop)) {
-        matches = readPage(db, "b1_review_rows", id, query.data);
-      } else throw new ShopError(404, "该评价样本不在当前会话中。");
+      if (!row || !referencedFile(db, owner, shop, session, "reviews", id, String(row.file))) {
+        throw new ShopError(404, "该评价样本不在当前会话中。");
+      }
+      const matches = readPage(db, id, query.data);
       return { total: matches.total, page: matches.page, pageSize: matches.pageSize, rows: matches.rows };
     },
   );

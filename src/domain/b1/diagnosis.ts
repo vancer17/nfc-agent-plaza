@@ -1,7 +1,6 @@
 /** B1 工作台与私有经营诊断接口共用的数据约定。金额为人民币元，工时为实际小时。 */
 import type { B1Evidence } from "./evidence";
 
-export type B1Goal = "overview" | "staffing" | "cash" | "location";
 export type B1MeasureKind = "staffing" | "cash";
 export type B1Period = "week" | "lastWeek";
 
@@ -33,13 +32,9 @@ export interface B1Row {
   current: number | null;
 }
 
-export type B1Answer =
-  | { kind: "report"; text: string; reason: string; evidenceIds: string[]; action: { label: string; href: string } | null }
-  | { kind: "question"; callId: string; topic: Exclude<B1Goal, "overview">; text: string; reason: string }
-  | { kind: "error" | "empty"; text: string };
-
 export interface B1SavedWindow { period: B1Period; asOf: string; kinds: (B1MeasureKind | "chat")[] }
 
+/** 工作台按当前统计窗口展示的依据、已有填报和明细表。 */
 export interface B1View {
   savedWindows?: B1SavedWindow[];
   chatMeasures?: (B1Row & {scope:string;estimated:boolean})[];
@@ -50,15 +45,4 @@ export interface B1View {
     location: B1LocationInput | null;
   };
   tables: Record<B1MeasureKind, B1Row[]>;
-  answer: B1Answer | null;
-}
-
-export interface B1Request {
-  period: B1Period;
-  asOf: string;
-  goal: B1Goal;
-  question?: string;
-  skip?: boolean;
-  callId?: string;
-  input?: B1Input;
 }

@@ -3,13 +3,12 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { noteProposalSchema, type NoteProposal, type proposalDecisionSchema } from "@/domain/b1/operating-note";
+import { noteProposalSchema, noteSourcesSchema, type NoteProposal, type NoteSource, type proposalDecisionSchema } from "@/domain/b1/operating-note";
 import { ShopError } from "@/server/shops/http";
 import { contextSchema } from "./chat-input";
 import { digest, readRun, writeChat, type Run } from "./chat-store";
 import { currentScope, isGroupScope } from "./group-scope";
 import { noteSchema, publishNoteVersion, verifiedQuote } from "./notes";
-import type { NoteSource } from "./notes-reme";
 import { workspaceSchema } from "./workspace-store";
 
 /** 更正目标必须来自本轮实际读过的版本，不能按标题猜测或把唯一一条笔记当成目标。 */
@@ -44,7 +43,7 @@ function targetNote(
     .get(run.session, run.turn_id, run.owner, run.scope, "fileId" in key ? key.fileId : key.id, revision);
   if (!row) return null;
   return { target: { id: String(row.id), revision, title: String(row.title), body: String(row.body) },
-    sources: JSON.parse(String(row.sources)) };
+    sources: noteSourcesSchema.parse(JSON.parse(String(row.sources))) };
 }
 
 /** 摘要固定会话、轮次、来源、版本、提案内容及过期时间，状态变化不改变已展示的摘要。 */

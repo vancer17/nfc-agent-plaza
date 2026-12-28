@@ -6,12 +6,21 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { z } from "zod";
+import type { B1Period } from "@/domain/b1/evidence";
 import { ShopError } from "@/server/shops/http";
 import { shopDataRoot, withShopDb } from "@/server/shops/store";
 import { contextSchema } from "./chat-input";
 import { chatSchema, digest, readRun, type Run } from "./chat-store";
 import { currentScope, isGroupScope } from "./group-scope";
-import type { StoreContext } from "./store-access";
+
+/** 当前尝试可读的临时快照与统计范围。 */
+export interface StoreContext {
+  period: B1Period;
+  asOf: string;
+  shopIds: string[];
+  groupKey?: string;
+  dataFile: string;
+}
 
 /** 按独立的能力密钥查找当前尝试。派发前仅允许发现目录，不能读取资料或提出问题。 */
 export function authorizedRun(db: DatabaseSync, token: string, listing = false): Run {
@@ -40,20 +49,19 @@ export function storeContext(run: Run): StoreContext {
 
 /** 首次经营查询时由独立导出进程创建快照。并发读取以首份完整文件为准，不覆盖已发布的版本。 */
 export async function prepareSnapshot(run: Run, signal: AbortSignal): Promise<void> {
-  const { dataFile, groupKey } = storeContext(run);
+  const { dataFile } = storeContext(run);
   try { await access(dataFile); return; }
   catch (error) { if (!isMissing(error)) throw error; }
   const root = shopDataRoot();
   await mkdir(join(root, "b1-runs"), { recursive: true, mode: 0o700 });
   const temporary = dataFile + "." + randomUUID();
   try {
-    const script = join(process.cwd(), "scripts/b1-host-policy/export_snapshot.mjs");
-    const params = groupKey ? ["--group"] : ["--shop", run.scope];
-    const { stdout } = await promisify(execFile)(process.execPath, [script, ...params, "--out", temporary], {
-      env: { NODE_ENV: "production", SHOP_DATA_DIR: root, DEMO_MERCHANT_OWNER: run.owner }, signal, timeout: 15000, maxBuffer: 65536,
+    const script = join(process.cwd(), "scripts/b1-worker/export-snapshot.mjs");
+    const { stdout } = await promisify(execFile)(process.execPath, [script, "--scope", run.scope, "--out", temporary], {
+      env: { NODE_ENV: "production", SHOP_DATA_DIR: root, B1_SNAPSHOT_OWNER: run.owner }, signal, timeout: 15000, maxBuffer: 65536,
     });
-    const result = z.object({ scopeKey: z.string().optional(), shopId: z.string().optional() }).parse(JSON.parse(stdout));
-    if ((groupKey ? result.scopeKey : result.shopId) !== run.scope) throw new ShopError(403, "经营范围已经变化。");
+    const result = z.object({ scope: z.string() }).parse(JSON.parse(stdout));
+    if (result.scope !== run.scope) throw new ShopError(403, "经营范围已经变化。");
     try { await link(temporary, dataFile); }
     catch (error) { if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error; }
   } finally { await rm(temporary, { force: true }); }

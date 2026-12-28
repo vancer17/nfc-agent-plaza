@@ -5,8 +5,8 @@ import {
 import { dirname, join } from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import { ZodError } from "zod";
-import { getServerRuntimeConfig, readConfigFile } from "../../src/config/runtime.ts";
-import { readSecrets, requireSecret, externalKeys } from "./secrets.mts";
+import { b1WorkerTokenSchema, getServerRuntimeConfig, readConfigFile } from "../../src/config/runtime.ts";
+import { readSecrets, requireSecret, externalKeys, webKeys } from "./secrets.mts";
 
 const output = process.env.PLAZA_GENERATED || "/var/lib/plaza/generated";
 const internal = process.env.PLAZA_PRIVATE_STATE || "/var/lib/plaza/private";
@@ -116,10 +116,19 @@ async function configure(): Promise<void> {
   if (!values.B1_VISION_API_KEY || values.B1_VISION_API_KEY === key) validateEndpoint(ai.b1Vision.baseUrl);
   validateEndpoint(a2.visionBaseUrl);
   validateEndpoint(a2.videoBaseUrl,true);
-  const b1 = config.b1;
-  if (process.argv.includes("--b1")) {
-    requireSecret(values,"QWENPAW_DATA_API_TOKEN");
-    if (!b1.sshConfig || !b1.snapshot || !b1.hostUrl) throw new Error("B1 缺少 SSH、快照配置或 Host 地址");
+  const { execution } = config.b1;
+  if (Boolean(execution) !== process.argv.includes("--b1")) throw new Error("b1.execution 与 b1 profile 必须同时启用");
+  const worker: Record<string, string> = {};
+  if (execution) {
+    const token = requireSecret(values, "B1_WORKER_TOKEN");
+    const apiKey = requireSecret(values, "B1_RESPONSES_API_KEY");
+    if (!b1WorkerTokenSchema.safeParse(token).success) throw new Error("B1_WORKER_TOKEN 格式不正确");
+    for (const [name, value] of Object.entries(values)) {
+      if (name !== "B1_WORKER_TOKEN" && value === token) throw new Error("B1_WORKER_TOKEN 须独立生成");
+    }
+    if (apiKey === key) validateEndpoint(execution.baseUrl);
+    worker.B1_WORKER_TOKEN = token;
+    worker.B1_RESPONSES_API_KEY = apiKey;
   }
   if (process.argv.includes("--online")) await checkAlibaba(key,ai.a1.baseUrl,ai.a1.model);
   const existing = process.argv.includes("--existing");
@@ -131,7 +140,16 @@ async function configure(): Promise<void> {
   const persistent = credentials(existing);
   const app = { A2_LIANJING_USERNAME: "nfc_agent_plaza", A2_LIANJING_PASSWORD: persistent.A2_LIANJING_PASSWORD };
   const { APP_AI_SECRET_KEY, APP_BOOTSTRAP_SECRET, APP_JWT_SECRET, POSTGRES_PASSWORD, LIANJING_DB_PASSWORD } = persistent;
-  emit(join(output,"web.env"), envBody({ ...values, ...app }));
+  const web: Record<string, string> = { ...app };
+  for (const name of webKeys) {
+    if (name === "B1_WORKER_TOKEN" && !execution) continue;
+    if (values[name]) web[name] = values[name];
+  }
+  emit(join(output, "web.env"), envBody(web));
+  // 关闭执行服务时清空上次派生的文件，旧挂载随服务停止释放。
+  const workerEnv = join(output, "b1-worker.env"), workerConfig = join(output, "b1-worker.json");
+  if (execution || existsSync(workerEnv)) emit(workerEnv, envBody(worker));
+  if (execution || existsSync(workerConfig)) emit(workerConfig, JSON.stringify(execution ?? {}));
   emit(join(output,"postgres.env"), envBody({ POSTGRES_PASSWORD, LIANJING_DB_PASSWORD }));
   emit(join(output,"lianjing-server.env"), envBody({
     APP_DATABASE_DSN: "host=lianjing-db port=5432 user=nfc_lianjing dbname=nfc_lianjing sslmode=disable TimeZone=Asia/Shanghai password=" + LIANJING_DB_PASSWORD,
@@ -143,10 +161,6 @@ async function configure(): Promise<void> {
   }));
   emit(join(output,"lianjing-check.env"),envBody(app));
   emit(join(output,"lianjing.json"),JSON.stringify(a2));
-  if (b1.snapshot && b1.sshConfig) {
-    emit(join(output,"snapshot.yaml"),JSON.stringify(b1.snapshot));
-    emit(join(output,"ssh_config"),b1.sshConfig+"\n");
-  }
   console.info("已按服务生成运行配置，未覆盖历史账号与凭据");
 }
 

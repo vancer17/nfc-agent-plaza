@@ -15,17 +15,27 @@ const modelConfigSchema = z
   })
   .strict();
 
-/** 单店或跨店资料连接。导出文件和快照套接字仅允许由部署方指定绝对路径。 */
-export const hostBindingSchema = z.strictObject({
-  datasourceId: z.string().trim().min(1),
-  dataFile: z.string().refine(isAbsolute),
-  socket: z.string().refine(isAbsolute).optional(),
-});
+/** 所有 B1 执行进程共享的并发上限，单进程槽位也受此约束。 */
+export const b1MaxConcurrency = 4;
 
-/** 经营资料与门店、门店组的绑定。供迁移校验与运行时选择复用。 */
-export const hostBindingsSchema = z.strictObject({
-  shops: z.record(z.string().min(1), hostBindingSchema).optional(),
-  groups: z.record(z.string().min(1), hostBindingSchema).optional(),
+/** 内部调度身份，独立于模型凭据。 */
+export const b1WorkerTokenSchema = z.string().regex(/^[A-Za-z0-9_.~+/=-]{32,256}$/);
+
+/** 执行进程与模型地址禁止携带认证参数，仅在本机回环允许明文传输。 */
+function validExecutionUrl(value: string): boolean {
+  const url = URL.parse(value);
+  return !!url && !url.username && !url.password && !url.search && !url.hash &&
+    (url.protocol === "https:" || (url.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(url.hostname)));
+}
+
+/** 部署渲染和执行入口共用同一套非敏感配置，禁止混入密钥或业务路径。 */
+const executionSchema = z.strictObject({
+  /** 供应商 Responses 根地址。 */
+  baseUrl: z.string().url().refine(validExecutionUrl),
+  /** 已验证支持按轮回传工具结果的模型。 */
+  model: z.string().trim().min(1).max(128),
+  /** 并行运行槽数，不含独立的笔记整理槽。 */
+  concurrency: z.number().int().min(1).max(b1MaxConcurrency).default(2),
 });
 
 /** 连镜的逻辑模型键同时用于渠道注册、验收和业务建单。 */
@@ -89,24 +99,10 @@ export const plazaConfigFileSchema = z
       .default({ a1: {}, a2Edit: {}, b1: {}, b1Vision: {}, b2: {} }),
     b1: z
       .object({
-        /** QwenPaw-Data Host 的本机或隧道地址。 */
-        hostUrl: z.string().url().optional(),
-        /** 单店数据源使用的门店标识。 */
-        hostShopId: z.string().min(1).optional(),
-        /** 远端经营资料标识。 */
-        hostDatasourceId: z.string().min(1).optional(),
-        /** 主机侧快照数据库。 */
-        hostDataFile: z.string().refine(isAbsolute).optional(),
-        /** 本地上传代理的监听套接字。 */
-        hostSnapshotSocket: z.string().refine(isAbsolute).optional(),
-        /** 多门店及门店组的显式授权。 */
-        hostBindings: hostBindingsSchema.optional(),
+        /** 显式配置时部署独立执行服务。 */
+        execution: executionSchema.optional(),
         /** 记忆服务所属门店。 */
         remeShopId: z.string().min(1).optional(),
-        /** SSH 客户端的非敏感转发策略。 */
-        sshConfig: z.string().trim().min(1).optional(),
-        /** 由快照代理负责校验具体监听器和接收端字段。 */
-        snapshot: z.strictObject({ sockets: z.record(z.string(), z.record(z.string(), z.unknown())) }).optional(),
         /** ReMe 本地记忆服务端口。 */
         remePort: z.coerce.number().int().min(1).max(65535).optional(),
       })
@@ -303,14 +299,7 @@ export function getServerRuntimeConfig() {
     b1: {
       /** Web 和 B1 执行进程独享的服务身份，只取自密钥环境。 */
       workerToken: workerToken() ?? null,
-      hostUrl: (env("B1_HOST_URL") ?? file.b1.hostUrl ?? "http://127.0.0.1:8766").replace(/\/+$/, ""),
-      token: env("QWENPAW_DATA_API_TOKEN") ?? null,
-      hostShopId: env("B1_HOST_SHOP_ID") ?? file.b1.hostShopId ?? null,
-      hostDatasourceId: env("B1_HOST_DATASOURCE_ID") ?? file.b1.hostDatasourceId ?? null,
-      hostDataFile: env("B1_HOST_DATA_FILE") ?? file.b1.hostDataFile ?? null,
-      hostSnapshotSocket: env("B1_HOST_SNAPSHOT_SOCKET") ?? file.b1.hostSnapshotSocket ?? null,
-      hostBindings: env("B1_HOST_BINDINGS") ?? (file.b1.hostBindings ? JSON.stringify(file.b1.hostBindings) : ""),
-      remeShopId: env("B1_REME_SHOP_ID") ?? file.b1.remeShopId ?? env("B1_HOST_SHOP_ID") ?? file.b1.hostShopId ?? null,
+      remeShopId: env("B1_REME_SHOP_ID") ?? file.b1.remeShopId ?? null,
       remePort: envPort("B1_REME_PORT", file.b1.remePort ?? 2379),
     },
     maps: {
@@ -406,36 +395,26 @@ export function resetRuntimeConfigCache(): void {
   cachedFile = undefined;
 }
 
-/** 所有 B1 执行进程共享的并发上限，单进程槽位也受此约束。 */
-export const b1MaxConcurrency = 4;
-
 /** 校验执行服务身份，未安装执行进程时保留其他业务的读取能力。 */
 function workerToken(): string | undefined {
-  return z.string().regex(/^[A-Za-z0-9_.~+/=-]{32,256}$/).optional().parse(env("B1_WORKER_TOKEN"));
+  return b1WorkerTokenSchema.optional().parse(env("B1_WORKER_TOKEN"));
 }
 
-/** 内部服务与模型地址不允许携带认证参数，明文 HTTP 仅用于本机受控回环。 */
-function executionUrl(name: string): URL {
-  const url = new URL(z.url().parse(env(name)));
-  if (url.username || url.password || url.search || url.hash ||
-      (url.protocol !== "https:" && !(url.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(url.hostname)))) {
-    throw new Error(name + " 需要 HTTPS 或本地回环地址");
-  }
-  return url;
-}
-
-/** 独立的 B1 执行入口配置。执行进程无需加载 Web 的业务库、旧 Host 或其他 AI 密钥。 */
+/** 独立执行入口只读取专属配置与凭据，挂载配置和本地开发环境互斥。 */
 export function getB1WorkerConfig(): {
   origin: string; token: string; binary: string; concurrency: number; model: string; baseUrl: string; apiKey: string;
 } {
-  const web = executionUrl("B1_EXECUTION_URL");
+  const web = new URL(z.string().refine(validExecutionUrl).parse(env("B1_EXECUTION_URL")));
+  const path = env("B1_WORKER_CONFIG_FILE");
+  const settings = executionSchema.parse(path ? JSON.parse(readFileSync(path, "utf8")) : {
+    baseUrl: env("B1_RESPONSES_URL"), model: env("B1_RESPONSES_MODEL"),
+    concurrency: envInteger("B1_WORKER_CONCURRENCY", 2, 1, b1MaxConcurrency),
+  });
   if (web.pathname !== "/") throw new Error("B1_EXECUTION_URL 应为工作台内部源站");
   return {
     origin: web.origin, token: z.string().parse(workerToken()),
     binary: z.string().refine(isAbsolute).parse(env("B1_CODEX_BINARY")),
-    concurrency: envInteger("B1_WORKER_CONCURRENCY", 2, 1, b1MaxConcurrency),
-    model: z.string().min(1).max(128).parse(env("B1_RESPONSES_MODEL")),
-    baseUrl: executionUrl("B1_RESPONSES_URL").href.replace(/\/+$/, ""),
+    ...settings, baseUrl: settings.baseUrl.replace(/\/+$/, ""),
     apiKey: z.string().min(1).parse(env("B1_RESPONSES_API_KEY")),
   };
 }

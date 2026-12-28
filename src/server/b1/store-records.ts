@@ -38,8 +38,6 @@ export function readBusinessRecords(
   ];
   const clippedHour = !hourly || hourly.开始 !== window.start || hourly.结束 !== window.end;
   const clippedDay = !daily || daily.开始 !== window.start || daily.结束 !== window.end;
-  // 存量快照首次刷新之前缺少提交日，不能把后续提交计入历史窗口。全部完成升级后可移除此判断。
-  const datedTasks = db.prepare("SELECT 1 FROM pragma_table_info('task_activity') WHERE name='local_submit_date'").get();
   if (clippedHour) limitations.push("点位访问只能按北京时间完整小时统计，不足一小时的边界未计入。");
   if (clippedDay) limitations.push("反馈、会员和评价任务只有按日汇总，未计入不完整的北京时间自然日。");
   const visitSummary: string[] = [];
@@ -80,12 +78,10 @@ export function readBusinessRecords(
         sources.add("会员");
         members.push({ 门店: name, 点位: row.point_label, 新会员卡: row.cards, 选择每周: row.weekly });
       }
-      const submitted = datedTasks
-        ? "SUM(CASE WHEN local_submit_date>=local_start_date AND local_submit_date<? THEN tasks_submitted ELSE 0 END)"
-        : "NULL";
       for (const row of shopQuery(db, "task_activity", id,
-        "point_label,SUM(tasks_started) started," + submitted + " submitted",
-        "local_start_date>=? AND local_start_date<? GROUP BY point_label", datedTasks ? [dates[1], ...dates] : dates)) {
+        `point_label,SUM(tasks_started) started,
+          SUM(CASE WHEN local_submit_date>=local_start_date AND local_submit_date<? THEN tasks_submitted ELSE 0 END) submitted`,
+        "local_start_date>=? AND local_start_date<? GROUP BY point_label", [dates[1], ...dates])) {
         sources.add("评价任务");
         tasks.push({ 门店: name, 点位: row.point_label, 已开始: row.started, 已提交评价: row.submitted });
       }
@@ -93,9 +89,7 @@ export function readBusinessRecords(
     stores.push({ 门店: name, 有记录: [...sources] });
     if (sources.size) observed++;
   }
-  const undated = !datedTasks && tasks.length > 0;
-  if (undated) limitations.push("旧快照缺少评价提交日期，仅可核对启动数，请刷新快照后再查提交数。");
-  const partial = undated || observed < shops.size || (clippedHour && visits.length > 0)
+  const partial = observed < shops.size || (clippedHour && visits.length > 0)
     || (clippedDay && feedback.length + members.length + tasks.length > 0);
   let summary = !observed ? "该时段没有可核实的经营记录。" : partial ? "仅部分时段或门店有可统计的记录。" : "已读取该时段的经营记录。";
   if (hourly && visitSummary.length) {

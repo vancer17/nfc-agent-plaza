@@ -123,7 +123,6 @@ export const reportSchema = z.strictObject({
     "xlsx",
   ])).optional(),
   title: nonblank, fileName: nonblank.optional(), html: z.boolean(), excel: z.boolean(),
-  workbookPreview: z.string().regex(/^\/api\/merchant\/shops\/[^/]+\/diagnosis\/workspace\?/).optional(),
 });
 /** 会话只展示服务端已确认的报告。 */
 export type ChatReport = z.infer<typeof reportSchema>;
@@ -132,13 +131,9 @@ export type ChatReport = z.infer<typeof reportSchema>;
 const progressKind = z.enum([
   /** 工具执行。 */
   "tool",
-  /** 已公开的计划。 */
-  "plan",
   /** 分析阶段。 */
   "stage",
 ]);
-/** 会话实况与历史中进度条目的展示方式。 */
-export type ProgressKind = z.infer<typeof progressKind>;
 
 /** 单店现场资料的公开形态由各自领域定义。 */
 export type FieldEvidence = B1MapResult | FieldPhotoEvidence | ReviewEvidence;
@@ -224,22 +219,21 @@ const fieldEvidence: z.ZodType<FieldEvidence> = z.discriminatedUnion("kind", [
 export const chatEventSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("session"), sessionId: nonblank, supplement: supplementSchema.optional(), workspaceFileIds: distinctIds.optional() }),
   z.strictObject({
-    type: z.literal("progress"), text: z.string(), kind: progressKind.optional(),
-    tool: z.string().optional(), clearDraft: z.boolean().optional(),
+    type: z.literal("progress"), text: z.string(), kind: progressKind,
   }),
   z.strictObject({ type: z.literal("noteProposal"), proposal: noteProposalSchema }),
   z.strictObject({ type: z.literal("source"), source: sourceSchema }),
   z.strictObject({ type: z.literal("evidence"), text: z.string(), evidence: fieldEvidence }),
   z.strictObject({ type: z.literal("delta"), text: z.string() }),
-  z.strictObject({ type: z.literal("answer"), text: z.string(), turnId: nonblank, archiveWarning: z.string().optional() }),
+  z.strictObject({ type: z.literal("answer"), text: z.string(), turnId: nonblank }),
   z.strictObject({
     type: z.literal("done"), text: z.string(), turnId: nonblank.optional(),
-    archiveWarning: z.string().optional(), report: reportSchema.nullish(),
+    report: reportSchema.nullish(),
   }),
   clarificationSchema.safeExtend({ report: reportSchema.nullish(), turnId: nonblank.optional(), type: z.literal("clarification"), text: nonblank }),
   z.strictObject({
     type: z.literal("error"), report: reportSchema.nullish(), turnId: nonblank.optional(), text: nonblank, code: nonblank.optional(),
-    retryClarificationId: nonblank.optional(), partialText: z.string().optional(),
+    partialText: z.string().optional(),
   }),
 ]);
 /** 单店、跨店及恢复订阅共用的可见业务事件。 */

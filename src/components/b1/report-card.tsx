@@ -70,9 +70,8 @@ export function ReportCard({ shopId, sessionId, turnId, report: initial, answer 
     {html ? <button type="button" className={styles.primary} aria-label={"查看图文报告：" + fileName} onClick={
       /** 保留侧栏预览能力，仅向预览页提供已归档格式。 */
       (): void => openPreview ? openPreview({ title: report.title, url: base, excel }) : setOpen(true)
-    }>{label}</button> : excel ? <a className={styles.primary} href={report.workbookPreview ?? base + "&format=xlsx"}
-      target={report.workbookPreview ? "_blank" : undefined} rel="noreferrer" download={report.workbookPreview ? undefined : true}
-      aria-label={(report.workbookPreview ? "预览 " : "下载 ") + fileName}>{label}</a>
+    }>{label}</button> : excel ? <a className={styles.primary} href={base + "&format=xlsx"} download
+      aria-label={"下载 " + fileName}>{label}</a>
       : <div className={styles.primary}>{label}</div>}
     {(html || excel) && <button type="button" className={styles.exportButton} aria-label="报告下载选项"
       title="下载报告" aria-expanded={downloads} onClick={

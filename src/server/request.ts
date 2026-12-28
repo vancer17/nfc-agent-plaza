@@ -1,8 +1,12 @@
 /** 服务端请求的同源校验、业务错误与流式大小限制。 */
 /** 可直接展示给顾客的请求错误。 */
 export class RequestError extends Error {
-  constructor(public readonly status: number, message: string) {
+  readonly status: number;
+
+  /** 保留状态码，供路由与离线维护命令共同识别。 */
+  constructor(status: number, message: string) {
     super(message);
+    this.status = status;
   }
 }
 

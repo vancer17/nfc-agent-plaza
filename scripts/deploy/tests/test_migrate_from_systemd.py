@@ -85,7 +85,7 @@ class MigrationTests(unittest.TestCase):
         self.env.write_text(
             "ALIBABA_API_KEY='fake+demo=1'\nDEMO_MERCHANT_OWNER=owner\nDEMO_CONTENT_OWNER=legacy\n"
             "A1_LLM_TIMEOUT_MS=6500\nMONITOR_GATEWAY_RTSP_PORT=21999\nB1_OSM_FALLBACK=0\n"
-            f"B1_HOST_DATA_FILE={self.single}\nB1_HOST_SHOP_ID=shop1\nB1_HOST_DATASOURCE_ID=one\n"
+            f"B1_REME_SHOP_ID=shop2\nB1_HOST_DATA_FILE={self.single}\nB1_HOST_SHOP_ID=shop1\nB1_HOST_DATASOURCE_ID=one\n"
             f"B1_HOST_BINDINGS='{json.dumps(bindings)}'\nB1_HOST_SNAPSHOT_SOCKET=/run/plaza-b1-upload.sock\n"
         )
         (self.a2.parent / "clip.mp4").write_bytes(b"test-media")
@@ -135,16 +135,12 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(values["security"]["demoMerchantOwner"], "owner")
         self.assertEqual(values["ai"]["a1"]["timeoutMs"], 6500)
         self.assertIs(values["maps"]["osmFallback"], False)
-        self.assertEqual(values["b1"]["hostDataFile"], "/var/lib/plaza/b1-data/single.sqlite")
-        self.assertEqual(values["b1"]["hostBindings"]["groups"]["owner-group"], {
-            "socket": "/run/plaza-b1/group.sock", "datasourceId": "grp",
-            "dataFile": "/var/lib/plaza/b1-data/groups/all.sqlite",
-        })
+        self.assertEqual(values["b1"], {"remePort": 2379, "remeShopId": "shop2"})
+        self.assertFalse((self.state / "b1-data").exists())
         self.assertFalse((self.state / "shop-data/b1").exists())
         self.assertFalse((self.state / "shop-data/monitor/config.json").exists())
         self.assertEqual((self.state / "a2-data/clip.mp4").read_bytes(), b"test-media")
-        for path in ("shop-data/monitor/traffic.sqlite", "a2-data/projects.sqlite",
-                     "b1-data/single.sqlite", "b1-data/groups/all.sqlite"):
+        for path in ("shop-data/monitor/traffic.sqlite", "a2-data/projects.sqlite"):
             with closing(sqlite3.connect(self.state / path)) as db:
                 self.assertEqual(db.execute("SELECT id FROM samples").fetchall(), [(9001,)])
         with closing(sqlite3.connect(self.state / "shop-data/shops.sqlite")) as db:
@@ -162,17 +158,12 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(MigrationError, "空目标"):
             main(self.args)
 
-    def test_refuses_unsupported_scope_and_path(self) -> None:
-        """阻止按裸机位编号覆盖第二家店，拒绝把外部路径默认为已复制的 B1 文件。"""
+    def test_refuses_unsupported_scope(self) -> None:
+        """阻止按裸机位编号覆盖第二家店。"""
         self.private["sources"].append({**self.private["sources"][0], "shopId": "shop2"})
         self.monitor.write_text(json.dumps(self.private))
         with self.assertRaisesRegex(MigrationError, "一个门店"):
             main([*self.args, "--shop-id", "shop1"])
-        self.private["sources"].pop()
-        self.monitor.write_text(json.dumps(self.private))
-        self.env.write_text(self.env.read_text().replace(str(self.group), "/tmp/unmapped.sqlite"))
-        with self.assertRaisesRegex(MigrationError, "data/b1"):
-            main(self.args)
         self.assertFalse((self.config / "secrets").exists())
         self.assertFalse((self.state / "runtime").exists())
 

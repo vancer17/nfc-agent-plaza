@@ -1,5 +1,24 @@
-/** B1 经营笔记的商户确认卡。工具参数不包含决定、摘要、有效期或发布回执。 */
+/** B1 经营笔记的版本、来源和商户确认卡。工具参数不包含决定、摘要、有效期或发布回执。 */
 import { z } from "zod";
+
+/** 每版笔记按录入顺序保存的原话，最近一次更正位于末尾。 */
+export const noteSourcesSchema = z.array(z.object({
+  text: z.string(), at: z.string().nullable(), sessionId: z.string().nullable(), turnId: z.string().nullable(),
+})).min(1);
+
+/** 已核实的经营者原话。来源会话不可见时仅保留原文和时间，不再提供跳转编号。 */
+export type NoteSource = z.infer<typeof noteSourcesSchema>[number];
+
+/** 商户可查阅的一个已发布版本，包含全部历次原话和该版的工作区文件编号。 */
+export interface OperatingNote {
+  id: string;
+  title: string;
+  body: string;
+  revision: number;
+  updatedAt: string;
+  workspaceFileId: string;
+  sources: NoteSource[];
+}
 
 /** 商户主动提供的单段原话，只允许本轮消息中可逐字核验的内容。 */
 export const noteQuoteSchema = z.string().trim().min(1).max(4000);

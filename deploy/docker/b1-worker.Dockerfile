@@ -1,0 +1,37 @@
+# syntax=docker/dockerfile:1.7
+# B1 独立执行镜像只携带任务协议、MCP 客户端和固定版本的原生程序，不包含站点源码和业务库。
+
+FROM node:24-bookworm-slim AS dependencies
+WORKDIR /app
+COPY package.json package-lock.json ./
+# 沿用工作台锁文件，仅安装执行入口直接使用的三个包和它们的生产依赖。
+RUN node -p 'const d = require("./package.json").dependencies; JSON.stringify({type: "module", dependencies: {zod: d.zod, yaml: d.yaml, "@modelcontextprotocol/sdk": d["@modelcontextprotocol/sdk"]}})' > worker.json \
+    && mv worker.json package.json \
+    && npm ci --ignore-scripts --omit=dev --no-audit --no-fund
+# 仅解包 linux/amd64 的原生 codex，固定 npm 完整性摘要并附带对应的上游许可。
+RUN archive="$(npm pack --silent --ignore-scripts @openai/codex@0.180.0-linux-x64)" \
+    && echo "27834356eb39a264c22bea2737e6bc28551c5e63f675d737141fc53e292b1907c8539789c8c67fe60bb96efa78f7ef696dbbf1d98c0ee950ccaa64fe6ab73242  $archive" | sha512sum -c - \
+    && tar -xzf "$archive" --strip-components=4 package/vendor/x86_64-unknown-linux-musl/bin/codex
+ADD --checksum=sha256:d17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc https://raw.githubusercontent.com/openai/codex/rust-v0.180.0/LICENSE /app/LICENSE
+ADD --checksum=sha256:9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915 https://raw.githubusercontent.com/openai/codex/rust-v0.180.0/NOTICE /app/NOTICE
+
+FROM node:24-bookworm-slim AS runtime
+# systemd 只提供沙箱回环的两个套接字工具，容器 PID 1 由 tini 管理。
+RUN apt-get update \
+    && apt-get install --no-install-recommends -y bubblewrap ca-certificates curl systemd tini tzdata \
+    && rm -rf /var/lib/apt/lists/* \
+    && test -x /usr/bin/systemd-socket-activate && test -x /usr/lib/systemd/systemd-socket-proxyd
+WORKDIR /app
+COPY --from=dependencies /app/node_modules ./node_modules
+COPY --from=dependencies /app/package.json ./
+COPY --from=dependencies --chmod=0555 /app/codex /opt/codex/codex
+COPY --from=dependencies --chmod=0444 /app/LICENSE /app/NOTICE /opt/codex/
+COPY scripts/b1-worker/run.mts scripts/b1-worker/probe.mts ./scripts/b1-worker/
+COPY scripts/deploy/secrets.mts ./scripts/deploy/
+COPY src/config/runtime.ts ./src/config/
+COPY src/domain/b1/execution.ts ./src/domain/b1/
+COPY src/server/b1/executor.ts src/server/b1/app-server.ts src/server/b1/app-server-protocol.ts ./src/server/b1/
+COPY src/test/b1-responses.ts ./src/test/
+ENV TZ=Asia/Shanghai NODE_ENV=production B1_CODEX_BINARY=/opt/codex/codex
+USER 1000:1000
+ENTRYPOINT ["/usr/bin/tini", "--", "node", "scripts/b1-worker/run.mts"]
