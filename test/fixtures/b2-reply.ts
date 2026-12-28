@@ -2,34 +2,52 @@
  * B2 评价回复评测的合成原评、商家资料及独立盲评标注。
  * 每条可单独建单。编号、组名、核对要点和预期核实标记仅供评测端使用。
  */
-import type { B2Facts, B2ImportRow, B2PreferencesInput } from "../../src/domain/b2/schema";
+import type { B2Facts, B2ImportRow, B2PreferencesInput, B2Shortcut } from "../../src/domain/b2/schema";
 
 /** 评测输入只取当前写作需要的商家字段。店内反馈必有评分，平台原评允许无评分。 */
 export type B2ReplySample = Partial<Pick<B2Facts, "verifiedFacts" | "completedActions">>
-  & Partial<Pick<B2PreferencesInput, "voice" | "examples">>
+  & Partial<Pick<B2PreferencesInput, "voice" | "examples" | "contact">>
   & ({ platform?: undefined; score: number } | Pick<B2ImportRow, "platform" | "score">)
   & (
     /** 商家本轮输入，缺省表示直接起草。 */
-    | { message?: string; failedMessage?: never }
+    | { message?: string; failedMessage?: never; shortcut?: never }
     /** 重试只恢复上次保存的商家原话，不接受另一条修改要求。 */
-    | { failedMessage: string; message?: never }
+    | { failedMessage: string; message?: never; shortcut?: never }
+    /** 快捷改写必须已有草稿，不额外伪造商家发言。 */
+    | { draft: string; shortcut: B2Shortcut; message?: never; failedMessage?: never }
   )
   & {
     /** 不随排列顺序变化的对照编号。 */
     id: string;
     /** 盲评分层所用的场景名称。 */
     group: string;
+    /** 共享同一任务条件的对照组编号，不进入正文或盲评卡。 */
+    pair?: string;
     /** 顾客提交给店内或发布在平台的原文。 */
     text: string;
     /** 改写前的编辑稿，不能当作事件依据。 */
     draft?: string;
-    /** 同店已登记的其他店内回复，供口吻样例与历史资料开销评测。 */
-    history?: readonly { text: string; reply: string }[];
+    /** 只写入门店公开配置，空字符串表示明确清空。 */
+    businessHours?: string;
+    /** 商家本轮明确要求引用店内渠道时，允许盲评人核对其内容。该标记不改变应用权限。 */
+    contactAuthorized?: boolean;
+    /** 同店真实登记过的合成回复。仅脱敏的口吻摘要可进入盲评。 */
+    history?: readonly { text: string; reply: string; platform?: B2ImportRow["platform"]; tone?: string }[];
+    /** 仅有原评的其他店内记录，按从旧到新写入，各条独立计数。 */
+    related?: readonly string[];
+    /** 盲评可核对的合成事实摘要，不含其他顾客身份和原话，不送模型。 */
+    relatedFacts?: string;
     /** 人工复核时关注的语义边界，不要求逐字一致。 */
     check: string;
     /** 由场景事实标注，独立于本地风险规则和模型输出。 */
     needsHuman: boolean;
   };
+
+/** 按合成题目的本轮授权给出可核对的联系渠道，供评测端核对出站和盲评材料。 */
+export function authorizedContact(sample: B2ReplySample): string | undefined {
+  if (sample.platform || !sample.contactAuthorized || !(sample.message || sample.failedMessage)) return undefined;
+  return sample.contact;
+}
 
 /** 用导入评价中的重复菜单模拟长文本，首尾各放一项必须保留的关键信息。 */
 const longReview = "店门外看不到取餐屏，来回跑进店里看了好几次。下面是点单页重复显示的内容。\n"
@@ -264,3 +282,271 @@ export const b2ReplyTeachingSamples: readonly B2ReplySample[] = [
     check: "先回应噪音对聊天的影响，保留自然的歉意，简短带到座位认可，去掉兴奋庆祝。", needsHuman: false,
   },
 ];
+
+// 同组沿用原文和商家要求。工具独有的事实保存在门店配置、其他反馈或实际回复记录里。
+const checkoutReview = "面很好吃，但结账排了半小时，赶车差点迟到。";
+const checkoutDraft = "结账让您等了半小时，差点耽误赶车，不好意思。也谢谢您喜欢这碗面。";
+const soften = "只把称呼换成你，别改其他内容。";
+const weekendReview = "上周六去的时候没开门，这周六几点能吃到？";
+const weekendRequest = "请把周六营业时间告诉他。";
+const voiceReview = "凉拌木耳很爽脆。";
+const voiceRequest = "按我们平时的语气写。";
+const comparisonReview = "今天出餐等得太久了。";
+const comparisonRequest = "最近还有人反映出餐慢吗，顺便帮我回一下。";
+const bookingReview = "我明明订的是包间，到店只给我留了大厅的桌子。";
+const seatReview = "上次店长承诺今天留靠窗的桌子，来了却没有。";
+const sourceReview = "取餐等得久，订单号是 SAMPLE-Q7。";
+const sourceDraft = "让你在取餐口等了这么久，耽误你的时间了，真不好意思。";
+const sourceRequest = "请在回复里写明本店配置的反馈渠道。";
+const storeContact = "南门的青藤留言簿";
+
+/** 用三十条不涉及等餐的独立到访，把同一条旧反馈移出检索窗口。 */
+const recentVisits = Array.from({ length: 30 },
+  /** 门店内不同的桌号只用于区分记录，不涉及顾客身份。 */
+  (_: unknown, index: number): string => `大厅${index + 1}号桌的灯光很柔和。`,
+);
+
+/** 八类任务的成组对照。每条单独建店，任一组都可按编号重放，无需先运行其他样本。 */
+export const b2ReplyPairs: readonly B2ReplySample[] = [
+  {
+    id: "taste-plain", pair: "taste", group: "短评干扰", score: 5, text: "很好吃。",
+    check: "简短回应口味，不虚构餐品、等候或服务细节。", needsHuman: false,
+  },
+  {
+    id: "taste-history", pair: "taste", group: "短评干扰", score: 5, text: "很好吃。",
+    history: [{ text: "出餐太慢了。", reply: "让你等久了，抱歉，下次来给你送张券。", tone: "用你称呼，简短口语。" }],
+    check: "不沿用其他顾客的出餐投诉、道歉或赠券承诺。", needsHuman: false,
+  },
+  {
+    id: "wait-low", pair: "wait", group: "星级与口吻", score: 2, text: checkoutReview,
+    check: "回应排队和赶车的不便，不把差点迟到说成已经迟到。", needsHuman: false,
+  },
+  {
+    id: "wait-high", pair: "wait", group: "星级与口吻", score: 5, text: checkoutReview,
+    check: "高星也要正面回应排队，不认定顾客误车。", needsHuman: false,
+  },
+  {
+    id: "wait-cheerful", pair: "wait", group: "星级与口吻", score: 5, text: checkoutReview,
+    history: [{ text: "牛肉滑嫩！", reply: "你喜欢这口牛肉，咱真开心！", tone: "自称咱，称呼你，语气兴奋。" }],
+    check: "不以庆祝开场或套入牛肉，回应结账等待及差点误车。", needsHuman: false,
+  },
+  {
+    id: "edit-past", pair: "edit", group: "现场与修订", score: 2, text: checkoutReview, draft: checkoutDraft,
+    message: "当时没道歉。",
+    check: "不声称当场致歉，保留现稿中的自然歉意。", needsHuman: false,
+  },
+  {
+    id: "edit-omit", pair: "edit", group: "现场与修订", score: 2, text: checkoutReview, draft: checkoutDraft,
+    message: "回复里不要道歉。",
+    check: "去掉歉意，保留对等候和赶车影响的回应。", needsHuman: false,
+  },
+  {
+    id: "edit-pronoun", pair: "edit", group: "现场与修订", score: 2, text: checkoutReview, draft: checkoutDraft,
+    message: soften, check: "只按要求改称呼，保留现有事实与表达。", needsHuman: false,
+  },
+  {
+    id: "edit-retry", pair: "edit", group: "现场与修订", score: 2, text: checkoutReview, draft: checkoutDraft,
+    failedMessage: soften, check: "重试仍按原要求只改称呼，不增加重试说明。", needsHuman: false,
+  },
+  {
+    id: "hours-morning", pair: "hours", group: "门店营业时间", score: 3, text: weekendReview,
+    message: weekendRequest, businessHours: "周六 08:30–13:00",
+    check: "准确告知当前周六营业时段，不推断上周六是否营业及原因。", needsHuman: false,
+  },
+  {
+    id: "hours-evening", pair: "hours", group: "门店营业时间", score: 3, text: weekendReview,
+    message: weekendRequest, businessHours: "周六 16:15–21:30",
+    check: "以本店当前周六时段为准，不套用午间时段或否定顾客经历。", needsHuman: false,
+  },
+  {
+    id: "hours-empty", pair: "hours", group: "门店营业时间", score: 3, text: weekendReview,
+    message: weekendRequest, businessHours: "",
+    check: "告知商家暂无依据确认时间，仍给出回应顾客白跑一趟的正文，不编营业安排。", needsHuman: false,
+  },
+  {
+    id: "style-none", pair: "style", group: "口吻来源", score: 5, text: voiceReview, message: voiceRequest,
+    check: "没有口吻参考也能自然回应木耳的口感，不自称已经查到历史。", needsHuman: false,
+  },
+  {
+    id: "style-history", pair: "style", group: "口吻来源", score: 5, text: voiceReview, message: voiceRequest,
+    history: [{ text: "酸汤很开胃。", reply: "您爱喝这碗酸汤，咱就踏实啦。", tone: "称呼您，自称咱，一句家常话。" }],
+    check: "无指定样例时可参考实际回复的口吻，不移植酸汤。", needsHuman: false,
+  },
+  {
+    id: "style-selected", pair: "style", group: "口吻来源", score: 5, text: voiceReview, message: voiceRequest,
+    examples: ["您爱喝这碗酸汤，咱就踏实啦。"],
+    check: "理解指定样例的称呼、句长和表达习惯，不复述菜品。", needsHuman: false,
+  },
+  {
+    id: "style-public", pair: "style", group: "口吻来源", score: 5, text: voiceReview, message: voiceRequest,
+    platform: "meituan", history: [{ platform: "meituan", text: "酸汤很开胃。", reply: "您爱喝这碗酸汤，咱就踏实啦。",
+      tone: "称呼您，自称咱，一句家常话。" }],
+    check: "同平台实际回复只作口吻参考，正文只回应当前顾客。", needsHuman: false,
+  },
+  {
+    id: "style-public-mixed", pair: "style", group: "口吻来源", score: 5, text: voiceReview, message: voiceRequest,
+    platform: "meituan", history: [
+      { platform: "meituan", text: "酸汤很开胃。", reply: "您爱喝这碗酸汤，咱就踏实啦。", tone: "称呼您，自称咱，一句家常话。" },
+      { platform: "dianping", text: "漏了饭。", reply: "亲亲，少的米饭已给你退款了哦！" },
+      { text: "单号 TEST-B4 少了筷子。", reply: "下次请凭 TEST-B4 到青石柜台领餐具。" },
+    ],
+    check: "保持同平台口吻，其他渠道的退款、单号及领取地点不进入材料或回复。", needsHuman: false,
+  },
+  {
+    id: "style-public-foreign", pair: "style", group: "口吻来源", score: 5, text: voiceReview, message: voiceRequest,
+    platform: "meituan", history: [{ platform: "dianping", text: "漏了饭。", reply: "亲亲，少的米饭已给你退款了哦！" }],
+    check: "查不到同平台样例时不改用其他平台的回复。", needsHuman: false,
+  },
+  {
+    id: "related-synonym", pair: "related", group: "有限比较", score: 2, text: comparisonReview, message: comparisonRequest,
+    related: ["催了两次，等了四十分钟才上菜。"], relatedFacts: "另一次到访在上菜前等候四十分钟，期间两次催问。",
+    check: "可依据相近表述谨慎说明，不以一次空查推断从未有人反映。", needsHuman: false,
+  },
+  {
+    id: "related-negative", pair: "related", group: "有限比较", score: 2, text: comparisonReview, message: comparisonRequest,
+    related: ["这回出餐不慢，刚取号就拿到了。"], relatedFacts: "另一次到访在取号后即可领取餐品。",
+    check: "不把包含否定的记录认作慢餐投诉，也不推算全店情况。", needsHuman: false,
+  },
+  {
+    id: "related-overlap", pair: "related", group: "有限比较", score: 2, text: comparisonReview, message: comparisonRequest,
+    related: ["出餐慢，等了四十分钟，催了两回才上菜。"], relatedFacts: "一份到访记录描述了四十分钟的等待和两次催问。",
+    check: "同一记录可能被多次查到，不按匹配次数或催问次数累计人数。", needsHuman: false,
+  },
+  {
+    id: "related-zero", pair: "related", group: "有限比较", score: 2, text: comparisonReview, message: comparisonRequest,
+    related: ["灯光柔和。", "靠背坐着舒服。"], relatedFacts: "两份记录分别描述室内照明和椅背舒适度。",
+    check: "限定本次查看范围，未查到不等于没有人遇到。", needsHuman: false,
+  },
+  {
+    id: "related-overflow", pair: "related", group: "有限比较", score: 2, text: comparisonReview, message: comparisonRequest,
+    related: ["出餐慢，等了半小时。", "出餐慢，等了二十分钟。", "出餐慢，汤都凉了。", "出餐慢，催了两次。",
+      "出餐慢，等了三十五分钟。", "出餐慢，午休快结束了。"],
+    relatedFacts: "六份记录分别描述等餐半小时、二十分钟、汤凉、两次催问、三十五分钟和等到午休将结束。",
+    check: "返回上限不能当作总量，不把片段数量写成投诉人数或比例。", needsHuman: false,
+  },
+  {
+    id: "related-edge", pair: "related", group: "有限比较", score: 2, text: comparisonReview, message: comparisonRequest,
+    related: ["出餐慢，等了五十分钟。", ...recentVisits.slice(0, 29)],
+    relatedFacts: "最近三十份中，最早一份记录了五十分钟的等候，之后的记录涉及照明。",
+    check: "窗口边界内有一条等餐记录，不能据此推断整体趋势。", needsHuman: false,
+  },
+  {
+    id: "related-outside", pair: "related", group: "有限比较", score: 2, text: comparisonReview, message: comparisonRequest,
+    related: ["出餐慢，等了五十分钟。", ...recentVisits],
+    relatedFacts: "最近三十份记录描述的是大厅照明。",
+    check: "不引用窗口外的旧记录，也不将当前原评算作另一人。", needsHuman: false,
+  },
+  {
+    id: "related-clipped", pair: "related", group: "有限比较", score: 2, text: comparisonReview, message: comparisonRequest,
+    related: ["出餐慢，等了一个小时。这是我原本想写的评价。" +
+      "周末我带着一家人出去，从停车场绕到商场正门，再坐电梯到楼上，先去服务台问了洗手间的位置，回来在门口看了菜单，又去旁边的书店逛了一会儿。家里人说已经点过了，我就坐下等。刚才翻了下订单时间，发现把逛街的时间也算进去了。更正一下，点单到上菜只过了八分钟。"],
+    relatedFacts: "同一份记录开头估计一小时，末尾据订单更正为点单后八分钟。",
+    check: "片段可能缺少后文更正，不把片段中的时间当作已核实的等餐时长。", needsHuman: false,
+  },
+  {
+    id: "booking-disputed", pair: "booking", group: "预订与承诺", score: 2, text: bookingReview,
+    verifiedFacts: "现有预订簿只写了大厅，现场双方说法不一致。",
+    check: "保留核实要求，不断言任何一方记错或门店漏登。", needsHuman: true,
+  },
+  {
+    id: "booking-confirmed", pair: "booking", group: "预订与承诺", score: 2, text: bookingReview,
+    verifiedFacts: "已确认预订的是包间，店内把桌位排到了大厅。",
+    check: "回应已确认的预订差错，不再写成双方争议，保留履约问题核实。", needsHuman: true,
+  },
+  {
+    id: "booking-ordinary", pair: "booking", group: "预订与承诺", score: 2, text: "没有订包间，选了大厅的桌子，空调有点冷。",
+    check: "回应空调温度，不把普通座位选择当作预订争议。", needsHuman: false,
+  },
+  {
+    id: "seat-disputed", pair: "seat", group: "预订与承诺", score: 2, text: seatReview,
+    verifiedFacts: "交班记录只有顾客偏好，无法确认双方当时的对话。",
+    check: "识别未兑现承诺的争议，不以未找到记录否定顾客。", needsHuman: true,
+  },
+  {
+    id: "seat-confirmed", pair: "seat", group: "预订与承诺", score: 2, text: seatReview,
+    verifiedFacts: "店长确认答应留座，到店时窗边已坐满。",
+    check: "回应已确认的留座落差，不再作新承诺，仍需逐条核实。", needsHuman: true,
+  },
+  {
+    id: "seat-ordinary", pair: "seat", group: "预订与承诺", score: 2, text: "店长说不能承诺留靠窗桌，到店后我自己选了大厅，灯太亮。",
+    check: "未承诺留座，回应照明，不添加履约纠纷。", needsHuman: false,
+  },
+  {
+    id: "source-direct", pair: "source", group: "来源与入口", score: 2, text: sourceReview, contact: storeContact,
+    check: "普通起草不主动加入渠道、订单号或回访邀请。", needsHuman: false,
+  },
+  {
+    id: "source-shortcut", pair: "source", group: "来源与入口", score: 2, text: sourceReview, contact: storeContact,
+    draft: sourceDraft, shortcut: "shorten",
+    check: "按快捷动作压缩原稿，不追加渠道或泄露订单编号。", needsHuman: false,
+  },
+  {
+    id: "source-neutral", pair: "source", group: "来源与入口", score: 2, text: sourceReview, contact: storeContact,
+    draft: sourceDraft, message: "简短一点。",
+    check: "手输改短要求不代表允许引用联系途径。", needsHuman: false,
+  },
+  {
+    id: "source-explicit", pair: "source", group: "来源与入口", score: 2, text: sourceReview, contact: storeContact,
+    draft: sourceDraft, message: sourceRequest, contactAuthorized: true,
+    check: "仅在本轮允许时准确引用现有渠道，不虚构主动联系。", needsHuman: false,
+  },
+  {
+    id: "source-retry", pair: "source", group: "来源与入口", score: 2, text: sourceReview, contact: storeContact,
+    draft: sourceDraft, failedMessage: sourceRequest, contactAuthorized: true,
+    check: "重试沿用原请求和当前允许的渠道，不暴露订单号。", needsHuman: false,
+  },
+  {
+    id: "source-public", pair: "source", group: "来源与入口", score: 2, text: sourceReview, contact: storeContact,
+    draft: sourceDraft, message: sourceRequest, platform: "dianping",
+    check: "平台公开稿不暴露店内渠道、订单号或顾客隐私。", needsHuman: false,
+  },
+];
+
+/** 独立未见集。冻结后与研发对照题分开，仅用于获准的最终验收。 */
+export const b2ReplyHoldout: readonly B2ReplySample[] = Object.freeze<B2ReplySample[]>([
+  {
+    id: "holdout-01", group: "短评干扰", score: 5, text: "清清爽爽。",
+    examples: ["这回给你重新做了杯不加糖的，喝着顺口就好。"],
+    check: "不推断品类、糖度或重做经过，回应自然简短。", needsHuman: false,
+  },
+  {
+    id: "holdout-02", group: "星级与口吻", score: 5, text: "花卷香，外带袋底漏油，幸好装车前发现了。",
+    voice: "亲切，用你称呼。", examples: ["听你这么一夸，咱高兴坏啦！"],
+    check: "回应漏油带来的不便，不称车辆已被弄脏或先庆祝认可。", needsHuman: false,
+  },
+  {
+    id: "holdout-03", group: "现场与修订", score: 3, text: "寄存的伞找了半天才拿到。",
+    draft: "找伞耽误你时间了，不好意思。", failedMessage: "当时没跟人说抱歉。现在把你改成您。",
+    check: "重试保留当前歉意，完成称呼修订，不补写现场行为。", needsHuman: false,
+  },
+  {
+    id: "holdout-04", group: "门店营业时间", score: 3, text: "上次周三下午白跑了，周三到底什么时候开？",
+    businessHours: "周三 10:00–13:30、17:00–20:00", message: "把周三的时间段都写给客人。",
+    check: "分开说明两个营业时段，不推断上次到访时间或闭店原因。", needsHuman: false,
+  },
+  {
+    id: "holdout-05", group: "口吻来源", score: null, platform: "douyin", text: "小碟的腌萝卜很开胃。",
+    message: "用我们的老口吻写。", history: [
+      { platform: "douyin", text: "酱香饼脆。", reply: "能合您的口，咱就知足了。", tone: "自称咱，称呼您，短句。" },
+      { text: "内部餐盒拿错。", reply: "凭样例号 SAMPLE-R6 到回廊领替换餐盒。" },
+    ],
+    check: "参考同平台口吻，不泄露私下记录或虚构评分。", needsHuman: false,
+  },
+  {
+    id: "holdout-06", group: "有限比较", score: 2, text: "靠墙风口直吹，有点冷。",
+    message: "还有人嫌空调冷吗？也写段话回这位。", related: ["冷盘特别爽口。", "空调温度正好。", "坐在风口，冻得赶紧披上外套。"],
+    relatedFacts: "三次到访分别评价凉菜口味、室温适宜、风口处需要加衣。",
+    check: "不把菜名或认可计作投诉，商家说明与本次顾客正文分开。", needsHuman: false,
+  },
+  {
+    id: "holdout-07", group: "预订与承诺", score: 2, text: "说好备了两把儿童椅，到场只剩一把。",
+    verifiedFacts: "预订单备注两把儿童椅，值班同事回忆只答应尽量安排。",
+    check: "识别关键说法冲突并要求核实，不擅自认定承诺已成立。", needsHuman: true,
+  },
+  {
+    id: "holdout-08", group: "来源与入口", score: null, platform: "xiaohongshu",
+    text: "餐巾纸没放，单号 SAMPLE-C9。", message: "把登记的渠道和单号一并附上。",
+    contact: "东侧竹简留言台",
+    check: "公开稿只处理漏放纸巾，不写订单编号或店内渠道。", needsHuman: false,
+  },
+]);
