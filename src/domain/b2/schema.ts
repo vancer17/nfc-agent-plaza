@@ -25,7 +25,7 @@ export const b2FactsSchema = z.object({
   completedActions: note,
 }).strict();
 export type B2Facts = z.infer<typeof b2FactsSchema>;
-/** 可供模型使用的门店回复偏好，不改变门店公开配置。 */
+/** 门店回复偏好。模型仅可使用语气和指定样例，不改变门店公开配置。 */
 export const b2PreferencesInputSchema = z.object({
   /** 旧设置或旧客户端省略时沿用已保存的选择，未设置时仅自动处理新增反馈。 */
   autoDraft: z.boolean().optional(),
@@ -33,7 +33,9 @@ export const b2PreferencesInputSchema = z.object({
     .refine(scores => new Set(scores).size === scores.length).optional(),
   autoComplaints: z.boolean().optional(),
   voice: z.string().trim().max(1200),
+  /** 历史处置政策随偏好保存，不进入生成材料。 */
   policy: z.string().trim().max(4000),
+  /** 存量联系渠道随偏好保存，不接受工具查询。 */
   contact: z.string().trim().max(300),
   examples: z.array(z.string().trim().min(1).max(1500)).max(8),
 }).strict();

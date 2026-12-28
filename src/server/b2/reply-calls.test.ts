@@ -140,24 +140,17 @@ it("预留前拦截其他端点和标注泄露，额度耗尽不发请求",
     expect(observed.steps).toEqual([]);
   });
 
-it("合成联系渠道未经本轮授权时在外发前拦截，授权后只统计是否出现",
-  /** 使用同一段带有合成标记的材料，区分获准的店内请求和受限的平台请求。 */
+it("店内和平台请求即使明确索取渠道也在出站前拦截存量配置",
+  /** 相同的合成标记只有在旧偏好中才存在，不能送到评测供应商。 */
   async (): Promise<void> => {
     const contact = "合成反馈台", message = "请写上反馈渠道。";
-    for (const source of [{}, { platform: "meituan", contactAuthorized: true }, { contactAuthorized: true }] as const) {
-      const dispatch = vi.fn<typeof fetch>().mockResolvedValueOnce(reply([call("submitReply", candidate)]));
+    for (const platform of [undefined, "meituan"] as const) {
+      const dispatch = vi.fn<typeof fetch>();
       vi.stubGlobal("fetch", dispatch);
-      const observed = observeCalls(base, { ...sample, message, contact, ...source }, vi.fn());
-      const pending = fetch(request(false, false, sample.text + message + contact));
-      if ("contactAuthorized" in source && !("platform" in source)) {
-        await pending;
-        expect(observed.steps).toMatchObject([{ hasContact: true }]);
-        expect(JSON.stringify(observed)).not.toContain(contact);
-      } else {
-        await expect(pending).rejects.toThrow("未获本轮授权");
-        expect(dispatch).not.toHaveBeenCalled();
-        expect(observed).toMatchObject({ blockedContact: true, steps: [] });
-      }
+      const observed = observeCalls(base, { ...sample, platform, message, contact }, vi.fn());
+      await expect(fetch(request(false, false, sample.text + message + contact))).rejects.toThrow("未获本轮授权");
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(observed).toMatchObject({ blockedContact: true, steps: [] });
     }
   });
 

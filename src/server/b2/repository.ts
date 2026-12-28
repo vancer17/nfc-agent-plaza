@@ -10,13 +10,13 @@ import {
   B2_PAGE_SIZE, b2CanBatch, b2CreateTaskSchema, b2RequestMessage, b2RequestSchema, b2ReviewSchema,
   b2SavePreferencesSchema, b2SendMessageSchema, b2Status, b2TaskPatchSchema, EMPTY_B2_FACTS, EMPTY_B2_PREFERENCES,
   type B2Filters, type B2ImportRow, type B2Message, type B2Preferences, type B2Request,
-  type B2Review, type B2SendMessage, type B2Task, type B2Workspace,
+  type B2SendMessage, type B2Task, type B2Workspace,
 } from "@/domain/b2/schema";
 import type { ShopConfig } from "@/domain/shops";
 import { activeBatchProgress, ensureBatchTable, syncBatchOutcome } from "./batch-progress";
 import {
   replyMaterials, storeQuerySchema, type B2GenerationInput, type B2ReplyMaterials, type ExamplesQuery,
-  type FeedbackQuery, type ReplyExample, type StoreContext, type StoreQuery,
+  type FeedbackQuery, type FeedbackResult, type ReplyExample, type StoreContext, type StoreQuery,
 } from "./context";
 import { b2DeliverySchema, type B2Delivery } from "./delivery";
 import { legacyRepliedDraft, relatedFeedback, replyExamples, replyStyle, storeFields, storeVersion } from "./materials";
@@ -238,25 +238,21 @@ export function saveB2Preferences(owner: string, input: unknown): B2Preferences 
       db.prepare(`INSERT INTO b2_reply_preferences(shop,owner,version,payload) VALUES(?,?,?,?)
         ON CONFLICT(shop) DO UPDATE SET owner=excluded.owner,version=excluded.version,payload=excluded.payload`)
         .run(parsed.shopId, owner, next.version, JSON.stringify(next));
-      // 设置版本用于并发保存。只改变旧政策或未交给模型的样例时，不改动任何任务。
+      // 设置版本用于并发保存。只更新模型不可用的历史偏好时不改动任务。
       const scopeChanged = next.autoDraft !== prior.autoDraft || next.autoComplaints !== prior.autoComplaints
         || !isDeepStrictEqual(next.autoScores, prior.autoScores);
-      const changedSources: B2Review["sourceKind"][] = [];
-      for (const source of ["internal_feedback", "platform_review"] as const) {
-        if (!isDeepStrictEqual(writingPreferences(prior, source), writingPreferences(next, source))) changedSources.push(source);
-      }
-      if (!scopeChanged && !changedSources.length) return next;
+      const writingChanged = !isDeepStrictEqual(writingPreferences(prior), writingPreferences(next));
+      if (!scopeChanged && !writingChanged) return next;
       const affected = db.prepare(`SELECT payload FROM b2_reply_tasks
         WHERE owner=? AND shop=? AND source_key IS NOT NULL AND json_extract(payload,'$.mode')='feedback'
         AND ((? AND json_extract(payload,'$.automation') IS NOT NULL AND json_extract(payload,'$.automation.batchId') IS NULL)
-        OR (json_extract(payload,'$.review.sourceKind') IN (SELECT value FROM json_each(?)) AND (
+        OR (? AND (
           json_extract(payload,'$.run') IS NOT NULL OR json_extract(payload,'$.approvedVersion') IS NOT NULL
           OR json_extract(payload,'$.analysis') IS NOT NULL OR json_extract(payload,'$.replyNote') <> ''
           OR json_array_length(payload,'$.questions') > 0)))`)
-        .all(owner, parsed.shopId, Number(scopeChanged), JSON.stringify(changedSources));
+        .all(owner, parsed.shopId, Number(scopeChanged), Number(writingChanged));
       for (const row of affected) {
         const task = storedTask(String(row.payload));
-        const writingChanged = changedSources.includes(task.review.sourceKind);
         const excluded = scopeChanged && !!task.automation && !task.automation.batchId && !autoDraftApplies(next, task.review);
         // 待领取的任务会读取最新偏好。自动范围只撤销不再符合条件的自动任务。
         if (!excluded && (!writingChanged || (task.automation && !task.run))) continue;
@@ -629,8 +625,6 @@ export function getB2GenerationContext(owner: string, task: B2Task): GenerationC
 
   const materials = read(/** 以库内的原评和请求为准，不信任调用方的任务副本。 */ (db: DatabaseSync, current: B2Task): B2ReplyMaterials =>
     replyMaterials(current, replyStyle(db, owner, shopId)));
-  const internal = materials.review.sourceKind === "internal_feedback";
-  const schema = storeQuerySchema(internal);
   const context: GenerationContext = {
     materials, runId, verifyStore,
     /** 模型出站和等待期间复核权限。数据库故障交给运行边界处理。 */
@@ -642,16 +636,15 @@ export function getB2GenerationContext(owner: string, task: B2Task): GenerationC
         throw error;
       }
     },
-    /** 复核本来源许可的字段。联系途径属于回复偏好，单查时无需读取门店配置。 */
-    readStore(input: StoreQuery): StoreContext {
+    /** 工具目录之外仍校验完整参数。任一未授权字段使整次读取失败。 */
+    readStore(input: unknown): StoreContext {
       return read(/** 只记录本次查询实际返回的资料。 */ (db: DatabaseSync): StoreContext => {
-        const parsed = schema.safeParse(input);
+        const parsed = storeQuerySchema.safeParse(input);
         if (!parsed.success) throw new ShopError(403, "本轮无法查询指定的门店资料。");
         const query = parsed.data;
-        const usesConfig = query.fields.some(/** 仅公开资料来自门店配置。 */ (field: StoreQuery["fields"][number]): boolean => field !== "contact");
-        if (usesConfig) checkedVersion ??= storeVersion(db, owner, shopId);
+        checkedVersion ??= storeVersion(db, owner, shopId);
         const result = storeFields(db, owner, shopId, query);
-        if (usesConfig) used.push({ query, result: structuredClone(result) });
+        used.push({ query, result: structuredClone(result) });
         return result;
       });
     },
@@ -661,10 +654,10 @@ export function getB2GenerationContext(owner: string, task: B2Task): GenerationC
         replyExamples(db, owner, current, query));
     },
   };
-  if (internal && materials.merchantConversation.currentInput) {
+  if (materials.review.sourceKind === "internal_feedback" && materials.merchantConversation.currentInput) {
     /** 仅针对本轮主动补充的店内反馈开放其他顾客的有限片段。 */
-    context.findRelatedFeedback = (query: FeedbackQuery): string[] => read(
-      /** 当前原评必须排除在检索结果外。 */ (db: DatabaseSync, current: B2Task): string[] =>
+    context.findRelatedFeedback = (query: FeedbackQuery): FeedbackResult => read(
+      /** 当前原评必须排除在检索结果外。 */ (db: DatabaseSync, current: B2Task): FeedbackResult =>
         relatedFeedback(db, current, query),
     );
   }

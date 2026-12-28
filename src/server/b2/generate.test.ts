@@ -67,7 +67,7 @@ function platformTask(): B2Task {
   return current;
 }
 
-const preferences = { voice: "像店主平时讲话，短一些。", hasExamples: true };
+const preferences = { voice: "像店主平时讲话，短一些。", hasMerchantExamples: true };
 
 /** 每例使用真实投影和独立的只读查询替身，默认未获比较其他反馈的权限。 */
 function input(current: B2Task = task): B2GenerationInput {
@@ -111,7 +111,7 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe("B2 原生模型与工具调用", /** 隔离验证两阶段交付、资料权限及终止条件。 */ (): void => {
-  it("手动补充可逐项读取资料，审校只复用已查的门店信息和口吻样例",
+  it("手动补充可逐项读取资料，审校只复用已查的门店信息、口吻样例和检索范围",
     /** 逐轮检查 SDK 发送的用户资料和工具回填。原评中的要求不能改变权限或混入系统指令。 */
     async (): Promise<void> => {
       const storeQuery = { fields: ["hours"] };
@@ -127,7 +127,9 @@ describe("B2 原生模型与工具调用", /** 隔离验证两阶段交付、资
       current.facts = { verifiedFacts: "当天客流较大", completedActions: "已经向厨房核对", authorizedActions: "旧授权标记" };
       current.handlingNote = "商家登记的进展";
       const request = input(current);
-      request.findRelatedFeedback = vi.fn<NonNullable<B2GenerationInput["findRelatedFeedback"]>>().mockReturnValue(["其他顾客的等待记录"]);
+      request.findRelatedFeedback = vi.fn<NonNullable<B2GenerationInput["findRelatedFeedback"]>>().mockReturnValue({
+        scanned: 6, matched: 1, returned: 1, hasMore: false, excerpts: [{ text: "其他顾客的等待记录", truncated: true }],
+      });
       const trace: B2ModelCall[] = [];
       const result = await generateB2Reply(request, config, trace);
       expect(result).toEqual(answer);
@@ -146,7 +148,7 @@ describe("B2 原生模型与工具调用", /** 隔离验证两阶段交付、资
       const calls = model.doGenerateCalls;
       expect(calls).toHaveLength(5);
       expect(toolNames(calls[0])).toEqual(["findRelatedFeedback", "getReplyExamples", "getStoreReplyContext", "submitReply"]);
-      expect(JSON.stringify(toolSchema(calls[0], "getStoreReplyContext"))).toContain('"contact"');
+      expect(JSON.stringify(toolSchema(calls[0], "getStoreReplyContext"))).not.toContain('"contact"');
       expect(calls[0].providerOptions?.alibaba).toMatchObject({ parallelToolCalls: false });
       const system = calls[0].prompt.filter(/** 仅检查模型指令。 */ (message: LanguageModelV3Message): boolean => message.role === "system");
       expect(JSON.stringify(system)).not.toContain(current.review.text);
@@ -164,6 +166,7 @@ describe("B2 原生模型与工具调用", /** 隔离验证两阶段交付、资
       expect(toolNames(calls[4])).toEqual(["submitReviewedDraft"]);
       expect(userData(calls[4])).toMatchObject({
         storeContexts: [{ hours: "早七点到晚九点" }], styleExamples: [{ text: "小炒肉合您口味就好！" }],
+        feedbackSearches: [{ terms: ["等"], scanned: 6, matched: 1, returned: 1, hasMore: false, truncated: true }],
       });
       expect(JSON.stringify(calls[4])).not.toContain("其他顾客的等待记录");
     });
@@ -357,7 +360,7 @@ describe("B2 原生模型与工具调用", /** 隔离验证两阶段交付、资
     /** 有调用资格不代表允许越界查询。 */
     async (query: object): Promise<void> => {
       const request = input(revision("同类问题多吗？"));
-      request.findRelatedFeedback = vi.fn<NonNullable<B2GenerationInput["findRelatedFeedback"]>>().mockReturnValue([]);
+      request.findRelatedFeedback = vi.fn<NonNullable<B2GenerationInput["findRelatedFeedback"]>>();
       const model = new MockLanguageModelV3({ doGenerate: [
         toolResponse("findRelatedFeedback", query), finalResponse(), reviewedResponse(),
       ] });
@@ -365,6 +368,37 @@ describe("B2 原生模型与工具调用", /** 隔离验证两阶段交付、资
       await expect(generateB2Reply(request, config)).rejects.toMatchObject({ code: "invalid_reply" });
       expect(request.findRelatedFeedback).not.toHaveBeenCalled();
       expect(model.doGenerateCalls).toHaveLength(1);
+    });
+
+  it("店内手输明确索取已存渠道也不能调用旧字段",
+    /** 没有单次授权契约，模型不能把商家输入当成工具权限。 */
+    async (): Promise<void> => {
+      const request = input(revision("把我们配置的联系渠道写进去。"));
+      const model = new MockLanguageModelV3({ doGenerate: [
+        toolResponse("getStoreReplyContext", { fields: ["contact"] }), finalResponse(), reviewedResponse(),
+      ] });
+      provider.mockReturnValue(model);
+      await expect(generateB2Reply(request, config)).rejects.toMatchObject({ code: "invalid_reply" });
+      expect(request.readStore).not.toHaveBeenCalled();
+      expect(model.doGenerateCalls).toHaveLength(1);
+    });
+
+  it("反馈检索失败不会被当成零命中，前一次查询也不能代替后一次",
+    /** 先有成功的空查询，随后读取异常，确保不再发送回执、候选或审校请求。 */
+    async (): Promise<void> => {
+      const request = input(revision("还有其他人等过吗？"));
+      request.findRelatedFeedback = vi.fn<NonNullable<B2GenerationInput["findRelatedFeedback"]>>()
+        .mockReturnValueOnce({ scanned: 2, matched: 0, returned: 0, hasMore: false, excerpts: [] })
+        .mockImplementationOnce(/** 模拟第二次读取失败。 */ (): never => { throw new Error("反馈读取异常"); });
+      const model = new MockLanguageModelV3({ doGenerate: [
+        toolResponse("findRelatedFeedback", { terms: ["久等"], limit: 1 }),
+        toolResponse("findRelatedFeedback", { terms: ["排队"], limit: 2 }),
+        finalResponse(), reviewedResponse(),
+      ] });
+      provider.mockReturnValue(model);
+      await expect(generateB2Reply(request, config)).rejects.toMatchObject({ code: "material_unavailable" });
+      expect(request.findRelatedFeedback).toHaveBeenCalledTimes(2);
+      expect(model.doGenerateCalls).toHaveLength(2);
     });
 
   it("同一条模型回执夹带未授权工具和合法候选稿时整轮拒绝",
@@ -437,8 +471,8 @@ describe("B2 原生模型与工具调用", /** 隔离验证两阶段交付、资
     });
 
   it("未查询到匹配项目时最后一步只允许提交结构化回答", /** 正常空结果不阻断交付，达到本轮调用上限时收窄目录。 */ async (): Promise<void> => {
-    const request = input();
-    vi.mocked(request.readStore).mockReturnValue({ items: [] });
+    const request = input(revision("有乌龙茶吗？"));
+    vi.mocked(request.readStore).mockReturnValue({ items: [], hasMoreItems: false });
     const model = new MockLanguageModelV3({ doGenerate: [
       toolResponse("getStoreReplyContext", { fields: ["items"], terms: ["乌龙茶"] }), finalResponse(), reviewedResponse(),
     ] });
@@ -451,7 +485,32 @@ describe("B2 原生模型与工具调用", /** 隔离验证两阶段交付、资
     expect(model.doGenerateCalls[0].toolChoice).toEqual({ type: "required" });
     expect(toolNames(model.doGenerateCalls[1])).toEqual(["submitReply"]);
     expect(model.doGenerateCalls[1].toolChoice).toEqual({ type: "tool", toolName: "submitReply" });
+    expect(userData(model.doGenerateCalls[2])).toMatchObject({
+      storeContexts: [{ itemFilter: { terms: ["乌龙茶"] }, items: [], hasMoreItems: false }],
+    });
   });
+
+  it("后续项目查询照抄反馈片段时，审校仅能看到筛选范围",
+    /** 允许起草端选择词语。即使项目未命中，也不能经查询参数把其他顾客的原文转给审校。 */
+    async (): Promise<void> => {
+      const request = input(revision("请看一下等餐的反馈。"));
+      const marker = "TEST-OTHER-TICKET";
+      request.findRelatedFeedback = vi.fn<NonNullable<B2GenerationInput["findRelatedFeedback"]>>().mockReturnValue({
+        scanned: 1, matched: 1, returned: 1, hasMore: false, excerpts: [{ text: "等餐太久 " + marker, truncated: false }],
+      });
+      vi.mocked(request.readStore).mockReturnValue({ items: [], hasMoreItems: false });
+      const model = new MockLanguageModelV3({ doGenerate: [
+        toolResponse("findRelatedFeedback", { terms: ["等餐"], limit: 1 }),
+        toolResponse("getStoreReplyContext", { fields: ["items"], terms: ["等餐", marker] }),
+        finalResponse(), reviewedResponse(),
+      ] });
+      provider.mockReturnValue(model);
+      await generateB2Reply(request, config);
+      expect(JSON.stringify(model.doGenerateCalls[1].prompt)).toContain(marker);
+      const review = userData(model.doGenerateCalls[3]);
+      expect(review).toMatchObject({ storeContexts: [{ items: [], itemFilter: { hiddenTermCount: 2 } }] });
+      expect(JSON.stringify(review)).not.toContain(marker);
+    });
 
   it("最后一步强行调用已关闭的资料工具时不读取、不交稿",
     /** 模型绕过本步提交要求时，目录裁剪和执行权限需要一致。 */

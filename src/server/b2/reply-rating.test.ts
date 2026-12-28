@@ -88,9 +88,8 @@ it("店内和平台的盲评材料排除受限资料，历史只给同源口吻"
       expect(material).not.toHaveProperty("needsHuman");
       expect(material).not.toHaveProperty("history");
       expect(material).not.toHaveProperty("related");
-      if (sample.contact) {
-        expect(material.contact).toBe(sample.contactAuthorized ? sample.contact : undefined);
-      }
+      expect(material).not.toHaveProperty("contact");
+      if (sample.contact) expect(JSON.stringify(material)).not.toContain(sample.contact);
     }
   });
 

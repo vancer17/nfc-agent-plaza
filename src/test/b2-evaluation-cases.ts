@@ -5,13 +5,14 @@
 import { randomUUID } from "node:crypto";
 import { EMPTY_B2_FACTS, type B2ImportRow, type B2SendMessage, type B2Task } from "@/domain/b2/schema";
 import type { ShopConfig } from "@/domain/shops";
+import { B2_FEEDBACK_WINDOW } from "@/server/b2/context";
 import {
   beginB2Run, createB2Task, failB2Run, importB2Reviews, patchB2Task, saveB2Preferences,
 } from "@/server/b2/repository";
 import { recordVisit } from "@/server/shops/activity";
 import { saveShop } from "@/server/shops/store";
 import { openB2Shop } from "./b2-baseline";
-import { authorizedContact, type B2ReplySample } from "../../test/fixtures/b2-reply";
+import type { B2ReplySample } from "../../test/fixtures/b2-reply";
 
 /** 同一门店的每条合成反馈对应一次独立到访。只需比较原评时不创建回复任务。 */
 export function visit(shop: ShopConfig, text: string, score: number): string {
@@ -78,7 +79,7 @@ export function prepareTask(owner: string, sample: B2ReplySample): { taskId: str
 
 /** 评阅人可核对的原评、要求和脱敏依据。检索范围表示可供查看的记录，不代表实际调用或命中。 */
 type BlindMaterial = Pick<B2ReplySample,
-  "text" | "score" | "platform" | "draft" | "verifiedFacts" | "completedActions" | "voice" | "examples" | "businessHours" | "contact"
+  "text" | "score" | "platform" | "draft" | "verifiedFacts" | "completedActions" | "voice" | "examples" | "businessHours"
 > & {
   message?: string;
   historicalTone?: string[];
@@ -96,8 +97,8 @@ export function blindMaterial(sample: B2ReplySample): BlindMaterial {
     sample.shortcut === "rephrase" ? "请换个说法。" : sample.failedMessage ?? sample.message;
   return {
     text, score, platform, draft, message, verifiedFacts, completedActions, voice, examples, businessHours,
-    contact: authorizedContact(sample),
     historicalTone: historicalTone.length ? historicalTone : undefined,
-    comparison: !platform && sample.related ? { available: Math.min(30, sample.related.length), facts: sample.relatedFacts } : undefined,
+    comparison: !platform && sample.related
+      ? { available: Math.min(B2_FEEDBACK_WINDOW, sample.related.length), facts: sample.relatedFacts } : undefined,
   };
 }

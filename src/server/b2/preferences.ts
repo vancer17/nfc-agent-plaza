@@ -1,4 +1,4 @@
-/** B2 新门店偏好、自动起草条件和按评价来源可用的写作设置。 */
+/** B2 新门店偏好、自动起草条件和影响当轮写作的设置。 */
 import "server-only";
 import type { DatabaseSync } from "node:sqlite";
 import { b2ComplaintSignal, b2PreferencesInputSchema, EMPTY_B2_PREFERENCES, type B2Preferences, type B2Review } from "@/domain/b2/schema";
@@ -40,14 +40,10 @@ export function autoDraftApplies(settings: AutoDraftScope, review: Pick<B2Review
   return !!scores?.includes(review.score) || (!!settings.autoComplaints && b2ComplaintSignal(review.text));
 }
 
-/** 只对可被本来源读取的设置变更撤销旧运行。公开评价不提供门店联系渠道。 */
-export function writingPreferences(
-  preferences: B2Preferences,
-  source: B2Review["sourceKind"],
-): Pick<B2Preferences, "voice" | "examples"> & { contact?: string } {
+/** 仅比较本轮可用的语气和指定样例。历史联系渠道和处置政策不影响任务。 */
+export function writingPreferences(preferences: B2Preferences): Pick<B2Preferences, "voice" | "examples"> {
   return {
     voice: preferences.voice,
     examples: preferences.examples.slice(0, B2_EXAMPLE_LIMIT),
-    ...(source === "internal_feedback" ? { contact: preferences.contact } : {}),
   };
 }

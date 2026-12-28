@@ -1,14 +1,15 @@
 /**
  * B2 单轮写作资料查询。调用方在同一 SQLite 快照中先核验运行与经营者，
- * 门店、原评和平台均来自该任务，查询只返回模型所需的公开字段或样例正文。
+ * 门店、原评和平台均来自该任务，查询仅返回所选公开字段、样例或有限的反馈片段。
  */
 import "server-only";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { EMPTY_B2_PREFERENCES, type B2Task } from "@/domain/b2/schema";
 import { ShopError } from "@/server/shops/http";
 import {
-  examplesQuerySchema, feedbackQuerySchema, type B2ReplyMaterials, type ExamplesQuery, type FeedbackQuery,
-  type ReplyExample, type StoreContext, type StoreQuery,
+  B2_FEEDBACK_EXCERPT, B2_FEEDBACK_WINDOW, B2_STORE_ITEM_LIMIT, examplesQuerySchema, feedbackQuerySchema,
+  type B2ReplyMaterials, type ExamplesQuery, type FeedbackQuery, type FeedbackResult, type ReplyExample,
+  type StoreContext, type StoreQuery,
 } from "./context";
 import { b2FeedbackFrom } from "./review-source";
 
@@ -29,10 +30,10 @@ export function legacyRepliedDraft(
 }
 
 /** 起草前只取语气和商家样例是否存在，样例正文和其他顾客记录均按需查询。 */
-export function replyStyle(db: DatabaseSync, owner: string, shopId: string): Pick<B2ReplyMaterials, "voice" | "hasExamples"> {
+export function replyStyle(db: DatabaseSync, owner: string, shopId: string): Pick<B2ReplyMaterials, "voice" | "hasMerchantExamples"> {
   const row = db.prepare(`SELECT json_extract(payload,'$.voice') AS voice, json_array_length(payload,'$.examples') AS total
     FROM b2_reply_preferences WHERE owner=? AND shop=?`).get(owner, shopId);
-  return { voice: text(row?.voice ?? EMPTY_B2_PREFERENCES.voice), hasExamples: Number(row?.total) > 0 };
+  return { voice: text(row?.voice ?? EMPTY_B2_PREFERENCES.voice), hasMerchantExamples: Number(row?.total) > 0 };
 }
 
 /** 仅在实际使用门店配置时读取版本，以便配置更新后复核本轮已用字段。 */
@@ -61,17 +62,16 @@ export function storeFields(db: DatabaseSync, owner: string, shopId: string, { f
     if (fields.includes("hours")) result.hours = text(row.hours);
   }
   if (fields.includes("items")) {
+    // 多取一条匹配项目区分恰好取完与仍有余项。余项标记也参与提交前的配置复核。
     const rows = db.prepare(`SELECT json_extract(i.value,'$.name') AS name, json_extract(i.value,'$.description') AS description
       FROM shops s, json_each(s.config,'$.items') i WHERE s.owner=? AND s.id=?
         AND (? OR EXISTS (SELECT 1 FROM json_each(?) WHERE instr(lower(name||' '||description), lower(value))>0))
-      ORDER BY i.key LIMIT 12`).all(owner, shopId, Number(!terms?.length), JSON.stringify(terms ?? []));
-    result.items = rows.map(/** 项目回执仅包含公开文案。 */ (row: MaterialRow): NonNullable<StoreContext["items"]>[number] =>
-      ({ name: text(row.name), description: text(row.description) }));
-  }
-  if (fields.includes("contact")) {
-    const row = db.prepare("SELECT json_extract(payload,'$.contact') AS contact FROM b2_reply_preferences WHERE owner=? AND shop=?")
-      .get(owner, shopId);
-    result.contact = text(row?.contact ?? EMPTY_B2_PREFERENCES.contact);
+      ORDER BY i.key LIMIT ?`).all(owner, shopId, Number(!terms?.length), JSON.stringify(terms ?? []), B2_STORE_ITEM_LIMIT + 1);
+    result.hasMoreItems = rows.length > B2_STORE_ITEM_LIMIT;
+    result.items = rows.slice(0, B2_STORE_ITEM_LIMIT).map(
+      /** 项目回执仅包含公开文案。 */ (row: MaterialRow): NonNullable<StoreContext["items"]>[number] =>
+        ({ name: text(row.name), description: text(row.description) }),
+    );
   }
   return result;
 }
@@ -101,16 +101,29 @@ export function replyExamples(db: DatabaseSync, owner: string, task: B2Task, inp
   return examples;
 }
 
-/** 先固定最近三十条其他店内反馈，从首个匹配词前四十字起取至多一百二十字，不返回原评编号。 */
-export function relatedFeedback(db: DatabaseSync, task: B2Task, input: FeedbackQuery): string[] {
+/** 同一快照中先限定其他有评分的店内反馈，再统计字面命中。计数仅描述本次查询。 */
+export function relatedFeedback(db: DatabaseSync, task: B2Task, input: FeedbackQuery): FeedbackResult {
   const { terms, limit } = feedbackQuerySchema.parse(input);
+  // visit 是原反馈主键。每行只取最早命中位置，多词命中不重复计数，同文的不同反馈各保留一次。
+  // 左连接保证零命中也有统计行。只把首个匹配词前四十字起的有限片段带出数据库。
   const rows = db.prepare(`WITH recent AS (
     SELECT json_extract(payload,'$.text') AS body, json_extract(payload,'$.submitted') AS submitted, rowid AS ordinal
-    FROM store_feedback WHERE shop=? AND visit<>? AND json_extract(payload,'$.score') IN (1,2,3,4,5)
-    ORDER BY submitted DESC,ordinal DESC LIMIT 30
-  ), matches AS (
-    SELECT body,submitted,ordinal, (SELECT min(nullif(instr(lower(body),lower(value)),0)) FROM json_each(?)) AS hit FROM recent
-  ) SELECT substr(body,max(1,hit-40),120) AS excerpt FROM matches WHERE hit IS NOT NULL
-    ORDER BY submitted DESC,ordinal DESC LIMIT ?`).all(task.shopId, task.review.id, JSON.stringify(terms), limit);
-  return rows.map(/** 结果严格按原反馈时间排序。 */ (row: MaterialRow): string => text(row.excerpt));
+    FROM store_feedback WHERE shop=:shop AND visit<>:current AND json_extract(payload,'$.score') IN (1,2,3,4,5)
+    ORDER BY submitted DESC,ordinal DESC LIMIT :window
+  ), matches AS MATERIALIZED (
+    SELECT body,submitted,ordinal, (SELECT min(nullif(instr(lower(body),lower(value)),0)) FROM json_each(:terms)) AS hit FROM recent
+  ), excerpts AS (
+    SELECT body,submitted,ordinal,max(1,hit-40) AS firstChar FROM matches WHERE hit IS NOT NULL
+  ) SELECT scanned,matched,substr(body,firstChar,:size) AS excerpt,firstChar>1 OR length(body)>:size AS truncated
+    FROM (SELECT count(*) AS scanned,count(hit) AS matched FROM matches)
+    LEFT JOIN excerpts ON 1 ORDER BY submitted DESC,ordinal DESC LIMIT :limit`).all({
+    shop: task.shopId, current: task.review.id, window: B2_FEEDBACK_WINDOW, terms: JSON.stringify(terms),
+    size: B2_FEEDBACK_EXCERPT, limit,
+  });
+  const scanned = Number(rows[0].scanned), matched = Number(rows[0].matched);
+  const excerpts: FeedbackResult["excerpts"] = [];
+  for (const row of rows) {
+    if (row.excerpt !== null) excerpts.push({ text: text(row.excerpt), truncated: Boolean(row.truncated) });
+  }
+  return { scanned, matched, returned: excerpts.length, hasMore: matched > excerpts.length, excerpts };
 }

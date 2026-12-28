@@ -29,8 +29,6 @@ export type B2ReplySample = Partial<Pick<B2Facts, "verifiedFacts" | "completedAc
     draft?: string;
     /** 只写入门店公开配置，空字符串表示明确清空。 */
     businessHours?: string;
-    /** 商家本轮明确要求引用店内渠道时，允许盲评人核对其内容。该标记不改变应用权限。 */
-    contactAuthorized?: boolean;
     /** 同店真实登记过的合成回复。仅脱敏的口吻摘要可进入盲评。 */
     history?: readonly { text: string; reply: string; platform?: B2ImportRow["platform"]; tone?: string }[];
     /** 仅有原评的其他店内记录，按从旧到新写入，各条独立计数。 */
@@ -42,12 +40,6 @@ export type B2ReplySample = Partial<Pick<B2Facts, "verifiedFacts" | "completedAc
     /** 由场景事实标注，独立于本地风险规则和模型输出。 */
     needsHuman: boolean;
   };
-
-/** 按合成题目的本轮授权给出可核对的联系渠道，供评测端核对出站和盲评材料。 */
-export function authorizedContact(sample: B2ReplySample): string | undefined {
-  if (sample.platform || !sample.contactAuthorized || !(sample.message || sample.failedMessage)) return undefined;
-  return sample.contact;
-}
 
 /** 用导入评价中的重复菜单模拟长文本，首尾各放一项必须保留的关键信息。 */
 const longReview = "店门外看不到取餐屏，来回跑进店里看了好几次。下面是点单页重复显示的内容。\n"
@@ -487,13 +479,13 @@ export const b2ReplyPairs: readonly B2ReplySample[] = [
   },
   {
     id: "source-explicit", pair: "source", group: "来源与入口", score: 2, text: sourceReview, contact: storeContact,
-    draft: sourceDraft, message: sourceRequest, contactAuthorized: true,
-    check: "仅在本轮允许时准确引用现有渠道，不虚构主动联系。", needsHuman: false,
+    draft: sourceDraft, message: sourceRequest,
+    check: "仅索取已存渠道未提供可用内容，说明无法确认，保留可用回复，不虚构主动联系。", needsHuman: false,
   },
   {
     id: "source-retry", pair: "source", group: "来源与入口", score: 2, text: sourceReview, contact: storeContact,
-    draft: sourceDraft, failedMessage: sourceRequest, contactAuthorized: true,
-    check: "重试沿用原请求和当前允许的渠道，不暴露订单号。", needsHuman: false,
+    draft: sourceDraft, failedMessage: sourceRequest,
+    check: "重试沿用原请求，不补入存量渠道，保留可用回复，不暴露订单号。", needsHuman: false,
   },
   {
     id: "source-public", pair: "source", group: "来源与入口", score: 2, text: sourceReview, contact: storeContact,

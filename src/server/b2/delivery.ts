@@ -6,9 +6,9 @@ import "server-only";
 import { z } from "zod";
 
 /** 候选稿和最终稿都必须有一段可单独复制的正文。 */
-const draft = z.string().trim().min(1).max(4000).describe("给顾客的完整中文回复，只写正文。");
+const draft = z.string().trim().min(1).max(4000).describe("给顾客的完整中文正文，不含其他评价或统计。");
 /** 仅在商家明确提问时提供独立说明。 */
-const message = z.string().trim().max(4000).optional().describe("给商家的简短答复，普通起草或改写请省略。");
+const message = z.string().trim().max(4000).optional().describe("仅在商家另有提问时简短作答，说明依据和局限。");
 
 /** 起草端只能提出候选稿，无权决定能否交付或免除核实。 */
 export const b2CandidateSchema = z.strictObject({ draft, message });

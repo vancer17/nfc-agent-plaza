@@ -14,6 +14,7 @@ import { B2_PAGE_SIZE, b2CanBatch, type B2ImportRow, type B2Message, type B2Send
 import type { ShopConfig } from "@/domain/shops";
 import { recordVisit } from "@/server/shops/activity";
 import { b2Post, openB2Shop, registerB2Merchant, setupB2Baseline, type B2Merchant } from "@/test/b2-baseline";
+import { outbound } from "@/test/b2-evaluation-calls";
 import type { ToolCall as Call } from "../../../e2e/b2-provider.mjs";
 import { getB2BatchProgress } from "./batch";
 import { B2GenerationError } from "./generate";
@@ -26,28 +27,6 @@ const candidate: Call = { name: "submitReply", input: { draft: "我们已安排�
 /** 独立审校返回与候选不同的正文，便于核对实际交付版本。 */
 function reviewed(draft: string | null, needsHuman = false): Call {
   return { name: "submitReviewedDraft", input: { draft, canDeliver: draft !== null, needsHuman } };
-}
-
-/** 观察 SDK 出站的实际消息和可用工具，避免把提示词里的工具名当作开放权限。 */
-const providerRequest = z.object({
-  messages: z.array(z.object({ role: z.string(), content: z.unknown() })),
-  tools: z.array(z.object({ function: z.object({ name: z.string() }) })),
-});
-
-/** 分离模型请求内的业务材料、工具回执与工具目录，独立验证三处可见范围。 */
-function outbound(body: string): { input: Record<string, unknown>; receipts: string; tools: string[] } {
-  const request = providerRequest.parse(JSON.parse(body));
-  const tools: string[] = [], receipts: string[] = [];
-  const content: unknown[] = [];
-  for (const tool of request.tools) tools.push(tool.function.name);
-  for (const message of request.messages) {
-    if (message.role === "user") content.push(message.content);
-    if (message.role === "tool") receipts.push(JSON.stringify(message.content));
-  }
-  expect(content).toHaveLength(1);
-  const [part] = z.tuple([z.object({ type: z.literal("text"), text: z.string() })]).parse(content[0]);
-  const input = z.record(z.string(), z.unknown()).parse(JSON.parse(part.text));
-  return { input, receipts: receipts.join(""), tools };
 }
 
 /** 按用例提供的回执模拟模型，按需留存出站正文供权限检查。 */
@@ -99,7 +78,7 @@ it("店内手输按需取资料，平台只取同店同平台样例，其他顾�
     const script: Call[] = [], requests: string[] = [];
     const { owner, cookie } = await scriptedMerchant(script, requests);
     const other = await registerB2Merchant("b2-neighbor");
-    const shop = openB2Shop(owner);
+    const shop = openB2Shop(owner, "合成绿萝店");
     const voice = "像当班店长一样简短。", example = "中意这口就好，下回见！", contact = "南门迎宾台留言簿";
     saveB2Preferences(owner, {
       shopId: shop.merchant.id, version: 0, autoDraft: false, voice, examples: [example], contact, policy: "旧版私有处置政策",
@@ -134,15 +113,16 @@ it("店内手输按需取资料，平台只取同店同平台样例，其他顾�
     expect(direct.rows).toContain(internal.review.text);
     const directCalls = requests.splice(0);
     expect(directCalls).toHaveLength(2);
-    expect(outbound(directCalls[0]).tools).toContain("findRelatedFeedback");
+    expect(outbound(directCalls[0]).tools.has("findRelatedFeedback")).toBe(true);
+    expect(outbound(directCalls[1]).input).not.toHaveProperty("feedbackSearches");
     for (const value of [related, internalReply, publicReply, example, contact]) {
       expect(direct.rows).not.toContain(value);
       expect(directCalls.join("")).not.toContain(value);
     }
 
-    // 同一任务主动查询资料，审校可看口吻和真实渠道，不能看到其他顾客的陈述。
+    // 同一任务主动查询资料，审校可看公开简介、口吻与查询范围，其他顾客原文仅供起草。
     const examples = { name: "getReplyExamples", input: { limit: 4 } };
-    script.push(examples, { name: "getStoreReplyContext", input: { fields: ["contact"] } },
+    script.push(examples, { name: "getStoreReplyContext", input: { fields: ["profile"] } },
       { name: "findRelatedFeedback", input: { terms: ["窗边"], limit: 3 } }, candidate, reviewed(final));
     const requested = await observeReads(cookie, getB2Task(owner, internal.id), message);
     expect(requested.sql).toMatch(relatedSql);
@@ -150,16 +130,19 @@ it("店内手输按需取资料，平台只取同店同平台样例，其他顾�
     const localCalls = requests.splice(0);
     expect(localCalls).toHaveLength(5);
     const initial = outbound(localCalls[0]), continued = outbound(localCalls[3]), checked = outbound(localCalls[4]);
-    expect(initial.input).toMatchObject({ voice, hasExamples: true, originalDraft: final });
-    for (const value of [internalReply, example, contact, related]) {
+    expect(initial.input).toMatchObject({ voice, hasMerchantExamples: true, originalDraft: final });
+    for (const value of [internalReply, example, shop.merchant.name, related]) {
       expect(requested.rows).toContain(value);
       expect(localCalls[0]).not.toContain(value);
-      expect(continued.receipts).toContain(value);
+      expect(JSON.stringify(continued.receipts)).toContain(value);
     }
-    expect(checked.input.storeContexts).toMatchObject([{ contact }]);
+    expect(checked.input.storeContexts).toMatchObject([{ profile: { name: shop.merchant.name } }]);
     expect(checked.input.styleExamples).toMatchObject([{ text: example }, { text: internalReply }]);
+    expect(checked.input.feedbackSearches).toEqual([
+      { terms: ["窗边"], scanned: 1, matched: 1, returned: 1, hasMore: false, truncated: false },
+    ]);
     expect(localCalls[4]).not.toContain(related);
-    expect(requested.rows + localCalls.join("")).not.toContain(publicReply);
+    for (const value of [contact, publicReply]) expect(requested.rows + localCalls.join("")).not.toContain(value);
 
     script.push(examples, candidate, reviewed("谢谢你留意窗边的花。"));
     const external = await observeReads(cookie, platform, "参考店内定下的口吻，简短一点。");
@@ -167,12 +150,12 @@ it("店内手输按需取资料，平台只取同店同平台样例，其他顾�
     expect(external.sql).toMatch(historySql);
     expect(requests).toHaveLength(3);
     const [opening, withExamples, approval] = requests.map(outbound);
-    expect(opening.tools).not.toContain("findRelatedFeedback");
+    expect(opening.tools.has("findRelatedFeedback")).toBe(false);
     expect(approval.input.styleExamples).toMatchObject([{ text: example }, { text: publicReply }]);
     for (const value of [example, publicReply]) {
       expect(external.rows).toContain(value);
       expect(requests[0]).not.toContain(value);
-      expect(withExamples.receipts).toContain(value);
+      expect(JSON.stringify(withExamples.receipts)).toContain(value);
     }
     for (const value of [related, internalReply, contact]) expect(external.rows + requests.join("")).not.toContain(value);
     for (const rows of [direct.rows, requested.rows, external.rows, ...directCalls, ...localCalls, ...requests]) {
@@ -180,6 +163,45 @@ it("店内手输按需取资料，平台只取同店同平台样例，其他顾�
     }
   },
 );
+
+it("商家本轮提供的渠道经请求原话进入审校，区分原评、口吻样例和存量渠道",
+  /** 仅模拟候选误用样例与审校纠正，核对权限、自由文本来源和实际落库的消息。 */
+  async (): Promise<void> => {
+    const priorContact = "合成存量渠道紫藤台", currentContact = "南门青松留言簿";
+    const original = "等了很久，取餐号 TEST-CUSTOMER。";
+    const example = "谢谢您提醒我们，之前的单号 TEST-HISTORY 已登记。";
+    const message = "需要您后续反馈的话，请在回复里写明可以使用" + currentContact + "。内部记录 TEST-STAFF 不要公开。";
+    const draft = "让您等了这么久，真不好意思。如有其他想告诉我们的，欢迎写在南门青松留言簿上。";
+    const requests: string[] = [];
+    const { owner, cookie } = await scriptedMerchant([
+      { name: "getReplyExamples", input: { limit: 1 } },
+      { name: "submitReply", input: { draft: example } },
+      reviewed(draft),
+    ], requests);
+    const shop = openB2Shop(owner);
+    saveB2Preferences(owner, {
+      shopId: shop.merchant.id, version: 0, autoDraft: false, voice: "", examples: [], contact: priorContact,
+    });
+    feedbackTask(owner, shop, "历史原评 TEST-OTHER。", undefined, example);
+    const task = feedbackTask(owner, shop, original);
+    const { rows } = await observeReads(cookie, task, message);
+    expect(rows + requests.join("")).not.toContain(priorContact);
+    expect(requests.join("")).not.toContain("TEST-OTHER");
+    const [first, continued, review] = requests.map(outbound);
+    expect(first.input).toMatchObject({
+      hasMerchantExamples: false, review: { text: original }, merchantConversation: { currentInput: message },
+    });
+    expect(requests[0]).not.toContain("TEST-HISTORY");
+    expect(continued.receipts).toEqual([[{ source: "replied", text: example }]]);
+    expect(review.input).toMatchObject({
+      candidateDraft: example, styleExamples: [{ source: "replied", text: example }],
+      review: { text: original }, merchantConversation: { currentInput: message },
+    });
+    const saved = getB2Task(owner, task.id);
+    expect(saved.draft).toBe(draft);
+    expect(saved.draft).toContain(currentContact);
+    expect(saved.draft + saved.replyNote).not.toContain("TEST-");
+  });
 
 it("候选夹带旧分析或补问时停止生成，已采用的快照与旧稿保持不变",
   /** 真实提交旧版协议，确认 SDK 拒绝该候选后没有后续审校或候选写回。 */
@@ -276,7 +298,7 @@ it.each([
       expect(request.input.review).toMatchObject({ text: task.review.text, sourceKind: "platform_review", score: null });
       expect(request.input.originalDraft).toBe(saved.draft);
       expect(request.input.merchantConversation).toEqual({ action: "revise", currentInput: input.message, history: [] });
-      expect(request.tools).not.toContain("findRelatedFeedback");
+      expect(request.tools.has("findRelatedFeedback")).toBe(false);
       for (const key of [id, shopId, task.review.id, messageId, requestId]) expect(body).not.toContain(key);
       expect(body).not.toMatch(/店内专属暗号青瓷|private-platform-ref|private-shop-ref|i\.meituan\.com/);
     }
@@ -336,8 +358,8 @@ it("详情起草、输入改写、快捷改写和重试分别保留商家的实�
       const [drafting, checking] = calls;
       expect(drafting.input.merchantConversation).toEqual(expected);
       expect(checking.input.merchantConversation).toEqual(expected);
-      expect(drafting.tools.includes("findRelatedFeedback")).toBe("currentInput" in expected);
-      expect(checking.tools).toEqual(["submitReviewedDraft"]);
+      expect(drafting.tools.has("findRelatedFeedback")).toBe("currentInput" in expected);
+      expect([...checking.tools.keys()]).toEqual(["submitReviewedDraft"]);
       return getB2Task(owner, id);
     }
     const first = await apply({ action: "draft", revision: initial.revision }, "谢谢您喜欢这里。", { action: "draft", history: [] });
@@ -434,9 +456,9 @@ it("到店反馈重复提交只自动起草一次，同店工具回填后审校�
     const calls = requests.map(outbound);
     for (const call of calls) {
       expect(call.input.merchantConversation).toEqual({ action: "draft", history: [] });
-      expect(call.tools).not.toContain("findRelatedFeedback");
+      expect(call.tools.has("findRelatedFeedback")).toBe(false);
     }
-    expect(calls[1].receipts).toContain(shop.merchant.name);
+    expect(calls[1].receipts).toMatchObject([{ profile: { name: shop.merchant.name } }]);
     expect(calls[2].input.storeContexts).toMatchObject([{ profile: { name: shop.merchant.name } }]);
     expect(requests.join("")).not.toContain("未授权北店");
     const task = createB2Task(owner, { shopId, mode: "feedback", feedbackId: visit });
@@ -487,7 +509,7 @@ it("同店满页批次经后台逐条交付，拒稿项可重试，旧批次结�
     expect(await advanceB2Draft()).toBe(true);
     expect(await advanceB2Draft()).toBe(false);
     expect(script).toHaveLength(0);
-    for (const request of requests) expect(outbound(request).tools).not.toContain("findRelatedFeedback");
+    for (const request of requests) expect(outbound(request).tools.has("findRelatedFeedback")).toBe(false);
     expect(getB2BatchProgress(owner, { shopId, batchId })).toMatchObject({ ready: progress.ready, failed: 1 });
     const tasks = getB2Workspace(owner, shopId).tasks;
     expect(tasks).toHaveLength(B2_PAGE_SIZE);

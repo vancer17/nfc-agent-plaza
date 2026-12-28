@@ -1,4 +1,4 @@
-/** B2 使用 AI SDK 原生工具循环读取限定门店资料，直接交付完整回复与最小必要审校；不执行对外动作。 */
+/** B2 使用 AI SDK 原生工具循环按需读取门店资料。只向独立审校传递本轮可核对的依据，不执行对外动作。 */
 import "server-only";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
@@ -12,8 +12,10 @@ import { RequestError } from "@/server/request";
 import type { B2ServerConfig } from "./config";
 import { b2CandidateSchema, b2DeliverySchema, b2ReviewSubmissionSchema, type B2Delivery } from "./delivery";
 import {
-  B2_EXAMPLE_LIMIT, examplesQuerySchema, feedbackQuerySchema, storeQuerySchema,
-  type B2GenerationInput, type ExamplesQuery, type FeedbackQuery, type ReplyExample, type StoreContext, type StoreQuery,
+  B2_EXAMPLE_LIMIT, B2_FEEDBACK_EXCERPT, B2_FEEDBACK_WINDOW, B2_STORE_ITEM_LIMIT,
+  examplesQuerySchema, feedbackQuerySchema, storeQuerySchema,
+  type B2GenerationInput, type ExamplesQuery, type FeedbackQuery, type FeedbackResult,
+  type ReplyExample, type StoreContext, type StoreQuery,
 } from "./context";
 
 /** 单份回执能容纳四篇 4000 字中文稿，重复查询另受本轮累计预算约束。 */
@@ -93,6 +95,12 @@ export interface B2ModelCall {
   cached: number | null;
 }
 
+/** 只可复述原评或本轮商家输入中已有的整组短词，其他查询只披露词数。 */
+type SearchScope = Pick<FeedbackQuery, "terms"> | { hiddenTermCount: number };
+
+/** 审校按单次检索核对商家说明，不接收其他顾客原话，不合并不同查询的计数。 */
+type FeedbackSearch = SearchScope & Omit<FeedbackResult, "excerpts"> & { truncated: boolean };
+
 /** 即使工具参数恰好完整，也不采用被截断、过滤或异常终止的结果。 */
 function completed(step: StepResult<ToolSet>): boolean {
   return step.finishReason === "stop" || step.finishReason === "tool-calls";
@@ -124,7 +132,6 @@ export async function generateB2Reply(
 ): Promise<B2Delivery> {
   const { materials, findRelatedFeedback } = input;
   const { merchantConversation, originalDraft } = materials;
-  const internal = materials.review.sourceKind === "internal_feedback";
   // 两个角色串行运行。出站即登记，连接失败时保留未取得用量的请求。
   let phase: B2ModelCall["phase"] = "draft";
   /** 记录本次模型请求，续答按真实调用次数分别计量。 */
@@ -178,6 +185,16 @@ export async function generateB2Reply(
   }
 
   let remaining = TOTAL_RECEIPT_BYTES;
+  /** 后续短词可能照抄先前的私有片段。按共同输入限制回显，不拆分多词查询或改变实际检索。 */
+  function searchScope(terms: string[]): SearchScope {
+    for (const term of terms) {
+      if (!materials.review.text.includes(term) && !merchantConversation.currentInput?.includes(term)) {
+        return { hiddenTermCount: terms.length };
+      }
+    }
+    return { terms };
+  }
+
   /** 仓储在同一读事务中校验授权并取数，出站前按实际 UTF-8 回执扣减额度。 */
   function readMaterial<T>(read: () => T): T {
     assertActive();
@@ -228,13 +245,12 @@ export async function generateB2Reply(
       },
       tools: {
         submitReply: tool({
-          description: "提交一次完整的候选回复，交由独立审校。不发送给顾客。",
+          description: "提交完整候选稿供审校，不发送。",
           inputSchema: b2CandidateSchema,
         }),
         getStoreReplyContext: tool({
-          description: "核对本店已配置的公开资料。fields 选择门店简介、营业时间或项目，terms 仅筛选项目名称和介绍，最多返回 12 项。配置不能证明本次经历或处理。"
-            + (internal ? "商家明确要求引用联系途径时可查 contact，未配置时留空。" : ""),
-          inputSchema: storeQuerySchema(internal),
+          description: `本店当前配置，不证明过往情况。空值为未填，空列表为未匹配。项目按配置顺序取前 ${B2_STORE_ITEM_LIMIT} 项，hasMoreItems 表示还有匹配。`,
+          inputSchema: storeQuerySchema,
           /** 只读本轮授权的公开字段，标注商家配置来源。 */
           execute: async (query: StoreQuery): Promise<StoreContext & { source: string }> => readMaterial(
             /** 将来源标记计入本次出站预算。 */ (): StoreContext & { source: string } =>
@@ -242,7 +258,7 @@ export async function generateB2Reply(
           ),
         }),
         getReplyExamples: tool({
-          description: "按 limit 取本店口吻样例。优先商家样例，其次同来源的实际回复或旧确认稿。只学习表达习惯，不沿用其他事件、动作或承诺。无样例时返回空列表。",
+          description: "只参考本店口吻。优先指定样例，未指定仍可查同来源的实际回复或旧确认稿，平台限同平台。",
           inputSchema: examplesQuerySchema,
           /** 只提供样例正文和类别，历史原评留在应用内。 */
           execute: async (query: ExamplesQuery): Promise<ReplyExample[]> => readMaterial(
@@ -251,11 +267,11 @@ export async function generateB2Reply(
         }),
         ...(findRelatedFeedback && {
           findRelatedFeedback: tool({
-            description: "商家需要比较时，在本店最近 30 条其他店内反馈中用 terms 匹配任一短词，最多返回 limit 个片段。不能据此解释本次事件或推算比例。",
+            description: `供商家比较本店最近 ${B2_FEEDBACK_WINDOW} 条其他有评分的店内反馈。实查 scanned 条，命中 matched 条，返回 returned 条。片段最多 ${B2_FEEDBACK_EXCERPT} 字，不能转述原话。多次命中不可相加或认定为投诉，未命中不排除其他说法。`,
             inputSchema: feedbackQuerySchema,
             /** 仅仓储为本轮提供检索权限时注册，片段只用于起草端的有限比较。 */
-            execute: async (query: FeedbackQuery): Promise<string[]> => readMaterial(
-              /** 查询本店有限样本。 */ (): string[] => findRelatedFeedback(query),
+            execute: async (query: FeedbackQuery): Promise<FeedbackResult> => readMaterial(
+              /** 查询本店有限样本。 */ (): FeedbackResult => findRelatedFeedback(query),
             ),
           }),
         }),
@@ -265,17 +281,27 @@ export async function generateB2Reply(
     controller.signal.throwIfAborted();
     const candidate = b2CandidateSchema.safeParse(submission(result.steps.at(-1), "submitReply"));
     if (!candidate.success) throw new B2GenerationError("invalid_reply");
-    // SDK 汇总各步回执。审校仅接收本轮实际返回的配置和去重后的口吻样例。
-    const storeContexts: StoreContext[] = [];
+    // 从实际回执投影已用资料，未查询与零命中必须可区分。
+    const storeContexts: (StoreContext & { itemFilter?: SearchScope })[] = [];
     const styleExamples = new Map<string, ReplyExample>();
+    const feedbackSearches: FeedbackSearch[] = [];
     for (const receipt of result.toolResults) {
       if (receipt.dynamic) continue;
       if (receipt.toolName === "getStoreReplyContext") {
-        storeContexts.push(receipt.output);
+        const { terms } = receipt.input;
+        const itemFilter = receipt.output.items && terms?.length ? searchScope(terms) : undefined;
+        storeContexts.push({ ...receipt.output, itemFilter });
       } else if (receipt.toolName === "getReplyExamples") {
         for (const sample of receipt.output) {
           if (styleExamples.size < B2_EXAMPLE_LIMIT) styleExamples.set(sample.text, sample);
         }
+      } else if (receipt.toolName === "findRelatedFeedback") {
+        const { scanned, matched, returned, hasMore, excerpts } = receipt.output;
+        const truncated = excerpts.some(
+          /** 任一片段不完整时提示审校无法验证完整语境。 */
+          (excerpt: FeedbackResult["excerpts"][number]): boolean => excerpt.truncated,
+        );
+        feedbackSearches.push({ ...searchScope(receipt.input.terms), scanned, matched, returned, hasMore, truncated });
       }
     }
 
@@ -291,7 +317,10 @@ export async function generateB2Reply(
       toolChoice: { type: "tool", toolName: "submitReviewedDraft" },
       tools: {
         submitReviewedDraft: tool({
-          description: "提交一次独立审校结果。保留合适的候选原文，拒稿时不提供替代正文。",
+          description: "提交独立审校结果，拒稿时正文填 null。"
+            + (feedbackSearches.length
+              ? "feedbackSearches 按次列出本店近期其他有评分的店内反馈检索。实查 scanned 条，字面命中 matched 条。结果可能重叠，不能相加、推断投诉或转述他人原话。"
+              : ""),
           inputSchema: b2ReviewSubmissionSchema,
         }),
       },
@@ -303,6 +332,7 @@ export async function generateB2Reply(
         originalDraft: merchantConversation.action === "revise" ? originalDraft : undefined,
         storeContexts: storeContexts.length ? storeContexts : undefined,
         styleExamples: styleExamples.size ? Array.from(styleExamples.values()) : undefined,
+        feedbackSearches: feedbackSearches.length ? feedbackSearches : undefined,
         candidateDraft: candidate.data.draft,
         candidateMessage: candidate.data.message,
       }),

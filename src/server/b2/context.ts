@@ -12,6 +12,12 @@ import { RequestError } from "@/server/request";
 
 /** 一轮最多参考四条口吻样例，商家选择和历史快照共用额度。 */
 export const B2_EXAMPLE_LIMIT = 4;
+/** 单次项目查询按配置顺序返回的上限。 */
+export const B2_STORE_ITEM_LIMIT = 12;
+/** 一次比较只查看当前原评以外最近的有评分店内记录。 */
+export const B2_FEEDBACK_WINDOW = 30;
+/** 每条命中的原文只取有限片段，按 SQLite 字符位置计算。 */
+export const B2_FEEDBACK_EXCERPT = 120;
 /** 预留原评、原稿、商家输入和各项事实的完整空间，长对话只使用剩余字节。 */
 const MATERIAL_BYTES = 96 * 1024;
 /** 与已有讨论上限一致，本轮输入也计入。 */
@@ -25,30 +31,25 @@ const storeFields = z.enum([
   "hours",
   /** 按需匹配的项目名称与说明。 */
   "items",
-  /** 商家为店内反馈配置的联系途径。 */
-  "contact",
 ]);
 
-/** 本次需要的资料项，具体可用字段按原评来源收窄。 */
-export type StoreQuery = { fields: z.infer<typeof storeFields>[]; terms?: z.infer<typeof terms> };
-
-/** 同一份字段许可同时约束 SDK 工具目录和仓储执行入口。 */
-export function storeQuerySchema(internal: boolean): z.ZodType<StoreQuery> {
-  const allowed = internal ? storeFields : storeFields.exclude(["contact"]);
-  return z.strictObject({
-    fields: z.array(allowed).min(1).max(allowed.options.length).refine(
-      /** 禁止重复字段占用查询额度。 */ (fields: string[]): boolean => new Set(fields).size === fields.length,
-    ).meta({ uniqueItems: true }),
-    terms: terms.optional(),
-  });
-}
+/** SDK 和仓储共用公开配置的字段白名单，任何入口均不能借此查询历史回复偏好。 */
+export const storeQuerySchema = z.strictObject({
+  fields: z.array(storeFields).min(1).max(storeFields.options.length).refine(
+    /** 禁止重复字段占用查询额度。 */ (fields: string[]): boolean => new Set(fields).size === fields.length,
+  ).meta({ uniqueItems: true }).describe("profile 简介和地址，hours 营业时间，items 项目。"),
+  terms: terms.optional().describe("仅筛选名称或介绍包含任一短词的项目。省略则不限。"),
+});
+/** 已通过字段许可校验的单次门店查询。 */
+export type StoreQuery = z.infer<typeof storeQuerySchema>;
 
 /** 商家配置的公开信息，不传门店编号、配置版本、点位或媒体地址。 */
 export interface StoreContext {
   profile?: { name: string; category: string; description: string; address: string };
   hours?: string;
   items?: { name: string; description: string }[];
-  contact?: string;
+  /** 查询项目时提供，表示仍有符合相同筛选条件的项目未返回。 */
+  hasMoreItems?: boolean;
 }
 
 /** 口吻工具只接受样例数。 */
@@ -63,10 +64,25 @@ export type ReplyExample = {
 
 /** 相关反馈只提供有限的短词检索，不能空查或要求返回全量。 */
 export const feedbackQuerySchema = z.strictObject({
-  terms: terms.min(1), limit: z.number().int().min(1).max(5),
+  terms: terms.min(1).describe("字面匹配任一短词，每条记录只计一次。"),
+  limit: z.number().int().min(1).max(5).describe("只限制返回的片段数。"),
 });
 /** 从同店反馈检索契约派生的仓储参数。 */
 export type FeedbackQuery = z.infer<typeof feedbackQuerySchema>;
+
+/** 一次同店查询的独立快照，计数单位为反馈记录，片段只用于起草。 */
+export interface FeedbackResult {
+  /** 排除当前原评后实际查看的记录数。 */
+  scanned: number;
+  /** 至少命中一个短词的记录数。 */
+  matched: number;
+  /** 实际返回的片段数。 */
+  returned: number;
+  /** 命中但未返回的记录是否存在。 */
+  hasMore: boolean;
+  /** 任意一端省略原文时标为截断。 */
+  excerpts: { text: string; truncated: boolean }[];
+}
 
 /** 起草与审校共用事件依据。商家原话、快捷操作和旧稿各自独立。 */
 export interface B2ReplyMaterials {
@@ -81,7 +97,8 @@ export interface B2ReplyMaterials {
   };
   originalDraft?: string;
   voice: string;
-  hasExamples: boolean;
+  /** 仅表示指定样例是否存在，不推断本店历史回复是否可用。 */
+  hasMerchantExamples: boolean;
 }
 
 /** 应用持有租约和读取函数，工具不可指定店铺、来源、原评编号或执行身份。 */
@@ -91,17 +108,17 @@ export interface B2GenerationInput {
   signal?: AbortSignal;
   /** 每次模型出站前复核当前运行、原评绑定和所用资料。 */
   isActive(): boolean;
-  /** 仅返回明确选择的门店字段。 */
-  readStore(query: StoreQuery): StoreContext;
+  /** 仓储独立校验外部参数，仅返回明确选择的公开字段。 */
+  readStore(query: unknown): StoreContext;
   /** 先取商家指定样例，余量才从同源历史补充。 */
   readExamples(query: ExamplesQuery): ReplyExample[];
   /** 仅手动提交本轮原话的店内反馈具有此权限。 */
-  findRelatedFeedback?: (query: FeedbackQuery) => string[];
+  findRelatedFeedback?: (query: FeedbackQuery) => FeedbackResult;
 }
 
 /** 核对来源和本轮原话引用，按同一个快照为两阶段提供最小材料。 */
 export function replyMaterials(
-  task: B2Task, preferences: Pick<B2ReplyMaterials, "voice" | "hasExamples">,
+  task: B2Task, preferences: Pick<B2ReplyMaterials, "voice" | "hasMerchantExamples">,
 ): B2ReplyMaterials {
   const { review, request } = task;
   if (task.shopId !== review.shopId) throw new RequestError(403, "评价与当前门店不匹配。");
@@ -126,7 +143,7 @@ export function replyMaterials(
       action: request?.action ?? "draft", currentInput: current?.content, history,
       shortcut: request && "shortcut" in request ? request.shortcut : undefined,
     },
-    originalDraft: task.draft || undefined, voice: preferences.voice, hasExamples: preferences.hasExamples,
+    originalDraft: task.draft || undefined, voice: preferences.voice, hasMerchantExamples: preferences.hasMerchantExamples,
   };
   let available = MATERIAL_BYTES - Buffer.byteLength(JSON.stringify(materials));
   if (available < 0) throw new RequestError(422, "本次资料过长，已保留原稿和补充，请精简后再生成。");

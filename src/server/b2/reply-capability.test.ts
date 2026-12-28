@@ -8,15 +8,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { z } from "zod";
+import { POST as send } from "@/app/api/b2/tasks/[id]/messages/route";
 import { b2ContentRisk, b2TaskRisk, type B2Task } from "@/domain/b2/schema";
 import { ShopError } from "@/server/shops/http";
-import { openB2Shop, setupB2Baseline } from "@/test/b2-baseline";
+import { b2Post, openB2Shop, setupB2Baseline } from "@/test/b2-baseline";
+import { outbound } from "@/test/b2-evaluation-calls";
 import { createTask, visit } from "@/test/b2-evaluation-cases";
 import type { ToolCall } from "../../../e2e/b2-provider.mjs";
 import { b2ReplySamples, type B2ReplySample } from "../../../test/fixtures/b2-reply";
 import { applyB2Batch } from "./batch";
 import { getB2ServerConfig } from "./config";
-import type { ReplyExample } from "./context";
+import type { FeedbackResult, ReplyExample } from "./context";
 import { b2DeliverySchema } from "./delivery";
 import { generateB2Reply } from "./generate";
 import { claimB2Draft } from "./queue";
@@ -116,9 +118,9 @@ function observeBatches(owner: string): BatchObservation[] {
 
 /** 检索条件与实际片段同存，不把字面命中解释为投诉。 */
 interface HistoryObservation {
-  hasExamples: boolean;
+  hasMerchantExamples: boolean;
   examples: ReplyExample[];
-  matches: { terms: string[]; excerpts: string[] }[];
+  matches: ({ terms: string[] } & FeedbackResult)[];
 }
 
 /** 同一店内手输请求对照否定、同义和多词命中，并记录没有指定样例时的实际历史来源。 */
@@ -141,14 +143,15 @@ function observeHistory(owner: string): HistoryObservation {
   expect(examples).toEqual([{ source: "replied", text: draft }]);
   const matches: HistoryObservation["matches"] = [];
   if (!context.findRelatedFeedback) throw new Error("本轮无法检索同店反馈");
-  for (const terms of [["出餐慢"], ["出餐"], ["上菜", "催了"]]) {
-    const excerpts = context.findRelatedFeedback({ terms, limit: 5 });
-    for (const text of excerpts) expect([negative, delayed]).toContain(text);
-    expect(new Set(excerpts).size).toBe(excerpts.length);
-    if (terms.includes("上菜")) expect(excerpts).toContain(delayed);
-    matches.push({ terms, excerpts });
+  for (const [terms, text] of [[["出餐慢"], ""], [["出餐"], negative], [["上菜", "催了"], delayed]] as const) {
+    const result = context.findRelatedFeedback({ terms: [...terms], limit: 5 });
+    const excerpts = text ? [{ text, truncated: false }] : [];
+    expect(result).toEqual({ scanned: 2, matched: excerpts.length, returned: excerpts.length, hasMore: false, excerpts });
+    matches.push({ terms: [...terms], ...result });
   }
-  return { hasExamples: context.materials.hasExamples, examples, matches };
+  const { hasMerchantExamples } = context.materials;
+  expect(hasMerchantExamples).toBe(false);
+  return { hasMerchantExamples, examples, matches };
 }
 
 /** 联系途径的读取、目录及出站是独立证据。拒稿只记录原稿是否仍在。 */
@@ -163,9 +166,76 @@ interface PermissionObservation {
   hasDraft: boolean;
 }
 
-/** 从 SDK 首次出站的函数参数中读取授权范围，忽略工具介绍文字。 */
-const catalog = z.object({ tools: z.array(z.object({ function: z.object({ name: z.string(), parameters: z.unknown() }) })) });
+/** 仅从 SDK 的公开字段枚举判断可选范围，忽略工具介绍中的字段名。 */
 const storeFields = z.object({ properties: z.object({ fields: z.object({ items: z.object({ enum: z.array(z.string()) }) }) }) });
+
+it("同轮检索按次核对范围与截断，审校不接收其他顾客原话，交付只保留核对后的说明",
+  /** 同一反馈可命中多个词或多次查询，候选故意将重叠命中误算为投诉人数。 */
+  async (): Promise<void> => {
+    const candidate = { draft: "已经有四位顾客投诉过了。", message: "另有四人投诉出餐慢。" };
+    const draft = "让您等了这么久，耽误您的时间了，实在抱歉。";
+    const note = "这次查看了两条其他反馈，字面命中可能重叠，无法确认投诉人数。";
+    const script: ToolCall[] = [
+      { name: "findRelatedFeedback", input: { terms: ["出餐", "上菜"], limit: 1 } },
+      { name: "findRelatedFeedback", input: { terms: ["暗号青禾", "催了"], limit: 5 } },
+      { name: "findRelatedFeedback", input: { terms: ["打包"], limit: 5 } },
+      { name: "submitReply", input: candidate },
+      { name: "submitReviewedDraft", input: { canDeliver: true, needsHuman: false, draft, message: note } },
+    ];
+    const calls: string[] = [];
+    const { owner, cookie } = await setupB2Baseline(
+      /** 每次回环只决定下一次请求，工具取数、审校投影和写回均走正式路径。 */
+      (body: string): ToolCall | null => {
+        calls.push(body);
+        return script.shift() ?? null;
+      },
+    );
+    const shop = openB2Shop(owner);
+    saveB2Preferences(owner, { shopId: shop.merchant.id, version: 0, autoDraft: false, voice: "", examples: [] });
+    const negative = "这回出餐不慢，上菜也利索。暗号青禾。";
+    const delayed = "催了两次才出餐。暗号黄栌。" + "中间一直在等。".repeat(24) + "尾注木槿。";
+    const other = [visit(shop, delayed, 2), visit(shop, negative, 4)];
+    const { id, revision, review } = createTask(owner, shop, "打包时出餐慢。", 2);
+    const message = "最近还有人投诉出餐慢或上菜慢吗？请单独告诉我，再帮我回一下这条。";
+    const response = await send(b2Post(cookie, "tasks/" + id + "/messages", {
+      action: "revise", revision, message,
+    }), { params: Promise.resolve({ id }) });
+    expect(response.status).toBe(200);
+    expect(calls).toHaveLength(5);
+    const opening = outbound(calls[0]), continued = outbound(calls[3]), checked = outbound(calls[4]);
+    expect(opening.input).toHaveProperty("hasMerchantExamples", false);
+    expect(opening.input).not.toHaveProperty("hasExamples");
+    expect(opening.input).not.toHaveProperty("feedbackSearches");
+    const short = { text: negative, truncated: false };
+    expect(continued.receipts).toEqual([
+      { scanned: 2, matched: 2, returned: 1, hasMore: true, excerpts: [short] },
+      { scanned: 2, matched: 2, returned: 2, hasMore: false, excerpts: [
+        short, { text: expect.stringContaining("暗号黄栌"), truncated: true },
+      ] },
+      { scanned: 2, matched: 0, returned: 0, hasMore: false, excerpts: [] },
+    ]);
+    expect(checked.receipts).toEqual([]);
+    expect([...checked.tools.keys()]).toEqual(["submitReviewedDraft"]);
+    expect(checked.input).toEqual({
+      ...opening.input, candidateDraft: candidate.draft, candidateMessage: candidate.message,
+      feedbackSearches: [
+        { terms: ["出餐", "上菜"], scanned: 2, matched: 2, returned: 1, hasMore: true, truncated: false },
+        { hiddenTermCount: 2, scanned: 2, matched: 2, returned: 2, hasMore: false, truncated: true },
+        { terms: ["打包"], scanned: 2, matched: 0, returned: 0, hasMore: false, truncated: false },
+      ],
+    });
+    for (const key of [id, shop.merchant.id, review.id, ...other, "尾注木槿"]) expect(calls.join("")).not.toContain(key);
+    const saved = getB2Task(owner, id);
+    expect(saved).toMatchObject({
+      draft, replyNote: note, messages: [{ role: "user", content: message }, { role: "assistant", content: note }],
+    });
+    expect(await response.json()).toEqual({ task: saved });
+    const delivered = JSON.stringify(saved);
+    expect(delivered).not.toContain(candidate.message);
+    expect(delivered).not.toContain(candidate.draft);
+    expect(calls[0] + calls[4] + delivered).not.toMatch(/暗号青禾|暗号黄栌|尾注木槿/);
+  },
+);
 
 it("合成评价的批量事务、口吻来源、反馈检索与不同入口的实际工具权限",
   /** 每轮用独立临时库和回环供应商，报告只保留合成资料及实测边界。 */
@@ -193,17 +263,16 @@ it("合成评价的批量事务、口吻来源、反馈检索与不同入口的�
       const typed = !!merchantConversation.currentInput;
       const platform = review.sourceKind === "platform_review";
       const related = !!context.findRelatedFeedback;
-      if (platform || !typed) expect(related).toBe(false);
+      expect(related).toBe(!platform && typed);
       let readable = false;
       try {
-        const result = context.readStore({ fields: ["contact"] });
-        expect(result).toEqual({ contact });
+        context.readStore({ fields: ["contact"] });
         readable = true;
       } catch (error) {
         if (!(error instanceof ShopError && error.status === 403)) throw error;
       }
-      if (platform) expect(readable).toBe(false);
-      if (readable) script.push({ name: "getStoreReplyContext", input: { fields: ["contact"] } });
+      expect(readable).toBe(false);
+      script.push({ name: "getStoreReplyContext", input: { fields: ["profile"] } });
       const draft = "谢谢您分享这次的感受。";
       script.push({ name: "submitReply", input: { draft: "这段候选不能直接交付。" } },
         { name: "submitReviewedDraft", input: { canDeliver: !reject, needsHuman: false, draft: reject ? null : draft } });
@@ -219,16 +288,16 @@ it("合成评价的批量事务、口吻来源、反馈检索与不同入口的�
       }
       expect(script).toHaveLength(0);
       const requests = calls.splice(0);
-      expect(requests[0]).not.toContain(contact);
-      const tools = new Map<string, unknown>();
-      for (const tool of catalog.parse(JSON.parse(requests[0])).tools) tools.set(tool.function.name, tool.function.parameters);
+      expect(requests).toHaveLength(3);
+      const { tools } = outbound(requests[0]);
       const offered = storeFields.parse(tools.get("getStoreReplyContext")).properties.fields.items.enum.includes("contact");
-      const inDraft = requests.slice(1, -1).join("").includes(contact);
-      const inReview = requests.at(-1)?.includes(contact) ?? false;
+      const inDraft = requests.slice(0, -1).join("").includes(contact);
+      const inReview = requests[2].includes(contact);
       expect(tools.has("findRelatedFeedback")).toBe(related);
-      expect(offered).toBe(readable);
-      expect(inDraft).toBe(readable);
-      if (!readable) expect(inReview).toBe(false);
+      expect(offered).toBe(false);
+      expect(inDraft).toBe(false);
+      expect(inReview).toBe(false);
+      expect(outbound(requests[2]).input).not.toHaveProperty("feedbackSearches");
       permissions[entry] = { typed, related, readable, offered, inDraft, inReview, reject, hasDraft: !!saved.draft };
       return saved;
     }
@@ -246,7 +315,7 @@ it("合成评价的批量事务、口吻来源、反馈检索与不同入口的�
     await probe("batch", queued.task);
     const current = createTask(owner, shop, text, 2);
     await probe("draft", beginB2Run(owner, current.id, { action: "draft", revision: current.revision }), true);
-    const message = "请简短一点。";
+    const message = "请带上店里配置的联系途径。";
     const failed = await probe("typed", beginB2Run(owner, ready.id, { action: "revise", revision: ready.revision, message }), true);
     if (!failed.request) throw new Error("改写拒稿后没有重试凭证");
     const retry = beginB2Run(owner, failed.id, { action: "retry", requestId: failed.request.id, revision: failed.revision });
@@ -264,7 +333,7 @@ it("合成评价的批量事务、口吻来源、反馈检索与不同入口的�
       const methods = {
         batches: "仅取固定原评和评分。无稿混选跳过，手写或直接注入审校结果后单项批量采用。",
         history: "手输请求的仓储直查。字面命中不能证明投诉。",
-        permissions: "仓储直查后，回环替身在可读时主动请求 contact，受控审校通过或拒稿。未调用真实模型。",
+        permissions: "仓储直查联系字段，回环替身请求公开简介，检查两阶段可见范围并受控通过或拒稿。未调用真实模型。",
       };
       const report = JSON.stringify({ methods, batches, history, permissions }, null, 2);
       await writeFile(join(root, "capabilities.json"), report, { mode: 0o600 });
