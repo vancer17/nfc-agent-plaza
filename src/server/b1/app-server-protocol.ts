@@ -76,6 +76,7 @@ export async function runTurn(
   const interrupted = Promise.withResolvers<void>();
   let expected: number | undefined = 1;
   let threadId = "", turnId = "";
+  let pendingUserTurn: string | undefined;
   let streaming: { id: string; text: string } | undefined;
   let interruptTimer: NodeJS.Timeout | undefined;
 
@@ -156,10 +157,16 @@ export async function runTurn(
       } else if (id === 3) {
         expected = undefined;
         turnId = checked(turnStarted, result).turn.id;
+        if (pendingUserTurn !== undefined && pendingUserTurn !== turnId) throw new Error("经营分析消息不属于当前回合");
         await Promise.race([options.started(threadId, turnId), interrupted.promise]);
         if (!signal.aborted) allowProvider();
       } else if (method === "item/started") {
         const event = checked(itemStarted, params);
+        // 原生用户消息通知可先于 turn/start 回执抵达。只记下待核对编号，不提前登记或出站。
+        if (expected === 3 && event.threadId === threadId && event.item.type === "userMessage" && pendingUserTurn === undefined) {
+          pendingUserTurn = event.turnId;
+          continue;
+        }
         if (!belongs(event)) throw new Error("经营分析消息不属于当前回合");
         if (event.item.type === "agentMessage" && event.item.phase === "final_answer") {
           if (streaming) throw new Error("经营分析进程返回了多条最终回答");

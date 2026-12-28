@@ -39,7 +39,7 @@ function turnOptions(controller: AbortController, trace: string[]): AppServerTur
 }
 
 /** 通过成对内存管道重放单个固定版本回合，产出实际写出的协议行和最终结果。 */
-function replay(events: object[], trace: string[]): { input: PassThrough; result: Promise<string> } {
+function replay(events: object[], trace: string[], beforeStart: object[] = []): { input: PassThrough; result: Promise<string> } {
   const input = new PassThrough(), output = new PassThrough();
   const messages = [
     { id: 1, result: { userAgent: "plaza/0.180.0 (Linux)" } },
@@ -48,6 +48,7 @@ function replay(events: object[], trace: string[]): { input: PassThrough; result
       thread: { id: "t", ephemeral: true, environments: [] }, approvalPolicy: "never",
       sandbox: { type: "readOnly", networkAccess: false },
     } },
+    ...beforeStart,
     { id: 3, result: { turn: { id: "r", status: "inProgress" } } },
     ...events,
   ];
@@ -59,6 +60,28 @@ function replay(events: object[], trace: string[]): { input: PassThrough; result
   output.end();
   return { input, result };
 }
+
+it.each([
+  ["t", "r", "userMessage", true],
+  ["other", "r", "userMessage", false],
+  ["t", "other", "userMessage", false],
+  ["t", "r", "agentMessage", false],
+] as const)("先收到 %s / %s 的 %s 通知后再收到回合回执",
+  /** 原生进程可以先通知用户消息，放行代理前必须等正式回执核实归属。 */
+  async (threadId: string, turnId: string, type: string, allowed: boolean): Promise<void> => {
+    const trace: string[] = [];
+    const { result } = replay([{ method: "turn/completed", params: { threadId: "t", turn: {
+      id: "r", status: "completed", items: [{ type: "agentMessage", id: "a", text: "完成" }],
+    } } }], trace, [{ method: "item/started", params: { threadId, turnId, item: { type, id: "early" } } }]);
+    if (allowed) {
+      await expect(result).resolves.toBe("完成");
+      expect(trace).toEqual(["登记", "放行"]);
+    } else {
+      await expect(result).rejects.toThrow("不属于当前回合");
+      expect(trace).toEqual([]);
+    }
+  },
+);
 
 it.each([null, undefined])("工具续答阶段为 %s 时，只在成功终态交付完整答复",
   /** 重放无阶段的工具续答。中间草稿、内部推理和工具回执不得作为正文转发。 */
@@ -74,7 +97,7 @@ it.each([null, undefined])("工具续答阶段为 %s 时，只在成功终态交
       { method: "item/started", params: { ...scope, item: { type: answer.type, id: answer.id, phase } } },
       { method: "item/agentMessage/delta", params: { ...scope, itemId: answer.id, delta: answer.text } },
       { method: "turn/completed", params: { threadId: "t", turn: {
-        id: "r", status: "completed", items: [draft, { type: "dynamicToolCall", id: "q" }, answer],
+        id: "r", status: "completed", items: phase === undefined ? [answer] : [draft, { type: "dynamicToolCall", id: "q" }, answer],
       } } },
     ], trace);
     await expect(result).resolves.toBe(answer.text);
