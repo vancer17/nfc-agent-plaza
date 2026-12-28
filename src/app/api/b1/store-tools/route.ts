@@ -71,7 +71,7 @@ export async function POST(request: Request): Promise<Response> {
     }));
 
     server.registerTool("get_traffic_summary", {
-      description: "按机位与区域查询在场人数、有人时段占比和分时变化，只计完整落入时段的五分钟区间。画面可能包含员工，不代表独立顾客数。",
+      description: "按机位与区域查询在场人数和分时变化，只计完整落入时段的五分钟区间。有人时段占比为区域有人时长除以有效观测时长。画面可能包含员工，区域汇总无法识别独立顾客或个人停留时长。",
       inputSchema: trafficRangeSchema, annotations: { readOnlyHint: true },
     },
     /** 交付本期区域汇总和按需选择的分时数据。 */
@@ -104,7 +104,7 @@ export async function POST(request: Request): Promise<Response> {
     }));
 
     server.registerTool("get_business_records", {
-      description: "查询经营者填报、点位访问、顾客反馈、会员入会和评价任务。点位按完整小时，反馈、入会和任务按完整北京时间自然日统计。填报保留原始区间，重叠值不可累加。未记录不等于零。",
+      description: "查询经营者填报、点位访问、顾客反馈、会员入会和评价任务。点位访问按完整小时统计次数，无法与入口人次逐人关联。反馈、入会和任务按完整北京时间自然日统计。填报保留原始区间，重叠值不可累加。未记录不等于零。",
       inputSchema: timeRangeSchema, annotations: { readOnlyHint: true },
     },
     /** 在单个统计窗口中核对各经营来源的实际粒度。 */
