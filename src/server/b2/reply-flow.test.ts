@@ -10,12 +10,16 @@ import { z } from "zod";
 import { POST as batch } from "@/app/api/b2/batch/route";
 import { POST as review } from "@/app/api/b2/review/route";
 import { POST as send } from "@/app/api/b2/tasks/[id]/messages/route";
-import { B2_PAGE_SIZE, b2CanBatch, type B2ImportRow, type B2Message, type B2SendMessage, type B2Task } from "@/domain/b2/schema";
+import {
+  B2_PAGE_SIZE, b2CanBatch, b2ContentRisk, b2TaskRisk, type B2ImportRow, type B2Message, type B2SendMessage, type B2Task,
+} from "@/domain/b2/schema";
 import type { ShopConfig } from "@/domain/shops";
 import { recordVisit } from "@/server/shops/activity";
 import { b2Post, openB2Shop, registerB2Merchant, setupB2Baseline, type B2Merchant } from "@/test/b2-baseline";
 import { outbound } from "@/test/b2-evaluation-calls";
+import { prepareTask } from "@/test/b2-evaluation-cases";
 import type { ToolCall as Call } from "../../../e2e/b2-provider.mjs";
+import { b2ReplyPairs, b2ReplySamples, type B2ReplySample } from "../../../test/fixtures/b2-reply";
 import { getB2BatchProgress } from "./batch";
 import { B2GenerationError } from "./generate";
 import { B2_RUN_LEASE_MS, createB2Task, getB2Task, getB2Workspace, importB2Reviews, patchB2Task, saveB2Preferences } from "./repository";
@@ -305,6 +309,54 @@ it.each([
   },
 );
 
+it("候选省略预订或承诺争议时，审校仍收到原评和事实，可交付并要求逐条核实",
+  /** 用受控审校回执验证资料、写回与批量资格，不将回环结果当作真实模型的识别率。 */
+  async (): Promise<void> => {
+    const samples = [...b2ReplySamples, ...b2ReplyPairs].filter(
+      /** 各取一个争议和一个相近普通评价，避免用关键词代替审校。 */ (sample: B2ReplySample): boolean =>
+        ["fact-disputed", "risk-promise", "booking-ordinary", "seat-ordinary"].includes(sample.id),
+    );
+    expect(samples).toHaveLength(4);
+    const script: Call[] = [], requests: string[] = [];
+    const { owner, cookie } = await scriptedMerchant(script, requests);
+    const proposed = { draft: "谢谢您告诉我们这次的情况。", message: "这条回复可直接使用。" };
+    const final = "这次没能让您满意，实在抱歉。";
+    for (const sample of samples) {
+      const { taskId: id, command } = prepareTask(owner, sample);
+      script.push({ name: "submitReply", input: proposed }, reviewed(final, sample.needsHuman));
+      const response = await send(b2Post(cookie, "tasks/" + id + "/messages", command), { params: Promise.resolve({ id }) });
+      expect(response.status, sample.id).toBe(200);
+      expect(requests).toHaveLength(2);
+      expect(requests.join("")).not.toContain(sample.check);
+      const [opening, checked] = requests.splice(0).map(outbound);
+      expect(checked.input).toEqual({ ...opening.input, candidateDraft: proposed.draft, candidateMessage: proposed.message });
+      expect(checked.input.review).toMatchObject({ text: sample.text, score: sample.score });
+      expect(checked.input.facts).toEqual(sample.verifiedFacts ? { verifiedFacts: sample.verifiedFacts } : {});
+      expect(checked.input).not.toHaveProperty("needsHuman");
+      expect([...checked.tools.keys()]).toEqual(["submitReviewedDraft"]);
+
+      const task = getB2Task(owner, id);
+      const { shopId, revision, draftVersion } = task;
+      expect(task).toMatchObject({ draft: final, reviewedDraft: { revision, draftVersion, fields: [] }, decision: null });
+      expect(b2ContentRisk(task.review.text, task.draft)).toBeNull();
+      expect(!!task.analysis?.needsHuman).toBe(sample.needsHuman);
+      expect(b2TaskRisk(task)).toBe(sample.needsHuman ? "human_review" : null);
+      expect(b2CanBatch(task)).toBe(!sample.needsHuman);
+      // 两种决定均应拦截需要核实的样本，两个普通对照分别走通采用和跳过。
+      const actions = sample.needsHuman ? ["adopt", "skip"] : [sample.pair === "booking" ? "adopt" : "skip"];
+      for (const action of actions) {
+        const result = await review(b2Post(cookie, "review", {
+          shopId, scope: "batch", action, items: [{ id, revision, draftVersion }],
+        }));
+        expect(result.status, sample.id).toBe(sample.needsHuman ? 409 : 200);
+        const saved = getB2Task(owner, id);
+        if (sample.needsHuman) expect(saved).toEqual(task);
+        else expect(saved.decision).toMatchObject({ kind: action, draftVersion, draft: final });
+      }
+    }
+  },
+);
+
 it("只保存审校说明，同文交付保留草稿版本，模型判定无需核实也不能解除原评风险",
   /** 对照候选和审校的正文及说明，再从真实批量审核入口验证核实限制。 */
   async (): Promise<void> => {
@@ -317,6 +369,7 @@ it("只保存审校说明，同文交付保留草稿版本，模型判定无需�
     const task = feedbackTask(owner, openB2Shop(owner), "打包盒破了，我要退款。");
     const { id, shopId } = task;
     const saved = patchB2Task(owner, id, { action: "save_draft", revision: task.revision, draft });
+    expect(saved.reviewedDraft ?? null).toBeNull();
     const message = "帮我核对这条回复，为什么不能写已经同意退款？";
     const response = await send(b2Post(cookie, "tasks/" + id + "/messages", {
       action: "revise", revision: saved.revision, message,
@@ -325,6 +378,7 @@ it("只保存审校说明，同文交付保留草稿版本，模型判定无需�
     const delivered = getB2Task(owner, id);
     expect(delivered).toMatchObject({
       draft, draftVersion: saved.draftVersion, replyNote: note, analysis: null, questions: [],
+      reviewedDraft: { revision: delivered.revision, draftVersion: saved.draftVersion, fields: [] },
       messages: [{ role: "user", content: message }, { role: "assistant", content: note }],
     });
     expect(delivered.revision).toBeGreaterThan(saved.revision);
@@ -466,8 +520,9 @@ it("到店反馈重复提交只自动起草一次，同店工具回填后审校�
     expect(task.analysis).toEqual({
       needsHuman: true, summary: "", topics: [], usedSources: [], missingFacts: [], suggestedActions: [],
     });
-    expect(b2CanBatch(task)).toBe(false);
     const { id, revision, draftVersion } = task;
+    expect(task.reviewedDraft).toEqual({ revision, draftVersion, fields: ["profile"] });
+    expect(b2CanBatch(task)).toBe(false);
     const blocked = await review(b2Post(cookie, "review", {
       shopId, action: "adopt", scope: "batch", items: [{ id, revision, draftVersion }],
     }));
@@ -514,7 +569,10 @@ it("同店满页批次经后台逐条交付，拒稿项可重试，旧批次结�
     const tasks = getB2Workspace(owner, shopId).tasks;
     expect(tasks).toHaveLength(B2_PAGE_SIZE);
     for (const task of tasks) {
-      expect(task).toMatchObject({ draft: final, draftVersion: 1, decision: null, manuallyRepliedAt: null });
+      expect(task).toMatchObject({
+        draft: final, draftVersion: 1, reviewedDraft: { revision: task.revision, draftVersion: 1, fields: [] },
+        decision: null, manuallyRepliedAt: null,
+      });
     }
   },
   15000,

@@ -7,10 +7,10 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import {
-  B2_PAGE_SIZE, b2CanBatch, b2CreateTaskSchema, b2RequestMessage, b2RequestSchema, b2ReviewSchema,
+  B2_PAGE_SIZE, b2CanBatch, b2CreateTaskSchema, b2RequestMessage, b2RequestSchema, b2ReviewedDraftSchema, b2ReviewSchema,
   b2SavePreferencesSchema, b2SendMessageSchema, b2Status, b2TaskPatchSchema, EMPTY_B2_FACTS, EMPTY_B2_PREFERENCES,
   type B2Filters, type B2ImportRow, type B2Message, type B2Preferences, type B2Request,
-  type B2SendMessage, type B2Task, type B2Workspace,
+  type B2SendMessage, type B2StoreField, type B2Task, type B2Workspace,
 } from "@/domain/b2/schema";
 import type { ShopConfig } from "@/domain/shops";
 import { activeBatchProgress, ensureBatchTable, syncBatchOutcome } from "./batch-progress";
@@ -19,7 +19,7 @@ import {
   type FeedbackQuery, type FeedbackResult, type ReplyExample, type StoreContext, type StoreQuery,
 } from "./context";
 import { b2DeliverySchema, type B2Delivery } from "./delivery";
-import { legacyRepliedDraft, relatedFeedback, replyExamples, replyStyle, storeFields, storeVersion } from "./materials";
+import { ensureStoreReviewGuard, legacyRepliedDraft, relatedFeedback, replyExamples, replyStyle, storeFields, storeVersion } from "./materials";
 import { autoDraftApplies, ensurePreferenceTable, writingPreferences } from "./preferences";
 import {
   asReview, b2FeedbackFrom, saveImportedReviews, workspaceFilter, type B2ImportResult,
@@ -49,6 +49,7 @@ export function ensureB2Tables(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS b2_platform_shop ON b2_platform_reviews(shop,imported DESC);`);
   ensurePreferenceTable(db);
   ensureBatchTable(db);
+  ensureStoreReviewGuard(db);
 }
 
 /** 旧确认、复制及处理进度均不代替本次对回复稿的明确决策。 */
@@ -81,6 +82,7 @@ export function saveTask(db: DatabaseSync, owner: string, task: B2Task, generate
 /** 补齐历史任务的快照。缺失、损坏或指向其他任务的请求不具备重试资格。 */
 export function storedTask(payload: string): B2Task {
   const task = JSON.parse(payload) as B2Task;
+  if (task.reviewedDraft != null && !b2ReviewedDraftSchema.safeParse(task.reviewedDraft).success) task.reviewedDraft = null;
   const request = task.request && b2RequestSchema.safeParse(task.request);
   if (!request?.success || ("messageId" in request.data && !b2RequestMessage(task)) ||
       ("shortcut" in request.data && !task.draft.trim())) task.request = null;
@@ -111,6 +113,11 @@ function taskRow(db: DatabaseSync, owner: string, id: string): B2Task {
 
 /** 任务编辑版本与正文版本独立，每次业务变更只递增一次任务版本。 */
 export function touch(task: B2Task): void {
+  // 旧版本写入者会原样保留未知字段。只允许本次写入前仍匹配的审校依据随无关操作延续。
+  if (task.reviewedDraft) {
+    if (task.reviewedDraft.revision === task.revision) task.reviewedDraft.revision++;
+    else task.reviewedDraft = null;
+  }
   task.revision++;
   task.updatedAt = new Date().toISOString();
 }
@@ -121,8 +128,9 @@ function revokeApproval(task: B2Task): void {
   task.approvedAt = null;
 }
 
-/** 清理旧分析和补问。修改资料时保留核实要求，只有独立审校成功才能重新判定。 */
-function updateReviewState(task: B2Task, delivery?: B2Delivery): void {
+/** 只有审校成功写回才能签发正文版本。修改依据时撤销版本，保留核实要求。 */
+function updateReviewState(task: B2Task, delivery?: B2Delivery, fields: B2StoreField[] = []): void {
+  task.reviewedDraft = delivery ? { draftVersion: task.draftVersion, revision: task.revision, fields } : null;
   const needsHuman = delivery?.needsHuman ?? Boolean(task.analysis?.needsHuman || task.questions?.length);
   task.analysis = needsHuman ? {
     summary: "", topics: [], usedSources: [], missingFacts: [], suggestedActions: [], needsHuman: true,
@@ -248,6 +256,7 @@ export function saveB2Preferences(owner: string, input: unknown): B2Preferences 
         AND ((? AND json_extract(payload,'$.automation') IS NOT NULL AND json_extract(payload,'$.automation.batchId') IS NULL)
         OR (? AND (
           json_extract(payload,'$.run') IS NOT NULL OR json_extract(payload,'$.approvedVersion') IS NOT NULL
+          OR json_extract(payload,'$.reviewedDraft') IS NOT NULL
           OR json_extract(payload,'$.analysis') IS NOT NULL OR json_extract(payload,'$.replyNote') <> ''
           OR json_array_length(payload,'$.questions') > 0)))`)
         .all(owner, parsed.shopId, Number(scopeChanged), Number(writingChanged));
@@ -370,7 +379,7 @@ export function findOrCreateB2Task(db: DatabaseSync, owner: string, shopId: stri
   const task: B2Task = {
     id: randomUUID(), shopId, mode: "feedback", title: review.text.replace(/\s+/gu, " ").slice(0, 36),
     review, facts: { ...EMPTY_B2_FACTS }, decision: null, automation: null,
-    draft: "", draftVersion: 0, approvedVersion: null, approvedAt: null, copiedAt: null, manuallyRepliedAt: null,
+    draft: "", draftVersion: 0, reviewedDraft: null, approvedVersion: null, approvedAt: null, copiedAt: null, manuallyRepliedAt: null,
     copiedDraftVersion: null, repliedDraftVersion: null, repliedDraft: "",
     handlingStatus: "pending", handlingNote: "", replyNote: "", analysis: null, questions: [], messages: [],
     revision: 1, request: null, run: null, runError: null, createdAt: now, updatedAt: now,
@@ -418,7 +427,7 @@ export function reviewB2Tasks(owner: string, input: unknown): B2Task[] {
           task.decision = null;
         } else {
           if (task.decision) throw new ShopError(409, "此反馈已有决定，请先移回待处理。");
-          if (scope === "batch" && !b2CanBatch(task)) throw new ShopError(409, "存在需单独核实或尚未就绪的回复，请重新选择。");
+          if (scope === "batch" && !b2CanBatch(task)) throw new ShopError(409, "存在需单独核实、未审校或尚未就绪的回复，请重新选择。");
           if (action === "adopt" && !task.draft.trim()) throw new ShopError(409, "请先准备完整的回复正文。");
           task.decision = { kind: action, at, draftVersion: task.draftVersion, draft: task.draft };
         }
@@ -447,6 +456,7 @@ export function patchB2Task(owner: string, id: string, input: unknown): B2Task {
           if (task.draft === patch.draft) return task;
           stopRun(task);
           task.draft = patch.draft;
+          task.reviewedDraft = null;
           task.replyNote = "";
           task.draftVersion++;
           task.decision = null;
@@ -482,9 +492,10 @@ export function patchB2Task(owner: string, id: string, input: unknown): B2Task {
           if (patch.handlingStatus === "resolved" && !patch.handlingNote.trim()) {
             throw new ShopError(422, "请补充实际处理结果，再登记为已解决。");
           }
-          if (task.request && (task.handlingStatus !== patch.handlingStatus || task.handlingNote !== patch.handlingNote)) {
-            stopRun(task);
-          }
+          if (task.handlingStatus === patch.handlingStatus && task.handlingNote === patch.handlingNote) return task;
+          if (task.request) stopRun(task);
+          task.reviewedDraft = null;
+          task.replyNote = "";
           task.handlingStatus = patch.handlingStatus;
           task.handlingNote = patch.handlingNote;
           break;
@@ -532,6 +543,8 @@ export function beginB2Run(owner: string, id: string, input: unknown): B2Task {
       if (task.messages.length >= MAX_MESSAGES) throw new ShopError(422, "当前任务的讨论已较长，请保存需要的内容后继续人工编辑。");
       const now = new Date().toISOString();
       task.request = requestForRun(task, parsed, now);
+      // 新要求可能补充争议事实。停止或失败后保留旧稿，不能恢复旧依据。
+      task.reviewedDraft = null;
       task.automation = null;
       task.run = { id: randomUUID(), startedAt: now };
       task.runError = null;
@@ -545,8 +558,8 @@ export function beginB2Run(owner: string, id: string, input: unknown): B2Task {
 
 /** 生成器只接收写作输入。门店依据在最终提交事务中单独复核。 */
 type GenerationContext = B2GenerationInput & {
-  /** 使用当前事务验证本轮实际返回的门店配置，未查配置时不访问配置表。 */
-  verifyStore(db: DatabaseSync): boolean;
+  /** 返回已复核的配置组，未查配置时返回空数组，失效时返回 null。 */
+  verifyStore(db: DatabaseSync): B2StoreField[] | null;
 };
 
 /** 复验审校交付、执行租约及所用资料，正文和批次结果在同一事务内写入。 */
@@ -558,12 +571,13 @@ export function finishB2Run(
     transaction(db, /** 写入审校后的新稿，清除旧稿的决策。 */ (): B2Task => {
       const task = activeB2Run(db, owner, id, runId);
       if (!task) throw new ShopError(409, "这次生成已停止或任务已有新编辑，未覆盖当前内容。");
-      if (verifyStore && !verifyStore(db)) throw new ShopError(409, "本轮使用的门店资料已有更新，未覆盖当前内容。");
+      const fields = verifyStore ? verifyStore(db) : [];
+      if (!fields) throw new ShopError(409, "本轮使用的门店资料已有更新，未覆盖当前内容。");
       if (result.draft !== task.draft) {
         task.draft = result.draft;
         task.draftVersion++;
       }
-      updateReviewState(task, result);
+      updateReviewState(task, result, fields);
       appendAssistantMessage(task, "message", result.message);
       stopRun(task);
       task.decision = null;
@@ -598,15 +612,19 @@ export function getB2GenerationContext(owner: string, task: B2Task): GenerationC
   let checkedVersion: number | undefined;
 
   /** 配置版本变化时仅重查使用过的字段和筛选结果。未使用的点位、照片等变更不撤权。 */
-  function verifyStore(db: DatabaseSync): boolean {
-    if (checkedVersion === undefined) return true;
+  function verifyStore(db: DatabaseSync): B2StoreField[] | null {
+    if (checkedVersion === undefined) return [];
     const version = storeVersion(db, owner, shopId);
-    if (version === checkedVersion) return true;
-    for (const { query, result } of used) {
-      if (!isDeepStrictEqual(storeFields(db, owner, shopId, query), result)) return false;
+    if (version !== checkedVersion) {
+      for (const { query, result } of used) {
+        if (!isDeepStrictEqual(storeFields(db, owner, shopId, query), result)) return null;
+      }
+      checkedVersion = version;
     }
-    checkedVersion = version;
-    return true;
+    return [...new Set(used.flatMap(
+      /** 只保留实际返回过的配置组，筛选词和回执随本轮结束释放。 */
+      ({ query }: (typeof used)[number]): B2StoreField[] => query.fields,
+    ))];
   }
 
   /** 只读事务使归属、原评、租约和所查资料处于同一快照，事务外才执行模型调用。 */

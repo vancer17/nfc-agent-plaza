@@ -233,10 +233,12 @@ it("真实接口拒绝场景预演、旧确认写入和无效分页，不生成�
     expect(generate).not.toHaveBeenCalled();
   });
 
-it("审核接口核验经营范围、请求来源与两种版本，撤销后保留完整稿件且不会发起生成",
-  /** 真实审核在服务端分流至历史页，审核决定不构成回复或解决。 */ async (): Promise<void> => {
-    const saved = await patch(request("/tasks/" + task.id,
-      { action: "save_draft", revision: task.revision, draft: "抱歉让您久等了。" }), context());
+it("审核接口按来源与版本复核，手写稿可逐条采用但不能伪造批量资格",
+  /** 不接受客户端声明的审校版本。逐条决定、进入历史和撤销都不触发生成。 */ async (): Promise<void> => {
+    const edit = { action: "save_draft", revision: task.revision, draft: "抱歉让您久等了。" };
+    const reviewedDraft = { revision: task.revision + 1, draftVersion: 1, fields: [] };
+    expect((await patch(request("/tasks/" + task.id, { ...edit, reviewedDraft }), context())).status).toBe(422);
+    const saved = await patch(request("/tasks/" + task.id, edit), context());
     const { task: current }: { task: B2Task } = await saved.json();
     const item = { id: current.id, revision: current.revision, draftVersion: current.draftVersion };
     const body = { shopId, action: "adopt", scope: "batch", items: [item] };
@@ -247,13 +249,18 @@ it("审核接口核验经营范围、请求来源与两种版本，撤销后保�
     vi.stubEnv("DEMO_MERCHANT_OWNER", "unrelated");
     expect((await review(request("/review", body))).status).toBe(404);
     vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
-    const accepted = await review(request("/review", body));
+    const forged = { ...item, reviewedDraft: { revision: item.revision, draftVersion: item.draftVersion, fields: [] } };
+    expect((await review(request("/review", { ...body, items: [forged] }))).status).toBe(422);
+    expect((await review(request("/review", body))).status).toBe(409);
+    expect((await review(request("/review", { ...body, action: "skip" }))).status).toBe(409);
+    const single = { ...body, scope: "single" };
+    const accepted = await review(request("/review", single));
     expect(accepted.status).toBe(200);
     expect(accepted.headers.get("cache-control")).toContain("no-store");
     const { tasks }: { tasks: B2Task[] } = await accepted.json();
     expect(tasks).toMatchObject([{ decision: { kind: "adopt", draft: current.draft, draftVersion: current.draftVersion },
       handlingStatus: "pending", manuallyRepliedAt: null, automation: null }]);
-    expect((await review(request("/review", body))).status).toBe(409);
+    expect((await review(request("/review", single))).status).toBe(409);
     expect(await (await workspace(request("/workspace?shop=" + shopId + "&tab=pending"))).json()).toMatchObject({
       feedbacks: [], tasks: [], total: 0, historyCount: 1, pendingCount: 0,
     });

@@ -52,7 +52,8 @@ export function applyB2Batch(owner: string, input: unknown): BatchResult {
         throw new ShopError(409, "回复内容或状态已有更新，请刷新后重新核对。");
       }
       const state = b2BatchState(task.review, task);
-      if (state === "blocked" || (action === "draft" && state !== "draft")) {
+      if (state === "blocked" || (action === "draft" && state !== "draft") ||
+          (action === "skip" && command.scope !== "single" && state !== "adopt")) {
         throw new ShopError(409, "包含需单独处理或状态已变化的评价，请刷新后重新选择。");
       }
       stopRun(task);

@@ -5,7 +5,7 @@
 import "server-only";
 import { z } from "zod";
 import {
-  b2MerchantMessages, b2PlatformSchema, b2RequestMessage, type B2Message, type B2Request,
+  b2MerchantMessages, b2PlatformSchema, b2RequestMessage, b2StoreFieldsSchema, type B2Message, type B2Request,
   type B2Review, type B2Shortcut, type B2Task,
 } from "@/domain/b2/schema";
 import { RequestError } from "@/server/request";
@@ -24,20 +24,10 @@ const MATERIAL_BYTES = 96 * 1024;
 const MESSAGE_LIMIT = 24;
 /** 门店项目与同店反馈共用短词范围，反馈另要求至少一词。 */
 const terms = z.array(z.string().trim().min(1).max(40)).max(5);
-const storeFields = z.enum([
-  /** 门店名称、类别、介绍与地址。 */
-  "profile",
-  /** 营业时间。 */
-  "hours",
-  /** 按需匹配的项目名称与说明。 */
-  "items",
-]);
 
 /** SDK 和仓储共用公开配置的字段白名单，任何入口均不能借此查询历史回复偏好。 */
 export const storeQuerySchema = z.strictObject({
-  fields: z.array(storeFields).min(1).max(storeFields.options.length).refine(
-    /** 禁止重复字段占用查询额度。 */ (fields: string[]): boolean => new Set(fields).size === fields.length,
-  ).meta({ uniqueItems: true }).describe("profile 简介和地址，hours 营业时间，items 项目。"),
+  fields: b2StoreFieldsSchema.min(1).meta({ uniqueItems: true }).describe("profile 简介和地址，hours 营业时间，items 项目。"),
   terms: terms.optional().describe("仅筛选名称或介绍包含任一短词的项目。省略则不限。"),
 });
 /** 已通过字段许可校验的单次门店查询。 */

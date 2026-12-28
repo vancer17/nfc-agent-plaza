@@ -13,9 +13,10 @@ import type { ShopConfig } from "@/domain/shops";
 import { recordVisit } from "@/server/shops/activity";
 import { openB2Shop } from "@/test/b2-baseline";
 import { applyB2Batch } from "./batch";
+import { b2DeliverySchema } from "./delivery";
 import { claimB2Draft } from "./queue";
 import {
-  createB2Task, getB2Task, getB2Workspace, patchB2Task, reviewB2Tasks, saveB2Preferences,
+  beginB2Run, createB2Task, finishB2Run, getB2Task, getB2Workspace, reviewB2Tasks, saveB2Preferences,
 } from "./repository";
 
 const owner = "risk-test-owner";
@@ -88,23 +89,26 @@ it("五星安全感不触发自动起草，实际投诉、星级范围和重点�
 );
 
 it("重点筛选与批量资格复核使用同一核实依据，普通跨字段稿可采用",
-  /** 先确认未建任务的真实风险不能批量跳过，再验证包含承诺的草稿使审核整批回滚。 */
+  /** 先确认未建任务的敏感原评也要单独核实，再验证已审校的承诺稿使整批回滚。 */
   async (): Promise<void> => {
     const shop = await openShop();
     const shopId = shop.merchant.id;
     saveB2Preferences(owner, { shopId, version: 0, voice: "", examples: [], autoDraft: false });
     const sensitive = submit(shop, "吃出异物");
     expect(/** 未建任务也需在事务内复核原评。 */ (): void => {
-      applyB2Batch(owner, { shopId, action: "skip", items: [{ feedbackId: sensitive }] });
+      applyB2Batch(owner, { shopId, action: "skip", scope: "single", items: [{ feedbackId: sensitive }] });
     }).toThrow(/单独处理/);
 
-    /** 使用服务端返回的任务版本保存手写稿。 */
-    function handwrite(text: string, draft: string): B2Task {
+    /** 两份稿件都通过审校，隔离验证本地原评与正文的风险信号。 */
+    function reviewed(text: string, draft: string): B2Task {
       const task = createB2Task(owner, { shopId, mode: "feedback", feedbackId: submit(shop, text) });
-      return patchB2Task(owner, task.id, { revision: task.revision, action: "save_draft", draft });
+      const running = beginB2Run(owner, task.id, { revision: task.revision, action: "draft" });
+      if (!running.run) throw new Error("未取得起草凭证。");
+      const result = b2DeliverySchema.parse({ canDeliver: true, needsHuman: false, draft });
+      return finishB2Run(owner, task.id, running.run.id, result);
     }
-    const risky = handwrite("座位少", "我们保 证下次一定有位置。");
-    const normal = handwrite("很好吃", "出餐速度我们还会继续改进。");
+    const risky = reviewed("座位少", "我们保 证下次一定有位置。");
+    const normal = reviewed("很好吃", "出餐速度我们还会继续改进。");
     expect(b2TaskRisk(risky)).toBe("commitment");
     const attention = getB2Workspace(owner, shopId, 1, "pending", { priority: "attention" });
     expect(attention).toMatchObject({ total: 2, tasks: [{ id: risky.id }] });

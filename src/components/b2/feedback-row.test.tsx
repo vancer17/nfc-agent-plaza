@@ -10,6 +10,7 @@ const task: B2Task = {
   review: { id: "visit", shopId: "shop", shopName: "测试门店", sourceKind: "internal_feedback",
     sourceLabel: "店内反馈", text: "希望告知预计等候时间。", score: 5, submitted: time, pointLabel: "前台", itemName: null },
   facts: EMPTY_B2_FACTS, draft: "谢谢您提的建议。\n抱歉让您久等了。", draftVersion: 2, revision: 5,
+  reviewedDraft: { revision: 5, draftVersion: 2, fields: [] },
   approvedVersion: null, approvedAt: null, copiedAt: null, manuallyRepliedAt: null, handlingStatus: "pending",
   handlingNote: "", analysis: null, questions: [], messages: [], run: null, runError: null, createdAt: time, updatedAt: time,
 };
@@ -48,6 +49,33 @@ it("普通稿默认无复选框，采用和跳过都不打断列表，只有编�
   expect(row.onToggle).toHaveBeenCalledTimes(1);
 });
 
+it("缺审校记录的旧稿可行内处理，批量模式禁选并说明原因",
+  /** 同一稿件从行内切入批量时，即使残留旧勾选也不会显示为可操作项。 */
+  (): void => {
+    const row = props();
+    const legacy = { ...task, reviewedDraft: undefined };
+    const view = render(<FeedbackRow {...row} task={legacy} />);
+    expect(screen.getByText("当前稿未审校，请逐条处理")).toBeVisible();
+    expect(screen.queryByText("去核实")).toBeNull();
+    click("采用");
+    click("无需回复");
+    click("编辑");
+    expect(row.onDecision.mock.calls).toEqual([["adopt"], ["skip"]]);
+    expect(row.onOpen).toHaveBeenCalledTimes(1);
+    expect(row.onDraft).not.toHaveBeenCalled();
+    view.rerender(<FeedbackRow {...row} task={legacy} batchMode selected />);
+    const checkbox = screen.getByRole("checkbox");
+    expect(checkbox).toBeDisabled();
+    expect(checkbox).not.toBeChecked();
+    expect(checkbox).toHaveAccessibleDescription("当前稿未审校，请逐条处理");
+    // 旧写入者保留了原有审校字段，只要任务版本或正文版本已变，就不能恢复批量权限。
+    for (const stale of [{ ...task, revision: 6 }, { ...task, draftVersion: 3 }]) {
+      view.rerender(<FeedbackRow {...row} task={stale} batchMode />);
+      expect(screen.getByRole("checkbox")).toBeDisabled();
+    }
+  },
+);
+
 it("没有任务时可以手写或请求起草，改写失败则保留旧稿并逐条核对", () => {
   const row = props();
   const view = render(<FeedbackRow {...row} />);
@@ -55,7 +83,7 @@ it("没有任务时可以手写或请求起草，改写失败则保留旧稿并�
   expect(row.onOpen).toHaveBeenCalledTimes(1);
   expect(row.onDraft).not.toHaveBeenCalled();
   click("起草回复");
-  view.rerender(<FeedbackRow {...row} task={{ ...task, draft: "", draftVersion: 0, runError: "失败" }} />);
+  view.rerender(<FeedbackRow {...row} task={{ ...task, draft: "", draftVersion: 0, reviewedDraft: null, runError: "失败" }} />);
   click("重新起草");
   expect(row.onDraft).toHaveBeenCalledTimes(2);
   const failed = { ...task, runError: "失败" };

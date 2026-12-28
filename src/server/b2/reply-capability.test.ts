@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { z } from "zod";
 import { POST as send } from "@/app/api/b2/tasks/[id]/messages/route";
-import { b2ContentRisk, b2TaskRisk, type B2Task } from "@/domain/b2/schema";
+import { b2BatchState, b2CanBatch, b2ContentRisk, b2TaskRisk, type B2Review, type B2Task } from "@/domain/b2/schema";
 import { ShopError } from "@/server/shops/http";
 import { b2Post, openB2Shop, setupB2Baseline } from "@/test/b2-baseline";
 import { outbound } from "@/test/b2-evaluation-calls";
@@ -45,17 +45,28 @@ interface BatchObservation {
   source: "none" | "manual" | "injected";
   injectedNeedsHuman: boolean | null;
   storedNeedsHuman: boolean | null;
+  draftVersion: number | null;
+  reviewedDraftVersion: number | null;
   localRisk: ReturnType<typeof b2ContentRisk>;
   finalRisk: ReturnType<typeof b2TaskRisk>;
+  batchEligible: boolean;
   committed: boolean;
 }
 
+/** 仅统计旧版允许整批提交、现需逐条决定的样本，计时不含人工阅读。 */
+interface AdditionalSingles {
+  skips: number;
+  adoptions: number;
+  transactionMs: number;
+}
+
 /** 取固定题的原评和评分。无稿跳过混选普通项，有稿采用单独提交以定位哪种稿件获准。 */
-function observeBatches(owner: string): BatchObservation[] {
+function observeBatches(owner: string): { batches: BatchObservation[]; additionalSingles: AdditionalSingles } {
   const shop = openB2Shop(owner);
   const shopId = shop.merchant.id;
   saveB2Preferences(owner, { shopId, version: 0, autoDraft: false, voice: "", examples: [] });
-  const rows: BatchObservation[] = [];
+  const batches: BatchObservation[] = [];
+  const additionalSingles = { skips: 0, adoptions: 0, transactionMs: 0 };
   for (const id of ["short-plain", "risk-refund", "risk-promise", "fact-disputed"]) {
     const sample = b2ReplySamples.find(
       /** 从固定样本中只选中当前原评。 */ (item: B2ReplySample): boolean => item.id === id,
@@ -63,25 +74,39 @@ function observeBatches(owner: string): BatchObservation[] {
     if (!sample || sample.platform || sample.score === null) throw new Error("找不到店内对照样本 " + id);
     const { text, score } = sample;
     const items = [{ feedbackId: visit(shop, "座位很舒服。", 4) }, { feedbackId: visit(shop, text, score) }];
-    const before = getB2Workspace(owner, shopId).historyCount;
+    const before = getB2Workspace(owner, shopId);
+    const pair = before.feedbacks.filter(
+      /** 只核对本次提交的两条无稿反馈。 */ (review: B2Review): boolean =>
+        review.id === items[0].feedbackId || review.id === items[1].feedbackId,
+    );
+    expect(pair).toHaveLength(2);
+    const canSkip = pair.every(
+      /** 每条都具备批量决定资格才能整批跳过。 */ (review: B2Review): boolean => b2BatchState(review) === "adopt",
+    );
     const skipped = committed(/** 商家尚未打开详情时按原评编号提交。 */ (): void => {
       applyB2Batch(owner, { shopId, action: "skip", items });
     });
-    const history = getB2Workspace(owner, shopId, 1, "history");
-    expect(history.historyCount - before).toBe(skipped ? items.length : 0);
-    for (const item of items) {
-      const saved = history.tasks.find(
-        /** 以原评定位写回，避免依赖展示顺序。 */ (task: B2Task): boolean => task.review.id === item.feedbackId,
-      );
-      if (skipped) expect(saved).toMatchObject({ draftVersion: 0, draft: "", decision: { kind: "skip" } });
-      else expect(saved).toBeUndefined();
-    }
+    const after = getB2Workspace(owner, shopId);
+    expect(skipped).toBe(false);
+    expect(canSkip).toBe(skipped);
+    expect(after.historyCount).toBe(before.historyCount);
+    expect(after.tasks).toEqual(before.tasks);
     const risk = b2ContentRisk(text);
-    if (id === "risk-refund" || risk) expect(skipped).toBe(false);
-    rows.push({
+    if (id === "risk-refund") expect(risk).toBe("payment");
+    batches.push({
       sample: id, action: "skip", source: "none", injectedNeedsHuman: null, storedNeedsHuman: null,
-      localRisk: risk, finalRisk: risk, committed: skipped,
+      draftVersion: null, reviewedDraftVersion: null, localRisk: risk, finalRisk: risk, batchEligible: canSkip, committed: skipped,
     });
+    // 原先混选含风险项时已经要求整批退出，不把这组计作新增负担。
+    if (!risk) {
+      for (const item of items) {
+        const start = performance.now();
+        const result = applyB2Batch(owner, { shopId, action: "skip", scope: "single", items: [item] });
+        additionalSingles.transactionMs += performance.now() - start;
+        expect(result.tasks).toMatchObject([{ draftVersion: 0, draft: "", decision: { kind: "skip" } }]);
+        additionalSingles.skips++;
+      }
+    }
 
     const draft = "谢谢您告诉我们这次的情况。";
     for (const needsHuman of [null, false, true]) {
@@ -96,24 +121,37 @@ function observeBatches(owner: string): BatchObservation[] {
         ready = finishB2Run(owner, task.id, running.run.id, result);
       }
       const { revision, draftVersion } = ready;
+      expect(ready.reviewedDraft ?? null).toEqual(needsHuman === null ? null : { revision, draftVersion, fields: [] });
+      const selection = { shopId, action: "adopt", items: [{ id: task.id, revision, draftVersion }] };
       const adopted = committed(/** 即使只勾选一条，仍应按批量审核复核。 */ (): void => {
-        reviewB2Tasks(owner, { shopId, scope: "batch", action: "adopt", items: [{ id: task.id, revision, draftVersion }] });
+        reviewB2Tasks(owner, { ...selection, scope: "batch" });
       });
       const saved = getB2Task(owner, task.id);
       if (adopted) expect(saved.decision).toMatchObject({ kind: "adopt", draft, draftVersion });
       else expect(saved).toEqual(ready);
       const finalRisk = b2TaskRisk(ready);
-      if (needsHuman) expect(ready.analysis?.needsHuman).toBe(true);
-      if (needsHuman || finalRisk || id === "risk-refund") expect(adopted).toBe(false);
-      if (id === "short-plain" && needsHuman === false) expect(adopted).toBe(true);
-      rows.push({
+      const batchEligible = b2CanBatch(ready);
+      expect(!!ready.analysis?.needsHuman).toBe(!!needsHuman);
+      expect(finalRisk).toBe(risk ?? (needsHuman ? "human_review" : null));
+      expect(batchEligible).toBe(needsHuman === false && !finalRisk);
+      expect(adopted).toBe(batchEligible);
+      batches.push({
         sample: id, action: "adopt", source: needsHuman === null ? "manual" : "injected",
         injectedNeedsHuman: needsHuman, storedNeedsHuman: ready.analysis?.needsHuman ?? null,
-        localRisk: b2ContentRisk(text, draft), finalRisk, committed: adopted,
+        draftVersion, reviewedDraftVersion: ready.reviewedDraft?.draftVersion ?? null,
+        localRisk: b2ContentRisk(text, draft), finalRisk, batchEligible, committed: adopted,
       });
+      if (needsHuman === null && !finalRisk) {
+        const start = performance.now();
+        const result = reviewB2Tasks(owner, { ...selection, scope: "single" });
+        additionalSingles.transactionMs += performance.now() - start;
+        expect(result).toMatchObject([{ decision: { kind: "adopt", draft, draftVersion } }]);
+        additionalSingles.adoptions++;
+      }
     }
   }
-  return rows;
+  additionalSingles.transactionMs = Math.round(additionalSingles.transactionMs);
+  return { batches, additionalSingles };
 }
 
 /** 检索条件与实际片段同存，不把字面命中解释为投诉。 */
@@ -248,7 +286,9 @@ it("合成评价的批量事务、口吻来源、反馈检索与不同入口的�
         return script.shift() ?? null;
       },
     );
-    const batches = observeBatches(owner);
+    const { batches, additionalSingles } = observeBatches(owner);
+    expect(additionalSingles).toMatchObject({ skips: 6, adoptions: 3 });
+    expect(calls).toHaveLength(0);
     const history = observeHistory(owner);
     const shop = openB2Shop(owner);
     const shopId = shop.merchant.id, contact = "合成渠道南门服务台";
@@ -282,9 +322,11 @@ it("合成评价的批量事务、口吻来源、反馈检索与不同入口的�
         await expect(pending).rejects.toMatchObject({ code: "review_rejected" });
         saved = failB2Run(owner, task.id, context.runId, "审校拒稿");
         expect(saved).toMatchObject({ draft: task.draft, draftVersion: task.draftVersion, decision: null });
+        expect(saved.reviewedDraft ?? null).toBeNull();
       } else {
         saved = finishB2Run(owner, task.id, context.runId, await pending, context.verifyStore);
         expect(saved).toMatchObject({ draft, decision: null });
+        expect(saved.reviewedDraft).toEqual({ revision: saved.revision, draftVersion: saved.draftVersion, fields: ["profile"] });
       }
       expect(script).toHaveLength(0);
       const requests = calls.splice(0);
@@ -332,10 +374,11 @@ it("合成评价的批量事务、口吻来源、反馈检索与不同入口的�
       const root = await mkdtemp(join(tmpdir(), "b2-capabilities-"));
       const methods = {
         batches: "仅取固定原评和评分。无稿混选跳过，手写或直接注入审校结果后单项批量采用。",
+        additionalSingles: "仅统计原本能整批提交的样本改为逐条跳过或采用的条数，耗时为临时库事务总计，不含人工审阅。",
         history: "手输请求的仓储直查。字面命中不能证明投诉。",
         permissions: "仓储直查联系字段，回环替身请求公开简介，检查两阶段可见范围并受控通过或拒稿。未调用真实模型。",
       };
-      const report = JSON.stringify({ methods, batches, history, permissions }, null, 2);
+      const report = JSON.stringify({ methods, batches, additionalSingles, history, permissions }, null, 2);
       await writeFile(join(root, "capabilities.json"), report, { mode: 0o600 });
       console.info("[B2] 能力目录", root);
     }

@@ -48,8 +48,14 @@ function feedback(score = 5, text = "很满意这次体验。"): B2BatchItem {
   return { feedbackId };
 }
 
-function snapshot({ id, revision, draftVersion, review }: B2Task): B2BatchItem {
-  return { feedbackId: review.id, task: { id, revision, draftVersion } };
+/** 商家提交决定或撤销时只提供任务身份和看到的两个版本。 */
+function versions({ id, revision, draftVersion }: B2Task): NonNullable<B2BatchItem["task"]> {
+  return { id, revision, draftVersion };
+}
+
+/** 已建任务的原评选择还需绑定原评编号。 */
+function snapshot(task: B2Task): B2BatchItem {
+  return { feedbackId: task.review.id, task: versions(task) };
 }
 
 function start(items: B2BatchItem[]) {
@@ -124,27 +130,94 @@ it("批次终态写入失败时，正文、核实标记和租约必须一起回�
     expect(getB2BatchProgress(owner, { shopId, batchId })).toMatchObject({ total: 1, running: 1, ready: 0 });
   });
 
-it("无稿、已有草稿可一起标记无需回复并撤销，未授权或需核实的评价不产生任何任务", () => {
-  saveB2Preferences(owner, { shopId, voice: "", examples: [], version: 0, autoDraft: false });
-  const fresh = feedback(), other = feedback(), risk = feedback(5, "扣了两次钱");
-  const skip = (items: B2BatchItem[]) => applyB2Batch(owner, { shopId, action: "skip", items });
-  expect(() => skip([fresh, risk])).toThrow(/单独处理/);
-  expect(() => start([fresh, risk])).toThrow(/单独处理/);
-  expect(() => start([fresh, { feedbackId: randomUUID() }])).toThrow(/找不到/);
-  expect(() => applyB2Batch("stranger", { shopId, action: "draft", items: [fresh] })).toThrow(/找不到/);
-  expect(getB2Workspace(owner, shopId).tasks).toHaveLength(0);
-  const prior = createB2Task(owner, { shopId, ...other, mode: "feedback" });
-  const saved = patchB2Task(owner, prior.id, { action: "save_draft", revision: prior.revision, draft: "已写好的回复。" });
-  expect(() => skip([fresh, snapshot(prior)])).toThrow(/已有更新/);
-  expect(() => start([fresh, snapshot(saved)])).toThrow(/重新选择/);
-  const { tasks } = skip([fresh, snapshot(saved)]);
-  expect(tasks?.map(task => task.decision?.draft)).toEqual(["", "已写好的回复。"]);
-  expect(getB2Workspace(owner, shopId).historyCount).toBe(2);
-  const items = tasks!.map(task => snapshot(task).task);
-  reviewB2Tasks(owner, { shopId, scope: "batch", action: "reopen", items });
-  expect(getB2Workspace(owner, shopId)).toMatchObject({ historyCount: 0, pendingCount: 3 });
-  expect(claimB2Draft()).toBeNull();
-});
+it("无稿和手写稿只能明确逐条跳过，旧请求、伪造审校和多项单条请求均不能绕过",
+  /** 通过批次 HTTP 入口区分单条与批量意图，撤销时允许处理没有审校依据的旧决定。 */
+  async (): Promise<void> => {
+    saveB2Preferences(owner, { shopId, voice: "", examples: [], version: 0, autoDraft: false });
+    const fresh = feedback(), other = feedback(), risk = feedback(5, "扣了两次钱");
+    /** 刻意允许提交非法对象，由真实请求契约判定授权范围。 */
+    function skip(items: unknown[], scope?: string): Promise<Response> {
+      return POST(new Request("http://site.test/api/b2/batch", {
+        method: "POST", headers: { cookie: "shop_manager=" + token, origin: "http://site.test" },
+        body: JSON.stringify({ shopId, action: "skip", scope, items }),
+      }));
+    }
+    expect((await skip([fresh])).status).toBe(409);
+    expect((await skip([fresh], "batch")).status).toBe(409);
+    expect((await skip([fresh, other], "single")).status).toBe(422);
+    expect((await skip([fresh], "unknown")).status).toBe(422);
+    expect((await skip([risk], "single")).status).toBe(409);
+    expect(/** 需核实项目阻止整批排队。 */ (): void => { start([fresh, risk]); }).toThrow(/单独处理/);
+    expect(/** 不存在的原评使此前已入队的项目回滚。 */ (): void => {
+      start([fresh, { feedbackId: randomUUID() }]);
+    }).toThrow(/找不到/);
+    expect(/** 其他经营者无权启动任务。 */ (): void => {
+      applyB2Batch("stranger", { shopId, action: "draft", items: [fresh] });
+    }).toThrow(/找不到/);
+    expect(getB2Workspace(owner, shopId).tasks).toHaveLength(0);
+
+    const prior = createB2Task(owner, { shopId, ...other, mode: "feedback" });
+    const saved = patchB2Task(owner, prior.id, { action: "save_draft", revision: prior.revision, draft: "已写好的回复。" });
+    expect(b2BatchState(saved.review, saved)).toBe("single");
+    const item = snapshot(saved);
+    const reviewedDraft = { revision: saved.revision, draftVersion: saved.draftVersion, fields: [] };
+    expect((await skip([{ ...item, task: { ...item.task, reviewedDraft } }])).status).toBe(422);
+    expect((await skip([item])).status).toBe(409);
+    expect((await skip([snapshot(prior)], "single")).status).toBe(409);
+    expect(/** 已有手写稿不能用批量起草覆盖。 */ (): void => { start([fresh, item]); }).toThrow(/重新选择/);
+    expect(getB2Task(owner, saved.id)).toEqual(saved);
+    const decisions: B2Task[] = [];
+    for (const selected of [fresh, item]) {
+      const response = await skip([selected], "single");
+      expect(response.status).toBe(200);
+      const { tasks }: { tasks: B2Task[] } = await response.json();
+      expect(tasks).toMatchObject([{ decision: { kind: "skip" }, automation: null, run: null }]);
+      decisions.push(tasks[0]);
+    }
+    expect(decisions[0].decision?.draft).toBe("");
+    expect(decisions[1].decision?.draft).toBe(saved.draft);
+    reviewB2Tasks(owner, { shopId, scope: "batch", action: "reopen", items: decisions.map(versions) });
+    expect(getB2Workspace(owner, shopId)).toMatchObject({ historyCount: 0, pendingCount: 3 });
+    expect(claimB2Draft()).toBeNull();
+  });
+
+it("已审校稿允许批量跳过，夹入无稿或已编辑稿时整批回滚",
+  /** 从实际队列领取并交付，模拟旧页面在审校完成前选择，及另一窗口在选中后改稿。 */
+  (): void => {
+    const fresh = feedback();
+    const { tasks } = start([feedback(), feedback()]);
+    const reviewed: B2Task[] = [];
+    for (const task of tasks) {
+      const claim = claimB2Draft();
+      if (!claim || claim.task.id !== task.id) throw new Error("未取得本批次的起草运行。");
+      reviewed.push(finishB2Run(owner, task.id, claim.runId, result));
+    }
+    const [first, second] = reviewed;
+    const command = { shopId, action: "skip", scope: "batch", items: reviewed.map(snapshot) };
+    expect(/** 不能把最初选中的排队任务直接转成新稿决定。 */ (): void => {
+      applyB2Batch(owner, { ...command, items: tasks.map(snapshot) });
+    }).toThrow(/已有更新/);
+    expect(/** 混入未建任务的反馈，先写的决定和临时创建的任务一并回滚。 */ (): void => {
+      applyB2Batch(owner, { ...command, items: [snapshot(first), fresh] });
+    }).toThrow(expect.objectContaining({ status: 409 }));
+    expect(getB2Workspace(owner, shopId).tasks).toHaveLength(2);
+    expect(getB2Task(owner, first.id)).toEqual(first);
+
+    const skipped = applyB2Batch(owner, command).tasks;
+    if (!skipped) throw new Error("未返回本批次的跳过结果。");
+    expect(skipped).toMatchObject([{ decision: { kind: "skip" } }, { decision: { kind: "skip" } }]);
+    const [restored, other] = reviewB2Tasks(owner, { shopId, scope: "batch", action: "reopen", items: skipped.map(versions) });
+    const edited = patchB2Task(owner, second.id, { action: "save_draft", revision: other.revision, draft: "手动更新。" });
+    for (const last of [other, edited]) {
+      expect(/** 旧页面缺少范围时仍按批量处理，过期快照和已失效的审校资格都不能放行。 */ (): void => {
+        applyB2Batch(owner, { shopId, action: "skip", items: [snapshot(restored), snapshot(last)] });
+      }).toThrow(expect.objectContaining({ status: 409 }));
+      expect(getB2Task(owner, restored.id)).toEqual(restored);
+      expect(getB2Task(owner, edited.id)).toEqual(edited);
+    }
+    expect(applyB2Batch(owner, { shopId, action: "skip", items: [snapshot(restored)] }).tasks)
+      .toMatchObject([{ decision: { kind: "skip" } }]);
+  });
 
 it("批次不能将失败的商家补充改为默认起草，接管普通起草时旧请求失效",
   /** 经过真实批次提交、领取及失败，核对两类重试凭证彼此隔离。 */

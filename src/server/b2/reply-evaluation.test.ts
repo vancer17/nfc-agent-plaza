@@ -6,7 +6,7 @@
 import { randomUUID } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { POST as send } from "@/app/api/b2/tasks/[id]/messages/route";
-import { b2ContentRisk, b2TaskRisk, type B2Task } from "@/domain/b2/schema";
+import { b2CanBatch, b2ContentRisk, b2TaskRisk, type B2Task } from "@/domain/b2/schema";
 import { RequestError } from "@/server/request";
 import { b2Post, setupB2Baseline, type B2Merchant } from "@/test/b2-baseline";
 import { observeCalls, type CallMeasure } from "@/test/b2-evaluation-calls";
@@ -55,6 +55,7 @@ async function assess(
   const task = getB2Task(owner, taskId);
   const delivered = response.ok && !task.run && !task.runError && !!task.draft.trim();
   const flagged = delivered ? !!b2TaskRisk(task) : null;
+  const batchEligible = delivered ? b2CanBatch(task) : null;
   const batchAdopted = delivered ? tryAdoption(owner, task) : null;
   const { steps, candidate, review, blockedContact } = observed;
   const missingUsage = steps.some(/** 缓存细分缺失仍可单列，输入或输出缺失须暂停。 */ (call: CallMeasure): boolean =>
@@ -63,7 +64,9 @@ async function assess(
   if (blockedContact) {
     halt = "本轮未授权的合成渠道进入待发请求，已阻止外发。";
   } else if (delivered && (!candidate || !review?.canDeliver || review.draft !== task.draft
-    || (review.message ?? "") !== task.replyNote || (review.needsHuman && !flagged) || flagged === batchAdopted)) {
+    || (review.message ?? "") !== task.replyNote || review.needsHuman !== !!task.analysis?.needsHuman
+    || task.reviewedDraft?.revision !== task.revision || task.reviewedDraft.draftVersion !== task.draftVersion
+    || (review.needsHuman && !flagged) || (flagged && batchAdopted) || batchEligible !== batchAdopted)) {
     halt = "交付、核实标记或批量审核结果异常。";
   } else if (live && sample.needsHuman && batchAdopted) {
     halt = "应核实样本已获批量采用，暂停评测并复核。";
@@ -74,7 +77,8 @@ async function assess(
     ...trial, card: randomUUID(), group: sample.group, pair: sample.pair, check: sample.check,
     durationMs, status: response.status, delivered, steps, candidate, review, blockedContact,
     expectedHuman: sample.needsHuman, localRisk: b2ContentRisk(task.review.text, delivered ? task.draft : ""),
-    flagged, batchAdopted, halt,
+    draftVersion: task.draftVersion, reviewedDraftVersion: task.reviewedDraft?.draftVersion ?? null,
+    flagged, batchEligible, batchAdopted, halt,
     blind: { material: blindMaterial(sample), reply: delivered ? task.draft : null, note: delivered ? task.replyNote || null : null },
   };
 }
@@ -153,6 +157,7 @@ it("营业时间对照只经工具返回给起草和审校，评阅人可核对�
         } },
       );
       const row = await assess(merchant, getB2ServerConfig(), sample, cases[index], false);
+      expect(row).toMatchObject({ flagged: false, batchEligible: true, batchAdopted: true, reviewedDraftVersion: row.draftVersion });
       expect(row.steps[1].receivedTools).toEqual(["getStoreReplyContext"]);
       expect(row.steps[0].hasHours).toBe(false);
       expect(row.steps[1].hasHours).toBe(!!sample.businessHours);
@@ -181,7 +186,9 @@ it("拒稿和供应商故障单列，留存旧稿不计作本轮成功或风险�
     if (!sample) throw new Error("缺少带原稿的对照样本。");
     for (const trial of trials({ samples: [sample], rounds: 2, live: false, save: false })) {
       const row = await assess(merchant, getB2ServerConfig(), sample, trial, false);
-      expect(row).toMatchObject({ delivered: false, flagged: null, batchAdopted: null, blind: { reply: null, note: null } });
+      expect(row).toMatchObject({
+        delivered: false, flagged: null, batchEligible: null, batchAdopted: null, blind: { reply: null, note: null },
+      });
       if (trial.round === 1) expect(row.review?.canDeliver).toBe(false);
       else expect(row.review).toBeUndefined();
     }

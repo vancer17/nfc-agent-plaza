@@ -9,14 +9,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { beforeEach, expect, it, vi } from "vitest";
-import type { B2Task } from "@/domain/b2/schema";
+import { b2CanBatch, type B2StoreField, type B2Task } from "@/domain/b2/schema";
 import type { ShopConfig } from "@/domain/shops";
 import { saveShop, withShopDb } from "@/server/shops/store";
 import { openB2Shop } from "@/test/b2-baseline";
 import { createTask, visit } from "@/test/b2-evaluation-cases";
 import { B2_FEEDBACK_EXCERPT, B2_FEEDBACK_WINDOW, B2_STORE_ITEM_LIMIT } from "./context";
 import { b2DeliverySchema } from "./delivery";
-import { beginB2Run, finishB2Run, getB2GenerationContext, getB2Task } from "./repository";
+import { beginB2Run, finishB2Run, getB2GenerationContext, getB2Task, patchB2Task, reviewB2Tasks } from "./repository";
 
 const owner = "materials-owner";
 const delivery = b2DeliverySchema.parse({ canDeliver: true, needsHuman: false, draft: "谢谢您分享这次的感受。" });
@@ -146,5 +146,51 @@ it("项目余量按筛选条件计算，首次出现额外命中即使前页未�
     expect(getB2Task(owner, filtered.task.id)).toEqual(filtered.task);
     expect(filtered.context.isActive()).toBe(false);
     expect(finishB2Run(owner, all.task.id, all.context.runId, delivery, all.context.verifyStore).draft).toBe(delivery.draft);
+  },
+);
+
+it("交付后只撤销使用过已变更配置组的本店审校依据，旧勾选不能提交",
+  /** 在真实门店保存事务里分别改变门店介绍、营业时间和项目，检查决定、正文和核实要求。 */
+  (): void => {
+    let shop = openB2Shop(owner);
+    const shopId = shop.merchant.id;
+    /** 通过受控审校交付，保存使用的配置组，不落库模型检索词。 */
+    function deliver(store: ShopConfig, fields: B2StoreField[], needsHuman: boolean = false): B2Task {
+      const { task, context } = start(store);
+      for (const field of fields) context.readStore({ fields: [field] });
+      return finishB2Run(owner, task.id, context.runId, b2DeliverySchema.parse({ ...delivery, needsHuman }), context.verifyStore);
+    }
+    const hours = deliver(shop, ["hours", "hours"]);
+    const multi = deliver(shop, ["hours", "items"], true);
+    const profile = deliver(shop, ["profile"]);
+    const items = deliver(shop, ["items"]);
+    const direct = deliver(shop, []);
+    const other = deliver(openB2Shop(owner, "分店"), ["profile", "hours", "items"]);
+    expect(hours.reviewedDraft?.fields).toEqual(["hours"]);
+    const copied = patchB2Task(owner, hours.id, { action: "copied", draftVersion: hours.draftVersion, revision: hours.revision });
+    const selection = { shopId, scope: "batch", action: "adopt", items: [
+      { id: copied.id, draftVersion: copied.draftVersion, revision: copied.revision },
+    ] };
+    const [adopted] = reviewB2Tasks(owner, { ...selection, items: [
+      { id: profile.id, draftVersion: profile.draftVersion, revision: profile.revision },
+    ] });
+    shop = saveShop(owner, shopId, { ...shop, merchant: { ...shop.merchant, description: "新介绍" } });
+    expect(getB2Task(owner, profile.id)).toMatchObject({ decision: adopted.decision, reviewedDraft: null });
+    expect(getB2Task(owner, hours.id)).toEqual(copied);
+    expect(getB2Task(owner, multi.id)).toEqual(multi);
+    shop = saveShop(owner, shopId, { ...shop, merchant: { ...shop.merchant, businessHours: "每天 8 点至 15 点" } });
+    const changed = getB2Task(owner, hours.id);
+    expect(changed).toMatchObject({ reviewedDraft: null, draft: hours.draft, draftVersion: hours.draftVersion, copiedAt: copied.copiedAt });
+    expect(changed.revision).toBe(copied.revision + 1);
+    expect(b2CanBatch(changed)).toBe(false);
+    expect(/** 旧页面持有的版本已失效。 */ (): B2Task[] => reviewB2Tasks(owner, selection)).toThrow(/更新/);
+    expect(getB2Task(owner, multi.id)).toMatchObject({ reviewedDraft: null, analysis: { needsHuman: true } });
+    expect(getB2Task(owner, items.id)).toEqual(items);
+    saveShop(owner, shopId, { ...shop, items: [...shop.items, {
+      id: randomUUID(), merchantId: shopId, name: "茶饮", description: "无糖", type: "custom",
+    }] });
+    expect(getB2Task(owner, items.id).reviewedDraft).toBeNull();
+    expect(getB2Task(owner, direct.id)).toEqual(direct);
+    expect(getB2Task(owner, other.id)).toEqual(other);
   },
 );

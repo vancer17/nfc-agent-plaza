@@ -45,25 +45,63 @@ export function storeVersion(db: DatabaseSync, owner: string, shopId: string): n
   return row.version;
 }
 
+/** 只有工具查询和门店更新事务中的配置列允许拼入 SQL。 */
+type ConfigColumn = "config" | "OLD.config" | "NEW.config";
+
+/** 对同一份公开字段投影做读取和变更判断，照片、点位及评价项更新不撤销审校。 */
+function profile(config: ConfigColumn): string {
+  return `json_extract(${config},'$.merchant.name','$.merchant.categoryLabel','$.merchant.description','$.merchant.address')`;
+}
+
+/** 营业时间独立于门店简介，工具只取所选组。 */
+function hours(config: ConfigColumn): string {
+  return `json_extract(${config},'$.merchant.businessHours')`;
+}
+
+/** 项目按配置顺序对照公开文案。交付后不保存检索词，文案增删、改动或重排都撤销该组依据。 */
+function publicItems(config: ConfigColumn): string {
+  return `(SELECT json_group_array(json_array(name,description)) FROM (
+    SELECT ${itemColumns} FROM json_each(${config},'$.items') i ORDER BY i.key))`;
+}
+
+/** 项目工具及变更判断共用的公开列。 */
+const itemColumns = "json_extract(i.value,'$.name') AS name, json_extract(i.value,'$.description') AS description";
+
+/** 门店写入与撤销对应审校依据必须同事务完成。仅扫描本店实际使用过配置的稿件，保留决定和核实标记。 */
+export function ensureStoreReviewGuard(db: DatabaseSync): void {
+  db.exec(`CREATE INDEX IF NOT EXISTS b2_store_reviews ON b2_reply_tasks(owner,shop)
+      WHERE json_array_length(payload,'$.reviewedDraft.fields')>0;
+    CREATE TRIGGER IF NOT EXISTS b2_store_review_change AFTER UPDATE OF config ON shops BEGIN
+      UPDATE b2_reply_tasks SET updated=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+        payload=json_set(payload,'$.reviewedDraft',NULL,'$.replyNote','',
+          '$.revision',json_extract(payload,'$.revision')+1,'$.updatedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+      WHERE owner=NEW.owner AND shop=NEW.id AND json_array_length(payload,'$.reviewedDraft.fields')>0
+        AND EXISTS (SELECT 1 FROM json_each(payload,'$.reviewedDraft.fields') WHERE value IN (
+          SELECT 'profile' WHERE ${profile("OLD.config")} IS NOT ${profile("NEW.config")}
+          UNION ALL SELECT 'hours' WHERE ${hours("OLD.config")} IS NOT ${hours("NEW.config")}
+          UNION ALL SELECT 'items' WHERE ${publicItems("OLD.config")} IS NOT ${publicItems("NEW.config")}
+        ));
+    END;`);
+}
+
 /** 仅查询已获准的字段。项目按配置顺序做短词字面匹配，不返回项目编号、图片或评价选项。 */
 export function storeFields(db: DatabaseSync, owner: string, shopId: string, { fields, terms }: StoreQuery): StoreContext {
   const result: StoreContext = {};
   const columns: string[] = [];
-  if (fields.includes("profile")) columns.push(`json_extract(config,'$.merchant.name') AS name,
-    json_extract(config,'$.merchant.categoryLabel') AS category, json_extract(config,'$.merchant.description') AS description,
-    json_extract(config,'$.merchant.address') AS address`);
-  if (fields.includes("hours")) columns.push("json_extract(config,'$.merchant.businessHours') AS hours");
+  if (fields.includes("profile")) columns.push(profile("config") + " AS profile");
+  if (fields.includes("hours")) columns.push(hours("config") + " AS hours");
   if (columns.length) {
     const row = db.prepare(`SELECT ${columns.join(",")} FROM shops WHERE owner=? AND id=?`).get(owner, shopId);
     if (!row) throw new ShopError(404, "找不到本店的回复资料。");
-    if (fields.includes("profile")) result.profile = {
-      name: text(row.name), category: text(row.category), description: text(row.description), address: text(row.address),
-    };
+    if (fields.includes("profile")) {
+      const [name, category, description, address]: SQLOutputValue[] = JSON.parse(text(row.profile));
+      result.profile = { name: text(name), category: text(category), description: text(description), address: text(address) };
+    }
     if (fields.includes("hours")) result.hours = text(row.hours);
   }
   if (fields.includes("items")) {
     // 多取一条匹配项目区分恰好取完与仍有余项。余项标记也参与提交前的配置复核。
-    const rows = db.prepare(`SELECT json_extract(i.value,'$.name') AS name, json_extract(i.value,'$.description') AS description
+    const rows = db.prepare(`SELECT ${itemColumns}
       FROM shops s, json_each(s.config,'$.items') i WHERE s.owner=? AND s.id=?
         AND (? OR EXISTS (SELECT 1 FROM json_each(?) WHERE instr(lower(name||' '||description), lower(value))>0))
       ORDER BY i.key LIMIT ?`).all(owner, shopId, Number(!terms?.length), JSON.stringify(terms ?? []), B2_STORE_ITEM_LIMIT + 1);

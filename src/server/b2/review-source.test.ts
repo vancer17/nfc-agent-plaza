@@ -58,7 +58,7 @@ it("没有到店记录也可导入平台评价，去重，起草并登记回复�
   expect(/** 不能在工具调用中指定其他平台。 */ (): void => { context.readExamples(forged); }).toThrow();
   const ready = patchB2Task(owner, pending.id, { revision: running.revision, action: "save_draft", draft: "谢谢您的认可！" });
   expect(countReadyReplies(owner, { shop: shopId }, new Headers())).toBe(1);
-  const [adopted] = reviewB2Tasks(owner, { shopId, scope: "batch", action: "adopt",
+  const [adopted] = reviewB2Tasks(owner, { shopId, scope: "single", action: "adopt",
     items: [{ id: ready.id, revision: ready.revision, draftVersion: ready.draftVersion }] });
   expect(getB2Workspace(owner, shopId, 1, "history", { status: "adopted" }).total).toBe(1);
   patchB2Task(owner, adopted.id, { revision: adopted.revision, action: "mark_replied", draftVersion: adopted.draftVersion });

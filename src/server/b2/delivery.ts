@@ -15,8 +15,8 @@ export const b2CandidateSchema = z.strictObject({ draft, message });
 
 /** 保持供应商所需的单一对象，服务端另核对可交付性与正文的一致性。 */
 const reviewFields = b2CandidateSchema.extend({
-  canDeliver: z.boolean().describe("能交付符合要求的完整回复时为 true。"),
-  needsHuman: z.boolean().describe("涉及款项、健康安全、严重纠纷、关键事实争议或具体承诺，须商家逐条核实时为 true。"),
+  canDeliver: z.boolean().describe("有依据的完整回复可以交给商家时为 true，可以同时需要商家核实。"),
+  needsHuman: z.boolean().describe("根据原评和商家事实判断款项、健康安全、严重纠纷、关键事实争议或具体承诺是否须逐条核实，即使正文没有提及。"),
   draft: draft.nullable().describe("可交付时提供经过核对的完整正文，无法交付时填 null。"),
 });
 
