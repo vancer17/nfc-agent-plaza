@@ -264,6 +264,9 @@ it("跨店只读经营查询固定本轮快照，门店增减后目录、调用�
     }
     const run = clientRunSchema.parse(await (await submitGroup(req(path, "POST", question))).json());
     const job = await claim();
+    expect(job.instructions).toContain(asOf);
+    expect(job.instructions).not.toContain(question.message);
+    expect(JSON.parse(job.prompt)).toMatchObject({ 问题: question.message, 已跳过: false });
     await report(job, 1, started);
     const records = await tool(job.access, "get_business_records");
     for (const value of ["一店样本", "二店样本", "321", "234"]) expect(records).toContain(value);
@@ -328,6 +331,7 @@ it("带文件只答第二题，保持题目和选项归属，不继承上一轮�
     const continued = await accept(submission);
     expect(await accept(submission, continued.requestId)).toEqual(continued);
     const job = await claim();
+    expect(job.instructions).not.toMatch(/86753|54321|本期预约\.csv|只看午市/);
     expect(job.prompt).toContain("本期预约.csv");
     expect(job.prompt).not.toMatch(/86753|54321|未选.csv|会员专属/);
     expect(JSON.parse(job.prompt).已回答).toEqual([
@@ -374,7 +378,7 @@ it("草稿版本与追问同时绑定，跳过保留原问题和选中文件且�
     expect((await POST(req("/", "POST", { ...next, message: "跳过", skip: false }), ctx)).status).toBe(422);
     expect((await accept(next)).workspaceFileIds).toEqual([file.id]);
     const job = await claim();
-    expect(job.prompt).toContain("只看预约表");
+    expect(JSON.parse(job.prompt)).toMatchObject({ 问题: "只看预约表", 本轮补充: next.message, 已跳过: true });
     expect(job.prompt).toContain(ask.questions[0].question);
     expect(job.prompt).toContain("现场记录.csv");
     expect(await tool(job.access)).not.toMatch(/ask_clarification|get_store_overview/);
