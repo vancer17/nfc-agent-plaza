@@ -134,7 +134,8 @@ export type B2CreateTaskInput = z.infer<typeof b2CreateTaskSchema>;
 /** 所有修改带上当前任务版本；服务器拒绝覆盖较新的商家编辑。 */
 export const b2TaskPatchSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("save_draft"), revision, draft: z.string().trim().max(4000) }).strict(),
-  z.object({ action: z.literal("save_facts"), revision, facts: b2FactsSchema }).strict(),
+  /** 旧客户端仍可保存原有授权文字。省略时沿用已存内容，不影响实际处理记录。 */
+  z.object({ action: z.literal("save_facts"), revision, facts: b2FactsSchema.partial({ authorizedActions: true }) }).strict(),
   z.object({ action: z.literal("copied"), revision, draftVersion: z.number().int().positive() }).strict(),
   z.object({ action: z.literal("mark_replied"), revision, draftVersion: z.number().int().positive() }).strict(),
   z.object({
@@ -204,33 +205,84 @@ export function b2Status(task?: B2Task): B2Status {
   return task.draft.trim() ? "ready" : "pending";
 }
 
-/** 无论是否已起草，重点关注、自动排队和批量审核使用相同的风险规则。 */
-export function b2ContentFlag(original: string, draft = ""): string {
-  const text = (original + " " + draft).normalize("NFKC").replace(/\s+/gu, "");
-  if (/重复(?:收费|扣|支付|付款)|多扣|多收|扣.{0,5}(?:两|二|2|多)(?:次|笔|遍|份)|(?:两|二|2)笔(?:款|扣|钱|支付)|(?:扫|收|付|支付).{0,4}(?:两|二|2)次|退(?:钱|款|费)|赔偿|赔付|索赔|补偿|免单/u.test(text)) return "需核实款项";
-  if (/安全|食物中毒|过敏|腹泻|拉肚子|呕吐|上吐下泻|吃出|变质|发霉|过期|异物|虫子|蟑螂|老鼠|受伤|摔伤|烫伤|划伤|流血|急诊|送医|住院/u.test(text)) return "需核实安全问题";
-  if (/威胁|辱骂|骂人|打人|动手|冲突|歧视|骚扰|报警|报案|起诉|人身攻击|恐吓|暴力|殴打/u.test(text)) return "需核实纠纷";
-  if (/保证|承诺|赠送|送券|优惠券|一定会|绝不再|已(?:经)?.{0,8}(?:调查|核实|查明|处罚|整改|培训|处理完|联系您|联系你|解决)|经(?:过)?核实/u.test(draft)) return "需核实承诺";
-  return "";
+/** 原因码供审核和排队使用，中文标签仅在界面展示。 */
+const riskLabels = {
+  /** 款项争议及利益处置。 */
+  payment: "需核实款项",
+  /** 食品或人身安全问题。 */
+  safety: "需核实安全问题",
+  /** 严重纠纷。 */
+  dispute: "需核实纠纷",
+  /** 回复中的承诺或具体处置。 */
+  commitment: "需核实承诺",
+  /** 独立审校标记或历史待核实事项。 */
+  human_review: "需人工核实",
+} as const;
+
+/** 当前阻止批量操作的首要原因。 */
+type B2RiskReason = keyof typeof riskLabels;
+
+/** 明确的重复收费或多扣款信号。 */
+const chargeDispute = /重复(?:收费|扣|支付|付款)|多扣|多收|扣.{0,5}(?:两|二|2|多)(?:次|笔|遍|份)|(?:两|二|2)笔(?:款|扣|钱|支付)|(?:扫|收|付|支付).{0,4}(?:两|二|2)次/u;
+/** 具体险情、身体伤害或食品问题，单独提及安全不代表发生事故。 */
+const safetyIncident = /不安全|安全(?:隐患|事故|风险|问题)|危险|食物中毒|过敏|腹泻|拉肚子|呕吐|上吐下泻|吃出.{0,5}(?:头发|玻璃|塑料|石子|钢丝)|变质|发霉|过期|异物|虫子|蟑螂|老鼠|受伤|摔伤|烫伤|划伤|流血|急诊|送医|住院/u;
+/** 明确的人身纠纷或报警等升级事件。 */
+const seriousDispute = /威胁|辱骂|骂人|打人|动手|冲突|歧视|骚扰|报警|报案|起诉|人身攻击|恐吓|暴力|殴打/u;
+
+/** 每次只归一化一个字段，避免跨原评和回复拼出不存在的词。 */
+function normalizeReviewText(text: string): string {
+  return text.normalize("NFKC").replace(/\s+/gu, "");
 }
 
-/** 审校标记可在本地规则基础上追加人工核实要求。 */
+/** 仅从顾客原文识别疑似投诉和改进建议，处置名词及草稿风险不触发自动起草。 */
+export function b2ComplaintSignal(original: string): boolean {
+  const text = normalizeReviewText(original);
+  return chargeDispute.test(text) || safetyIncident.test(text) || seriousDispute.test(text) ||
+    /投诉|差评|(?:建议|希望).{0,8}(?:改|提升|加强|注意|缩短|增加|加个|减少)|改进|有待|不满|不太好|失望|不好|不行|不推荐|不干净|不新鲜|太差|很差|太慢|有点慢|等.{0,6}(?:太久|太长|好久)|排队久|漏单|弄错|(?:要求|申请|请|拒绝)(?:退钱|退款|退费|赔偿|赔付|补偿)|索赔/u.test(text);
+}
+
+/** 分字段核对款项、安全和纠纷，承诺只检查商家稿。审校可以追加核实要求。 */
+export function b2ContentRisk(original: string, draft: string = "", needsHuman: boolean = false): B2RiskReason | null {
+  const review = normalizeReviewText(original);
+  const reply = normalizeReviewText(draft);
+  const payment = /退(?:钱|款|费)|赔偿|赔付|索赔|补偿|免单/u;
+  if (chargeDispute.test(review) || chargeDispute.test(reply) || payment.test(review) || payment.test(reply)) return "payment";
+  // 原评或草稿单独出现“吃出”时保留人工核对，避免遗漏未列举的异物。
+  if (safetyIncident.test(review) || safetyIncident.test(reply) || review.includes("吃出") || reply.includes("吃出")) return "safety";
+  if (seriousDispute.test(review) || seriousDispute.test(reply)) return "dispute";
+  if (/保证|承诺|赠送|送券|优惠券|一定会|绝不再|已(?:经)?.{0,8}(?:调查|核实|查明|处罚|整改|培训|处理完|联系您|联系你|解决)|经(?:过)?核实/u.test(reply)) return "commitment";
+  return needsHuman ? "human_review" : null;
+}
+
+/** 合并本轮正文及现行和旧版审校依据，供批量资格与后台领取复核。 */
+export function b2TaskRisk(task: B2Task): B2RiskReason | null {
+  return b2ContentRisk(task.review.text, task.draft, !!(task.analysis?.needsHuman || task.questions?.length));
+}
+
+/** 无任务时按评价内容展示核实提示。 */
+export function b2ContentFlag(original: string, draft: string = ""): string {
+  const reason = b2ContentRisk(original, draft);
+  return reason ? riskLabels[reason] : "";
+}
+
+/** 已有任务时展示当前首要核实原因。 */
 export function b2ReviewFlag(task: B2Task): string {
-  return b2ContentFlag(task.review.text, task.draft) || (task.analysis?.needsHuman || task.questions?.length ? "需人工核实" : "");
+  const reason = b2TaskRisk(task);
+  return reason ? riskLabels[reason] : "";
 }
 
 /** 只对非敏感、有完整待确认稿的真实任务开放批量审核。 */
 export function b2CanBatch(task: B2Task): boolean {
   return task.mode === "feedback" && (task.review.sourceKind === "internal_feedback" || task.review.sourceKind === "platform_review") &&
-    b2Status(task) === "ready" && !b2ReviewFlag(task);
+    b2Status(task) === "ready" && !b2TaskRisk(task);
 }
 
 /** 起草与采用分别选取符合条件的记录。无稿跳过也需要核对敏感内容，星级不参与资格判断。 */
 export function b2BatchState(review: B2Review, task?: B2Task): "draft" | "adopt" | "blocked" {
-  if (review.sourceKind === "rehearsal" || b2ContentFlag(review.text)) return "blocked";
-  if (!task) return "draft";
+  if (review.sourceKind === "rehearsal") return "blocked";
+  if (!task) return b2ContentRisk(review.text) ? "blocked" : "draft";
   if (task.mode !== "feedback" || task.shopId !== review.shopId || task.review.id !== review.id ||
-      task.review.sourceKind !== review.sourceKind || b2ReviewFlag(task)) return "blocked";
+      task.review.sourceKind !== review.sourceKind || task.review.text !== review.text || b2TaskRisk(task)) return "blocked";
   const status = b2Status(task);
   if (status === "ready") return "adopt";
   return !task.draft.trim() && (status === "pending" || status === "failed") ? "draft" : "blocked";

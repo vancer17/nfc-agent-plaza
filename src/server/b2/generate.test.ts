@@ -37,18 +37,25 @@ function response(content: LanguageModelV3GenerateResult["content"], toolCalls =
   return { content, finishReason: { unified: toolCalls ? "tool-calls" : "stop", raw: undefined }, warnings: [],
     usage: { inputTokens: { total: 20, noCache: 20, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 20, text: 20, reasoning: 0 } } };
 }
-function finalResponse(value: unknown = answer) {
+/** 构造起草模型交付，错误输入也交给 SDK 按真实工具契约处理。 */
+function finalResponse(value: unknown = answer): LanguageModelV3GenerateResult {
   return response([{ type: "tool-call", toolCallId: "submit-1", toolName: "submitReply", input: JSON.stringify(value) }], true);
 }
-function reviewedResponse(draft: string | null = answer.draft, canDeliver = true) {
-  return response([{ type: "tool-call", toolCallId: "review-1", toolName: "submitReviewedDraft", input: JSON.stringify({ canDeliver, message: answer.message, draft }) }], true);
+/** 构造独立审校的普通稿或拒稿回执，两种结果都明确给出核实判定。 */
+function reviewedResponse(draft: string | null = answer.draft): LanguageModelV3GenerateResult {
+  return toolResponse("submitReviewedDraft", { canDeliver: draft !== null, needsHuman: false, draft });
 }
-function toolResponse(name: string, input: object = {}) {
+/** 构造工具调用回执，由 SDK 按当前工具契约校验参数。 */
+function toolResponse(name: string, input: object = {}): LanguageModelV3GenerateResult {
   return response([{ type: "tool-call", toolCallId: "tool-1", toolName: name, input: JSON.stringify(input) }], true);
 }
+/** 每例独享可修改的原评与偏好，默认运行仍持有本轮授权。 */
 function input(): B2GenerationInput {
   return { task: structuredClone(task), shop: structuredClone(shop), preferences: { voice: "", policy: "", contact: "", examples: [], version: 0 },
-    relatedFeedback: [], acceptedReplies: [], requestId: "test-request" };
+    relatedFeedback: [], acceptedReplies: [], requestId: "test-request",
+    /** 生成器用例只模拟授权结果，真实撤权与期限由仓储联调覆盖。 */
+    isActive: vi.fn<B2GenerationInput["isActive"]>().mockReturnValue(true),
+  };
 }
 
 beforeEach(() => {
@@ -58,14 +65,15 @@ beforeEach(() => {
 });
 afterEach(() => vi.restoreAllMocks());
 
-describe("B2 原生模型与工具调用", () => {
-  it("读取门店资料后回填到模型，原评价完整保留且旧处置授权不进入上下文", async () => {
+describe("B2 原生模型与工具调用", /** 隔离验证两阶段交付、资料权限及终止条件。 */ (): void => {
+  it("读取门店资料后回填到模型，原评价完整保留且旧处置授权不进入上下文", /** 验证内部反馈的资料边界。 */ async (): Promise<void> => {
     const model = new MockLanguageModelV3({ doGenerate: [toolResponse("getStoreReplyContext", { terms: [] }), finalResponse({
       ...answer, analysis: { ...answer.analysis, usedSources: ["当前评价（顾客陈述）", "门店回复偏好", "未实际查询的订单"] },
     }), reviewedResponse()] });
     provider.mockReturnValue(model);
     const request = input();
     request.preferences.voice = "像店主平时讲话，短一些。";
+    request.preferences.contact = "店内反馈专用联系渠道";
     request.preferences.policy = "旧政策标记：允许补偿与退款。";
     request.task.messages.unshift({
       id: "legacy-request", role: "user", kind: "message", createdAt: task.createdAt,
@@ -79,19 +87,23 @@ describe("B2 原生模型与工具调用", () => {
     expect(result.analysis?.usedSources).toEqual(["当前评价（顾客陈述）", "门店回复偏好"]);
     expect(model.doGenerateCalls).toHaveLength(3);
     const second = model.doGenerateCalls[1].prompt;
-    expect(JSON.stringify(second.filter(message => message.role === "tool"))).toContain(request.preferences.voice);
-    const system = model.doGenerateCalls[0].prompt.filter(message => message.role === "system");
+    const materials = second.filter(/** 提取门店工具回填。 */ (message): boolean => message.role === "tool");
+    expect(JSON.stringify(materials)).toContain(request.preferences.voice);
+    const system = model.doGenerateCalls[0].prompt.filter(/** 提取系统指令。 */ (message): boolean => message.role === "system");
     expect(JSON.stringify(system)).not.toContain(request.task.review.text);
-    const initialData = JSON.stringify(model.doGenerateCalls[0].prompt.filter(message => message.role === "user"));
+    const initialData = JSON.stringify(model.doGenerateCalls[0].prompt.filter(
+      /** 提取首次起草的业务资料。 */ (message): boolean => message.role === "user"));
     expect(initialData).toContain(request.task.review.text);
     expect(initialData).toContain(request.preferences.voice);
+    expect(initialData).toContain(request.preferences.contact);
     expect(initialData).not.toContain("旧政策标记");
     expect(initialData).not.toContain("旧授权标记");
     expect(JSON.stringify(model.doGenerateCalls)).not.toContain("如果缺少会影响承诺的关键信息");
     expect(JSON.stringify(model.doGenerateCalls)).not.toContain("旧政策标记");
     expect(JSON.stringify(model.doGenerateCalls)).not.toContain("旧授权标记");
     expect(model.doGenerateCalls[0].providerOptions?.alibaba).toMatchObject({ parallelToolCalls: false });
-    expect(JSON.stringify(model.doGenerateCalls[2].prompt.filter(message => message.role === "user"))).toContain(request.shop.merchant.address);
+    const reviewData = model.doGenerateCalls[2].prompt.filter(/** 提取独立审校的业务资料。 */ (message): boolean => message.role === "user");
+    expect(JSON.stringify(reviewData)).toContain(request.shop.merchant.address);
   });
 
   it("相关反馈工具排除其他门店和模拟记录", async () => {
@@ -120,15 +132,44 @@ describe("B2 原生模型与工具调用", () => {
     expect(request.task.draft).toBe("商家正在编辑的正文");
   });
 
-  it("独立审校发现争议时保留人工核实标记", async () => {
-    provider.mockReturnValue(new MockLanguageModelV3({ doGenerate: [
-      finalResponse({ draft: answer.draft }),
-      toolResponse("submitReviewedDraft", { canDeliver: true, needsHuman: true, draft: answer.draft }),
-    ] }));
-    const result = await generateB2Reply(input(), config);
-    expect(result.analysis?.needsHuman).toBe(true);
-    expect(result.draft).toBe(answer.draft);
-  });
+  it.each([["无分析", { draft: answer.draft }], ["判定无需核实", answer]] as const)("起草%s但独立审校发现争议时保留核实标记",
+    /** 起草未附分析或主动判定无需核实，都不能覆盖审校要求。 */
+    async (_kind: string, candidate: { draft: string }): Promise<void> => {
+      provider.mockReturnValue(new MockLanguageModelV3({ doGenerate: [
+        finalResponse(candidate),
+        toolResponse("submitReviewedDraft", { canDeliver: true, needsHuman: true, draft: answer.draft }),
+      ] }));
+      const result = await generateB2Reply(input(), config);
+      expect(result.analysis?.needsHuman).toBe(true);
+      expect(result.draft).toBe(answer.draft);
+    });
+
+  it.each([
+    ["漏填", {}], ["空值", { needsHuman: null }], ["文本", { needsHuman: "false" }], ["数字", { needsHuman: 0 }],
+  ] as const)("审校核实判定为%s时不交付候选稿",
+    /** 即便候选附带完整分析、审校提供有效正文，也不能替代独立核实判定。 */
+    async (_kind: string, fields: object): Promise<void> => {
+      provider.mockReturnValue(new MockLanguageModelV3({ doGenerate: [
+        finalResponse(),
+        toolResponse("submitReviewedDraft", { canDeliver: true, draft: answer.draft, ...fields }),
+      ] }));
+      const request = input();
+      request.task.draft = "商家原稿";
+      await expect(generateB2Reply(request, config)).rejects.toMatchObject({ status: 502, code: "invalid_reply" });
+      expect(request.task.draft).toBe("商家原稿");
+    });
+
+  it("一次审校同时提交缺判定与合法正文时拒绝整次交付",
+    /** 无效工具调用不会出现在成功回执中，仍须计入审校提交总数。 */
+    async (): Promise<void> => {
+      const mixed = response([
+        { type: "tool-call", toolCallId: "invalid", toolName: "submitReviewedDraft",
+          input: JSON.stringify({ canDeliver: true, draft: answer.draft }) },
+        ...reviewedResponse().content,
+      ], true);
+      provider.mockReturnValue(new MockLanguageModelV3({ doGenerate: [finalResponse(), mixed] }));
+      await expect(generateB2Reply(input(), config)).rejects.toMatchObject({ code: "invalid_reply" });
+    });
 
   it("旧预演和星级异常的反馈都不能调用生成服务", async () => {
     const request = input();
@@ -140,13 +181,15 @@ describe("B2 原生模型与工具调用", () => {
     expect(provider).not.toHaveBeenCalled();
   });
 
-  it("无评分平台原评可生成回复，三个模型入口均不泄露平台链接与店内反馈", async () => {
+  it("无评分平台原评不泄露平台链接、店内反馈及联系渠道", /** 核对起草、工具回填和审校。 */ async (): Promise<void> => {
     const model = new MockLanguageModelV3({ doGenerate: [
       toolResponse("getReview"), toolResponse("findRelatedFeedback", { terms: [], limit: 5 }),
+      toolResponse("getStoreReplyContext", { terms: [] }),
       finalResponse(), reviewedResponse(),
     ] });
     provider.mockReturnValue(model);
     const request = input();
+    request.preferences.contact = "店内反馈专用联系渠道";
     request.relatedFeedback = [{ ...request.task.review, id: "other-internal", text: "仅店内可见的私密反馈" }];
     request.task.review = { ...request.task.review, sourceKind: "platform_review", platform: "meituan",
       sourceLabel: "美团", score: null, originalUrl: "https://example.invalid/secret", platformReviewId: "review-opaque" };
@@ -156,18 +199,17 @@ describe("B2 原生模型与工具调用", () => {
     expect(prompts).not.toContain("example.invalid/secret");
     expect(prompts).not.toContain("review-opaque");
     expect(prompts).not.toContain("仅店内可见的私密反馈");
+    expect(prompts).not.toContain(request.preferences.contact);
   });
 
-  it("只有完整草稿即可交付，缺省说明和分析不阻挡首次回复", async () => {
-    const model = new MockLanguageModelV3({ doGenerate: [
-      finalResponse({ draft: answer.draft }),
-      response([{ type: "tool-call", toolCallId: "review-minimal", toolName: "submitReviewedDraft", input: JSON.stringify({ canDeliver: true, draft: answer.draft }) }], true),
-    ] });
-    provider.mockReturnValue(model);
-    const result = await generateB2Reply(input(), config);
-    expect(result).toEqual({ draft: answer.draft, message: "", analysis: null, questions: [] });
-    expect(model.doGenerateCalls).toHaveLength(2);
-  });
+  it("审校明确无需核实时，缺省说明和分析不阻挡首次回复",
+    /** 一次候选和一次审校即可交付完整正文。 */ async (): Promise<void> => {
+      const model = new MockLanguageModelV3({ doGenerate: [finalResponse({ draft: answer.draft }), reviewedResponse()] });
+      provider.mockReturnValue(model);
+      const result = await generateB2Reply(input(), config);
+      expect(result).toEqual({ draft: answer.draft, message: "", analysis: null, questions: [] });
+      expect(model.doGenerateCalls).toHaveLength(2);
+    });
 
   it("完整回复附带的补问不会把交付变成待补资料", async () => {
     provider.mockReturnValue(new MockLanguageModelV3({ doGenerate: [
@@ -216,8 +258,8 @@ describe("B2 原生模型与工具调用", () => {
     expect(model.doGenerateCalls[1].toolChoice).toEqual({ type: "tool", toolName: "submitReviewedDraft" });
   });
 
-  it("审校不允许交付时返回安全错误，保留已有正文", async () => {
-    provider.mockReturnValue(new MockLanguageModelV3({ doGenerate: [finalResponse(), reviewedResponse(null, false)] }));
+  it("审校不允许交付时返回安全错误，保留已有正文", /** 验证拒稿不以候选稿补位。 */ async (): Promise<void> => {
+    provider.mockReturnValue(new MockLanguageModelV3({ doGenerate: [finalResponse(), reviewedResponse(null)] }));
     const request = input();
     request.task.draft = "商家原稿";
     await expect(generateB2Reply(request, config)).rejects.toMatchObject({ status: 502, code: "invalid_reply" });
@@ -261,4 +303,58 @@ describe("B2 原生模型与工具调用", () => {
     await expect(generateB2Reply(request, config)).rejects.toMatchObject({ status: 499, code: "cancelled" });
     expect(provider).not.toHaveBeenCalled();
   });
+
+  it("首次调用前发现运行失效时不发送起草资料",
+    /** 初始资料已装配也要复核租约，不能只看上游取消信号。 */
+    async (): Promise<void> => {
+      const request = input();
+      vi.mocked(request.isActive).mockReturnValue(false);
+      const model = new MockLanguageModelV3({ doGenerate: [finalResponse(), reviewedResponse()] });
+      provider.mockReturnValue(model);
+      await expect(generateB2Reply(request, config)).rejects.toMatchObject({ code: "cancelled" });
+      expect(model.doGenerateCalls).toHaveLength(0);
+    });
+
+  it.each(["撤权", "查询失败"])("资料工具执行前%s时不读取门店信息、不向模型续答",
+    /** 用工具专属的项目列表观测读取行为，后续检查即便恢复也不得重启失效运行。 */
+    async (cause: string): Promise<void> => {
+      const request = input();
+      const access = vi.fn<() => ShopConfig["items"]>().mockReturnValue(request.shop.items);
+      Object.defineProperty(request.shop, "items", { get: access });
+      vi.mocked(request.isActive).mockReturnValueOnce(true).mockImplementationOnce(
+        /** 模型请求资料时模拟取消或短暂的仓储故障。 */
+        (): boolean => {
+          if (cause === "查询失败") throw new Error("无法核对本轮权限");
+          return false;
+        });
+      const model = new MockLanguageModelV3({ doGenerate: [
+        toolResponse("getStoreReplyContext", { terms: [] }), finalResponse(), reviewedResponse(),
+      ] });
+      provider.mockReturnValue(model);
+      await expect(generateB2Reply(request, config)).rejects.toMatchObject({ code: "cancelled" });
+      expect(access).not.toHaveBeenCalled();
+      expect(model.doGenerateCalls).toHaveLength(1);
+    });
+
+  it("工具执行后授权失效时不把已查资料交给下一轮模型",
+    /** 允许起草及工具读取，续答前撤权。 */
+    async (): Promise<void> => {
+      const request = input();
+      vi.mocked(request.isActive).mockReturnValueOnce(true).mockReturnValueOnce(true).mockReturnValue(false);
+      const model = new MockLanguageModelV3({ doGenerate: [toolResponse("getReview"), finalResponse(), reviewedResponse()] });
+      provider.mockReturnValue(model);
+      await expect(generateB2Reply(request, config)).rejects.toMatchObject({ code: "cancelled" });
+      expect(model.doGenerateCalls).toHaveLength(1);
+    });
+
+  it("起草后授权失效时不启动独立审校",
+    /** 仅首轮起草持有租约，候选稿不能流入审校。 */
+    async (): Promise<void> => {
+      const request = input();
+      vi.mocked(request.isActive).mockReturnValueOnce(true).mockReturnValue(false);
+      const model = new MockLanguageModelV3({ doGenerate: [finalResponse(), reviewedResponse()] });
+      provider.mockReturnValue(model);
+      await expect(generateB2Reply(request, config)).rejects.toMatchObject({ code: "cancelled" });
+      expect(model.doGenerateCalls).toHaveLength(1);
+    });
 });

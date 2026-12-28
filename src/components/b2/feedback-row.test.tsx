@@ -83,6 +83,16 @@ it("无稿和已起草的敏感评价都要求先核实，批量模式解释禁�
   expect(screen.getByRole("checkbox")).toHaveAccessibleDescription("需核实款项");
 });
 
+it("原评与回复之间的字不能拼成风险词",
+  /** 评价以“吃”结尾，回复以“出”开头，普通稿仍允许批量勾选。 */
+  (): void => {
+    const review = { ...task.review, text: "很好吃" };
+    const reply = { ...task, review, draft: "出餐速度我们还会继续改进。" };
+    render(<FeedbackRow {...props()} review={review} task={reply} batchMode />);
+    expect(screen.getByRole("checkbox")).toBeEnabled();
+  },
+);
+
 it("历史采用行复制快照并仅登记对应草稿版本，已人工回复行不能移回待处理", async () => {
   const row = props();
   const writeText = vi.fn().mockResolvedValue(undefined);

@@ -10,11 +10,12 @@ import type { ShopConfig } from "@/domain/shops";
 import { recordVisit } from "@/server/shops/activity";
 import { createShop, saveShop } from "@/server/shops/store";
 import { reviewReady } from "../../../test/fixtures/review";
-import { B2GenerationError, generateB2Reply } from "./generate";
+import { B2GenerationError, generateB2Reply, type B2GenerationInput } from "./generate";
 import { applyB2Batch, getB2BatchProgress } from "./batch";
 import { claimB2Draft, releaseB2Draft } from "./queue";
 import {
-  B2_RUN_LEASE_MS, finishB2Run, getB2Task, getB2Workspace, patchB2Task, saveB2Preferences,
+  B2_RUN_LEASE_MS, beginB2Run, failB2Run, finishB2Run, getB2GenerationContext, getB2Task, getB2Workspace,
+  patchB2Task, saveB2Preferences,
 } from "./repository";
 import { advanceB2Draft } from "./worker";
 
@@ -87,6 +88,84 @@ it("关闭期间的首次提交和再次开启后的重发均不会被补跑", a
   expect(await advanceB2Draft()).toBe(true);
   expect(generateB2Reply).toHaveBeenCalledTimes(1);
 });
+
+it("自动起草在到期时立即失去读写权，迟到的释放不能消耗重领机会",
+  /** 先不重领检查截止点，再由新执行者接管。旧请求的成功与失败均不能改变任务。 */
+  (): void => {
+    submit(shop());
+    const first = claimB2Draft();
+    if (!first?.task.automation) throw new Error("应已领取首次自动任务");
+    const { owner, task, runId } = first;
+    const context = getB2GenerationContext(owner, task);
+    vi.advanceTimersByTime(B2_RUN_LEASE_MS - 1);
+    expect(context.isActive()).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(context.isActive()).toBe(false);
+    expect(/** 不能凭旧快照重取生成资料。 */ (): B2GenerationInput => getB2GenerationContext(owner, task)).toThrow(/更新/);
+    expect(/** 在重领前也不能写回。 */ (): void => { finishB2Run(owner, task.id, runId, answer); }).toThrow(/未覆盖/);
+    releaseB2Draft(first, "超时后到达的临时失败", true);
+    releaseB2Draft(first, "超时后到达的永久失败", false);
+    expect(getB2Task(owner, task.id)).toEqual(task);
+    const next = claimB2Draft();
+    if (!next) throw new Error("超时后应可立即重领");
+    expect(next.task.automation?.attempts).toBe(2);
+    expect(next.runId).not.toBe(runId);
+    releaseB2Draft(first, "旧请求释放", false);
+    expect(getB2Task(owner, task.id)).toEqual(next.task);
+    expect(finishB2Run(owner, task.id, next.runId, answer).draft).toBe(answer.draft);
+  },
+);
+
+it("手动改写过期后保留商家输入，旧请求不能改写恢复提示或覆盖新运行",
+  /** 人工接管后不再用自动队列的截止时间，过期凭证不能读取模型资料。 */
+  (): void => {
+    submit(shop());
+    const claim = claimB2Draft();
+    if (!claim) throw new Error("应已领取首次自动任务");
+    const { owner, task } = claim;
+    vi.advanceTimersByTime(1000);
+    const running = beginB2Run(owner, task.id, { revision: task.revision, message: "请简短一点。" });
+    const context = getB2GenerationContext(owner, running);
+    vi.advanceTimersByTime(B2_RUN_LEASE_MS - 1);
+    expect(context.isActive()).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(context.isActive()).toBe(false);
+    const recovered = failB2Run(owner, task.id, context.requestId, "供应商迟到的错误");
+    expect(recovered.runError).toContain("上次生成未能完成");
+    expect(recovered.messages).toMatchObject([{ content: "请简短一点。" }, { content: recovered.runError }]);
+    expect(/** 无运行凭证的任务不能读取生成资料。 */ (): void => {
+      getB2GenerationContext(owner, recovered);
+    }).toThrow(/启动/);
+    const next = beginB2Run(owner, task.id, { revision: recovered.revision, message: "麻烦继续。" });
+    expect(failB2Run(owner, task.id, context.requestId, "又一个旧错误")).toEqual(next);
+  },
+);
+
+it("关闭自动起草主动中止模型请求，迟到的失败不退避或追加错误消息",
+  /** 模型保持等待直到数据库撤权触发信号，避免只验证最终写入保护。 */
+  async (): Promise<void> => {
+    const store = shop();
+    submit(store);
+    vi.mocked(generateB2Reply).mockImplementationOnce(
+      /** 通过标准取消信号模拟仍在等待供应商响应的请求。 */
+      async ({ signal }: B2GenerationInput): Promise<B2GenerationResult> => {
+        if (!signal) throw new Error("生成器需要取消信号");
+        await new Promise<void>(
+          /** 接到中止事件后才允许这一轮生成返回。 */
+          (resolve: () => void): void => signal.addEventListener("abort", resolve, { once: true }),
+        );
+        throw new B2GenerationError("cancelled");
+      },
+    );
+    const pending = advanceB2Draft();
+    const shopId = store.merchant.id;
+    saveB2Preferences("owner", { shopId, version: 0, voice: "", examples: [], autoDraft: false });
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(await pending).toBe(true);
+    expect(getB2Workspace("owner", shopId).tasks[0]).toMatchObject({ run: null, automation: null, draft: "", messages: [] });
+    expect(await advanceB2Draft()).toBe(false);
+  },
+);
 
 it("商家取消批次后主动中止仍在进行的模型请求，不保留错误也不重试", async () => {
   const store = shop(), shopId = store.merchant.id, feedbackId = randomUUID();

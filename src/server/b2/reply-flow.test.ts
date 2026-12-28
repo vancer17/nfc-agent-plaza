@@ -4,7 +4,7 @@
  * SQLite 租约与独立审校共同决定可见的正文、批次结果和审核资格。
  */
 import { randomUUID } from "node:crypto";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { z } from "zod";
 import { POST as batch } from "@/app/api/b2/batch/route";
 import { POST as review } from "@/app/api/b2/review/route";
@@ -14,7 +14,7 @@ import { recordVisit } from "@/server/shops/activity";
 import { b2Post, openB2Shop, registerB2Merchant, setupB2Baseline, type B2Merchant } from "@/test/b2-baseline";
 import type { ToolCall as Call } from "../../../e2e/b2-provider.mjs";
 import { getB2BatchProgress } from "./batch";
-import { createB2Task, getB2Task, getB2Workspace, importB2Reviews, patchB2Task } from "./repository";
+import { B2_RUN_LEASE_MS, createB2Task, getB2Task, getB2Workspace, importB2Reviews, patchB2Task } from "./repository";
 import { advanceB2Draft } from "./worker";
 
 /** 故意让候选稿包含未经授权的承诺，便于识别错误写回。 */
@@ -39,11 +39,14 @@ function scriptedMerchant(script: Call[], requests?: string[]): Promise<B2Mercha
   );
 }
 
-it("单条平台改写只允许本店经营者操作，拒稿保留旧稿，重试仅写入审校稿",
+it.each([
+  ["审校拒稿", reviewed(null)],
+  ["审校遗漏核实判定", { name: "submitReviewedDraft", input: { canDeliver: true, draft: "漏标的新稿。" } }],
+] as const)("单条平台改写只允许本店经营者操作，%s保留旧稿，重试仅写入审校稿",
   /** 平台编号和店内资料在所有外发请求中均不可见。 */
-  async (): Promise<void> => {
+  async (_reason: string, deniedReview: Call): Promise<void> => {
     const final = "找座位让你等了，真不好意思。";
-    const script = [candidate, reviewed(null), candidate, reviewed(final)];
+    const script = [candidate, deniedReview, candidate, reviewed(final)];
     const requests: string[] = [];
     const { owner, cookie } = await scriptedMerchant(script, requests);
     const other = await registerB2Merchant("b2-other");
@@ -84,6 +87,39 @@ it("单条平台改写只允许本店经营者操作，拒稿保留旧稿，重�
     for (const body of requests) {
       expect(body).toContain(task.review.text);
       expect(body).not.toMatch(/店内专属暗号青瓷|private-platform-ref|i\.meituan\.com/);
+    }
+  },
+);
+
+it("后台模型请求资料时租约到期，旧执行者不能发出续答或审校请求",
+  /** 仅推进业务时钟，回环 HTTP 与 SDK 使用真实异步流程，重领后才能重新交稿。 */
+  async (): Promise<void> => {
+    const final = "耽误你点单了，很抱歉。";
+    const script = [{ name: "getStoreReplyContext", input: { terms: [] } }, candidate, reviewed(final)];
+    const { owner } = await setupB2Baseline(
+      /** 在首个响应到达之前让队列到期，此时尚未发生重领。 */
+      (): Call | null => {
+        if (script.length === 3) vi.setSystemTime(Date.now() + B2_RUN_LEASE_MS);
+        return script.shift() ?? null;
+      },
+    );
+    const shop = openB2Shop(owner);
+    const shopId = shop.merchant.id;
+    const feedbackId = randomUUID();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      recordVisit(shop.cards[0].cardId, feedbackId, { score: 2, text: "点菜等了很久。", itemId: null, tagIds: [] });
+      const task = createB2Task(owner, { shopId, mode: "feedback", feedbackId });
+      expect(await advanceB2Draft()).toBe(true);
+      expect(script).toHaveLength(2);
+      expect(getB2Task(owner, task.id)).toMatchObject({
+        draft: "", automation: { attempts: 1 }, runError: null, messages: [],
+      });
+      expect(await advanceB2Draft()).toBe(true);
+      expect(script).toHaveLength(0);
+      expect(getB2Task(owner, task.id)).toMatchObject({ draft: final, draftVersion: 1, run: null, automation: null });
+    } finally {
+      vi.useRealTimers();
     }
   },
 );

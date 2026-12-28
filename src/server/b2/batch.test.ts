@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { GET, POST } from "@/app/api/b2/batch/route";
 import { b2BatchState, type B2BatchItem, type B2Task } from "@/domain/b2/schema";
@@ -13,7 +14,7 @@ import { applyB2Batch, getB2BatchProgress } from "./batch";
 import { claimB2Draft, releaseB2Draft } from "./queue";
 import {
   B2_RUN_LEASE_MS, beginB2Run, createB2Task, finishB2Run, getB2GenerationContext, getB2Task, getB2Workspace,
-  importB2Reviews, patchB2Task, reviewB2Tasks, saveB2Preferences,
+  importB2Reviews, patchB2Task, reviewB2Tasks, saveB2Preferences, withB2Db,
 } from "./repository";
 
 vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
@@ -161,6 +162,85 @@ it("重领与退避保留批次，只有失败且未被编辑的版本可以直�
   const claim = claimB2Draft()!;
   expect(claim.task.automation?.attempts).toBe(1);
 });
+
+it("批次队首被误写成另一任务的快照时只取消错配行，后续任务仍能正常领取",
+  /** 构造同一经营者内的历史错配，验证调度器使用数据库行编号而非快照内的目标。 */
+  (): void => {
+    const { batchId, tasks } = start([feedback(), feedback()]);
+    const [broken, valid] = tasks;
+    withB2Db(
+      /** 第一行保留原始主键及反馈关联，快照错误地指向仍在排队的第二行。 */
+      (db: DatabaseSync): void => {
+        db.prepare("UPDATE b2_reply_tasks SET payload=? WHERE id=?").run(JSON.stringify(valid), broken.id);
+      },
+    );
+    expect(claimB2Draft()).toBeNull();
+    expect(getB2Task(owner, valid.id)).toEqual(valid);
+    expect(getB2BatchProgress(owner, { shopId, batchId })).toMatchObject({ cancelled: 1, queued: 1 });
+    const next = claimB2Draft();
+    if (!next) throw new Error("应能继续处理有效的批次项");
+    expect(next.task.id).toBe(valid.id);
+    finishB2Run(owner, valid.id, next.runId, result);
+    expect(getB2BatchProgress(owner, { shopId, batchId })).toMatchObject({ ready: 1, cancelled: 1, queued: 0 });
+  },
+);
+
+it.each(["原评内容", "批次终态"])("运行中%s发生变化时，只持有原运行编号不能读取资料或提交结果",
+  /** 模拟数据库中已不再匹配的记录，特意保留旧运行编号，验证每个边界都复查当前关联。 */
+  (change: string): void => {
+    const item = feedback();
+    const { batchId } = start([item]);
+    const claim = claimB2Draft();
+    if (!claim) throw new Error("应当可以领取本次批量任务");
+    const context = getB2GenerationContext(owner, claim.task);
+    withB2Db(
+      /** 独立连接更新权威记录，生成器不会收到本进程的取消通知。 */
+      (db: DatabaseSync): void => {
+        if (change === "原评内容") {
+          db.prepare("UPDATE store_feedback SET payload=json_set(payload,'$.text',?) WHERE visit=?")
+            .run("更新后的顾客反馈", item.feedbackId);
+        } else {
+          db.prepare("UPDATE b2_draft_batch_items SET outcome='cancelled' WHERE task=? AND batch=?")
+            .run(claim.task.id, batchId);
+        }
+      },
+    );
+    expect(context.isActive()).toBe(false);
+    expect(/** 新取上下文同样需要有效关联。 */ (): void => {
+      getB2GenerationContext(owner, claim.task);
+    }).toThrow(/更新/);
+    releaseB2Draft(claim, "无效运行不能登记失败", false);
+    expect(/** 不能覆盖当前原评或改写批次终态。 */ (): B2Task =>
+      finishB2Run(owner, claim.task.id, claim.runId, result)).toThrow(/未覆盖/);
+    expect(getB2BatchProgress(owner, { shopId, batchId })).toMatchObject({
+      ready: 0, failed: 0, cancelled: change === "批次终态" ? 1 : 0,
+    });
+    if (change === "批次终态") expect(getB2Task(owner, claim.task.id)).toEqual(claim.task);
+  },
+);
+
+it("手动批次连续三次到期后仅由队列结束，迟到的成功或失败不改变进度",
+  /** 每次到期都没有活跃执行者，原批次由下一轮扫描收敛，失败后可显式重试。 */
+  (): void => {
+    const { batchId } = start([feedback()]);
+    const query = { shopId, batchId };
+    for (const attempts of [1, 2, 3]) {
+      const claim = claimB2Draft();
+      if (!claim) throw new Error("应当可以领取本次批量任务");
+      expect(claim.task.automation).toMatchObject({ batchId, attempts });
+      vi.advanceTimersByTime(B2_RUN_LEASE_MS);
+      releaseB2Draft(claim, "迟到的错误", false);
+      expect(/** 超过有效期的提交不能把批次标为成功。 */ (): void => {
+        finishB2Run(owner, claim.task.id, claim.runId, result);
+      }).toThrow(/未覆盖/);
+      expect(getB2BatchProgress(owner, query)).toMatchObject({ ready: 0, failed: 0, cancelled: 0 });
+    }
+    expect(claimB2Draft()).toBeNull();
+    const ended = getB2BatchProgress(owner, query);
+    expect(ended).toMatchObject({ failed: 1, running: 0, queued: 0, ready: 0, cancelled: 0 });
+    expect(ended.retryItems).toHaveLength(1);
+  },
+);
 
 it("批量接口校验身份、来源、重复编号及本页上限，进度结果不可缓存", async () => {
   const path = "http://site.test/api/b2/batch";

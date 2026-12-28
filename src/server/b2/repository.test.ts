@@ -6,13 +6,14 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { B2_PAGE_SIZE, b2Status, type B2GenerationResult, type B2ReviewInput, type B2Task } from "@/domain/b2/schema";
 import type { ShopConfig } from "@/domain/shops";
+import { applyB2Batch, getB2BatchProgress } from "./batch";
 import { claimB2Draft } from "./queue";
 import { readActivity, recordVisit } from "@/server/shops/activity";
 import { createShop, saveShop, withShopDb } from "@/server/shops/store";
 import { reviewReady } from "../../../test/fixtures/review";
 import {
   B2_RUN_LEASE_MS, beginB2Run, createB2Task, failB2Run, finishB2Run,
-  getB2GenerationContext, getB2Preferences, getB2Task, getB2Workspace, patchB2Task, reviewB2Tasks, saveB2Preferences,
+  getB2GenerationContext, getB2Preferences, getB2Task, getB2Workspace, importB2Reviews, patchB2Task, reviewB2Tasks, saveB2Preferences,
 } from "./repository";
 
 let directory: string;
@@ -53,9 +54,16 @@ function result(draft = "谢谢您认可菜品，也很抱歉让您等了这么�
   };
 }
 
+/** 通过正式手动入口领取本次任务，读取生成资料与交付使用同一个运行编号。 */
+function startDraft(task: B2Task): B2Task {
+  return beginB2Run("owner", task.id, { revision: task.revision, message: "帮我起草一版回复。" });
+}
+
+/** 写入通过审校的草稿，返回后续编辑所需的任务版本。 */
 function generated(task: B2Task): B2Task {
-  const running = beginB2Run("owner", task.id, { revision: task.revision, message: "帮我起草一版回复。" });
-  return finishB2Run("owner", task.id, running.run!.id, result());
+  const running = startDraft(task);
+  if (!running.run) throw new Error("缺少起草运行。");
+  return finishB2Run("owner", task.id, running.run.id, result());
 }
 
 /** 旧确认只从持久化记录读取，正式接口不再写入。 */
@@ -129,7 +137,7 @@ it("旧预演保留在库中，但新建、按编号访问、审核、生成与�
     expect(/** 禁止通过审核入口恢复预演。 */ () => reviewB2Tasks("owner", decision([legacy], "reopen"))).toThrow(/找不到/);
     expect(readActivity([store])).toEqual(before);
     expect(getB2Workspace("owner")).toMatchObject({ tasks: [{ id: task.id }], historyCount: 0 });
-    expect(getB2GenerationContext("owner", task).acceptedReplies).toEqual([]);
+    expect(getB2GenerationContext("owner", startDraft(task)).acceptedReplies).toEqual([]);
     expect(withShopDb(/** 保留历史快照供离线归档。 */ db =>
       db.prepare("SELECT payload FROM b2_reply_tasks WHERE id=?").get(legacy.id)?.payload)).toBe(JSON.stringify(legacy));
   });
@@ -231,7 +239,7 @@ it("偏好按版本保存；生成上下文仅包含同店真实已确认回复"
   task = generated(getB2Task("owner", task.id));
   const otherId = randomUUID();
   recordVisit(store.cards[0].cardId, otherId, { score: 2, text: "店里有点吵。", itemId: null, tagIds: [] });
-  const another = createB2Task("owner", { shopId: store.merchant.id, mode: "feedback", feedbackId: otherId });
+  const another = startDraft(createB2Task("owner", { shopId: store.merchant.id, mode: "feedback", feedbackId: otherId }));
   expect(getB2GenerationContext("owner", another).acceptedReplies).toEqual([]);
   task = legacyConfirmed(task);
   const context = getB2GenerationContext("owner", another);
@@ -244,27 +252,126 @@ it("偏好按版本保存；生成上下文仅包含同店真实已确认回复"
   expect(voiceOnly).toMatchObject({ voice: "像店主本人说话", policy: input.policy, contact: input.contact, version: 2 });
 });
 
-it("门店回复设置变更撤销旧批准并取消旧租约，迟到失败不能清除新一轮运行", () => {
-  const initial = feedbackTask();
-  let task = generated(initial.task);
-  task = legacyConfirmed(task);
-  const draft = task.draft;
-  const preference = { shopId: initial.store.merchant.id, version: 0, voice: "简洁", policy: "", contact: "", examples: [] };
-  saveB2Preferences("owner", preference);
-  task = getB2Task("owner", task.id);
-  expect(task.draft).toBe(draft);
-  expect(task.approvedVersion).toBeNull();
-  const running = beginB2Run("owner", task.id, { revision: task.revision, message: "按设置重写" });
-  saveB2Preferences("owner", { ...preference, version: 1, policy: "保持简短，不写店名" });
-  task = getB2Task("owner", task.id);
-  expect(task.run).toBeNull();
-  expect(task.runError).toMatch(/设置已更新/);
-  const current = beginB2Run("owner", task.id, { revision: task.revision, message: "请按新的处理规则起草" });
-  expect(failB2Run("owner", task.id, running.run!.id, "旧模型失败").run?.id).toBe(current.run?.id);
-  expect(() => finishB2Run("owner", task.id, running.run!.id, result())).toThrow(/未覆盖/);
-  expect(finishB2Run("owner", task.id, current.run!.id, result()).run).toBeNull();
-});
+it("仅修改旧政策或旧处置授权不撤销运行或队列，省略旧字段时保留原值",
+  /** 分别核对偏好版本、任务版本和运行编号，确保保存操作不阻止当前稿交付。 */ (): void => {
+    const { store, task } = feedbackTask();
+    const running = startDraft(task);
+    if (!running.run) throw new Error("缺少手动运行。");
+    const queued = anotherTask(store);
+    const settings = { shopId: task.shopId, voice: "", examples: [] };
+    const saved = saveB2Preferences("owner", { ...settings, version: 0, policy: "历史处置规则" });
+    expect(saved.version).toBe(1);
+    expect(saveB2Preferences("owner", { ...settings, version: saved.version })).toEqual(saved);
+    expect(getB2Task("owner", task.id)).toEqual(running);
+    expect(getB2Task("owner", queued.id)).toEqual(queued);
+    const stillQueued = patchB2Task("owner", queued.id, {
+      action: "save_facts", revision: queued.revision, facts: { ...queued.facts, authorizedActions: "旧政策说明" },
+    });
+    expect(stillQueued.automation).toEqual(queued.automation);
 
+    const updated = patchB2Task("owner", task.id, {
+      action: "save_facts", revision: running.revision, facts: { ...task.facts, authorizedActions: "历史授权" },
+    });
+    expect(updated).toMatchObject({ run: running.run, revision: running.revision + 1, facts: { authorizedActions: "历史授权" } });
+    expect(patchB2Task("owner", task.id, {
+      action: "save_facts", revision: updated.revision, facts: { verifiedFacts: "", completedActions: "" },
+    })).toEqual(updated);
+    const delivered = finishB2Run("owner", task.id, running.run.id, result());
+    expect(delivered.facts.authorizedActions).toBe("历史授权");
+    expect(delivered.draft).toBe(result().draft);
+  });
+
+it("旧字段更新不改变已采用快照、核实要求和旧确认样例，实际处理变更才撤销在途稿",
+  /** 用旧版补问模拟尚需核实的已确认稿，检查同店下一次起草实际能读取的历史。 */ (): void => {
+    const { store, task } = feedbackTask();
+    const started = startDraft(task);
+    if (!started.run) throw new Error("缺少起草运行。");
+    const draft = finishB2Run("owner", task.id, started.run.id, { ...result(), questions: ["顾客何时离店？"] });
+    const [accepted] = reviewB2Tasks("owner", decision([legacyConfirmed(draft)], "adopt"));
+    saveB2Preferences("owner", { shopId: task.shopId, version: 0, voice: "", examples: [], policy: "旧规则" });
+    const updated = patchB2Task("owner", task.id, {
+      action: "save_facts", revision: accepted.revision, facts: { ...task.facts, authorizedActions: "旧授权" },
+    });
+    expect(updated).toMatchObject({
+      decision: accepted.decision, questions: draft.questions, analysis: draft.analysis, approvedVersion: draft.draftVersion,
+    });
+    const sample = getB2GenerationContext("owner", startDraft(anotherTask(store)));
+    expect(sample.acceptedReplies).toEqual([{ reviewText: task.review.text, reply: draft.draft }]);
+    const writing = startDraft(updated);
+    const changed = patchB2Task("owner", task.id, {
+      action: "save_facts", revision: writing.revision, facts: { verifiedFacts: "", completedActions: "已向当事人致歉。" },
+    });
+    expect(changed).toMatchObject({
+      run: null, decision: null, analysis: { needsHuman: true }, facts: { authorizedActions: "旧授权" },
+    });
+    const edited = patchB2Task("owner", task.id, { action: "save_draft", revision: changed.revision, draft: "谢谢你的提醒。" });
+    expect(edited.analysis?.needsHuman).toBe(true);
+  });
+
+it("修改联系方式只停止店内运行，仍获授权的自动任务在领取时使用新设置",
+  /** 用同一家店的自动领取、自动排队和平台手动改写核对不同来源的有效资料。 */ (): void => {
+    const { store, task } = feedbackTask();
+    const { shopId } = task;
+    const first = claimB2Draft();
+    if (!first) throw new Error("缺少自动运行。");
+    const queued = anotherTask(store);
+    const { feedbackId } = importB2Reviews("owner", shopId, [{ platform: "meituan", text: "有点吵。", score: null }]);
+    const platform = startDraft(createB2Task("owner", { shopId, mode: "feedback", feedbackId }));
+    saveB2Preferences("owner", { shopId, version: 0, examples: [], voice: "", contact: "一楼服务台" });
+    expect(getB2Task("owner", platform.id)).toEqual(platform);
+    expect(getB2Task("owner", first.task.id)).toMatchObject({ run: null, automation: null, runError: expect.any(String) });
+    expect(getB2Task("owner", queued.id)).toEqual(queued);
+    const next = claimB2Draft();
+    if (!next) throw new Error("仍在范围内的自动任务丢失。");
+    expect(next.task.id).toBe(queued.id);
+    expect(getB2GenerationContext("owner", next.task).preferences.contact).toBe("一楼服务台");
+  });
+
+it("写作样例变更只撤销使用旧样例的运行，待领手动批次继续按最新设置执行",
+  /** 额外保存的第六条样例没有进入生成上下文，变更可用样例才影响当前执行。 */ (): void => {
+    const store = shop(), shopId = store.merchant.id;
+    const settings = { shopId, voice: "", examples: ["你好。", "谢谢。", "多谢。", "辛苦了。", "抱歉。"] };
+    saveB2Preferences("owner", { ...settings, version: 0 });
+    const items = [];
+    for (const text of ["味道不错。", "坐着挺舒服。"]) {
+      const feedbackId = randomUUID();
+      recordVisit(store.cards[0].cardId, feedbackId, { score: 5, text, itemId: null, tagIds: [] });
+      items.push({ feedbackId });
+    }
+    const { batchId } = applyB2Batch("owner", { shopId, action: "draft", items });
+    const first = claimB2Draft();
+    if (!batchId || !first) throw new Error("手动批次未开始。");
+    const saved = saveB2Preferences("owner", { ...settings, version: 1, examples: [...settings.examples, "欢迎。"] });
+    expect(saved.version).toBe(2);
+    expect(getB2Task("owner", first.task.id)).toEqual(first.task);
+    const examples = ["感谢你来。"];
+    saveB2Preferences("owner", { ...settings, version: saved.version, examples, autoDraft: false });
+    expect(getB2BatchProgress("owner", { shopId, batchId })).toMatchObject({ failed: 1, queued: 1, running: 0 });
+    const next = claimB2Draft();
+    if (!next) throw new Error("待领取的批次任务丢失。");
+    expect(next.task.automation?.batchId).toBe(batchId);
+    expect(getB2GenerationContext("owner", next.task).preferences.examples).toEqual(examples);
+  });
+
+it("门店回复设置变更撤销旧批准并取消旧租约，迟到失败不能清除新一轮运行",
+  /** 改动模型可用的语气和样例分别影响历史确认与在途运行。 */ (): void => {
+    const confirmed = legacyConfirmed(generated(feedbackTask().task));
+    const preference = { shopId: confirmed.shopId, voice: "简洁", examples: [] };
+    saveB2Preferences("owner", { ...preference, version: 0 });
+    const task = getB2Task("owner", confirmed.id);
+    expect(task).toMatchObject({ draft: confirmed.draft, approvedVersion: null });
+    const oldRun = startDraft(task).run;
+    saveB2Preferences("owner", { ...preference, version: 1, examples: ["谢谢你的提醒。"] });
+    const stopped = getB2Task("owner", task.id);
+    expect(stopped.run).toBeNull();
+    expect(stopped.runError).toMatch(/设置已更新/);
+    const current = startDraft(stopped);
+    if (!oldRun || !current.run) throw new Error("缺少起草运行。");
+    expect(failB2Run("owner", task.id, oldRun.id, "旧模型失败").run?.id).toBe(current.run.id);
+    expect(/** 无效租约即使返回通过审校的正文也不得覆盖。 */ (): B2Task =>
+      finishB2Run("owner", task.id, oldRun.id, result())).toThrow(/未覆盖/);
+    expect(finishB2Run("owner", task.id, current.run.id, result()).run).toBeNull();
+  });
 
 it("改写、资料和偏好更新保留真实回复快照，口吻样本不会错用后来编辑的新稿", () => {
   const initial = feedbackTask();
@@ -281,7 +388,7 @@ it("改写、资料和偏好更新保留真实回复快照，口吻样本不会�
   const anotherId = randomUUID();
   recordVisit(initial.store.cards[0].cardId, anotherId, { score: 1, text: "结账等得有点久。", itemId: null, tagIds: [] });
   const another = createB2Task("owner", { shopId: task.shopId, mode: "feedback", feedbackId: anotherId });
-  expect(getB2GenerationContext("owner", another).acceptedReplies).toEqual([{ reviewText: task.review.text, reply: delivered }]);
+  expect(getB2GenerationContext("owner", startDraft(another)).acceptedReplies).toEqual([{ reviewText: task.review.text, reply: delivered }]);
 });
 
 it("生成期间仍可记录已复制的旧稿，记录不取消运行也不误指向后来生成的版本", () => {
@@ -328,13 +435,15 @@ it("同店审核按正文快照落库，复制与处理进度不代替回复，�
       decision: { kind: "adopt", at: expect.any(String), draftVersion: draft.draftVersion, draft: draft.draft },
       approvedVersion: null, copiedAt: null, manuallyRepliedAt: null, handlingStatus: "pending",
     });
-    expect(getB2GenerationContext("owner", other).acceptedReplies).toEqual([]);
+    const checking = startDraft(other);
+    expect(getB2GenerationContext("owner", checking).acceptedReplies).toEqual([]);
     const copied = patchB2Task("owner", draft.id,
       { action: "copied", revision: accepted.revision, draftVersion: draft.draftVersion });
     expect(copied.decision).toEqual(accepted.decision);
     const [reopened] = reviewB2Tasks("owner", decision([accepted], "reopen"));
     expect(reopened).toMatchObject({ decision: null, draft: draft.draft, copiedAt: copied.copiedAt });
-    const [skipped] = reviewB2Tasks("owner", decision([other], "skip"));
+    const stopped = patchB2Task("owner", checking.id, { action: "cancel_run", revision: checking.revision });
+    const [skipped] = reviewB2Tasks("owner", decision([stopped], "skip"));
     expect(skipped).toMatchObject({ decision: { draft: "", draftVersion: 0, kind: "skip" }, automation: null });
     const replied = patchB2Task("owner", draft.id, {
       action: "mark_replied", revision: reopened.revision, draftVersion: draft.draftVersion,
@@ -342,7 +451,7 @@ it("同店审核按正文快照落库，复制与处理进度不代替回复，�
     expect(/** 已回复不允许撤销成待确认。 */ () => reviewB2Tasks("owner", decision([replied], "reopen"))).toThrow(/实际回复/);
     expect(getB2Workspace("owner", draft.shopId)).toMatchObject({ total: 0, pendingCount: 0, historyCount: 2 });
     expect(getB2Workspace("owner", draft.shopId, 1, "history")).toMatchObject({ total: 2, page: 1 });
-    expect(getB2GenerationContext("owner", skipped).acceptedReplies).toEqual([{ reviewText: draft.review.text, reply: draft.draft }]);
+    expect(getB2GenerationContext("owner", startDraft(skipped)).acceptedReplies).toEqual([{ reviewText: draft.review.text, reply: draft.draft }]);
   });
 
 it("审核与撤销整批原子执行，跨店、重复、版本已更新和需核实的项目都不能混入",
@@ -434,10 +543,12 @@ it("同店低分反馈先关联任务再分页，超过 200 条的旧任务、�
     expect(first.feedbacks[0].id).toBe(original.review.id);
     expect(first.tasks[0].id).toBe(original.id);
     expect(first.tasks[1].review.text).toBe("排队时间过长 200");
-    const related = getB2GenerationContext("owner", original).relatedFeedback;
+    const checking = startDraft(original);
+    const related = getB2GenerationContext("owner", checking).relatedFeedback;
     expect(related).toHaveLength(30);
     expect(related.at(-1)?.text).toBe("排队时间过长 171");
-    reviewB2Tasks("owner", decision([original], "adopt"));
+    const stopped = patchB2Task("owner", checking.id, { action: "cancel_run", revision: checking.revision });
+    reviewB2Tasks("owner", decision([stopped], "adopt"));
     expect(getB2Workspace("owner", id, 11)).toMatchObject({ page: 10, total: 200, historyCount: 1 });
     expect(getB2Workspace("owner", id, 1, "history").tasks).toEqual([getB2Task("owner", task.id)]);
     saveB2Preferences("owner", { shopId: id, voice: "", examples: [], version: 0, autoDraft: false });
@@ -507,7 +618,7 @@ it("若历史任务误关联到高分确认稿，无论通过详情、审核还�
     expect(/** 禁止绕过列表打开。 */ () => getB2Task("owner", task.id)).toThrow(/找不到/);
     expect(/** 禁止审核错配任务。 */ () => reviewB2Tasks("owner", decision([previous], "adopt"))).toThrow(/找不到/);
     expect(getB2Workspace("owner", task.shopId)).toMatchObject({ total: 1, feedbacks: [{ id: other.review.id }] });
-    expect(getB2GenerationContext("owner", other).acceptedReplies).toEqual([]);
+    expect(getB2GenerationContext("owner", startDraft(other)).acceptedReplies).toEqual([]);
     withShopDb(/** 原始评分恢复为低分，但旧任务中保留了异常高分。 */ db => {
       db.prepare("UPDATE store_feedback SET payload=json_set(payload,'$.score',2) WHERE visit=?").run(task.review.id);
       db.prepare("UPDATE b2_reply_tasks SET payload=json_set(payload,'$.review.score',5) WHERE id=?").run(task.id);

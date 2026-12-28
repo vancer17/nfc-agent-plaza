@@ -5,14 +5,14 @@ import { resolveShopScope } from "@/domain/shop-scope";
 import { withShopDb } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
 import {
-  B2_READY, ensureB2Tables, isExpiredB2Run, storedTask,
+  B2_READY, ensureB2Tables, isExpiredManualRun, storedTask,
 } from "./repository";
 import { b2FeedbackFrom, hasB2FeedbackTable } from "./review-source";
 
 /** 只读场景沿用任务状态判定，过期的手动生成可以重试，实际回收由任务仓储处理。 */
 function replyStatus(payload: string): B2Status {
   const task = storedTask(payload);
-  return isExpiredB2Run(task) ? "failed" : b2Status(task);
+  return isExpiredManualRun(task) ? "failed" : b2Status(task);
 }
 
 /** 按已展示的反馈编号一次读取相关任务。反馈编号是 store_feedback 的主键，查询仍核对门店归属。 */
