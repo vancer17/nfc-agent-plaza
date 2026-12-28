@@ -4,6 +4,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
+import { loadB2Instructions } from "../../src/server/b2/instructions.ts";
 import { ZodError } from "zod";
 import { getServerRuntimeConfig, readConfigFile } from "../../src/config/runtime.ts";
 import { readSecrets, requireSecret, externalKeys } from "./secrets.mts";
@@ -66,29 +67,37 @@ function credentials(existing: boolean): Record<string,string> {
   return values;
 }
 
-/** 同一个百炼密钥只投递给受支持的供应商端点。 */
-function validateEndpoint(url: string, video = false): void {
+/** 百炼凭据的允许范围和可进行模型目录查询的端点共用同一判断。 */
+function isAlibabaEndpoint(url: string, video: boolean = false): boolean {
   const target = new URL(url);
-  if (target.protocol !== "https:" || target.username || target.password || target.port || target.search ||
-      target.hash || !/^dashscope(?:-intl|-us)?\.aliyuncs\.com$/.test(target.hostname) ||
-      target.pathname.replace(/\/$/,"") !== (video ? "" : "/compatible-mode/v1")) {
+  return target.protocol === "https:" && !target.username && !target.password && !target.port && !target.search &&
+    !target.hash && /^dashscope(?:-intl|-us)?\.aliyuncs\.com$/.test(target.hostname) &&
+    target.pathname.replace(/\/$/,"") === (video ? "" : "/compatible-mode/v1");
+}
+
+/** 同一个百炼密钥只投递给受支持的供应商端点。 */
+function validateEndpoint(url: string, video: boolean = false): void {
+  if (!isAlibabaEndpoint(url, video)) {
     throw new Error("百炼地址或路径无效，请核对服务区域和模型端点");
   }
 }
 
 /** 只做鉴权与模型目录查询，不创建评价、视频或供应商订单。 */
-async function checkAlibaba(key: string, baseUrl: string, model: string): Promise<void> {
+async function checkAlibaba(key: string, baseUrl: string, models: Partial<Record<"A1" | "B2", string>>): Promise<void> {
   const reply = await fetch(baseUrl.replace(/\/$/,"") + "/models", {
     headers: { Authorization: "Bearer " + key }, redirect: "error", signal: AbortSignal.timeout(8000),
   });
   if (!reply.ok) throw new Error("百炼模型目录查询失败，HTTP " + reply.status);
   const result: unknown = await reply.json();
-  if (!result || typeof result !== "object" || !("data" in result) || !Array.isArray(result.data) ||
-    !result.data.some(/** 目录只核对指定模型 ID。 */ (item: unknown): boolean =>
-      !!item && typeof item === "object" && "id" in item && item.id === model)) {
-    throw new Error("百炼目录中未找到 A1 模型，请核对区域和授权");
+  if (!result || typeof result !== "object" || !("data" in result) || !Array.isArray(result.data)) {
+    throw new Error("百炼模型目录格式无效");
   }
-  console.info("A1 已通过鉴权和模型目录检查，未发起生成");
+  for (const [service, model] of Object.entries(models)) {
+    const found = result.data.some(/** 只核对服务实际选用的模型 ID。 */ (item: unknown): boolean =>
+      !!item && typeof item === "object" && "id" in item && item.id === model);
+    if (!found) throw new Error(`百炼目录中未找到 ${service} 模型，请核对区域和授权`);
+    console.info(`${service} 已通过鉴权和模型目录检查，未发起生成`);
+  }
 }
 
 /** 预检与正式渲染走同一条路径。检查模式不写文件，不创建账号或密钥。 */
@@ -104,6 +113,7 @@ async function configure(): Promise<void> {
       throw new Error(`到店评价写作指引 ${guide} 为空`);
     }
   }
+  await loadB2Instructions();
   const { ai } = getServerRuntimeConfig();
   const a2 = ai.a2Generation;
   if (!a2) throw new Error("缺少 ai.a2Generation");
@@ -112,7 +122,13 @@ async function configure(): Promise<void> {
   validateEndpoint(ai.a1.baseUrl);
   validateEndpoint(ai.a2Edit.baseUrl);
   // 复用同一密钥时，即使显式填在独立字段也不能绕过百炼端点限制。
-  if (!values.B2_LLM_API_KEY || values.B2_LLM_API_KEY === key) validateEndpoint(ai.b2.baseUrl);
+  const b2Key = values.B2_LLM_API_KEY ? requireSecret(values, "B2_LLM_API_KEY") : key;
+  if (b2Key === key) validateEndpoint(ai.b2.baseUrl);
+  const endpoint = new URL(ai.b2.baseUrl);
+  if (!["http:", "https:"].includes(endpoint.protocol) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+    throw new Error("B2 服务地址应使用 HTTP 或 HTTPS，不能携带凭据、查询参数或片段");
+  }
+  console.info("B2 回复指引已校验，使用" + (b2Key === key ? "共享百炼凭据" : "独立凭据"));
   if (!values.B1_VISION_API_KEY || values.B1_VISION_API_KEY === key) validateEndpoint(ai.b1Vision.baseUrl);
   validateEndpoint(a2.visionBaseUrl);
   validateEndpoint(a2.videoBaseUrl,true);
@@ -121,7 +137,15 @@ async function configure(): Promise<void> {
     requireSecret(values,"QWENPAW_DATA_API_TOKEN");
     if (!b1.sshConfig || !b1.snapshot || !b1.hostUrl) throw new Error("B1 缺少 SSH、快照配置或 Host 地址");
   }
-  if (process.argv.includes("--online")) await checkAlibaba(key,ai.a1.baseUrl,ai.a1.model);
+  if (process.argv.includes("--online")) {
+    if (b2Key === key && ai.b2.baseUrl.replace(/\/$/, "") === ai.a1.baseUrl.replace(/\/$/, "")) {
+      await checkAlibaba(key, ai.a1.baseUrl, { A1: ai.a1.model, B2: ai.b2.model });
+    } else {
+      await checkAlibaba(key, ai.a1.baseUrl, { A1: ai.a1.model });
+      if (isAlibabaEndpoint(ai.b2.baseUrl)) await checkAlibaba(b2Key, ai.b2.baseUrl, { B2: ai.b2.model });
+      else console.info("B2 使用自定义端点，未查询模型目录，需单独验证工具调用与审校");
+    }
+  }
   const existing = process.argv.includes("--existing");
   if (process.argv.includes("--check")) {
     if (existing) credentials(true);

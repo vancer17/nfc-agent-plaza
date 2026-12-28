@@ -3,7 +3,7 @@
  * 审校成功后由仓储在事务内复核租约和依据，按最终写入结果记录本轮用量。
  */
 import "server-only";
-import type { B2Task } from "@/domain/b2/schema";
+import { b2TaskRisk, type B2Task } from "@/domain/b2/schema";
 import { RequestError } from "@/server/request";
 import { getB2ServerConfig } from "./config";
 import { B2GenerationError, generateB2Reply, type B2ModelCall } from "./generate";
@@ -38,6 +38,7 @@ export async function runB2Reply(
   const controller = new AbortController();
   let guard: NodeJS.Timeout | undefined;
   let outcome = "delivered";
+  let requiresVerification: boolean | undefined;
   let frames: string[] | undefined;
   try {
     const { verifyStore, ...context } = getB2GenerationContext(owner, task);
@@ -56,7 +57,10 @@ export async function runB2Reply(
     const result = await generateB2Reply({
       ...context, signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
     }, getB2ServerConfig(), calls);
-    return finishB2Run(owner, task.id, context.runId, result, verifyStore);
+    const saved = finishB2Run(owner, task.id, context.runId, result, verifyStore);
+    // 仅已提交的交付计入核实率，日志不含风险原因、原评或商家资料。
+    requiresVerification = Boolean(b2TaskRisk(saved));
+    return saved;
   } catch (error) {
     outcome = error instanceof B2GenerationError ? error.code
       : error instanceof RequestError ? "request_" + error.status : "internal_error";
@@ -70,7 +74,7 @@ export async function runB2Reply(
     const event = JSON.stringify({
       runId: task.run?.id, requestId: task.request?.id ?? task.automation?.batchId ?? task.id,
       entry: task.request ? "detail" : task.automation?.batchId ? "batch" : "auto",
-      attempt: task.automation?.attempts, queueWaitMs, durationMs: Date.now() - started, outcome, calls, frames,
+      attempt: task.automation?.attempts, queueWaitMs, durationMs: Date.now() - started, outcome, requiresVerification, calls, frames,
     });
     if (outcome === "delivered" || outcome === "cancelled") console.info("[B2] 回复执行", event);
     else console.warn("[B2] 回复执行", event);

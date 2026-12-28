@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import unittest
@@ -35,12 +36,13 @@ class ConfigurationTests(unittest.TestCase):
         self.secrets.write_text(body, encoding="utf-8")
         self.secrets.chmod(0o600)
 
-    def configure(self, *flags: str, error: str | None = None) -> None:
+    def configure(self, *flags: str, error: str | None = None, cwd: Path | None = None) -> str:
         """执行离线命令并检查退出码与脱敏诊断，不在断言失败时打印凭据全文。"""
-        self.assertNotIn("--online", flags)
+        # 只有注入离线目录替身才允许演练联机路径，禁止发送测试凭据。
+        preload = ["--import", str(self.base / "catalog.mjs")] if "--online" in flags else []
         result = subprocess.run(
-            ["node", "scripts/deploy/configure.mts", *flags],
-            cwd=self.root,
+            ["node", *preload, str(self.root / "scripts/deploy/configure.mts"), *flags],
+            cwd=cwd or self.root,
             env={
                 "PATH": os.environ["PATH"],
                 "HOME": str(self.base),
@@ -61,6 +63,7 @@ class ConfigurationTests(unittest.TestCase):
         else:
             self.assertEqual(result.returncode, 1)
             self.assertIn(error, result.stderr)
+        return logs
 
     def read_env(self, path: Path) -> dict[str, str]:
         """按原始单行格式读取实际产物，重复字段不能被字典静默覆盖。"""
@@ -264,3 +267,61 @@ class ConfigurationTests(unittest.TestCase):
                 self.write_secrets(f"ALIBABA_API_KEY={self.key}\n{field}=synthetic-private-different\n")
                 self.configure("--check")
                 self.assert_no_outputs()
+
+    def test_b2_incomplete_instructions(self) -> None:
+        """替换临时镜像中的真实文件，逐项验证指令缺失或空白都不能部署或生成配置。"""
+        image = self.base / "image"
+        a1 = Path("src/server/a1/review-writing")
+        b2 = Path("src/server/b2/review-reply")
+        shutil.copytree(self.root / a1, image / a1)
+        shutil.copytree(self.root / b2, image / b2)
+        self.configure("--check", cwd=image)
+        for guide in ("SKILL.md", "reference/boundaries.md", "reference/factual-review.md"):
+            with self.subTest(guide=guide):
+                file = image / b2 / guide
+                file.unlink()
+                self.configure("--check", cwd=image, error="无法读取 B2")
+                file.write_text("  \n", encoding="utf-8")
+                self.configure(cwd=image, error="B2 评价回复指引为空")
+                shutil.copyfile(self.root / b2 / guide, file)
+                self.assert_no_outputs()
+
+    def test_b2_model_catalog(self) -> None:
+        """共享连接只查一次，独立百炼密钥单独核验，其他端点不擅自发起目录请求。"""
+        (self.base / "catalog.mjs").write_text("""
+/** 离线目录只接受一次共享凭据请求，绝不访问实际供应商。 */
+let shared = false;
+/**
+ * @param {string} url 目录地址
+ * @param {RequestInit} options 校验是否禁止重定向和使用了对应的合成凭据
+ * @returns {Promise<Response>} 与调用方授权相符的模型列表
+ */
+globalThis.fetch = async function catalog(url, options) {
+  if (url !== "https://dashscope.aliyuncs.com/compatible-mode/v1/models" || options.redirect !== "error") {
+    throw new Error("未授权目录请求");
+  }
+  const key = new Headers(options.headers).get("authorization");
+  if (key === "Bearer synthetic-private-bailian" && !shared) {
+    shared = true;
+    return Response.json({data: [{id: "qwen-plus"}]});
+  }
+  if (key === "Bearer synthetic-private-b2") return Response.json({data: [{id: "review-model"}]});
+  throw new Error("目录凭据不符");
+};
+""", encoding="utf-8")
+        config = yaml.safe_load(self.config.read_text(encoding="utf-8"))
+        self.assertIn("B2 已通过鉴权", self.configure("--check", "--online"))
+        config["ai"]["b2"]["model"] = "review-model"
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+        self.configure("--check", "--online", error="未找到 B2 模型")
+        self.write_secrets(f"ALIBABA_API_KEY={self.key}\nB2_LLM_API_KEY=your-key\n")
+        self.configure("--check", error="未配置有效的 B2_LLM_API_KEY")
+        self.write_secrets(f"ALIBABA_API_KEY={self.key}\nB2_LLM_API_KEY=synthetic-private-b2\n")
+        self.assertIn("B2 已通过鉴权", self.configure("--check", "--online"))
+        config["ai"]["b2"]["baseUrl"] = "https://provider.invalid/v1"
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+        self.assertIn("未查询模型目录", self.configure("--check", "--online"))
+        config["ai"]["b2"]["baseUrl"] += "?token=synthetic-private"
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+        self.configure("--check", error="B2 服务地址")
+        self.assert_no_outputs()

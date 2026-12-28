@@ -19,7 +19,7 @@ import { createShop, saveShop, withShopDb } from "@/server/shops/store";
 import { reviewReady } from "../../../test/fixtures/review";
 import {
   B2_RUN_LEASE_MS, beginB2Run, createB2Task, failB2Run, finishB2Run,
-  getB2GenerationContext, getB2Preferences, getB2Task, getB2Workspace, importB2Reviews, patchB2Task, reviewB2Tasks, saveB2Preferences,
+  getB2GenerationContext, getB2Task, getB2Workspace, importB2Reviews, patchB2Task, reviewB2Tasks, saveB2Preferences,
 } from "./repository";
 
 let directory: string;
@@ -158,12 +158,15 @@ it("旧预演保留在库中，但新建、按编号访问、审核、生成与�
       db.prepare("SELECT payload FROM b2_reply_tasks WHERE id=?").get(legacy.id)?.payload)).toBe(JSON.stringify(legacy));
   });
 
-it("其他经营者不能读取、修改、确认或生成同一任务，不能获取门店偏好", /** 通过仓储核对经营者归属。 */ (): void => {
+it("其他经营者不能读取、修改或生成同一任务，不能获取门店偏好", /** 通过仓储核对经营者归属。 */ (): void => {
   const { store, task } = feedbackTask();
-  expect(() => getB2Task("other", task.id)).toThrow(/找不到/);
-  expect(() => patchB2Task("other", task.id, { action: "save_draft", revision: task.revision, draft: "改写" })).toThrow(/找不到/);
+  expect(/** 仅凭任务编号不能读取详情。 */ (): B2Task => getB2Task("other", task.id)).toThrow(/找不到/);
+  expect(/** 即使掌握版本也不能改写他店任务。 */ (): B2Task =>
+    patchB2Task("other", task.id, { action: "save_draft", revision: task.revision, draft: "改写" })).toThrow(/找不到/);
   expect(/** 越权者不能获取执行租约。 */ (): B2Task => beginB2Run("other", task.id, { action: "draft", revision: task.revision })).toThrow(/找不到/);
-  expect(() => getB2Preferences("other", store.merchant.id)).toThrow(/找不到/);
+  expect(/** 指定他店时工作台不能返回该店偏好。 */ (): void => {
+    getB2Workspace("other", store.merchant.id);
+  }).toThrow(/找不到/);
 });
 
 it("写回前复验交付契约，缺失核实判定、拒稿、空正文和旧分析均不能改动任务",
@@ -570,7 +573,7 @@ it("语气和样例标志随起草加载，按需读取先取商家样例再补�
   const initial = feedbackTask();
   const store = initial.store;
   let task = initial.task;
-  expect(getB2Preferences("owner", store.merchant.id).version).toBe(0);
+  expect(getB2Workspace("owner", store.merchant.id).preferences.version).toBe(0);
   const input = { shopId: store.merchant.id, version: 0, voice: "简短自然", policy: "先核查再处理", contact: "门店前台", examples: ["谢谢你喜欢我们的菜。"] };
   expect(saveB2Preferences("owner", input).version).toBe(1);
   expect(/** 拒绝过期偏好版本。 */ (): void => { saveB2Preferences("owner", input); }).toThrow(/已更新/);
@@ -725,7 +728,7 @@ it("只更新存量联系渠道不撤销自动或平台任务，店内运行也�
     const platform = startDraft(createB2Task("owner", { shopId, mode: "feedback", feedbackId }));
     const context = getB2GenerationContext("owner", first.task);
     const saved = saveB2Preferences("owner", { shopId, version: 0, examples: [], voice: "", contact: "一楼服务台" });
-    expect(getB2Preferences("owner", shopId)).toMatchObject({ version: saved.version, contact: "一楼服务台" });
+    expect(getB2Workspace("owner", shopId).preferences).toMatchObject({ version: saved.version, contact: "一楼服务台" });
     expect(getB2Task("owner", platform.id)).toEqual(platform);
     expect(getB2Task("owner", first.task.id)).toEqual(first.task);
     expect(getB2Task("owner", queued.id)).toEqual(queued);

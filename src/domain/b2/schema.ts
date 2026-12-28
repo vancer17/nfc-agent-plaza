@@ -196,7 +196,6 @@ export interface B2Workspace {
 }
 /** 前台手动起草仅接受来自授权门店的真实反馈或平台原评编号。 */
 export const b2CreateTaskSchema = z.object({ shopId: key, mode: z.literal("feedback"), feedbackId: key }).strict();
-export type B2CreateTaskInput = z.infer<typeof b2CreateTaskSchema>;
 /** 所有修改带上当前任务版本；服务器拒绝覆盖较新的商家编辑。 */
 export const b2TaskPatchSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("save_draft"), revision, draft: z.string().trim().max(4000) }).strict(),

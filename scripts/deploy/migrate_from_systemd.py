@@ -321,7 +321,7 @@ def _config(args: argparse.Namespace, env: dict[str, str], legacy: Path) -> dict
     return result
 
 
-def _backup(source: Path, target: Path) -> None:
+def backup_sqlite(source: Path, target: Path) -> None:
     """复制稳定的主文件与 WAL 到私有临时区，再通过 SQLite backup 导出，源目录绝不创建或更新 SHM。"""
     wal = source.with_name(source.name + "-wal")
     journal = source.with_name(source.name + "-journal")
@@ -377,7 +377,7 @@ def _copy_data(source: Path, target: Path, omit: set[Path] | None = None) -> int
             if not item.with_name(item.name.rsplit("-", 1)[0]).is_file():
                 raise MigrationError("发现没有主库的 SQLite 日志")
         elif item.suffix.lower() in (".db", ".sqlite", ".sqlite3"):
-            _backup(item, output)
+            backup_sqlite(item, output)
             databases += 1
         elif item.is_file():
             shutil.copyfile(item, output)
