@@ -73,7 +73,8 @@ async function providerBody(request: IncomingMessage, options: AppServerOptions)
 function launch(binary: string, socket: string): ChildProcessWithoutNullStreams {
   return spawn("/usr/bin/bwrap", [
     "--unshare-all", "--die-with-parent", "--new-session",
-    "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+    // 原生程序只需通过 readlink 定位自身。沙箱仅提供固定路径，不挂载 procfs 或暴露父进程信息。
+    "--symlink", "/bin/codex", "/proc/self/exe", "--dev", "/dev", "--tmpfs", "/tmp",
     "--ro-bind", "/usr/lib", "/usr/lib", "--symlink", "usr/lib", "/lib",
     "--ro-bind-try", "/usr/lib64", "/usr/lib64", "--symlink", "usr/lib64", "/lib64",
     "--ro-bind", "/bin/sh", "/bin/sh", "--ro-bind", "/usr/bin/systemd-socket-activate", "/bin/listen",

@@ -74,7 +74,7 @@ jobs:
             --security-opt apparmor=plaza-b1-worker --tmpfs "/tmp:rw,noexec,nosuid,size=256m")
           # 先单独验证命名空间和挂载，失败时可定位宿主限制，无需输出业务进程的原生 stderr。
           docker run "${options[@]}" --entrypoint /usr/bin/bwrap "$image" --unshare-all \
-            --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 --proc /proc --dev /dev -- /usr/bin/true
+            --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 --dev /dev -- /usr/bin/true
           docker run "${options[@]}" "$image" --probe
       - name: 仅在沙箱验证成功后推送正式执行镜像
         if: matrix.service == 'b1-worker' && startsWith(github.ref, 'refs/tags/')

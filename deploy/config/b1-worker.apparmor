@@ -1,5 +1,5 @@
 # B1 执行容器专属策略。外层始终以非 root 用户运行并丢弃全部能力。
-# bubblewrap 在独立用户命名空间内准备临时文件系统、进程视图和网络回环。
+# bubblewrap 在独立用户命名空间内准备临时文件系统和网络回环。
 abi <abi/4.0>,
 
 profile plaza-b1-worker flags=(attach_disconnected,mediate_deleted) {
