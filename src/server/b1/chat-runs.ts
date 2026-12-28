@@ -21,7 +21,7 @@ import {
 import { currentScope, type chatContext } from "./group-scope";
 import { historyTitle } from "./history-store";
 import { validAsOf, validPeriod } from "./validation";
-import { bindRunFiles, bindWorkspaceDraftIn, runFiles } from "./workspace-store";
+import { bindRunFiles, bindWorkspaceDraftIn } from "./workspace-store";
 
 /** 单轮可见性始终从当前经营者与门店范围校验，不能凭运行编号直接读取。 */
 function owned(db: DatabaseSync, owner: string, scope: string, id: string): Run {
@@ -50,7 +50,9 @@ export function acceptChatRun(
         if (prior.digest !== hash) throw new ShopError(409, "该提交编号已用于其他问题。");
         return clientView(readRun(db, String(prior.id)));
       }
-      if (!getServerRuntimeConfig().b1.workerToken) throw new ShopError(503, "经营诊断执行服务尚未配置。");
+      const { workerToken, processor } = getServerRuntimeConfig().b1;
+      if (!workerToken || !processor) throw new ShopError(503, "经营诊断执行服务或主模型接收方尚未配置。");
+      if (input.processorId !== processor.id) throw new ShopError(409, "主模型接收方已变化，请刷新页面后核对。");
       const session = input.sessionId ?? randomUUID(), now = new Date(), created = now.toISOString();
       const asOf = input.asOf !== undefined ? validAsOf(input.asOf).toISOString() : undefined;
       let pending = null;
@@ -73,8 +75,8 @@ export function acceptChatRun(
       }
       const effective = effectiveInput(db, session, scope, input, pending);
       const id = randomUUID(), turn = randomUUID();
-      if (input.draftId) bindWorkspaceDraftIn(db, owner, scope, input.draftId, session);
-      if (effective.files.length) bindRunFiles(db, owner, scope, session, turn, effective.files);
+      if (input.draftId) bindWorkspaceDraftIn(db, owner, scope, input.draftId, session, effective.files, input.sessionId);
+      const selected = effective.files.length ? bindRunFiles(db, owner, scope, session, turn, effective.files) : [];
       const visible: HistoryExchange = {
         runId: id, requestId, recordedAt: created, question: input.message, answer: "", progress: [],
         attachmentsOnly: input.attachmentsOnly, workspaceFileIds: effective.files, evidenceScope: effective.evidenceScope,
@@ -97,11 +99,12 @@ export function acceptChatRun(
           },
         });
       }
-      if (effective.files.length) {
-        for (const file of runFiles(db, owner, scope, session, turn)) {
+      if (selected.length) {
+        for (const file of selected) {
           publish(db, run, { type: "source", source: {
             id: file.id, fileId: file.id, fileName: file.title, version: file.version, name: "所选资料",
-            stage: "provided", summary: "已选入本轮，尚未读取内容。",
+            stage: "provided", summary: file.mime.startsWith("image/")
+              ? "仅供预览，图片内容不会发送给模型。" : "已选入本轮，尚未读取内容。",
           } });
         }
       }

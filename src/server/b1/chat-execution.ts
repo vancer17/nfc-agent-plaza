@@ -2,7 +2,7 @@
 import { randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
-import { b1MaxConcurrency } from "@/config/runtime";
+import { b1MaxConcurrency, getServerRuntimeConfig } from "@/config/runtime";
 import { executionLimits, type Control, type ExecutionRequest, type Job, type RunReport } from "@/domain/b1/execution";
 import { ShopError } from "@/server/shops/http";
 import { currentScope } from "./group-scope";
@@ -42,6 +42,10 @@ export function claimJob(): Job | null {
         finish(db, run, { status: "failed", code: "source_unavailable", text: error.message });
         return null;
       }
+      if (context.processorId !== getServerRuntimeConfig().b1.processor?.id) {
+        finish(db, run, { status: "failed", code: "processor_changed", text: "主模型接收方已变化，请刷新页面后核对。" });
+        return null;
+      }
       const ticket = randomBytes(32).toString("hex"), access = "run_" + randomBytes(32).toString("hex");
       const deadline = run.attempt ? run.deadline_ms : now + executionLimits.timeoutMs;
       db.prepare(`UPDATE b1_runs SET status='running',attempt=attempt+1,ticket_hash=?,tool_hash=?,until_ms=?,deadline_ms=?
@@ -75,7 +79,8 @@ function applyReport(db: DatabaseSync, run: Run, event: RunReport): Control {
   if (event.kind === "stopped") throw new ShopError(409, "本轮没有停止请求。");
   if (event.kind === "failed") {
     finish(db, run, { status: "failed", code: event.reason,
-      text: event.reason === "timeout" ? "本轮诊断超时，请缩小范围后重试。" : "本轮执行中断，请核对已显示的内容后重试。" });
+      text: event.reason === "processor_changed" ? "主模型接收方已变化，请刷新页面后核对。"
+        : event.reason === "timeout" ? "本轮诊断超时，请缩小范围后重试。" : "本轮执行中断，请核对已显示的内容后重试。" });
     return { state: "closed" };
   }
   if (event.kind === "started") {

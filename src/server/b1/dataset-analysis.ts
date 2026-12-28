@@ -6,7 +6,7 @@ import { z } from "zod";
 import { beijingOffsetMs, formatDiagnosisWindow, type B1Window } from "../../domain/b1/evidence.ts";
 import type { SheetCell } from "../../domain/b1/workbook.ts";
 import {
-  aggregateDatasetSchema, comparePeriodsSchema, datasetDefaults, DatasetError, datasetLimits, datasetLines,
+  aggregateDatasetSchema, comparePeriodsSchema, describeDatasetSchema, datasetDefaults, DatasetError, datasetLimits, datasetLines,
   type DatasetKind, type DatasetResult,
 } from "./dataset-schema.ts";
 
@@ -45,8 +45,15 @@ function instant(cell: SheetCell): { ms: number; dayOnly: boolean } | null {
   return { ms: Date.parse(iso), dayOnly: false };
 }
 
-/** 类型和缺失率检查覆盖全页。仅展示必要的少量单元格，字段编号完全由物理列顺序派生。 */
-function describe(headers: string[], rows: SheetCell[][]): DatasetResult {
+/** 描述与统计均只允许来自当前页目录的列编号，显示名不参与索引或生成 SQL。 */
+function columnIndex(headers: string[], field: string): number {
+  const i = Number(field.slice(1)) - 1;
+  if (!Number.isInteger(i) || i < 0 || i >= headers.length) throw new DatasetError("工作表没有 " + field + " 列，请先查看字段目录。");
+  return i;
+}
+
+/** 类型和缺失率检查覆盖全页。只有明确指定样本列才附上相应的单元格。 */
+function describe(headers: string[], rows: SheetCell[][], sampleFields: string[] = []): DatasetResult {
   const columns = [];
   for (const [index, name] of headers.entries()) {
     const types = new Set<string>();
@@ -60,11 +67,14 @@ function describe(headers: string[], rows: SheetCell[][]): DatasetResult {
     const type = !types.size ? "empty" : types.size === 1 ? [...types][0] : "mixed";
     columns.push({ id: "c" + (index + 1), name, type, missing });
   }
+  const indices = [];
+  for (const field of new Set(sampleFields)) indices.push(columnIndex(headers, field));
   const sample = [];
   let shortened = false;
-  for (const row of rows.slice(0, 3)) {
+  for (const row of indices.length ? rows.slice(0, 3) : []) {
     const values: Record<string, SheetCell> = {};
-    for (const [i, cell] of row.entries()) {
+    for (const i of indices) {
+      const cell = row[i];
       if (typeof cell === "string" && cell.length > 32) {
         shortened = true;
         values[columns[i].id] = cell.slice(0, 32) + "…";
@@ -72,10 +82,11 @@ function describe(headers: string[], rows: SheetCell[][]): DatasetResult {
     }
     sample.push(values);
   }
-  const data = { columns, sample };
+  const data = indices.length ? { columns, sample } : { columns };
   const result: DatasetResult = { status: "ready", summary: "工作表有 " + rows.length + " 行数据、" + columns.length + " 列。",
-    data, coverage: { rows: rows.length, columns: columns.length }, limitations: ["样本仅展示前几行的短值，类型和缺失数按整页统计。"],
-    truncated: shortened || sample.length < rows.length };
+    data, coverage: { rows: rows.length, columns: columns.length },
+    limitations: indices.length ? ["样本仅展示指定列前几行的短值，类型和缺失数按整页统计。"] : [],
+    truncated: shortened || (indices.length > 0 && sample.length < rows.length) };
   while (Buffer.byteLength(JSON.stringify(result)) > datasetLimits.resultBytes) {
     if (!sample.length) throw new DatasetError("字段目录过长，请缩短列名。", 413);
     sample.pop();
@@ -199,12 +210,7 @@ async function calculate(headers: string[], rows: SheetCell[][], query: Query, c
   defaults: { previous: B1Window; current: B1Window }): Promise<DatasetResult> {
   const { metric, groupBy, limit, includeTotals: wantTotals } = { ...datasetDefaults, ...query };
   const ratio = metric.kind === "ratioOfSums" || metric.kind === "ratioOfCounts";
-  /** 仅允许来自当前页目录的列编号，显示名不参与索引或生成 SQL。 */
-  function index(field: string): number {
-    const i = Number(field.slice(1)) - 1;
-    if (!Number.isInteger(i) || i < 0 || i >= headers.length) throw new DatasetError("工作表没有 " + field + " 列，请先查看字段目录。");
-    return i;
-  }
+  const index = columnIndex.bind(null, headers);
   const dimensions = groupBy.map(index);
   const key = query.deduplicateBy && index(query.deduplicateBy);
   const dateIndex = query.periodField && index(query.periodField);
@@ -337,7 +343,7 @@ export async function analyzeDataset(payload: Buffer, kind: DatasetKind, input: 
   windows: { previous: B1Window; current: B1Window }): Promise<DatasetResult> {
   const [first, ...rows] = datasetLines(payload);
   const headers = z.array(z.string()).parse(first);
-  if (kind === "describe_dataset") return describe(headers, rows);
+  if (kind === "describe_dataset") return describe(headers, rows, describeDatasetSchema.parse(input).sampleFields);
   const compare = kind === "compare_periods";
   const query = compare ? comparePeriodsSchema.parse(input) : aggregateDatasetSchema.parse(input);
   return calculate(headers, rows, query, compare, windows);

@@ -39,7 +39,6 @@ interface ToolScope {
   store: boolean;
   single: boolean;
   tables: boolean;
-  photos: boolean;
   skip: boolean;
   proposals: boolean;
 }
@@ -53,14 +52,13 @@ export function toolScope(token: string): ToolScope {
       const run = authorizedRun(db, token, true);
       const input = contextSchema.parse(JSON.parse(run.input));
       const store = input.evidenceScope === "store", single = !isGroupScope(run.scope);
-      let tables = single && store, photos = single && store;
+      let tables = single && store;
       if (!store) {
         for (const file of runFiles(db, run.owner, run.scope, run.session, run.turn_id)) {
           tables ||= file.mime === workspaceMimes[".csv"] || file.mime === workspaceMimes[".xlsx"];
-          photos ||= file.mime.startsWith("image/");
         }
       }
-      return { store, single, tables, photos, skip: input.skip, proposals: store && single && !input.skip && !input.attachmentsOnly };
+      return { store, single, tables, skip: input.skip, proposals: store && single && !input.skip && !input.attachmentsOnly };
     },
   );
 }
@@ -155,11 +153,15 @@ async function compute(token: string, run: Run, tool: RunTool, signal: AbortSign
   }
   if (kind === "file") {
     const file = readOriginal(token, tool.input.id);
+    if (file.item.mime.startsWith("image/")) throw new ShopError(415, "图片仅支持在资料区预览，未向模型发送画面。");
     const material = await openMaterial(run, file.item, file.bytes(), tool.input.offset ?? 0, signal);
     /** 只为完全写好的工作表发布目录。 */
     return (db: DatabaseSync, current: Run): string => saveResult(db, current, kind, name, args, material);
   }
-  const file = kind === "photo" || kind === "reviews" ? readOriginal(token, tool.input.id) : undefined;
+  const file = kind === "reviews" ? readOriginal(token, tool.input.id) : undefined;
+  if (file && file.item.mime !== workspaceMimes[".csv"] && file.item.mime !== workspaceMimes[".xlsx"]) {
+    throw new ShopError(415, "请使用 CSV 或 XLSX 评价表。");
+  }
   const { evidence, ...result } = await runField(run, tool, signal, token, file);
   const files = file ? [{ fileId: file.item.id, version: file.item.version }] : [];
   /** 浏览器现场证据与工具回执同一事务提交。 */

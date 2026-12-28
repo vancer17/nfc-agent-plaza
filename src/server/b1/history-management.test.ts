@@ -9,6 +9,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DELETE, GET, PATCH } from "@/app/api/merchant/shops/[id]/diagnosis/chat/history/route";
 import { DELETE as removeGroup, GET as getGroup, PATCH as changeGroup } from "@/app/api/merchant/diagnosis/chat/history/route";
 import { createClarification } from "./chat-input";
+import { fixtureProcessorId } from "@/test/b1-processor";
 import { acceptChatRun } from "./chat-runs";
 import { createShop, withShopDb } from "@/server/shops/store";
 import { finish, readRun, writeChat } from "./chat-store";
@@ -73,7 +74,7 @@ function sessionFixture(options: { group?: string[]; waiting?: boolean; active?:
   const request = new Request(origin + "/runs?scopeKey=" + groupPageScope(owner, shops).clientKey);
   const context = chatContext(request, options.group ? undefined : shop);
   vi.stubEnv("B1_WORKER_TOKEN", randomBytes(32).toString("hex"));
-  const first = acceptChatRun({ message: "订单下降了吗？", asOf }, context, randomUUID());
+  const first = acceptChatRun({ processorId: fixtureProcessorId(), message: "订单下降了吗？", asOf }, context, randomUUID());
   const question = createClarification({ title: "请补充", questions: [
     { question: "哪个时段？", choices: ["午市"], multiSelect: false },
   ] });
@@ -85,7 +86,7 @@ function sessionFixture(options: { group?: string[]; waiting?: boolean; active?:
     },
   );
   const next = acceptChatRun({
-    sessionId: first.sessionId, message: "看午市", clarificationId: question.id,
+    processorId: fixtureProcessorId(), sessionId: first.sessionId, message: "看午市", clarificationId: question.id,
     responses: [{ questionId: question.questionIds[0], choiceIds: question.choiceIds[0], text: "" }],
   }, context, randomUUID());
   if (!options.active) writeChat(
@@ -249,7 +250,7 @@ it("停止检查后、删除事务前有新提交时保留原会话和新任务"
     const deletion = deleteHistory(owner, shop, id);
     vi.stubEnv("B1_WORKER_TOKEN", randomBytes(32).toString("hex"));
     const context = chatContext(new Request(origin + "/runs"), shop);
-    const run = acceptChatRun({ sessionId: id, message: "再看晚市" }, context, randomUUID());
+    const run = acceptChatRun({ processorId: fixtureProcessorId(), sessionId: id, message: "再看晚市" }, context, randomUUID());
     await expect(deletion).rejects.toMatchObject({ status: 409 });
     expect(historyDetail(owner, shop, id).turns.at(-1)?.runId).toBe(run.runId);
   },

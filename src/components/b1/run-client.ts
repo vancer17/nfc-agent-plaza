@@ -10,6 +10,7 @@ const submissionSchema = z.strictObject({
   runId: z.string().min(1).optional(),
   sessionId: z.string().min(1).optional(),
   clarificationId: z.string().min(1).optional(),
+  draftId: z.uuid().optional(),
 });
 /** 运行回执尚未确定时也可通过原请求编号查询。 */
 export type Submission = z.infer<typeof submissionSchema>;

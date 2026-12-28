@@ -27,6 +27,12 @@ export function workspaceStorageSchema(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS b1_workspace_turn_refs(
       sessionId TEXT NOT NULL,turnId TEXT NOT NULL,item TEXT NOT NULL REFERENCES b1_workspace_items(id) ON DELETE CASCADE,
       PRIMARY KEY(sessionId,turnId,item));
+    -- 不可变的上传意图供重试与草稿认领核对。认领、共享仅改变资料当前可见范围，不改写原请求。
+    CREATE TABLE IF NOT EXISTS b1_workspace_uploads(
+      item TEXT PRIMARY KEY REFERENCES b1_workspace_items(id) ON DELETE CASCADE,
+      draft TEXT,target_session TEXT,requested_scope TEXT NOT NULL,retain INTEGER NOT NULL CHECK(retain IN (0,1)));
+    CREATE INDEX IF NOT EXISTS b1_workspace_upload_draft ON b1_workspace_uploads(draft);
+    CREATE INDEX IF NOT EXISTS b1_workspace_upload_target ON b1_workspace_uploads(target_session);
     CREATE TABLE IF NOT EXISTS b1_workspace_drafts(owner TEXT NOT NULL,shop TEXT NOT NULL,
       draftId TEXT NOT NULL,sessionId TEXT NOT NULL,PRIMARY KEY(owner,shop,draftId));`);
 }

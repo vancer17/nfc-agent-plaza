@@ -23,7 +23,7 @@ export async function extractDocument(mime: string, bytes: Buffer, signal: Abort
     } catch { throw new ShopError(422, "请提供 UTF-8 编码的文本。"); }
   }
   const format = mime === workspaceMimes[".pdf"] ? "pdf" : mime === workspaceMimes[".docx"] ? "docx" : null;
-  if (!format) throw new ShopError(422, "当前格式不支持文本提取，请使用对应的专用工具。");
+  if (!format) throw new ShopError(422, "当前格式不支持文本提取。");
   const script = join(process.cwd(), "scripts/b1-worker/extract-document.mts");
   const task = promisify(execFile)(process.execPath, [
     "--max-old-space-size=192", "--permission", ...(format === "pdf" ? ["--allow-addons"] : []), "--allow-fs-read=" + join(process.cwd(), "node_modules"),

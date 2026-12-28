@@ -24,6 +24,8 @@ const lease = z.strictObject({
 
 /** Web 按当前授权组装任务。工具仅使用独立的工具凭证，不能持有执行票据。 */
 export const jobSchema = lease.extend({
+  /** 绑定经营者提交时已核对的主模型接收方。 */
+  processorId: z.string().regex(/^[0-9a-f]{64}$/),
   prompt: z.string().min(1), instructions: z.string().min(1), access: z.string().regex(/^run_[0-9a-f]{64}$/),
 });
 /** 经过校验的一次任务领取结果。 */
@@ -40,7 +42,7 @@ export const reportSchema = z.discriminatedUnion("kind", [
   /** 子进程成功终结后才接收最终正文。 */
   z.strictObject({ kind: z.literal("done"), text: z.string().trim().min(1).max(32768) }),
   /** 执行异常以有限原因码回传，不写入原始模型错误。 */
-  z.strictObject({ kind: z.literal("failed"), reason: z.enum(["timeout", "runtime", "shutdown"]) }),
+  z.strictObject({ kind: z.literal("failed"), reason: z.enum(["timeout", "runtime", "shutdown", "processor_changed"]) }),
   /** 中止已生效或子进程已回收。 */
   z.strictObject({ kind: z.literal("stopped") }),
 ]);

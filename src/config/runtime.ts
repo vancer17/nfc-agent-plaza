@@ -1,8 +1,10 @@
 /** 服务端统一配置入口。业务模块只读取校验后的运行配置，环境变量负责密钥与兼容覆盖。 */
 import { readFileSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { parseEnv } from "node:util";
+import type { B1Processor } from "../domain/b1/chat.ts";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 
@@ -37,6 +39,21 @@ const executionSchema = z.strictObject({
   /** 并行运行槽数，不含独立的笔记整理槽。 */
   concurrency: z.number().int().min(1).max(b1MaxConcurrency).default(2),
 });
+
+/** 主模型的公开接收方。端点路径和模型共同绑定本次处理，页面只能看到主机和模型名称。 */
+function processor(settings: z.infer<typeof executionSchema>): B1Processor {
+  const { baseUrl, model } = settings;
+  const target = baseUrl.replace(/\/+$/, "");
+  return {
+    id: createHash("sha256").update(JSON.stringify([target, model])).digest("hex"),
+    label: model + " · " + new URL(target).host,
+  };
+}
+
+/** 本地 Web 与 Worker 共用同一套模型地址和名称，只有 Worker 读取实际调用密钥。 */
+function localExecution(): { baseUrl?: string; model?: string } {
+  return { baseUrl: env("B1_RESPONSES_URL"), model: env("B1_RESPONSES_MODEL") };
+}
 
 /** 连镜的逻辑模型键同时用于渠道注册、验收和业务建单。 */
 const aliases = {
@@ -87,7 +104,7 @@ export const plazaConfigFileSchema = z
         a2Edit: modelConfigSchema.default({}),
         /** B1 经营诊断模型；未填写时沿用 A1。 */
         b1: modelConfigSchema.default({}),
-        /** B1 现场照片视觉模型；未填写时沿用 A1。 */
+        /** A1 图文生成与资料识别共用的视觉模型。 */
         b1Vision: modelConfigSchema.default({}),
         /** B2 评价回复模型；未填写时沿用 A1。 */
         b2: modelConfigSchema.extend({
@@ -246,6 +263,7 @@ export function getServerRuntimeConfig() {
   const a1TimeoutMs = envInteger("A1_LLM_TIMEOUT_MS", file.ai.a1.timeoutMs ?? 7500, 1000, 7500);
   const a2Base = env("A2_EDIT_BASE_URL") ?? file.ai.a2Edit.baseUrl ?? env("A1_LLM_BASE_URL") ?? file.ai.a1.baseUrl ?? a1Base;
   const a2Model = env("A2_EDIT_MODEL") ?? file.ai.a2Edit.model ?? env("A1_LLM_MODEL") ?? file.ai.a1.model ?? a1Model;
+  const execution = file.b1.execution ?? executionSchema.safeParse(localExecution()).data;
   const b1Model = env("B1_LLM_MODEL") ?? file.ai.b1.model ?? env("A1_LLM_MODEL") ?? file.ai.a1.model ?? a1Model;
   const b1VisionBase = env("B1_VISION_BASE_URL") ?? file.ai.b1Vision.baseUrl ?? env("A1_LLM_BASE_URL") ?? file.ai.a1.baseUrl ?? a1Base;
   const b1VisionModel = env("B1_VISION_MODEL") ?? file.ai.b1Vision.model ?? "qwen3-vl-plus";
@@ -267,7 +285,6 @@ export function getServerRuntimeConfig() {
         env("A2_LIANJING_ENV_FILE") ?? file.storage.lianjingEnvFile,
         join(homedir(), ".config/nfc-agent-plaza/lianjing.env"),
       ),
-      b1VisionPython: absolutePath(env("B1_VISION_PYTHON"), join(homedir(), ".local/share/nfc-b1-vision/venv/bin/python")),
       b1MapPython: env("B1_MAP_PYTHON") ?? "python3",
       b1ReportChromium: env("B1_REPORT_CHROMIUM") ?? "/usr/bin/chromium",
       a2OccChromium: env("A2_OCC_CHROMIUM") ?? "/usr/bin/chromium",
@@ -299,6 +316,8 @@ export function getServerRuntimeConfig() {
     b1: {
       /** Web 和 B1 执行进程独享的服务身份，只取自密钥环境。 */
       workerToken: workerToken() ?? null,
+      /** 受理时核对的主模型公开身份，缺少有效配置时关闭新问答。 */
+      processor: execution ? processor(execution) : undefined,
       remeShopId: env("B1_REME_SHOP_ID") ?? file.b1.remeShopId ?? null,
       remePort: envPort("B1_REME_PORT", file.b1.remePort ?? 2379),
     },
@@ -333,23 +352,6 @@ export function getServerRuntimeConfig() {
       customerPublicOrigin: env("CUSTOMER_PUBLIC_ORIGIN") ?? file.security.customerPublicOrigin ?? "",
     },
   } as const;
-}
-
-/** 现场视觉进程只继承必需的代理和证书设置，沿用统一视觉配置，不传入其他服务凭据。 */
-export function getB1VisionProcessConfig(): { python: string; env: NodeJS.ProcessEnv } | null {
-  const { storage, ai } = getServerRuntimeConfig();
-  const { apiKey, baseUrl, model } = ai.b1Vision;
-  if (!apiKey) return null;
-  const child: NodeJS.ProcessEnv = {
-    NODE_ENV: process.env.NODE_ENV, LANG: "C.UTF-8", PATH: process.env.PATH,
-    B1_VISION_API_KEY: apiKey, B1_VISION_BASE_URL: baseUrl, B1_VISION_MODEL: model, QWEN_MM_CHAT_TIMEOUT: "30",
-  };
-  for (const name of ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "https_proxy", "http_proxy",
-    "all_proxy", "no_proxy", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"]) {
-    const value = env(name);
-    if (value) child[name] = value;
-  }
-  return { python: storage.b1VisionPython, env: child };
 }
 
 /** 读取连镜生成服务的密钥文件与环境覆盖；缺文件或字段不全时返回 null，由业务入口给出用户提示。 */
@@ -402,19 +404,19 @@ function workerToken(): string | undefined {
 
 /** 独立执行入口只读取专属配置与凭据，挂载配置和本地开发环境互斥。 */
 export function getB1WorkerConfig(): {
-  origin: string; token: string; binary: string; concurrency: number; model: string; baseUrl: string; apiKey: string;
+  origin: string; token: string; binary: string; processorId: string; concurrency: number; model: string; baseUrl: string; apiKey: string;
 } {
   const web = new URL(z.string().refine(validExecutionUrl).parse(env("B1_EXECUTION_URL")));
   const path = env("B1_WORKER_CONFIG_FILE");
   const settings = executionSchema.parse(path ? JSON.parse(readFileSync(path, "utf8")) : {
-    baseUrl: env("B1_RESPONSES_URL"), model: env("B1_RESPONSES_MODEL"),
+    ...localExecution(),
     concurrency: envInteger("B1_WORKER_CONCURRENCY", 2, 1, b1MaxConcurrency),
   });
   if (web.pathname !== "/") throw new Error("B1_EXECUTION_URL 应为工作台内部源站");
   return {
     origin: web.origin, token: z.string().parse(workerToken()),
     binary: z.string().refine(isAbsolute).parse(env("B1_CODEX_BINARY")),
-    ...settings, baseUrl: settings.baseUrl.replace(/\/+$/, ""),
+    ...settings, processorId: processor(settings).id, baseUrl: settings.baseUrl.replace(/\/+$/, ""),
     apiKey: z.string().min(1).parse(env("B1_RESPONSES_API_KEY")),
   };
 }

@@ -2,8 +2,74 @@
 import {afterEach,expect,it,vi} from "vitest";
 import {act,fireEvent,render,screen,waitFor} from "@testing-library/react";
 import {FileSpace} from "./file-space";
+import type { SpaceRequest } from "./space-context";
 
 afterEach(()=>{vi.unstubAllGlobals();sessionStorage.clear();});
+
+it.each([
+  { mode: "browse", sessionId: undefined, expected: { draftId: "d", retain: "1" } },
+  { mode: "browse", sessionId: "s", expected: { sessionId: "s" } },
+  { mode: "pick", sessionId: "s", expected: { sessionId: "s", draftId: "d" } },
+] as const)("资料空间 $mode 在会话 $sessionId 的保存意图与浏览权限独立",
+  /** 选择器内切到门店目录不能把随后上传的临时文件保存到门店。 */
+  async ({ mode, sessionId, expected }: {
+    mode: SpaceRequest["mode"]; sessionId?: string; expected: Record<string, string | undefined>;
+  }): Promise<void> => {
+    const forms: FormData[] = [];
+    const requests: string[] = [];
+    vi.stubGlobal("fetch",
+      /** 记录浏览请求和实际上传表单。 */
+      async (input: RequestInfo | URL, options?: RequestInit): Promise<Response> => {
+        if (options?.body instanceof FormData) {
+          forms.push(options.body);
+          return Response.json({ item: { id: "a", title: "预约.csv", version: 1 } });
+        }
+        requests.push(String(input));
+        return Response.json({ items: [] });
+      },
+    );
+    render(<FileSpace endpoint="/shop" request={{ mode, draftId: "d", sessionId }} onClose={vi.fn()}/>);
+    await screen.findByText("暂无资料");
+    expect(requests[0]).toContain("draftId=d");
+    if (sessionId) expect(requests[0]).toContain("sessionId=s");
+    if (mode === "pick") fireEvent.click(screen.getByRole("button", { name: "当前门店" }));
+    fireEvent.change(screen.getByLabelText("选择上传的资料文件"), { target: { files: [new File(["a"], "预约.csv")] } });
+    await screen.findByText(mode === "pick" ? "已暂存 1 份资料" : "已保存 1 份资料");
+    expect(forms).toHaveLength(1);
+    expect(Object.fromEntries(forms[0])).toEqual({ file: expect.any(File), requestId: expect.any(String), scope: "session", ...expected });
+  },
+);
+
+it("会话上传等待时禁止切换目标，失败重试沿用原请求与原保存范围",
+  /** 不允许私有上传的失败重试因浏览目录变化而成为共享上传。 */
+  async (): Promise<void> => {
+    const forms: FormData[] = [];
+    let finish!: (value: Response) => void;
+    vi.stubGlobal("fetch",
+      /** 第一次上传在服务端确认前失败，第二次按原编号重试。 */
+      async (_: RequestInfo | URL, options?: RequestInit): Promise<Response> => {
+        if (!(options?.body instanceof FormData)) return Response.json({ items: [] });
+        forms.push(options.body);
+        if (forms.length === 1) return new Promise<Response>(
+          /** 保持首次请求在途，模拟用户切换浏览范围。 */
+          (resolve: (value: Response | PromiseLike<Response>) => void): void => { finish = resolve; },
+        );
+        return Response.json({ item: { id: "a", title: "a.csv" } });
+      },
+    );
+    render(<FileSpace endpoint="/shop" request={{ mode: "browse", sessionId: "s", draftId: "d" }} onClose={vi.fn()}/>);
+    await screen.findByText("暂无资料");
+    fireEvent.change(screen.getByLabelText("选择上传的资料文件"), { target: { files: [new File(["a"], "a.csv")] } });
+    expect(screen.getByRole("button", { name: "当前门店" })).toBeDisabled();
+    finish(Response.json({ error: "上传未确认" }, { status: 503 }));
+    fireEvent.click(await screen.findByRole("button", { name: "重试" }));
+    await screen.findByText("已保存 1 份资料");
+    expect(forms).toHaveLength(2);
+    expect(forms[1].get("requestId")).toBe(forms[0].get("requestId"));
+    expect(forms[1].get("scope")).toBe("session");
+    expect(forms[1].get("sessionId")).toBe("s");
+  },
+);
 
 it("经营笔记处理中防止重复提交，失败重开重放同一请求，确认发布后显示成功",async()=>{
   let finish!:(r:Response)=>void;

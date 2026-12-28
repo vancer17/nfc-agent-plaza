@@ -7,6 +7,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { vi } from "vitest";
 import type { FieldEvidence } from "@/domain/b1/chat";
 import type { Job } from "@/domain/b1/execution";
+import { fixtureProcessorId } from "@/test/b1-processor";
 import { acceptChatRun } from "@/server/b1/chat-runs";
 import { claimJob, controlRun } from "@/server/b1/chat-execution";
 import { chatContext } from "@/server/b1/group-scope";
@@ -44,7 +45,7 @@ export type FieldJob = Job & { sessionId: string };
 /** 通过真实业务受理和派发流程取得一次有效的工具调用授权。 */
 export function startField(shop: string, input: object, group?: string): FieldJob {
   const scope = chatContext(new Request("https://example.test/runs?scopeKey=" + group), group ? undefined : shop);
-  const run = acceptChatRun({ message: "核查现场资料", ...input }, scope, randomUUID());
+  const run = acceptChatRun({ processorId: fixtureProcessorId(), message: "核查现场资料", ...input }, scope, randomUUID());
   const job = claimJob();
   if (!job || job.runId !== run.runId) throw new Error("未领到本次测试任务。");
   controlRun({ op: "report", runId: job.runId, attempt: job.attempt, ticket: job.ticket, eventKey: 1,

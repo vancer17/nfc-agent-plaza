@@ -5,6 +5,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { expect, it, vi } from "vitest";
 import type { OperatingNote } from "@/domain/b1/operating-note";
 import { createShop, withShopDb } from "@/server/shops/store";
+import { fixtureProcessorId } from "@/test/b1-processor";
 import { acceptChatRun } from "./chat-runs";
 import { finish, readRun, writeChat } from "./chat-store";
 import { getWorkspaceAttachments } from "./workspace-store";
@@ -32,7 +33,7 @@ it.skipIf(process.env.B1_NOTES_LIVE !== "1")("店主口述、时间更正与跨�
     const scope = { owner, scope: shop, shopIds: [shop] };
     /** 受理经营者原话并结束本轮业务，返回手工保存入口实际接受的会话与消息编号。 */
     function turn(message: string, sessionId?: string): { sessionId: string; turnId: string; requestId: string } {
-      const current = acceptChatRun({ message, sessionId }, scope, randomUUID());
+      const current = acceptChatRun({ processorId: fixtureProcessorId(), message, sessionId }, scope, randomUUID());
       return writeChat(
         /** 诊断答案不参与笔记提炼。 */
         (db: DatabaseSync): { sessionId: string; turnId: string; requestId: string } => {

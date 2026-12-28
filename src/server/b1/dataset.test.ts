@@ -52,8 +52,13 @@ it("只计算指定页，按汇总分子分母计算取消率，原始增量与�
       { id: "c1", name: "week_start", type: "date" }, { id: "c2", name: "渠道" },
       { id: "c3", type: "number" }, { id: "c4", type: "number" },
     ]);
-    expect(description.data.sample).toHaveLength(3);
-    expect(description.truncated).toBe(true);
+    expect(description.data).not.toHaveProperty("sample");
+    expect(description.truncated).toBe(false);
+    const sample = await queryDataset("describe_dataset", { datasetId, sampleFields: ["c2"] }, page, windows, signal);
+    expect(sample.data.sample).toEqual([{ c2: "线上" }, { c2: "门店" }, { c2: "线上" }]);
+    expect(sample.truncated).toBe(true);
+    await expect(queryDataset("describe_dataset", { datasetId, sampleFields: ["c5"] }, page, windows, signal))
+      .rejects.toMatchObject({ status: 422 });
     const result = await queryDataset("compare_periods", booking, page, windows, signal);
     expect(result).toMatchObject({
       status: "ready", truncated: false, metric: "取消数合计 ÷ 预约数合计，按渠道分组",

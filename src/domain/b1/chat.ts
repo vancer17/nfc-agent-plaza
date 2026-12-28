@@ -28,6 +28,9 @@ export const evidenceScopeSchema = z.enum([
 /** 浏览器选择和运行回执共用的资料范围。 */
 export type EvidenceScope = z.infer<typeof evidenceScopeSchema>;
 
+/** 单店与跨店共用的主模型公开信息，不能从中取得端点路径或凭据。 */
+export interface B1Processor { id: string; label: string }
+
 /** 单题回答按业务编号绑定，保留空值以表示此题未答。 */
 export const responseSchema = z.strictObject({
   questionId: nonblank,
@@ -261,6 +264,8 @@ export const clientRunSchema = z.strictObject({
     "stopped",
   ]),
   question: z.string(),
+  /** 已受理的续答只公开本次可继续使用的目标，便于执行中断后重新编辑。 */
+  original: z.string().optional(),
   evidenceScope: evidenceScopeSchema,
   supplement: supplementSchema.optional(),
   attachmentsOnly: z.boolean().optional(),

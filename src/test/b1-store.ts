@@ -5,6 +5,7 @@ import { dirname } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { vi } from "vitest";
 import { claimJob, controlRun } from "@/server/b1/chat-execution";
+import { fixtureProcessorId } from "@/test/b1-processor";
 import { acceptChatRun } from "@/server/b1/chat-runs";
 import { groupScopeKey } from "@/server/b1/group-snapshot";
 import { authorizedRun, storeContext } from "@/server/b1/run-snapshot";
@@ -14,7 +15,7 @@ import { withShopDb } from "@/server/shops/store";
 export function startStore(owner: string, shopIds: string[], asOf: string): { token: string; file: string } {
   vi.stubEnv("B1_WORKER_TOKEN", randomBytes(32).toString("hex"));
   const scope = shopIds.length === 1 ? shopIds[0] : groupScopeKey(owner, shopIds);
-  const run = acceptChatRun({ message: "核对经营资料", asOf, period: "week" }, { owner, scope, shopIds }, randomUUID());
+  const run = acceptChatRun({ processorId: fixtureProcessorId(), message: "核对经营资料", asOf, period: "week" }, { owner, scope, shopIds }, randomUUID());
   const job = claimJob();
   if (!job || job.runId !== run.runId) throw new Error("未领到本次测试任务。");
   controlRun({ op: "report", runId: job.runId, attempt: job.attempt, ticket: job.ticket, eventKey: 1,

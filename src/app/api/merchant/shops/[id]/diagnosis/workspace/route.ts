@@ -71,7 +71,8 @@ export function POST(request: Request, context: Context): Promise<Response> {
       const form = await uploadedForm(request, workspaceFileLimit + 65536), file = form.get("file");
       if (!(file instanceof File)) throw new ShopError(422, "请选择文件。");
       const scope = z.enum(workspaceScopes).parse(form.get("scope") ?? "session");
-      const item = await saveWorkspaceUpload(owner, shop, readContext(form), file, scope, String(form.get("requestId") ?? ""));
+      const retain = z.literal("1").nullable().parse(form.get("retain")) === "1";
+      const item = await saveWorkspaceUpload(owner, shop, readContext(form), file, scope, String(form.get("requestId") ?? ""), retain);
       return Response.json({ item }, { status: 201 });
     },
   );

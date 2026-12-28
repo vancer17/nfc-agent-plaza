@@ -128,7 +128,7 @@ it("仅附件不允许地图查询，所有门店不允许任何现场资料工�
     const branch = createShop(fieldOwner, { name: "另一店", category: "hotel" }).merchant.id;
     const group = groupPageScope(fieldOwner, [{ id: shop }, { id: branch }]);
     const all = startField(shop, {}, group.clientKey);
-    const tools: FieldTool[] = [...maps, { kind: "photo", input: { id } }, { kind: "reviews", input: { id } }];
+    const tools: FieldTool[] = [...maps, { kind: "reviews", input: { id } }];
     for (const tool of tools) await expect(invoke(all.access, tool)).rejects.toMatchObject({ status: 403 });
     expect(external).not.toHaveBeenCalled();
   },

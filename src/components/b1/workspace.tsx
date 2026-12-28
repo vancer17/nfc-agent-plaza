@@ -1,7 +1,8 @@
 /** 按所选门店范围恢复经营诊断和依据，资料空间限单店使用。 */
 "use client";
 
-import {useCallback,useEffect,useMemo,useRef,useState} from "react";
+import {useCallback,useEffect,useMemo,useRef,useState,type ReactElement} from "react";
+import type { B1Processor } from "@/domain/b1/chat";
 import {Download,ExternalLink,FileSpreadsheet,FileText} from "lucide-react";
 import type {ShopMapPin} from "@/domain/shops";
 import type {B1Period,B1View} from "@/domain/b1/diagnosis";
@@ -61,9 +62,11 @@ function StoreEvidence({endpoint,period,asOf,source}:{endpoint:string;period:B1P
 
 type WorkspaceProps=({shop:ShopOption;allScopeKey?:never}|{shop?:never;allScopeKey:string}) & {
   shops:ShopOption[];period:B1Period;initialAsOf?:string;chatEnabled:boolean;workbookEnabled?:boolean;
+  processor?: B1Processor;
 };
 
-export function B1Workspace({shop,allScopeKey,shops,period,initialAsOf,chatEnabled,workbookEnabled=false}:WorkspaceProps) {
+/** 由页面提供处理方和门店范围，工作台将其传给同一份资料确认与提交表单。 */
+export function B1Workspace({shop,allScopeKey,shops,period,initialAsOf,chatEnabled,workbookEnabled=false,processor}:WorkspaceProps): ReactElement {
   const identity=shop?{shopId:shop.id,shopName:shop.name,shopAddress:shop.address,mapPin:shop.mapPin}:
     {allScopeKey,shopName:"所有门店 · "+shops.length+" 家"};
   const endpoint=diagnosisEndpoint(shop?.id);
@@ -122,14 +125,14 @@ export function B1Workspace({shop,allScopeKey,shops,period,initialAsOf,chatEnabl
     </MerchantPageHeader>
     <div className={styles.stage} ref={stage} data-split={wide&&!!panel}>
       <div className={styles.chatArea}><SpaceContext.Provider value={shop?space:null}><ReportPreviewContext.Provider value={shop?openReport:null}>
-        <DiagnosisChat key={shop?.id??allScopeKey} chatRef={chat} {...identity}
+        <DiagnosisChat key={shop?.id??allScopeKey} chatRef={chat} {...identity} processor={processor}
           enabled={chatEnabled} period={scope.period} asOf={scope.asOf} location={null} onSelectWindow={selectScope}
           onActiveSessionChange={changedThread} onOpenWorkbook={shop&&workbookEnabled?()=>openPanel({type:"workbook"}):undefined}
           onOpenEvidence={()=>{syncEvidenceSource(undefined);openPanel({type:"evidence"});}}/>
       </ReportPreviewContext.Provider></SpaceContext.Provider></div>
       {panel&&<DetailPane wide={wide} title={title} report={!!report} onClose={closePanel}
         onBack={returnTo?()=>openPanel({type:"library",request:returnTo}):undefined}>
-        {panel.type==="library"&&shop&&<FileSpace key={[panel.request.mode,panel.request.sessionId||panel.request.draftId,panel.request.turnId].join("/")}
+        {panel.type==="library"&&shop&&<FileSpace key={[panel.request.mode,panel.request.sessionId,panel.request.draftId,panel.request.turnId].join("/")}
           endpoint={endpoint} request={panel.request} onClose={closePanel}
           onOpenEvidence={panel.request.mode==="browse"?()=>openPanel({type:"evidence",returnTo:panel.request}):undefined}
           attach={panel.request.mode==="browse"&&panel.request.onChoose?items=>{panel.request.onChoose?.(items);closePanel();}:undefined}/>}

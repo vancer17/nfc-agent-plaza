@@ -106,12 +106,16 @@ export function exchange(run: Run): HistoryExchange {
   return JSON.parse(run.visible);
 }
 
+/** 从持久化输入只投影本次可用的目标，避免把内部处理标识和原始回答带回草稿。 */
+const recoveryGoal = clientRunSchema.pick({ original: true }).strip();
+
 /** 从已提交的业务轮次派生浏览器受理和恢复视图。 */
 export function clientView(run: Run): ClientRun {
   const turn = exchange(run);
+  const { original } = recoveryGoal.parse(JSON.parse(run.input));
   return clientRunSchema.parse({
     runId: run.id, sessionId: run.session, requestId: run.request_id, status: run.status, createdAt: run.created_at,
-    question: turn.question, evidenceScope: evidenceScopeSchema.parse(turn.evidenceScope),
+    question: turn.question, original, evidenceScope: evidenceScopeSchema.parse(turn.evidenceScope),
     supplement: turn.supplement, skipped: turn.skipped, attachmentsOnly: turn.attachmentsOnly, workspaceFileIds: turn.workspaceFileIds ?? [],
     ...(run.status === "done" || turn.report ? { turnId: run.turn_id } : {}),
   });

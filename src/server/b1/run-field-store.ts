@@ -9,7 +9,7 @@ export interface FieldResult extends DatasetResult {
   evidence: FieldEvidence;
 }
 
-/** 不可变的现场资料版本。命中识别或评价缓存时只复核授权，无需再次读取原件。 */
+/** 不可变的现场资料版本。命中评价缓存时只复核授权，无需再次读取原件。 */
 export interface FieldFile extends ReturnType<typeof readOriginal> {
   /** 每次读写缓存时在同一事务中验证当前租约和文件。 */
   check: (db: DatabaseSync) => void;

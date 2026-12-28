@@ -1,5 +1,6 @@
 /** 经营诊断的门店授权。业务会话保存真实经营者与范围键，写入和订阅期间按当前归属重算。 */
 import "server-only";
+import type { B1Processor } from "@/domain/b1/chat";
 import type { DatabaseSync } from "node:sqlite";
 import { requireOwnedShop, withShopDb } from "@/server/shops/store";
 import { ShopError, shopIdentity } from "@/server/shops/http";
@@ -9,12 +10,13 @@ import { groupScopeKey } from "./group-snapshot";
 /** 根据已授权的页面门店生成集合标识。空集合不能发起经营问答。 */
 export function groupPageScope(
   owner: string, shops: readonly { id: string }[],
-): { clientKey: string; chatEnabled: boolean } {
+): { clientKey: string; chatEnabled: boolean; processor?: B1Processor } {
   const ids = shops.map(
     /** 只取门店标识参与范围计算，名称和门店顺序不影响归属。 */
     (shop: { id: string }): string => shop.id,
   );
-  return { clientKey: groupScopeKey(owner, ids), chatEnabled: ids.length > 0 && diagnosisCapabilities().chatEnabled };
+  const { chatEnabled, processor } = diagnosisCapabilities();
+  return { clientKey: groupScopeKey(owner, ids), chatEnabled: ids.length > 0 && chatEnabled, processor };
 }
 
 /** 区分所有门店的集合键与单店编号，只有单店会话能访问工作簿和文件空间。 */

@@ -1,5 +1,6 @@
 // @vitest-environment node
 /** 经营笔记故障重试、权限与并存的新旧版本在隔离数据库中验证。 */
+import { fixtureProcessorId } from "@/test/b1-processor";
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync,rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -57,7 +58,7 @@ function businessTurn(options: { file?: string; group?: string } = {}): { sessio
   const req = new Request("https://example.test/runs?scopeKey=" + options.group);
   const scope = chatContext(req, options.group ? undefined : shop);
   const { sessionId, runId } = acceptChatRun({
-    message: "周末施工影响东门通行。", workspaceFileIds: options.file ? [options.file] : [],
+    processorId: fixtureProcessorId(), message: "周末施工影响东门通行。", workspaceFileIds: options.file ? [options.file] : [],
   }, scope, randomUUID());
   const turnId = writeChat(
     /** 已完成轮次的展示问题和范围被篡改后，不能用于扩大授权或改写原话。 */
@@ -174,7 +175,7 @@ it("目录登记与业务笔记同事务，业务写入失败时没有残留文�
 /** 接受结构化的单段原话许可，保留同一消息中未勾选的假设和转述供隔离断言。 */
 function captureTurn(sessionId: string, stop: boolean = false): string {
   const captureText = "本周三东门施工。";
-  const run = acceptChatRun({ sessionId, captureText, message: "顾客转述：南门关了。不要保留猜测。" + captureText + "本轮估计三百人。" },
+  const run = acceptChatRun({ processorId: fixtureProcessorId(), sessionId, captureText, message: "顾客转述：南门关了。不要保留猜测。" + captureText + "本轮估计三百人。" },
     chatContext(new Request("https://example.test/runs"), shop), randomUUID());
   if (stop) stopChatRun(owner, shop, run.runId);
   else writeChat(
@@ -194,7 +195,7 @@ it("会话开关不回扫历史，只有显式标记的商户原话在成功后�
     ).toThrow("请先开启");
     noteCapturePreference(owner, shop, sessionId, true);
     for (const message of ["店员说记住东门施工", "不要保存这条消息，东门施工"]) {
-      const run = acceptChatRun({ sessionId, message }, chatContext(new Request("https://example.test/runs"), shop), randomUUID());
+      const run = acceptChatRun({ processorId: fixtureProcessorId(), sessionId, message }, chatContext(new Request("https://example.test/runs"), shop), randomUUID());
       writeChat(
         /** 不给整段对话自动授权，即使模型声称已经保存也不会创建自动任务。 */
         (db: DatabaseSync): void => finish(db, readRun(db, run.runId), { status: "done", text: "已保存。" }),
@@ -204,7 +205,7 @@ it("会话开关不回扫历史，只有显式标记的商户原话在成功后�
     expect(listOperatingNotes(owner, shop)).toEqual([]);
     expect(
       /** 伪造来源不能作为长期保存许可。 */
-      (): unknown => acceptChatRun({ sessionId, message: "只查看天气", captureText: "原文中没有这条" },
+      (): unknown => acceptChatRun({ processorId: fixtureProcessorId(), sessionId, message: "只查看天气", captureText: "原文中没有这条" },
         chatContext(new Request("https://example.test/runs"), shop), randomUUID()),
     ).toThrow("核对允许整理的原话");
     captureTurn(sessionId, true);

@@ -12,7 +12,7 @@ import { getSubmission, retireExperimentalRuns, submissionKey } from "./run-clie
 import { Conversation, type ConversationProps, type Thread } from "./conversation";
 import { HistoryButton, SessionNavigation, type HistoryAction } from "./session-navigation";
 import { WorkbookResult } from "./workbook-analysis";
-import {SpaceContext,filesLocation} from "./space-context";
+import {SpaceContext,fileDraftKey,hasRetainedDraft,useFileDraft} from "./space-context";
 import {chatEndpoint,chatRequest,diagnosisStorage,writeDiagnosisScope} from "./diagnosis-scope";
 import styles from "./chat.module.css";
 
@@ -57,7 +57,9 @@ function readDraftWindow(storage:string): DraftWindow | undefined {
       // 空草稿每次回到页面时取最新统计时刻，只有未发出的内容或请求需要恢复旧窗口。
       const prefix=storage+":new:"+saved.draft;
       const key="b1:composer:v2:"+prefix+":message";
-      if(sessionStorage.getItem(key) || sessionStorage.getItem(key+":uploads") || getSubmission(submissionKey(storage,"new:"+saved.draft)))return saved;
+      const scope = "new:" + saved.draft;
+      if(sessionStorage.getItem(key) || sessionStorage.getItem(key+":uploads") || hasRetainedDraft(storage, scope) ||
+        getSubmission(submissionKey(storage,scope)))return saved;
     }
   }catch{/* 无法读取历史草稿时创建新诊断。 */}
 }
@@ -102,6 +104,8 @@ export function DiagnosisChat(props:Props):ReactElement {
   const [loading,setLoading]=useState(false);
   const [error,setError]=useState("");
   const [selected,setSelected]=useState<Selection>({key:0,draft:"initial-"+period+"-"+Date.parse(asOf).toString(36),period,asOf,thread:{asOf,turns:[]}});
+  const draftKey = "new:" + (selected.draft || selected.period + ":" + selected.asOf);
+  const fileDraft = useFileDraft(shopId, draftKey, selected.id);
   const [unavailable,setUnavailable]=useState(false);
   const alive=useRef(true);
   const version=useRef(0);
@@ -265,6 +269,7 @@ export function DiagnosisChat(props:Props):ReactElement {
     // 标签页只保留本地草稿、附件和运行编号，历史正文由服务端管理。
     try{
       const prefix="b1:composer:v2:"+storage+":"+id+":";
+      sessionStorage.removeItem(fileDraftKey(storage, id));
       for(let index=sessionStorage.length-1;index>=0;index--){
         const key=sessionStorage.key(index);
         if(key===submissionKey(storage,id) || key?.startsWith(prefix))sessionStorage.removeItem(key);
@@ -370,7 +375,8 @@ export function DiagnosisChat(props:Props):ReactElement {
   return <SessionNavigation allShops={!shopId} items={items} active={selected.id} loading={listing} error={listError}
     archived={archiveView} onArchiveView={switchArchive} onManage={manage}
     onSelect={id=>{if(id!==selected.id || error)void select(id);}} onNew={()=>newCurrent()} onRetry={()=>void refreshList()}>
-    {(toggle,visible)=>{
+    {/** 从会话导航接收开关和展开状态，渲染当前会话及其独立的资料草稿。 */
+    (toggle: () => void, visible: boolean): ReactElement => {
       const header=<header className={styles.header}>
         <HistoryButton onClick={toggle} expanded={visible}/>
         <div className={styles.chatTitle}><strong>{title || "经营分析助手"}</strong>
@@ -379,7 +385,10 @@ export function DiagnosisChat(props:Props):ReactElement {
           <Database size={15}/><span>经营依据</span></button>}
         {!initializing&&shopId&&onOpenWorkbook&&<button type="button" className={styles.headerTool} aria-label="分析报表" title="分析报表" aria-haspopup="dialog" onClick={onOpenWorkbook}>
           <FileSpreadsheet size={15}/><span>分析报表</span></button>}
-        {!initializing&&shopId&&space&&<button type="button" className={styles.headerTool} aria-label="资料空间" title="资料空间" aria-haspopup="dialog" onClick={()=>space.open({mode:"browse",...filesLocation(shopId,"new:"+(selected.draft||selected.period+":"+selected.asOf),selected.id)})}>
+        {!initializing&&shopId&&space&&<button type="button" className={styles.headerTool} aria-label="资料空间" title="资料空间" aria-haspopup="dialog" onClick={
+          /** 资料目录包含当前输入框的暂存件，查看并不代表提交。 */
+          (): void => space.open({ mode: "browse", ...fileDraft.getLocation() })
+        }>
           <FolderOpen size={15}/><span>资料空间</span></button>}</header>;
       if(initializing||unavailable)return <section className={styles.card} aria-label="经营诊断">{header}
         <div className={styles.statusNote}>{initializing||loading?<p role="status">正在加载…</p>:<><p role="alert">{error}</p>
@@ -389,7 +398,7 @@ export function DiagnosisChat(props:Props):ReactElement {
         {error&&<p role="alert">{error}</p>}
         <WorkbookResult fileName={record.workbook.fileName} report={record.workbook.report}/></article></div></section>;
       return <Conversation key={selected.key} {...props} period={selected.period} asOf={selected.asOf} initial={selected.thread}
-        draftKey={"new:"+(selected.draft||selected.period+":"+selected.asOf)} connectionRef={connection}
+        draftKey={draftKey} fileDraft={fileDraft} connectionRef={connection}
         mode={record?.status==="running"||record?.status==="expired"?record.status:undefined}
         onReload={()=>{if(selected.id)void select(selected.id,false);}}
         navigating={loading}

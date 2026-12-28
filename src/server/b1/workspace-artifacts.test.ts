@@ -6,13 +6,13 @@ import ExcelJS from "exceljs";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { GET, PATCH, POST } from "@/app/api/merchant/shops/[id]/diagnosis/workspace/route";
 import { GET as reportRoute } from "@/app/api/merchant/shops/[id]/diagnosis/chat/report/route";
-import { workspaceMimes } from "@/domain/b1/workspace";
+import { workspaceMimes, type WorkspaceItem } from "@/domain/b1/workspace";
 import { createShop, withShopDb } from "@/server/shops/store";
 import { fieldOwner as owner, fieldShop, finishField, startField } from "@/test/run-field";
 import { transaction } from "./history-store";
 import { deleteHistory } from "./history";
 import { purgeWorkspaceSession } from "./workspace-purge";
-import { insertWorkspaceItem, listWorkspace, workspaceSchema } from "./workspace-store";
+import { insertWorkspaceItem, listWorkspace, runFiles, saveWorkspaceUpload, searchWorkspaceForAgent, workspaceSchema } from "./workspace-store";
 
 vi.mock("@/server/merchant-context",
   /** 只替换登录解析，资料和版本授权仍由实际门店库核对。 */
@@ -40,6 +40,159 @@ function share(payload: object): Promise<Response> {
   return PATCH(new Request(base, { method: "PATCH", headers: { Origin: base },
     body: JSON.stringify({ action: "share", ...payload }) }), context());
 }
+
+/** 通过资料上传路由暂存一个小文件，测试重试时复用相同业务操作号。 */
+function stage(
+  draftId: string, title: string, sessionId?: string, requestId: string = randomUUID(), retain: boolean = false,
+): Promise<Response> {
+  const form = new FormData();
+  form.set("file", new File(["相同内容"], title));
+  form.set("draftId", draftId);
+  if (sessionId) form.set("sessionId", sessionId);
+  if (retain) form.set("retain", "1");
+  form.set("requestId", requestId);
+  return POST(new Request(base, { method: "POST", headers: { Origin: base }, body: form }), context());
+}
+
+it("首问只将选中附件和明确保留的版本加入会话，跳过的私有暂存件不会进入后续本店检索",
+  /** 上传顺序与选入顺序相反，另含主动保存至本店、保留在会话及从消息中移除的版本。 */
+  async (): Promise<void> => {
+    const draftId = randomUUID(), requestId = randomUUID();
+    const { item: first }: { item: WorkspaceItem } = await (await stage(draftId, "第一份.txt")).json();
+    const { item: next }: { item: WorkspaceItem } = await (await stage(draftId, "第二份.txt", undefined, requestId)).json();
+    expect((await stage(draftId, "第二份.txt", undefined, requestId, true)).status).toBe(409);
+    const { item: removed }: { item: WorkspaceItem } = await (await stage(draftId, "已移除.txt")).json();
+    const { item: shared }: { item: WorkspaceItem } = await (await stage(draftId, "共享.txt")).json();
+    expect((await share({ id: shared.id, draftId })).status).toBe(200);
+    expect((await stage(draftId, "浏览保存.txt", undefined, randomUUID(), true)).status).toBe(201);
+    const job = startField(shop, { draftId, workspaceFileIds: [next.id, first.id] });
+    expect(JSON.parse(job.prompt).选中文件).toMatchObject([{ id: next.id }, { id: first.id }]);
+    withShopDb(
+      /** 物理记录次序发生变化时，资料目录仍沿用已受理的顺序。 */
+      (db: DatabaseSync): void => {
+        const turn = db.prepare("SELECT turn_id FROM b1_runs WHERE id=?").get(job.runId);
+        db.prepare("UPDATE b1_workspace_inputs SET rowid=-rowid WHERE sessionId=?").run(job.sessionId);
+        expect(runFiles(db, owner, shop, job.sessionId, String(turn?.turn_id))).toMatchObject([{ id: next.id }, { id: first.id }]);
+      },
+    );
+    finishField(job);
+    const { sessionId } = job;
+    expect(searchWorkspaceForAgent(owner, shop, sessionId, "已移除")).toEqual([]);
+    expect(searchWorkspaceForAgent(owner, shop, sessionId, "浏览保存")).toMatchObject([{ scope: "session" }]);
+    expect((await GET(new Request(base + removed.url), context())).status).toBe(404);
+    expect((await stage(draftId, "迟到的上传.txt")).status).toBe(409);
+    expect((await (await stage(draftId, "第二份.txt", undefined, requestId)).json()).item.id).toBe(next.id);
+    await deleteHistory(owner, shop, sessionId);
+    expect(await (await GET(new Request(base + shared.downloadUrl), context())).text()).toBe("相同内容");
+  },
+);
+
+it("已有会话的上传在受理前只对当前草稿可见，错误提交不回收任何文件",
+  /** 用同店另一会话和失效的选中编号尝试认领，核对失败回滚及成功清理。 */
+  async (): Promise<void> => {
+    const initial = startField(shop, {});
+    finishField(initial);
+    const { sessionId } = initial;
+    const other = startField(shop, {});
+    finishField(other);
+    const draftId = randomUUID();
+    const { item }: { item: WorkspaceItem } = await (await stage(draftId, "暂存.txt", sessionId)).json();
+    const { item: selected }: { item: WorkspaceItem } = await (await stage(draftId, "选中的上传.txt", sessionId)).json();
+    const another = randomUUID();
+    const { item: untouched }: { item: WorkspaceItem } = await (await stage(another, "未提交.txt", sessionId)).json();
+    expect((await GET(new Request(base + item.url), context())).status).toBe(200);
+    expect((await stage(draftId, "跨会话.txt", other.sessionId)).status).toBe(409);
+    expect((await stage(draftId, "无会话.txt")).status).toBe(409);
+    expect((await stage(draftId, "保留.txt", sessionId, randomUUID(), true)).status).toBe(422);
+    expect(listWorkspace(owner, shop, { sessionId, draftId }, "session")).toHaveLength(2);
+    expect(listWorkspace(owner, shop, { sessionId }, "session")).toEqual([]);
+    expect(searchWorkspaceForAgent(owner, shop, sessionId, "")).toEqual([]);
+    /** 未经授权的会话不能认领或清理另一会话的暂存内容。 */
+    const cross = (): void => { startField(shop, { sessionId: other.sessionId, draftId }); };
+    expect(cross).toThrow(expect.objectContaining({ status: 409 }));
+    /** 在草稿绑定之后才发现文件版本无效时，受理事务必须回滚。 */
+    const invalid = (): void => { startField(shop, { sessionId, draftId, workspaceFileIds: [randomUUID()] }); };
+    expect(invalid).toThrow(expect.objectContaining({ status: 404 }));
+    expect((await GET(new Request(base + item.url), context())).status).toBe(200);
+    const admitted = startField(shop, { sessionId, draftId, workspaceFileIds: [selected.id] });
+    finishField(admitted);
+    expect((await GET(new Request(base + item.url), context())).status).toBe(404);
+    expect((await GET(new Request(base + untouched.url), context())).status).toBe(200);
+    expect(searchWorkspaceForAgent(owner, shop, sessionId, "")).toMatchObject([{ id: selected.id }]);
+    const emptied = startField(shop, { sessionId, draftId: another });
+    finishField(emptied);
+    expect((await GET(new Request(base + untouched.url), context())).status).toBe(404);
+    expect(searchWorkspaceForAgent(owner, shop, sessionId, "")).toMatchObject([{ id: selected.id }]);
+    const { item: abandoned }: { item: WorkspaceItem } = await (await stage(randomUUID(), "未发送.txt", sessionId)).json();
+    await deleteHistory(owner, shop, sessionId);
+    expect((await GET(new Request(base + abandoned.url), context())).status).toBe(404);
+    withShopDb(
+      /** 最后一份引用消失后才回收原件。 */
+      (db: DatabaseSync): void => {
+        expect(db.prepare("SELECT 1 FROM b1_workspace_blobs").get()).toBeUndefined();
+      },
+    );
+  },
+);
+
+it("同一上传操作不能改为直接共享或移到其他草稿，受理后仍可按原参数重试",
+  /** 分别在草稿、共享和认领三个时点重放真实上传，核对处理范围及重复请求的返回值。 */
+  async (): Promise<void> => {
+    const draftId = randomUUID(), requestId = randomUUID();
+    const title = "订单.txt", file = new File(["相同内容"], title);
+    const { item }: { item: WorkspaceItem } = await (await stage(draftId, title, undefined, requestId)).json();
+    await expect(saveWorkspaceUpload(owner, shop, { draftId }, file, "shop", requestId)).rejects.toMatchObject({ status: 409 });
+    await expect(saveWorkspaceUpload(owner, shop, {}, file, "shop", requestId)).rejects.toMatchObject({ status: 409 });
+    expect((await stage(randomUUID(), title, undefined, requestId)).status).toBe(409);
+    expect(listWorkspace(owner, shop, {}, "shop")).toEqual([]);
+    expect((await share({ id: item.id, draftId })).status).toBe(200);
+    expect((await (await stage(draftId, title, undefined, requestId)).json()).item).toMatchObject({ id: item.id, scope: "shop" });
+    const first = startField(shop, { draftId });
+    finishField(first);
+    expect((await stage(draftId, title, undefined, requestId, true)).status).toBe(409);
+    expect((await stage(draftId, title, first.sessionId, requestId)).status).toBe(409);
+    expect((await (await stage(draftId, title, undefined, requestId)).json()).item.id).toBe(item.id);
+  },
+);
+
+it("已有会话的草稿只允许原目标和原账号使用，受理后不得重复认领或追加上传",
+  /** 通过共享移走首个暂存文件后仍须保持草稿归属，重试不能借旧草稿把新文件加进本店。 */
+  async (): Promise<void> => {
+    const initial = startField(shop, {});
+    finishField(initial);
+    const other = startField(shop, {});
+    finishField(other);
+    const { sessionId } = initial;
+    const draftId = randomUUID(), requestId = randomUUID(), title = "店内记录.txt";
+    const { item }: { item: WorkspaceItem } = await (await stage(draftId, title, sessionId, requestId)).json();
+    const wrongSession = new URL(item.url, base);
+    wrongSession.searchParams.set("sessionId", other.sessionId);
+    expect((await GET(new Request(wrongSession), context())).status).toBe(404);
+    expect((await share({ id: item.id, draftId, sessionId: other.sessionId })).status).toBe(404);
+    vi.stubEnv("DEMO_MERCHANT_OWNER", "其他账号");
+    expect((await GET(new Request(base + item.url), context())).status).toBe(404);
+    expect((await share({ id: item.id, draftId, sessionId })).status).toBe(404);
+    expect((await stage(draftId, "他人.txt", sessionId)).status).toBe(404);
+    vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
+    expect((await share({ id: item.id, draftId, sessionId })).status).toBe(200);
+    expect((await stage(draftId, "错误的目标.txt", other.sessionId)).status).toBe(409);
+    const selected = await stage(draftId, "本轮资料.txt", sessionId);
+    const { item: accepted }: { item: WorkspaceItem } = await selected.json();
+    const run = startField(shop, { sessionId, draftId, workspaceFileIds: [accepted.id] });
+    finishField(run);
+    expect((await stage(draftId, "迟到的上传.txt", sessionId)).status).toBe(409);
+    expect((await stage(draftId, title, undefined, requestId)).status).toBe(409);
+    expect((await (await stage(draftId, title, sessionId, requestId)).json()).item.id).toBe(item.id);
+    /** 幂等重试由原受理编号命中，另一笔新提交不能消费已关闭的草稿。 */
+    const reuse = (): void => { startField(shop, { sessionId, draftId }); };
+    expect(reuse).toThrow(expect.objectContaining({ status: 409 }));
+    expect(searchWorkspaceForAgent(owner, shop, sessionId, "迟到")).toEqual([]);
+    await deleteHistory(owner, shop, sessionId);
+    expect((await stage(draftId, "会话已删除.txt", sessionId)).status).toBe(404);
+    expect(listWorkspace(owner, shop, {}, "shop")).toMatchObject([{ id: item.id }]);
+    expect(await (await GET(new Request(base + item.downloadUrl), context())).text()).toBe("相同内容");
+  },
+);
 
 it("上传可重试，多页工作簿可预览。草稿认领后只允许当前会话或显式保存的版本访问",
   /** 验证原件字节、跨门店隔离、目录过滤、共享和删除会话的连续行为。 */

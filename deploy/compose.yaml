@@ -222,7 +222,6 @@ services:
       A2_CUTOUT_RUNTIME: /opt/a2-cutout
       A2_OCC_CHROMIUM: /usr/bin/chromium
       B1_REPORT_CHROMIUM: /usr/bin/chromium
-      B1_VISION_PYTHON: /opt/b1-vision/bin/python
     volumes:
       - type: bind
         source: ${PLAZA_CONFIG_ROOT:-/etc/nfc-agent-plaza}/config/plaza.yaml

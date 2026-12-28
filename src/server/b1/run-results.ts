@@ -8,8 +8,8 @@ import { ShopError } from "@/server/shops/http";
 import { digest, exchange, publish, type Run } from "./chat-store";
 import { datasetRef, fileRef, readFileMeta, type FileRef, type Material } from "./run-materials";
 
-/** 引擎口径、解析规则或结果结构变更时递增；缓存查找和永久回执使用同一版本。 */
-export const analysisRevision = 1;
+/** 缓存与归档共用口径版本。字段目录取消默认样本后，不得命中仍包含整行样本的旧回执。 */
+export const analysisRevision = 2;
 /** 模型只能引用本轮工具返回过的实读文件或有效计算结果。 */
 export const citeSchema = z.strictObject({
   ids: z.array(z.uuid()).min(1).max(executionLimits.tools).describe("支撑本次回答的 resultId 或已读取正文的文件版本 id。"),

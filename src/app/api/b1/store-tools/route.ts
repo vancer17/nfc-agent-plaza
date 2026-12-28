@@ -11,7 +11,7 @@ import { askSchema } from "@/server/b1/chat-input";
 import { aggregateDatasetSchema, comparePeriodsSchema, describeDatasetSchema } from "@/server/b1/dataset";
 import { proposalSchema } from "@/server/b1/note-proposals";
 import { reportSchema } from "@/server/b1/report-generate";
-import { areaSchema, photoSchema, placeSchema, reviewsSchema, walkSchema } from "@/server/b1/run-field";
+import { areaSchema, placeSchema, reviewsSchema, walkSchema } from "@/server/b1/run-field";
 import { openSchema, searchSchema } from "@/server/b1/run-materials";
 import { citeSchema } from "@/server/b1/run-results";
 import { methodSchema, runTool, toolScope, type RunTool } from "@/server/b1/run-tools";
@@ -130,7 +130,7 @@ export async function POST(request: Request): Promise<Response> {
     (input: z.infer<typeof searchSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
       reply(extra, { kind: "search", name: "资料目录", input }));
     server.registerTool("open_workspace_file", {
-      description: "按版本编号读取资料。CSV、XLSX 返回页签、行列与 datasetId，不返回表格正文。文本、PDF、DOCX 返回有限片段和提取缺口。照片和评价有专用工具。",
+      description: "按版本编号读取资料。CSV、XLSX 返回页签、行列与 datasetId，不返回表格正文。文本、PDF、DOCX 返回有限片段和提取缺口。图片仅供经营者预览，评价样本由专用工具读取。",
       inputSchema: openSchema, annotations: { readOnlyHint: true },
     },
     /** 模型不能指定路径或工作区。 */
@@ -146,7 +146,7 @@ export async function POST(request: Request): Promise<Response> {
   }
   if (scope.tables) {
     server.registerTool("describe_dataset", {
-      description: "按 datasetId 取得工作表的字段编号、类型、全页缺失概况和少量短样本。样本不能代替整页统计。",
+      description: "按 datasetId 取得字段编号、类型和全页缺失概况。仅为 sampleFields 指定的列提供短样本。",
       inputSchema: describeDatasetSchema, annotations: { readOnlyHint: true },
     },
     /** 仅描述已登记的工作表。 */
@@ -173,15 +173,6 @@ export async function POST(request: Request): Promise<Response> {
     /** 筛选只适用于已获授权的评价原件。 */
     (input: z.infer<typeof reviewsSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
       reply(extra, { kind: "reviews", name: "评价样本", input }));
-  }
-  if (scope.photos) {
-    server.registerTool("inspect_field_photo", {
-      description: "按文件版本检查现场照片。仅选附件时只能使用已有的同版识别结果。新识别只对允许同时使用门店资料且已明确选中的照片开放。",
-      inputSchema: photoSchema, annotations: { readOnlyHint: true },
-    },
-    /** 照片不接受外部链接。 */
-    (input: z.infer<typeof photoSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
-      reply(extra, { kind: "photo", name: "现场照片", input }));
   }
   if (scope.proposals) {
     server.registerTool("propose_operating_note", {

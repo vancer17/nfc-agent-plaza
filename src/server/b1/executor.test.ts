@@ -21,6 +21,8 @@ import { clarificationTool, executionRequest, storeToolHeader } from "@/domain/b
 import { createShop, withShopDb } from "@/server/shops/store";
 import { respond } from "@/test/b1-responses";
 import { acceptChatRun, findRun, runEvents, stopChatRun } from "./chat-runs";
+import { diagnosisCapabilities } from "./capabilities";
+import { saveWorkspaceUpload } from "./workspace-store";
 import { exchange, readRun } from "./chat-store";
 import { seedSupplement } from "@/test/b1-supplement";
 
@@ -28,7 +30,7 @@ const binary = process.env.B1_CODEX_BINARY;
 const owner = "worker-fixture";
 const asOf = "2025-01-08T03:04:00.000Z";
 
-it.skipIf(!binary).each(["回执丢失", "追问", "主动停止", "停止后迟到", "租约失效", "服务退出"])("真实工作进程、沙箱和业务路由 · %s",
+it.skipIf(!binary).each(["回执丢失", "仅选文件", "接收方不符", "追问", "主动停止", "停止后迟到", "租约失效", "服务退出"])("真实工作进程、沙箱和业务路由 · %s",
   /** 对照数据库中的填报、工具授权和持久化事件，验证重传、等待与运行中停止都能收尾。 */
   async (scenario: string): Promise<void> => {
     if (!binary) throw new Error("需提供隔离进程的程序路径");
@@ -39,6 +41,8 @@ it.skipIf(!binary).each(["回执丢失", "追问", "主动停止", "停止后迟
     let started: string | undefined, retried = false, access = "", ticket = "", runId = "", shop = "", calls = 0;
     const dispatched = Promise.withResolvers<void>(), disconnected = Promise.withResolvers<void>();
     const answer = "本期营业额为 1736 元。";
+    const draftId = randomUUID();
+    let orders = "";
 
     /** 本地 HTTP 桥原样传递请求头和请求体给业务路由，仅用合成事件流代替外部模型。 */
     async function dispatch(input: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -52,6 +56,24 @@ it.skipIf(!binary).each(["回执丢失", "追问", "主动停止", "停止后迟
           throw new Error("模型凭证或上下文隔离失败");
         }
         requests.push(body);
+        if (scenario === "仅选文件") {
+          if (requests.length === 1) respond(response, true, "open_workspace_file", { id: orders });
+          else if (requests.length <= 3) {
+            const { input } = z.object({ input: z.array(z.object({ call_id: z.string().optional(), output: z.string().optional() })) })
+              .parse(JSON.parse(body));
+            const catalog = input.find(
+              /** 只使用本次真实工具返回的工作表编号。 */
+              (entry: typeof input[number]): boolean => entry.call_id === "c" && !!entry.output,
+            );
+            const { data } = z.object({ data: z.object({ sheets: z.array(z.object({ datasetId: z.uuid() })) }) })
+              .parse(JSON.parse(catalog?.output ?? "null"));
+            const datasetId = data.sheets[0].datasetId;
+            const sample = requests.length === 3;
+            respond(response, true, "describe_dataset", sample ? { datasetId, sampleFields: ["c2"] } : { datasetId },
+              undefined, sample ? "sample" : "fields");
+          } else respond(response, false, undefined, {}, "已核对金额列。");
+          return;
+        }
         if (scenario === "主动停止" || scenario === "租约失效" || scenario === "服务退出") {
           response.once("close", disconnected.resolve);
           response.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -133,12 +155,26 @@ it.skipIf(!binary).each(["回执丢失", "追问", "主动停止", "停止后迟
         scope: "全店", estimated: false, saveToShop: true, metrics: [{ label: "营业额", unit: "元", current: 1736 }],
       });
       const requestId = randomUUID();
-      const run = acceptChatRun({ message: "请核对本期填报的营业额", asOf }, { owner, scope: shop, shopIds: [shop] }, requestId);
-      runId = run.runId;
       await once(server.listen(0, "127.0.0.1"), "listening");
       const address = server.address();
       if (!address || typeof address === "string") throw new Error("本地测试端点不可用");
       const origin = "http://127.0.0.1:" + address.port;
+      vi.stubEnv("B1_RESPONSES_URL", origin + "/v1/");
+      vi.stubEnv("B1_RESPONSES_MODEL", scenario === "接收方不符" ? "other" : "qwen3.5-plus");
+      const processorId = diagnosisCapabilities(shop).processor?.id;
+      const workspaceFileIds = [];
+      if (scenario === "仅选文件") {
+        const sheet = await saveWorkspaceUpload(owner, shop, { draftId },
+          new File(["日期,金额,联系备注\n2025-01-08,89654,模拟私人字段甲"], "销售.csv"), "session", randomUUID());
+        const image = await saveWorkspaceUpload(owner, shop, { draftId },
+          new File(["未授权图像内容"], "门店.png"), "session", randomUUID());
+        orders = sheet.id;
+        workspaceFileIds.push(sheet.id, image.id);
+      }
+      const run = acceptChatRun({ message: "请核对本期填报的营业额", asOf, processorId,
+        ...(workspaceFileIds.length ? { draftId, workspaceFileIds } : {}) },
+        { owner, scope: shop, shopIds: [shop] }, requestId);
+      runId = run.runId;
       // 回执丢失场景走生产挂载方式，其他场景继续覆盖独立开发入口。
       const mounted = scenario === "回执丢失";
       const secrets = join(dir, "worker.env"), settings = join(dir, "worker.json");
@@ -205,6 +241,24 @@ it.skipIf(!binary).each(["回执丢失", "追问", "主动停止", "停止后迟
           (db: DatabaseSync): unknown => db.prepare("SELECT input_tokens,output_tokens FROM b1_runs WHERE id=?").get(runId),
         );
         expect(totals).toEqual({ input_tokens: 20, output_tokens: 10 });
+      } else if (scenario === "仅选文件") {
+        expect(stored?.status).toBe("done");
+        expect(requests).toHaveLength(4);
+        expect(calls).toBe(3);
+        for (const body of requests) {
+          expect(body).toContain("门店.png");
+          expect(body).not.toMatch(/input_image|data:image|未授权图像内容|模拟私人字段甲|inspect_field_photo|get_business_records/);
+        }
+        expect(requests[2]).toContain("联系备注");
+        expect(requests[2]).not.toContain("89654");
+        expect(requests[3]).toContain("89654");
+        expect(requests[3]).not.toContain("2025-01-08,89654");
+      } else if (scenario === "接收方不符") {
+        expect(requests).toHaveLength(0);
+        expect(calls).toBe(0);
+        expect(stored?.status).toBe("failed");
+        expect(reports).toEqual(["failed"]);
+        expect(events).toContain("processor_changed");
       } else if (scenario === "追问") {
         expect(requests).toHaveLength(1);
         expect(calls).toBe(1);

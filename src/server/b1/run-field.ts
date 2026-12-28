@@ -8,7 +8,6 @@ import { requireOwnedShop, withShopDb } from "@/server/shops/store";
 import { contextSchema } from "./chat-input";
 import type { Run } from "./chat-store";
 import { mapForShop, mapProvenance } from "./field-investigation";
-import { inspectFieldPhoto } from "./field-photo";
 import { isGroupScope } from "./group-scope";
 import { mapRequestSchema } from "./map-investigation";
 import { investigatePlaceDetails, investigateWalks, type WalkingOrigin } from "./maps/follow-up";
@@ -35,15 +34,12 @@ export const placeSchema = z.strictObject({ refs: z.array(reference).min(1).max(
 export const walkSchema = areaSchema.pick({ address: true, city: true }).extend({
   origins: z.array(z.union([reference, z.strictObject({ name: z.string().trim().min(1).max(200) })])).min(1).max(5),
 });
-/** 照片只接收已获准的工作区版本号，不允许任意网址或磁盘路径。 */
-export const photoSchema = z.strictObject({ id: z.uuid() });
 
 /** 从各自工具的输入契约推导已校验的分派参数。 */
 export type FieldTool =
   | { kind: "area"; input: z.infer<typeof areaSchema> }
   | { kind: "place"; input: z.infer<typeof placeSchema> }
   | { kind: "walk"; input: z.infer<typeof walkSchema> }
-  | { kind: "photo"; input: z.infer<typeof photoSchema> }
   | { kind: "reviews"; input: z.infer<typeof reviewsSchema> };
 
 /** 当前地图调查仅信任本轮已保存的真实地点，不能从展示文本提取或跨轮借用地点编号。 */
@@ -108,7 +104,7 @@ function mapResult(result: B1MapResult): FieldResult {
   };
 }
 
-/** 在执行和写入前重新核对当前尝试和文件授权。仅附件允许本地读取，跨店不开放现场工具。 */
+/** 在执行和写入前重新核对当前尝试和文件授权。仅本店可调查周边，跨店不开放现场工具。 */
 export async function runField(
   run: Run, tool: FieldTool, signal: AbortSignal, token: string, file?: ReturnType<typeof readOriginal>,
 ): Promise<FieldResult> {
@@ -119,7 +115,7 @@ export async function runField(
     if (current.id !== run.id || current.attempt !== run.attempt || isGroupScope(current.scope)) {
       throw new ShopError(403, "本轮不允许使用现场资料。");
     }
-    if (tool.kind === "photo" || tool.kind === "reviews") {
+    if (tool.kind === "reviews") {
       if (!file || file.item.id !== tool.input.id) throw new ShopError(403, "请使用本轮授权的文件版本。");
       readFileMeta(db, current, file.item.id);
     }
@@ -134,15 +130,6 @@ export async function runField(
   }
   if (!file) throw new ShopError(404, "缺少现场资料。");
   const source = { ...file, check };
-  const store = input.evidenceScope === "store";
-  if (tool.kind === "photo") {
-    const evidence = await inspectFieldPhoto(source, run.scope, run.session, store && input.files.includes(file.item.id), signal);
-    const { uploadedAt, status, observations, visibleText, limitations } = evidence;
-    return { evidence, summary: file.item.title + (status === "analyzed" ? " · 已识别照片" : " · 画面尚未识别"),
-      status: status === "unavailable" ? "unavailable" : limitations.length ? "partial" : "ready", truncated: false,
-      coverage: { status, observations: observations.length, visibleText: visibleText.length },
-      data: { uploadedAt, status, observations, visibleText }, limitations };
-  }
-  const shopName = store ? requireOwnedShop(run.owner, run.scope).merchant.name : null;
+  const shopName = input.evidenceScope === "store" ? requireOwnedShop(run.owner, run.scope).merchant.name : null;
   return reviewSamples(source, run.scope, run.session, shopName, tool.input, signal);
 }

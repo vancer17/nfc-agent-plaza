@@ -4,6 +4,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { DiagnosisChat } from "./chat";
 import { FileSpace } from "./file-space";
 import {SpaceContext,type SpaceRequest} from "./space-context";
+import { uploadWorkspaceFile } from "./workspace-upload";
 import type { HistoryDetail, HistoryExchange } from "@/domain/b1/history";
 import type { NoteProposal } from "@/domain/b1/operating-note";
 import type { ChatEvent, ChatReport, ChatSource, Clarification, ClientRun, FieldEvidence } from "@/domain/b1/chat";
@@ -80,6 +81,7 @@ function saveHistory(run: ClientRun, events: ChatEvent[]): void {
   };
   const turn: HistoryExchange = {
     runId: run.runId, requestId: run.requestId, question: run.question, evidenceScope: run.evidenceScope,
+    workspaceFileIds: run.workspaceFileIds,
     answer: "", progress: [],
   };
   for (const event of events) {
@@ -125,11 +127,13 @@ beforeEach(
       const runId="run-"+(streams.size+1);
       streams.set(runId,stream);
       const body = JSON.parse(String(options.body));
+      const sessionId = stream.headers.get("X-Test-Session") ?? "s";
+      const previous = body.clarificationId ? histories.get(sessionId)?.turns.at(-1) : undefined;
       const run: ClientRun = {
-        runId, sessionId: stream.headers.get("X-Test-Session") ?? "s",
+        runId, sessionId,
         requestId: new Headers(options.headers).get("X-B1-Request-Id") ?? "",
         status: "accepted", question: body.message, evidenceScope: body.evidenceScope,
-        attachmentsOnly: body.attachmentsOnly, workspaceFileIds: body.workspaceFileIds,
+        attachmentsOnly: body.attachmentsOnly, workspaceFileIds: body.workspaceFileIds, original: body.confirmedGoal ?? previous?.question,
       };
       runs.set(run.requestId, run);
       const events = receipts.get(stream);
@@ -150,7 +154,15 @@ beforeEach(
       return !after && stream && !stream.bodyUsed ? stream : continuation(after);
     }
     if(url.pathname.includes("/diagnosis/") && !url.pathname.endsWith("/chat/history")){
-      if (url.pathname.endsWith("/workspace") && url.searchParams.get("view") === "input-files") return Response.json({ items: [] });
+      if (url.pathname.endsWith("/workspace") && url.searchParams.get("view") === "input-files") {
+        const items = (url.searchParams.get("ids") ?? "").split(",").map(
+          /** 模拟当前会话可见的已绑定版本，浏览器不应重复读取。 */
+          (id: string): {id:string;version:number;title:string;mime:string;url:string} => ({
+            id, version: 1, title: id === "a" ? "预约.csv" : id + ".csv", mime: "text/csv", url: "/preview/" + id,
+          }),
+        );
+        return Response.json({ items });
+      }
       return fetchMock(input,options);
     }
     const id=url.searchParams.get("sessionId");
@@ -480,10 +492,103 @@ it("多文件引用随追问恢复，发送时保留真实问题和资料 ID",
   act(()=>open.mock.calls[0][0].onChoose!([{id:"a",title:"预约.csv"},{id:"b",title:"变更说明.md"}]));
   first.unmount();render(app);
   expect(await screen.findByText("预约.csv")).toBeVisible();expect(screen.getByText("变更说明.md")).toBeVisible();
+  fireEvent.click(screen.getByRole("radio",{name:"同时使用门店资料"}));
   fireEvent.change(screen.getByRole("textbox",{name:"有预约表吗？"}),{target:{value:"两份都有，请一起看"}});
   fireEvent.click(screen.getByRole("button",{name:"提交补充信息"}));await screen.findByText("已对照两份资料。");
   expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({message:"两份都有，请一起看",clarificationId:"c3",workspaceFileIds:["a","b"],sessionId:"files"});
 });
+
+it("收窄为选中文件后只提交独立目标，受理前被拒仍可重试，受理后换草稿",
+  /** 原题、选项与未提交的手填答案均含本店数字，不能自动转给仅文件请求。 */
+  async (): Promise<void> => {
+    const open = vi.fn<(request: SpaceRequest) => void>();
+    const processor = { id: "b".repeat(64), label: "模型服务甲" };
+    const pending = clarification("limit", ["当日营业额 27193 元？"], [["确认 27193 元"]]);
+    fetchMock.mockResolvedValueOnce(response({ type: "session", sessionId: "s" },
+      { type: "clarification", text: "请核对。", ...pending }))
+      .mockResolvedValueOnce(Response.json({ error: "文件版本暂不可用。" }, { status: 409 }))
+      .mockResolvedValueOnce(response({ type: "session", sessionId: "s" }, { type: "error", text: "分析中断。" }));
+    render(<SpaceContext.Provider value={{ open, register: vi.fn() }}>
+      <DiagnosisChat {...props} processor={processor}/>
+    </SpaceContext.Provider>);
+    expect(await screen.findByText(/模型服务甲/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "最近的经营情况怎么样？" }));
+    fireEvent.click(await screen.findByRole("button", { name: "确认 27193 元" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "临时填报 27193" } });
+    fireEvent.click(screen.getByRole("button", { name: "添加文件" }));
+    const pick = open.mock.calls[0][0];
+    expect(pick).toMatchObject({ sessionId: "s", draftId: expect.any(String) });
+    act(
+      /** 同一会话新文件只能随已确认的独立目标一并提交。 */
+      (): void => pick.onChoose?.([{ id: "a", title: "预约.csv", version: 2 }]),
+    );
+    expect(screen.getByRole("button", { name: "提交补充信息" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "本次跳过" })).toBeNull();
+    const goal = "按附件计算周末的预约笔数";
+    fireEvent.change(screen.getByRole("textbox", { name: "确认本次分析目标" }), { target: { value: goal } });
+    fireEvent.click(screen.getByRole("button", { name: "提交补充信息" }));
+    await screen.findByText("文件版本暂不可用。");
+    expect(screen.getByRole("textbox")).toHaveValue(goal);
+    fireEvent.click(screen.getByRole("button", { name: "提交补充信息" }));
+    await screen.findByText("分析中断。");
+    expect(screen.getByRole("textbox", { name: "想分析的经营问题" })).toHaveValue(goal);
+    expect(screen.getByRole("radio", { name: "仅用选中文件" })).toBeChecked();
+    const draft = screen.getByRole("group", { name: "本轮所选资料" });
+    expect(within(draft).getByRole("link")).toHaveAttribute("href", expect.stringContaining("sessionId=s&id=a&format=preview"));
+    fireEvent.click(screen.getByRole("button", { name: "添加文件" }));
+    expect(open.mock.calls[1][0].draftId).not.toBe(pick.draftId);
+    for (const [, options] of fetchMock.mock.calls.slice(1)) {
+      const body = String(options?.body);
+      expect(JSON.parse(body)).toMatchObject({ sessionId: "s", processorId: processor.id, draftId: pick.draftId,
+        clarificationId: "limit", evidenceScope: "selectedFiles", message: goal, confirmedGoal: goal, workspaceFileIds: ["a"] });
+      expect(body).not.toMatch(/27193|responses|location|supplement|captureText|最近的经营/);
+    }
+  },
+);
+
+it("跳过只续用已获准的内容，处理方沿用可见配置",
+  /** 选入新文件之后明确回到本店范围，跳过不附带待选文件和填写过的答复。 */
+  async (): Promise<void> => {
+    const open = vi.fn<(request: SpaceRequest) => void>();
+    const processor = { id: "c".repeat(64), label: "模型服务乙" };
+    fetchMock.mockResolvedValueOnce(response({ type: "session", sessionId: "s" },
+      { type: "clarification", text: "待补充", ...clarification("which", ["哪个渠道？"]) }))
+      .mockResolvedValueOnce(response({ type: "session", sessionId: "s" }, { type: "done", text: "已按原问题回答。" }));
+    render(<SpaceContext.Provider value={{ open, register: vi.fn() }}>
+      <DiagnosisChat {...props} processor={processor}/>
+    </SpaceContext.Provider>);
+    fireEvent.click(await screen.findByRole("button", { name: "最近的经营情况怎么样？" }));
+    fireEvent.change(await screen.findByRole("textbox", { name: "哪个渠道？" }), { target: { value: "待确认的渠道" } });
+    fireEvent.click(screen.getByRole("button", { name: "添加文件" }));
+    act(
+      /** 保留尚未提交的新增附件，随后直接跳过本次追问。 */
+      (): void => open.mock.calls[0][0].onChoose?.([{ id: "draft-photo", title: "门店.jpg", mime: "image/jpeg" }]),
+    );
+    fireEvent.click(screen.getByRole("radio", { name: "同时使用门店资料" }));
+    expect(screen.getByText(/图片仅供预览/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "本次跳过" }));
+    await screen.findByText("已按原问题回答。");
+    const body = String(fetchMock.mock.calls[1][1]?.body);
+    expect(JSON.parse(body)).toMatchObject({ skip: true, processorId: processor.id, evidenceScope: "store" });
+    expect(body).not.toMatch(/待确认的渠道|draft-photo|workspaceFileIds|location|supplement|responses/);
+  },
+);
+
+it("续答已受理后执行失败时普通草稿可编辑原问题和补充内容",
+  /** 服务端已消费的追问不再重提，失败结果须让经营者主动决定是否重发。 */
+  async (): Promise<void> => {
+    fetchMock.mockResolvedValueOnce(response({ type: "session", sessionId: "s" },
+      { type: "clarification", text: "待补充", ...clarification("channel", ["哪个渠道？"]) }))
+      .mockResolvedValueOnce(response({ type: "session", sessionId: "s" }, { type: "error", text: "执行未完成。" }));
+    render(<DiagnosisChat {...props}/>);
+    fireEvent.click(await screen.findByRole("button", { name: "最近的经营情况怎么样？" }));
+    fireEvent.change(await screen.findByRole("textbox", { name: "哪个渠道？" }), { target: { value: "线上" } });
+    fireEvent.click(screen.getByRole("button", { name: "提交补充信息" }));
+    await screen.findByText("执行未完成。");
+    expect(screen.getByRole("textbox", { name: "想分析的经营问题" })).toHaveValue("最近的经营情况怎么样？\n线上");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  },
+);
 it.each([false,true])("跳过补充后长回答及历史默认完整可见，跨门店=%s",
   /** 分别在单店与跨店核对跳过后的完整回答及历史。 */
   async (all: boolean): Promise<void> => {
@@ -575,6 +680,51 @@ it("新会话管理与选择资料共用草稿 UUID，移除附件不会更改�
   fireEvent.click(screen.getByRole("button",{name:"发送经营问题"}));await screen.findByText("已查阅预约表。");
   expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({message:"分析周末预约",draftId:open.mock.calls[0][0].draftId,workspaceFileIds:["a"]});
 });
+
+it("资料空间明确保留的文件即使尚未提问也能从当前标签页恢复",
+  /** 仅浏览不代表选择或发送，保存成功才保留原会话的资料草稿号。 */
+  async (): Promise<void> => {
+    const open = vi.fn<(request: SpaceRequest) => void>();
+    const app = <SpaceContext.Provider value={{ open, register: vi.fn() }}><DiagnosisChat {...props}/></SpaceContext.Provider>;
+    const page = render(app);
+    fireEvent.click(await screen.findByRole("button", { name: "资料空间" }));
+    const original = open.mock.calls[0][0];
+    fetchMock.mockResolvedValueOnce(Response.json({ item: { id: "a", title: "已保存.csv", version: 1 } }));
+    await uploadWorkspaceFile("/diagnosis/workspace", original, new File(["a"], "已保存.csv"), "once",
+      "session", undefined, "retain");
+    page.unmount();
+    history.replaceState({}, "", "/agents/operation-diagnosis");
+    render(<SpaceContext.Provider value={{ open, register: vi.fn() }}>
+      <DiagnosisChat {...props} asOf="2026-12-09T04:00:00.000Z"/>
+    </SpaceContext.Provider>);
+    fireEvent.click(await screen.findByRole("button", { name: "资料空间" }));
+    expect(open.mock.calls[1][0].draftId).toBe(original.draftId);
+    expect(screen.queryByRole("group", { name: "本轮所选资料" })).toBeNull();
+  },
+);
+
+it("选择面板保持打开时，在输入框移除的文件不会被原面板重新带回",
+  /** 宽屏下资料面板和输入框均可编辑。仅提交两边都保留的旧文件和新选文件。 */
+  async (): Promise<void> => {
+    const open = vi.fn<(request: SpaceRequest) => void>();
+    render(<SpaceContext.Provider value={{ open, register: vi.fn() }}><DiagnosisChat {...props}/></SpaceContext.Provider>);
+    const a = { id: "a", title: "已移除.csv" }, b = { id: "b", title: "新增.csv" };
+    const pick = await screen.findByRole("button", { name: "添加文件" });
+    fireEvent.click(pick);
+    act(
+      /** 首次选入一份文件。 */
+      (): void => open.mock.calls[0][0].onChoose?.([a]),
+    );
+    fireEvent.click(pick);
+    fireEvent.click(screen.getByRole("button", { name: "移除 已移除.csv" }));
+    act(
+      /** 右侧面板快照中仍有旧文件。 */
+      (): void => open.mock.calls[1][0].onChoose?.([a, b]),
+    );
+    expect(screen.queryByText(a.title)).toBeNull();
+    expect(screen.getByText(b.title)).toBeVisible();
+  },
+);
 
 it("运行服务可用时也不重发实验消息，过期的最近会话回到空白草稿",
   /** 当前授权列表没有旧会话时，保留用户自行选择当前会话的能力。 */
@@ -688,11 +838,12 @@ it("只答第二题并附文件，首题保留空值，选项和自填文字仍�
     expect(screen.getByRole("radio", { name: "仅用选中文件" })).toBeChecked();
     expect(screen.queryByRole("button", { name: /补录经营数据|授权自动整理/ })).toBeNull();
     expect(screen.queryByRole("button", { name: "在地图上标注门店入口" })).toBeNull();
+    fireEvent.click(screen.getByRole("radio", { name: "同时使用门店资料" }));
     fireEvent.click(screen.getByRole("button", { name: "提交补充信息" }));
     await screen.findByText("已核对本次预约范围。");
     expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({
       sessionId: "table", clarificationId: "partial", skip: false,
-      evidenceScope: "selectedFiles", workspaceFileIds: ["a"],
+      evidenceScope: "store", workspaceFileIds: ["a"],
       responses: [
         { questionId: "q1", choiceIds: [], text: "" },
         { questionId: "q2", choiceIds: ["c2-1", "c2-2"], text: "只看午市" },
@@ -747,7 +898,7 @@ it("换设备后仍能查看本轮依据并在仅文件范围内继续作答",
     render(app);
     fireEvent.click(await screen.findByText("查看本轮依据（1）"));
     expect(screen.getByText(source.summary)).toBeVisible();
-    expect(screen.getByText("沿用原问题范围，仅用选中文件")).toBeVisible();
+    expect(await screen.findByText("沿用原问题范围，仅用选中文件")).toBeVisible();
     expect(screen.queryByRole("button", { name: /补录经营数据|授权自动整理/ })).toBeNull();
     expect(screen.queryByText("同时使用门店资料")).toBeNull();
     expect(screen.queryByText("在地图上标注门店入口")).toBeNull();

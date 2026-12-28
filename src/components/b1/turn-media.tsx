@@ -68,8 +68,9 @@ export function PhotoViewer({photos,id,onClose}:{photos:Photo[];id:string;onClos
   </dialog>;
 }
 /** 按受理回执中的文件编号读取附件。仅在提交尚未完成时有限重试。 */
-export function InputFiles({ shopId, location, ids = [], files = [], active = false }: {
+export function InputFiles({ shopId, location, ids = [], files = [], active = false, onResolved }: {
   shopId: string; location: SpaceLocation; ids?: string[]; files?: FileRef[]; active?: boolean;
+  onResolved?: (items: WorkspaceItem[]) => void;
 }): ReactElement | null {
   const [loaded,setLoaded]=useState<{key:string;items:WorkspaceItem[];failed?:boolean}>();
   const [opened,setOpened]=useState<string>(),[reload,setReload]=useState(0);
@@ -101,6 +102,11 @@ export function InputFiles({ shopId, location, ids = [], files = [], active = fa
     return ()=>{controller.abort();window.clearTimeout(timer);};
   },[url,reload,active,ids.length]);
   const ready=loaded?.key===url?loaded:undefined;
+  useEffect(
+    /** 追问沿用本条消息已经按当前身份核验的版本，避免再次拉取附件。 */
+    (): void => { if (ready && !ready.failed) onResolved?.(ready.items); },
+    [ready, onResolved],
+  );
   const optimistic=files.filter(file=>ids.includes(file.id)).map(file=>{
     const base=mediaEndpoint(shopId)+"?"+new URLSearchParams({...location,id:file.id});
     return {id:file.id,title:file.title,mime:file.mime??"",url:base+"&format=preview",downloadUrl:base+"&format=download"};

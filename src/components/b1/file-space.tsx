@@ -1,11 +1,11 @@
 /** 门店资料浏览、会话引用与经营笔记；权限和产物版本由服务端确定。 */
 "use client";
 
-import {useCallback,useEffect,useRef,useState,type ReactElement} from "react";
+import {useCallback,useEffect,useRef,useState,type ChangeEvent,type ReactElement} from "react";
 import {ArrowLeft,Check,ChevronRight,Database,Download,FileChartColumn,FileSpreadsheet,FileText,FolderOpen,ImageIcon,NotebookPen,Paperclip,Search,Upload} from "lucide-react";
 import { CaptureSetting } from "./operating-note";
 import type { NoteSource, OperatingNote as Note } from "@/domain/b1/operating-note";
-import type {WorkspaceItem} from "@/domain/b1/workspace";
+import {workspaceAttachmentLimit,type WorkspaceItem,type WorkspaceScope} from "@/domain/b1/workspace";
 import {FieldEvidenceList} from "./field-evidence";
 import {acceptedFiles,uploadWorkspaceFile} from "./workspace-upload";
 import {requestUuid,toFileRef,type FileRef,type SpaceRequest} from "./space-context";
@@ -15,13 +15,19 @@ const labels={upload:"上传文件",note:"经营笔记",result:"分析成果",pr
 type Category=keyof typeof labels;
 type Scope="all"|"session"|"shop";
 type Choice=(items:FileRef[])=>void;
+/** 首次选择时分配上传编号，手动重试不换文件或保存范围。 */
+interface Upload { file: File; requestId: string }
 const time=new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"});
 function modified(timestamp:string){
   const date=new Date(timestamp);return Number.isNaN(date.valueOf())?"":time.format(date);
 }
 function size(bytes:number){return bytes<1024?bytes+" B":bytes<1024*1024?Math.ceil(bytes/1024)+" KB":(bytes/(1024*1024)).toFixed(1)+" MB";}
-function locationQuery(request:SpaceRequest){
-  return new URLSearchParams(request.sessionId?{sessionId:request.sessionId}:request.draftId?{draftId:request.draftId}:{});
+/** 同一会话可能存在尚未提交的草稿，目录与共享操作均使用完整定位。 */
+function locationQuery(request: SpaceRequest): URLSearchParams {
+  const params = new URLSearchParams();
+  if (request.sessionId) params.set("sessionId", request.sessionId);
+  if (request.draftId) params.set("draftId", request.draftId);
+  return params;
 }
 async function json<T>(url:string,options?:RequestInit):Promise<T>{
   const response=await fetch(url,{cache:"no-store",...options});
@@ -181,7 +187,15 @@ export function FileSpace({endpoint,request,onClose,attach,onOpenEvidence}:{
   const [busy,setBusy]=useState(""),[error,setError]=useState(""),[notice,setNotice]=useState("");
   const [loading,setLoading]=useState(true),[revision,setRevision]=useState(0);
   const [retryAction,setRetryAction]=useState<(()=>void)|null>(null);
-  const input=useRef<HTMLInputElement>(null),uploadIds=useRef(new WeakMap<File,string>()),failedFiles=useRef<File[]>([]);
+  const input = useRef<HTMLInputElement>(null);
+  const activeUpload = useRef<AbortController | null>(null);
+  useEffect(
+    /** 离开该资料范围时停止未完成的传输和后续排队上传。 */
+    (): (() => void) => {
+      /** 页面已卸载时不再向新草稿交付任何引用。 */
+      return (): void => activeUpload.current?.abort();
+    }, [],
+  );
   const loc=locationQuery(request).toString(),base=endpoint+"/workspace";
   useEffect(
     /** 文件列表只用于浏览或选入资料。现场证据已在业务轮次中，不再逐个查找文件摘要。 */
@@ -197,7 +211,7 @@ export function FileSpace({endpoint,request,onClose,attach,onOpenEvidence}:{
           const { items } = await json<{ items: WorkspaceItem[] }>(base + "?" + params, { signal: controller.signal });
           if (!controller.signal.aborted) setItems(items);
         } catch (error) {
-          if (!controller.signal.aborted) setError(reason(error));
+          if (!controller.signal.aborted) { setRetryAction(null); setError(reason(error)); }
         } finally {
           if (!controller.signal.aborted) setLoading(false);
         }
@@ -220,28 +234,63 @@ export function FileSpace({endpoint,request,onClose,attach,onOpenEvidence}:{
       );
     }, [],
   );
-  function toggle(item:FileRef){
-    setNotice("");setError("");
-    if(selected.some(x=>x.id===item.id))setSelected(selected.filter(x=>x.id!==item.id));
-    else if(selected.length<8)setSelected([...selected,toFileRef(item)]);
-    else setError("每次最多可添加 8 份资料。");
+  /** 切换本次选定的文件版本，保留实际选择顺序。 */
+  function toggle(item:FileRef): void {
+    if (activeUpload.current) return;
+    setNotice("");setError("");setRetryAction(null);
+    const remaining = selected.filter(
+      /** 同名不同版本的文件可以分别选中。 */
+      (file: FileRef): boolean => file.id !== item.id,
+    );
+    if (remaining.length !== selected.length) setSelected(remaining);
+    else if(selected.length < workspaceAttachmentLimit)setSelected([...selected,toFileRef(item)]);
+    else setError("每次最多可添加 " + workspaceAttachmentLimit + " 份资料。");
   }
-  async function upload(files:File[]){
-    if(!files.length)return;
-    if(picking&&files.length+selected.length>8){setError("每次最多可添加 8 份资料。");return;}
-    const scopeToSave=scope==="shop"?"shop":"session";
-    const newly:FileRef[]=[],failed:File[]=[];
-    setError("");setRetryAction(null);setNotice("");
-    for(const [i,file] of files.entries()){
-      setBusy("上传中 "+(i+1)+"/"+files.length+" · "+file.name);
-      let id=uploadIds.current.get(file);if(!id){id=requestUuid();uploadIds.current.set(file,id);}
-      try{newly.push(await uploadWorkspaceFile(base,request,file,id,scopeToSave));}
-      catch(e){failed.push(file);setError(file.name+" · "+reason(e));}
+  /** 选入消息只暂存到草稿。资料空间的上传按钮明确显示保留目标。 */
+  async function upload(files: Upload[], scopeToSave: WorkspaceScope): Promise<void> {
+    if (!files.length || activeUpload.current) return;
+    setRetryAction(null);
+    if (picking && files.length + selected.length > workspaceAttachmentLimit) {
+      setError("每次最多可添加 " + workspaceAttachmentLimit + " 份资料。");
+      return;
     }
-    failedFiles.current=failed;setBusy("");
+    const controller = new AbortController();
+    activeUpload.current = controller;
+    const newly: FileRef[] = [], failed: Upload[] = [];
+    setError("");setNotice("");
+    for (const [i, item] of files.entries()) {
+      const { file, requestId } = item;
+      setBusy("上传中 "+(i+1)+"/"+files.length+" · "+file.name);
+      try {
+        newly.push(await uploadWorkspaceFile(base, request, file, requestId, scopeToSave, controller.signal, picking ? "draft" : "retain"));
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        failed.push(item);
+        setError(file.name + " · " + reason(error));
+      }
+      if (controller.signal.aborted) return;
+    }
+    activeUpload.current = null;
+    setBusy("");
+    if (failed.length) setRetryAction(
+      /** 仅本批未确认的文件可以使用本次确定的目标重试。 */
+      (): (() => void) => {
+        /** 复用首次请求的编号与保存意图，不按当前浏览目录改写。 */
+        return (): void => void upload(failed, scopeToSave);
+      },
+    );
     if(newly.length){
-      if(picking)setSelected(old=>[...old,...newly.filter(item=>!old.some(x=>x.id===item.id))]);
-      setNotice("已上传 "+newly.length+" 份资料");setCategory("all");setQuery("");refresh();
+      if (picking) setSelected(
+        /** 上传重试不应重复插入同一版本。 */
+        (old: FileRef[]): FileRef[] => {
+          const refs = new Map<string, FileRef>();
+          for (const file of [...old, ...newly]) refs.set(file.id, file);
+          return [...refs.values()];
+        },
+      );
+      setNotice((picking ? "已暂存 " : "已保存 ") + newly.length + " 份资料");
+      if (picking) setScope("all");
+      setCategory("all");setQuery("");refresh();
     }
   }
   async function promote(item:WorkspaceItem){
@@ -264,7 +313,10 @@ export function FileSpace({endpoint,request,onClose,attach,onOpenEvidence}:{
   if(noteEdit!==undefined)return <NoteEditor key={noteEdit||"new"} endpoint={endpoint} request={request} noteId={noteEdit} onDone={noteDone}
     onBack={request.mode==="note"?undefined:()=>setNoteEdit(undefined)}/>;
   const status=<>{busy&&<p role="status" className={styles.caption}>{busy}</p>}{notice&&<p role="status" className={styles.notice}><Check size={14}/>{notice}</p>}
-    {error&&<p role="alert" className={styles.error}>{error} <button type="button" disabled={!!busy} onClick={()=>{setError("");if(retryAction)retryAction();else if(failedFiles.current.length)void upload(failedFiles.current);else refresh();}}>重试</button></p>}</>;
+    {error&&<p role="alert" className={styles.error}>{error} <button type="button" disabled={!!busy} onClick={
+      /** 上传及共享操作只恢复原操作，目录错误则仅刷新列表。 */
+      (): void => { setError(""); if (retryAction) retryAction(); else refresh(); }
+    }>重试</button></p>}</>;
   if(request.mode==="note")return <div className={styles.space}>{status}<button className={styles.secondary} onClick={onClose}>返回对话</button></div>;
   if(detail){
     return <div className={styles.space}><button type="button" className={styles.back} onClick={()=>{setDetail(null);setError("");setNotice("");}}><ArrowLeft size={16}/>返回列表</button>
@@ -289,13 +341,34 @@ export function FileSpace({endpoint,request,onClose,attach,onOpenEvidence}:{
   const visible=items.filter(item=>category==="all"?item.kind!=="process"||!!query:item.kind===category);
   const hiddenProcess=category==="all"&&!query?items.filter(item=>item.kind==="process"):[];
   return <div className={styles.space}>
-    <div className={styles.scopes} aria-label="资料范围">{([["all","最近"],["session","本次会话"],["shop","当前门店"]] as const).map(([value,label])=>
-      <button type="button" key={value} aria-pressed={scope===value} onClick={()=>{if(scope!==value){setScope(value);setLoading(true);setError("");setNotice("");}}}>{label}</button>)}</div>
+    <div className={styles.scopes} aria-label="资料范围">{([["all","最近"],["session","本次会话"],["shop","当前门店"]] as const).map(
+      /** 各目录入口显示当前范围，保存中禁止改变上传目的地。 */
+      ([value,label]: readonly [Scope, string]): ReactElement =>
+      <button type="button" key={value} aria-pressed={scope===value} disabled={!!busy} onClick={
+        /** 主动切换范围不沿用前一范围未确认的写入。 */
+        (): void => {
+          if (scope !== value) { setScope(value); setLoading(true); setError(""); setNotice(""); setRetryAction(null); }
+        }
+      }>{label}</button>)}</div>
     <label className={styles.search}><Search size={16}/><input type="search" aria-label="搜索资料空间" value={query} onChange={e=>setQuery(e.target.value)} placeholder="搜索资料空间"/></label>
-    <div className={styles.buttons}><button type="button" disabled={!!busy} className={styles.upload} onClick={()=>input.current?.click()}><Upload size={16}/>上传文件</button>
+    <div className={styles.buttons}><button type="button" disabled={!!busy} className={styles.upload} onClick={
+      /** 显式选择本地文件，不更改当前入口的保留方式。 */
+      (): void => input.current?.click()
+    }><Upload size={16}/>
+      {picking ? "上传并选中" : scope === "shop" ? "上传并保存到门店" : "上传并保留在会话"}</button>
       {!picking&&<button type="button" className={styles.secondary} onClick={()=>setNoteEdit(null)}><NotebookPen size={15}/>新建笔记</button>}
       {onOpenEvidence&&<button type="button" disabled={!!busy} className={styles.secondary} onClick={onOpenEvidence}><Database size={15}/>经营依据</button>}</div>
-    <input type="file" hidden multiple ref={input} accept={acceptedFiles} aria-label="选择上传的资料文件" onChange={e=>{const files=Array.from(e.target.files||[]);e.target.value="";void upload(files);}}/>
+    <input type="file" hidden multiple ref={input} accept={acceptedFiles} aria-label="选择上传的资料文件" onChange={
+      /** 只有浏览模式显式选择保存到门店时才创建共享件。 */
+      (event: ChangeEvent<HTMLInputElement>): void => {
+        const files = Array.from(event.target.files ?? [],
+          /** 同名原件也按独立操作核对。 */
+          (file: File): Upload => ({ file, requestId: requestUuid() }),
+        );
+        event.target.value = "";
+        void upload(files, !picking && scope === "shop" ? "shop" : "session");
+      }
+    }/>
     <div className={styles.filters} aria-label="文件用途">{(["all","upload","note","result","process"] as const).map(k=>
       <button key={k} type="button" aria-pressed={category===k} onClick={()=>{setCategory(k);setNotice("");}}>{k==="all"?"全部":labels[k]}</button>)}</div>
     {category==="note" && request.sessionId && !picking &&
@@ -306,7 +379,7 @@ export function FileSpace({endpoint,request,onClose,attach,onOpenEvidence}:{
         onClick={()=>picking?toggle(item):setDetail(item)}/>)}</div>:!error&&!hiddenProcess.length&&<div className={styles.empty}><FolderOpen size={30}/><strong>{query?"没有匹配的资料":"暂无"+(category==="all"?"资料":labels[category])}</strong></div>}
     {!loading&&hiddenProcess.length>0&&<details className={styles.process}><summary>过程文件（{hiddenProcess.length}）</summary>{hiddenProcess.map(item=>
       <FileRow key={item.id} item={item} checked={picking?selected.some(x=>x.id===item.id):undefined} onClick={()=>picking?toggle(item):setDetail(item)}/>)}</details>}
-    {picking&&<footer className={styles.footer}><span>已选 {selected.length}/8</span><button type="button" disabled={!!busy} className={styles.primary}
+    {picking&&<footer className={styles.footer}><span>已选 {selected.length}/{workspaceAttachmentLimit}</span><button type="button" disabled={!!busy} className={styles.primary}
       onClick={()=>{request.onChoose?.(selected);onClose();}}><Check size={15}/>添加到消息</button></footer>}
   </div>;
 }

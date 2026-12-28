@@ -21,7 +21,7 @@ type WorkerConfig = ReturnType<typeof getB1WorkerConfig> & {
 };
 const captureResponse = z.strictObject({ processed: z.boolean() });
 const claimResponse = z.strictObject({ job: jobSchema.nullable() });
-/** 单次查询须覆盖受限的工作簿处理、现场识别和快照导出，仍受单轮总时限约束。 */
+/** 单次查询须覆盖受限的工作簿处理、地图查询和快照导出，仍受单轮总时限约束。 */
 const toolTimeoutMs = 90000;
 
 /** 记录运行归属和有限堆栈。外部错误正文可能包含原始资料，不写入日志。 */
@@ -134,6 +134,11 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
     lastSent = Date.now();
   }
 
+  // 在连接工具和启动原生进程之前，校验实际部署端点和模型是否仍与工作台公示的一致。
+  if (job.processorId !== config.processorId) {
+    await report({ kind: "failed", reason: "processor_changed" });
+    return;
+  }
   const heartbeat = renew();
   let terminal: RunReport;
   try {

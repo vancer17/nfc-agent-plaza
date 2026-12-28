@@ -9,6 +9,7 @@ import {AttachmentIcon,PhotoViewer,mediaEndpoint,type Photo} from "./turn-media"
 import type {FileRef,SpaceLocation} from "./space-context";
 import css from "./turn-media.module.css";
 
+/** 文件版本与本次选择时的相对顺序。 */
 export interface DraftFile extends FileRef {order?:number}
 type Entry={kind:"saved";file:DraftFile}|{kind:"pending";file:PendingFile};
 
@@ -33,10 +34,11 @@ function PendingPhoto({job}:{job:PendingFile}){
 
 interface Props {
   files:DraftFile[];jobs:PendingFile[];shopId:string;getLocation:()=>SpaceLocation;
+  inheritedIds?: string[];
   onRemove:(id:string)=>void;onCancel:(id:string)=>void;onRetry:(id:string)=>void;
 }
 /** 一条草稿按用户选择顺序展示附件，排队与已上传的条目共用同一位置。 */
-export function DraftAttachments({files,jobs,shopId,getLocation,onRemove,onCancel,onRetry}:Props): ReactElement | null {
+export function DraftAttachments({files,jobs,shopId,getLocation,onRemove,onCancel,onRetry,inheritedIds}:Props): ReactElement | null {
   const [view,setView]=useState<{id:string;photos:Photo[]}>();
   const [thumbnailErrors,setThumbnailErrors]=useState<string[]>([]);
   const resources=useRef<string[]>([]);
@@ -93,11 +95,14 @@ export function DraftAttachments({files,jobs,shopId,getLocation,onRemove,onCance
         </button>:saved?<a className={css.draftFile} href={previewUrl(saved)} target="_blank" rel="noreferrer" title={name}>
           <AttachmentIcon name={name}/><span>{name}</span></a>:
           <span className={css.draftFile} title={name}><AttachmentIcon name={name}/><span>{name}</span></span>}
+        {saved && (saved.version || inheritedIds) && <small className={css.version}>
+          {inheritedIds && !inheritedIds.includes(saved.id) && "新增 "}{saved.version && "v" + saved.version}
+        </small>}
         {job&&!job.error&&<span className={css.uploadMark} role="status" aria-label={"正在上传 "+name}><LoaderCircle size={13}/></span>}
         {job?.error&&<button type="button" className={css.retryUpload} onClick={()=>onRetry(id)}
           aria-label={"重试上传 "+name} title={job.error}><RotateCw size={12}/>重试</button>}
         <button type="button" className={css.remove} onClick={
-          /** 只移除当前草稿内的选择，原件继续保留。 */
+          /** 仅取消本次附带，不会删除已明确保存的原件。 */
           (): void => saved ? onRemove(id) : onCancel(id)
         } aria-label={(saved?"移除 ":"取消上传 ")+name} title={saved?"从本轮移除":"取消上传"}><X size={12}/></button>
       </div>;

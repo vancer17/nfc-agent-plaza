@@ -1,7 +1,7 @@
 /** B1 附件上传与业务追问按草稿和稳定编号绑定。 */
 import {afterEach,expect,it,vi} from "vitest";
 import {act,fireEvent,render,screen,waitFor,within} from "@testing-library/react";
-import {ReplyComposer} from "./chat-composer";
+import {ReplyComposer,type UserInput} from "./chat-composer";
 
 const props={shopId:"store",shopName:"演示店",storageKey:"draft-A",hasThread:false,getLocation:()=>({draftId:"A"}),onSend:vi.fn(async()=>true)};
 const question = { id: "问1", questionIds: ["first"], questions: ["客流如何？"], choices: [[]],
@@ -43,7 +43,7 @@ it("澄清附件失败逐项重试，切换草稿不会串入迟到回执，同�
   const request=vi.fn<typeof fetch>().mockImplementation(()=>new Promise(resolve=>pending.push(resolve)));
   vi.stubGlobal("fetch",request);
   const qa=question;
-  const page=render(<ReplyComposer {...props} question={qa}/>);
+  const page=render(<ReplyComposer {...props} question={qa} inheritedScope="selectedFiles"/>);
   paste(screen.getByRole("textbox"),[pdf()],"上午较多");
   await waitFor(()=>expect(pending).toHaveLength(1));
   pending[0](Response.json({error:"连接中断"},{status:503}));
@@ -54,7 +54,7 @@ it("澄清附件失败逐项重试，切换草稿不会串入迟到回执，同�
   await act(async()=>{pending[1](received("账单.pdf"));});
   expect(screen.queryByText("账单.pdf")).toBeNull();expect(sessionStorage.getItem("draft-B")).toBeNull();
   b.unmount();
-  render(<ReplyComposer {...props} question={qa}/>);
+  render(<ReplyComposer {...props} question={qa} inheritedScope="selectedFiles"/>);
   await waitFor(()=>expect(pending).toHaveLength(3));
   const ids=request.mock.calls.map(([,options])=>(options?.body as FormData).get("requestId"));
   expect(new Set(ids).size).toBe(1);
@@ -106,7 +106,7 @@ it("澄清草稿中按实际顺序预览图片，移除仅影响本次附件",
   async (): Promise<void> => {
   const refs=[{id:"a",title:"门头.png",mime:"image/png",url:"/current/a"},{id:"b",title:"店内.png",mime:"image/png",url:"/current/b"}];
   sessionStorage.setItem(props.storageKey,JSON.stringify({references:refs,responses:[{questionId:"first",choiceIds:[],text:"入口在西侧"}]}));
-  render(<ReplyComposer {...props} question={question}/>);
+  render(<ReplyComposer {...props} question={question} inheritedScope="selectedFiles"/>);
   const box=screen.getByRole("textbox"),tray=screen.getByRole("group",{name:"本轮所选资料"});
   expect(tray.compareDocumentPosition(box)&Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   fireEvent.click(screen.getByRole("button",{name:"预览 店内.png"}));
@@ -117,3 +117,72 @@ it("澄清草稿中按实际顺序预览图片，移除仅影响本次附件",
   fireEvent.keyDown(dialog,{key:"Escape"});fireEvent.click(screen.getByRole("button",{name:"移除 店内.png"}));
   expect(box).toHaveValue("入口在西侧");expect(within(tray).queryByRole("button",{name:"预览 店内.png"})).toBeNull();
 });
+
+it("已有会话按草稿暂存，新选文件排在原有七份之后，超额不能上传",
+  /** 一次受理的数量取完整清单，原有文件也占用可选位置。 */
+  async (): Promise<void> => {
+    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(received("账单.pdf"));
+    const ids = ["a", "b", "c", "d", "e", "f", "g"];
+    vi.stubGlobal("fetch", request);
+    render(<ReplyComposer {...props} question={question} sessionId="s" inheritedScope="selectedFiles"
+      inheritedIds={ids} inheritedFiles={ids.map(
+        /** 准备服务端已确认的文件，显示与问题相同的顺序。 */
+        (id: string): {id:string;title:string} => ({ id, title: id + ".csv" }),
+      )} getLocation={
+        /** 已有对话的暂存操作包含会话归属。 */
+        (): {sessionId:string;draftId:string} => ({ sessionId: "s", draftId: "d" })
+      }/>);
+    const tray = screen.getByRole("group", { name: "本轮所选资料" });
+    expect(within(tray).getAllByRole("link")).toHaveLength(7);
+    expect(screen.getByRole("button", { name: "提交补充信息" })).toBeDisabled();
+    paste(screen.getByRole("textbox"), [pdf(), photo()]);
+    await screen.findByRole("button", { name: "移除 账单.pdf" });
+    expect(screen.getByRole("alert")).toHaveTextContent("最多可添加 8");
+    expect(request).toHaveBeenCalledTimes(1);
+    const body = request.mock.calls[0][1]?.body;
+    if (!(body instanceof FormData)) throw new Error("必须使用表单上传。");
+    expect(body.get("draftId")).toBe("d");
+    expect(body.get("sessionId")).toBe("s");
+    expect(body.has("retain")).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "提交补充信息" }));
+    expect(props.onSend).toHaveBeenCalledWith(expect.objectContaining({ workspaceFileIds: [...ids, "ref-账单.pdf"] }));
+  },
+);
+
+it("移除最后一份原文件后提交空清单，仍需独立目标，不能沿用答案和临时位置",
+  /** 防止已取消的文件在服务端以缺失参数为由复活。 */
+  (): void => {
+    render(<ReplyComposer {...props} question={question} inheritedIds={["a"]} inheritedFiles={[{id:"a", title:"a.csv"}]}
+      rejected={{ pin: { lat: 30, lng: 110, label: "旧入口", source: "manual", crs: "wgs84" } }}/>);
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "本店原话" } });
+    fireEvent.click(screen.getByRole("button", { name: "移除 a.csv" }));
+    expect(screen.getByRole("button", { name: "提交补充信息" })).toBeDisabled();
+    const target = screen.getByRole("textbox", { name: "确认本次分析目标" });
+    expect(target).toHaveValue("");
+    fireEvent.change(target, { target: { value: "只看店内客流" } });
+    fireEvent.click(screen.getByRole("button", { name: "提交补充信息" }));
+    expect(props.onSend).toHaveBeenCalledWith(expect.objectContaining({
+      confirmedGoal: "只看店内客流", message: "只看店内客流", evidenceScope: "store", workspaceFileIds: [],
+    }));
+    expect(JSON.stringify(props.onSend.mock.calls)).not.toMatch(/旧入口|本店原话|responses|location/);
+  },
+);
+
+it("入口仅在本次答复的位置字段传递，刷新不恢复临时授权",
+  /** 未受理时允许原页面重试，不能将坐标和地点名称嵌入原问题或本地草稿。 */
+  async (): Promise<void> => {
+    const send = vi.fn<(input: UserInput) => Promise<boolean>>().mockResolvedValue(false);
+    const pin = { lat: 30, lng: 110, label: "新入口", source: "manual" as const, crs: "wgs84" as const };
+    const page = render(<ReplyComposer {...props} onSend={send} question={question} rejected={{ pin }}/>);
+    fireEvent.click(screen.getByRole("button", { name: "提交补充信息" }));
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      location: { label: pin.label, latitude: 30, longitude: 110 }, message: "请结合本轮标注的门店入口分析。",
+    }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "工作日" } });
+    expect(sessionStorage.getItem(props.storageKey) ?? "").not.toContain(pin.label);
+    page.unmount();
+    render(<ReplyComposer {...props} onSend={send} question={question}/>);
+    expect(screen.queryByText(/新入口/)).toBeNull();
+    expect(await screen.findByText(/上轮的临时补录和入口标注不会沿用/)).toBeVisible();
+  },
+);

@@ -4,6 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { chatMessageLimit, clarificationSchema, evidenceScopeSchema, responseSchema, type Clarification, type EvidenceScope } from "@/domain/b1/chat";
 import { diagnosisWindows, formatDiagnosisWindow } from "@/domain/b1/evidence";
+import { jobSchema } from "@/domain/b1/execution";
 import { supplementSchema } from "@/domain/b1/supplement";
 import { noteQuoteSchema } from "@/domain/b1/operating-note";
 import { workspaceAttachmentLimit } from "@/domain/b1/workspace";
@@ -22,9 +23,11 @@ export const submissionSchema = z.strictObject({
   message: z.string().trim().min(1).max(chatMessageLimit), sessionId: z.uuid().optional(),
   period: z.enum(["week", "lastWeek"]).optional(), asOf: z.string().optional(),
   clarificationId: z.uuid().optional(), responses: z.array(responseSchema).max(6).optional(),
+  confirmedGoal: z.string().trim().min(1).max(chatMessageLimit).optional(),
   skip: z.boolean().optional(), location: location.optional(), draftId: z.uuid().optional(),
   attachmentsOnly: z.boolean().optional(), workspaceFileIds: z.array(z.uuid()).max(workspaceAttachmentLimit).optional(),
   evidenceScope: evidenceScopeSchema.optional(), supplement: supplementSchema.optional(), captureText: noteQuoteSchema.optional(),
+  processorId: jobSchema.shape.processorId,
 });
 /** 已校验格式、尚待核验归属的经营者提交。 */
 export type Submission = z.infer<typeof submissionSchema>;
@@ -62,6 +65,8 @@ export function createClarification(input: z.infer<typeof askSchema>): Clarifica
 /** 持久化输入是执行范围的依据，浏览器投影不参与工具授权。 */
 export const contextSchema = z.strictObject({
   message: z.string(), evidenceScope: evidenceScopeSchema, files: z.array(z.uuid()), skip: z.boolean(),
+  // 仅历史输入可缺少接收方。领取时必须具有主模型的明确绑定。
+  processorId: jobSchema.shape.processorId.optional(),
   attachmentsOnly: z.boolean().optional(), captureText: noteQuoteSchema.optional(),
   location: location.optional(), original: z.string().optional(),
   replyTo: z.uuid().optional(), clarificationId: z.uuid().optional(),
@@ -74,7 +79,7 @@ type Context = z.infer<typeof contextSchema>;
 
 /** 校验每个答复所属的题目与候选项，将 ID 解析为已登记的内容，保留空答案和用户补充。 */
 function resolveResponses(
-  pending: Clarification, input: Submission, keepQuestion: boolean,
+  pending: Clarification, input: Submission, inherited: Context, narrowed: boolean, temporary: boolean,
 ): NonNullable<Context["responses"]> {
   const answers = new Map<string, z.infer<typeof responseSchema>>();
   for (const response of input.responses ?? []) {
@@ -95,14 +100,19 @@ function resolveResponses(
     }
     const text = response?.text.trim() ?? "";
     answered ||= Boolean(choices.length || text);
-    // 范围收窄时题干可能含上一轮经营数据。仅保留题号和经营者明确选择或填写的内容。
-    resolved.push({ questionId: id, position: i + 1, question: keepQuestion ? pending.questions[i] : undefined,
+    // 范围收窄时只保留本次手填内容，旧的题干与选项都可能含未授权的经营数据。
+    if (narrowed && choices.length) throw new ShopError(422, "资料范围已改变，请用文字补充，不沿用原选项。");
+    resolved.push({ questionId: id, position: i + 1, question: narrowed || temporary ? undefined : pending.questions[i],
       choiceIds: response?.choiceIds ?? [], choices, text });
   }
-  if (!input.skip && !answered && !input.supplement && !input.location && !input.workspaceFileIds?.length) {
+  const added = input.workspaceFileIds?.some(
+    /** 原清单原样提交或仅调整顺序不能代替新增资料或明确跳过。 */
+    (id: string): boolean => !inherited.files.includes(id),
+  );
+  if (!input.skip && !answered && !input.supplement && !input.location && !added && !input.confirmedGoal) {
     throw new ShopError(422, "请补充资料、回答问题或明确跳过。");
   }
-  return resolved;
+  return narrowed && !answered ? [] : resolved;
 }
 
 /** 仅在当前会话消费尚有效的追问。授权收窄后不把旧的门店上下文带入仅附件轮次。 */
@@ -110,26 +120,40 @@ export function effectiveInput(
   db: DatabaseSync, session: string, scope: string, input: Submission, pending: Clarification | null,
 ): Context {
   const files = new Set(input.workspaceFileIds);
+  if (files.size !== (input.workspaceFileIds?.length ?? 0)) throw new ShopError(422, "不能重复选择同一文件版本。");
   if (isGroupScope(scope) && (files.size || input.location || input.draftId || input.attachmentsOnly || input.evidenceScope === "selectedFiles")) {
     throw new ShopError(422, "所有门店只支持经营数据问答。");
   }
-  if (input.skip && (files.size || input.location || input.responses?.length)) throw new ShopError(422, "跳过时不能同时提交答复。");
+  if (input.skip && (input.workspaceFileIds || input.location || input.responses?.length || input.attachmentsOnly)) throw new ShopError(422, "跳过时不能同时提交答复。");
   if (!input.clarificationId && (input.responses || input.skip)) throw new ShopError(409, "请选择当前会话的追问。");
   const valid = pending && Date.parse(pending.expiresAt) > Date.now() ? pending : null;
   if ((valid?.id ?? undefined) !== input.clarificationId) throw new ShopError(409, "请刷新会话，核对当前待回答的问题。");
   let inherited: Context | undefined, replyTo: string | undefined;
+  let temporary = false;
   if (valid) {
-    const previous = db.prepare("SELECT id,input FROM b1_runs WHERE session=? AND status='waiting' ORDER BY seq DESC LIMIT 1").get(session);
+    const previous = db.prepare(`SELECT id,input,EXISTS(SELECT 1 FROM b1_run_results
+      WHERE run=r.id AND operation='supplement' AND json_extract(parameters,'$.saveToShop')=0) temporary
+      FROM b1_runs r WHERE session=? AND status='waiting' ORDER BY seq DESC LIMIT 1`).get(session);
     if (!previous) throw new ShopError(409, "找不到对应的原问题。");
     replyTo = String(previous.id);
     inherited = contextSchema.parse(JSON.parse(String(previous.input)));
+    // 题干可能复述本轮限定的标注或补录。续答只传经营者主动选中或手填的信息。
+    temporary = Boolean(inherited.location || previous.temporary);
   }
   const evidenceScope: EvidenceScope = input.evidenceScope ??
     (input.workspaceFileIds?.length ? "selectedFiles" : inherited?.evidenceScope ?? "store");
   if (inherited?.evidenceScope === "selectedFiles" && evidenceScope === "store") throw new ShopError(403, "续答不能扩大原有资料范围。");
   const keep = inherited?.evidenceScope === evidenceScope ? inherited : undefined;
-  for (const id of keep?.files ?? []) files.add(id);
-  if (files.size > workspaceAttachmentLimit) throw new ShopError(422, "选中的文件过多，请减少后重试。");
+  // 显式清单就是本次选择的完整顺序。只在未提交清单且范围不变时继承原顺序。
+  if (!input.workspaceFileIds) for (const id of keep?.files ?? []) files.add(id);
+  const narrowed = !!inherited && (!keep || inherited.files.some(
+    /** 删除或替换版本也会使旧回答中的依据失效。 */
+    (id: string): boolean => !files.has(id),
+  ));
+  if (narrowed && (input.skip || input.attachmentsOnly || !input.confirmedGoal)) {
+    throw new ShopError(422, "资料范围已改变，请确认这次要继续分析的问题。");
+  }
+  if (!narrowed && input.confirmedGoal) throw new ShopError(422, "只有收窄资料范围时才能重新确认问题。");
   if (evidenceScope === "selectedFiles" && (!files.size || input.location)) throw new ShopError(422, "仅用附件时请选取文件并移除定位。");
   if (input.attachmentsOnly && !files.size) throw new ShopError(422, "请先选择本轮资料。");
   if ((input.supplement || input.captureText) &&
@@ -139,12 +163,18 @@ export function effectiveInput(
   if (input.captureText && (!input.message.includes(input.captureText) || input.supplement?.saveToShop === false)) {
     throw new ShopError(422, "请核对允许整理的原话，不能与仅本轮补录同时提交。");
   }
+  const replies = valid && inherited ? resolveResponses(valid, input, inherited, narrowed, temporary) : undefined;
+  // 收窄后的气泡可能仍由旧选项拼成。只接受新确认的目标与本次手填的答复。
+  if (narrowed && input.message !== input.confirmedGoal && !replies?.some(
+    /** 确保消息没有附带未重新授权的选项文本。 */
+    (reply: NonNullable<Context["responses"]>[number]): boolean => reply.text === input.message,
+  )) throw new ShopError(422, "请只提交本次确认的目标或手填答复。");
   return {
-    captureText: input.captureText, attachmentsOnly: input.attachmentsOnly,
+    captureText: input.captureText, attachmentsOnly: input.attachmentsOnly, processorId: input.processorId,
     message: input.message, evidenceScope, files: [...files], skip: Boolean(input.skip),
-    location: input.location ?? keep?.location,
-    replyTo, clarificationId: valid?.id, original: keep?.original ?? keep?.message,
-    responses: valid ? [...(keep?.responses ?? []), ...resolveResponses(valid, input, Boolean(keep))].slice(-18) : undefined,
+    location: input.location,
+    replyTo, clarificationId: valid?.id, original: input.confirmedGoal ?? keep?.original ?? keep?.message,
+    responses: replies?.length ? [...(narrowed ? [] : keep?.responses ?? []), ...replies].slice(-18) : undefined,
   };
 }
 
@@ -181,8 +211,9 @@ function previousContext(db: DatabaseSync, run: Run, input: Context): {
 }
 
 /** 临时线程只接收必要的授权事实与问题。既往对话正文和工具结果不作为开发者指令。 */
-export function executionInput(db: DatabaseSync, run: Run): { prompt: string; instructions: string } {
+export function executionInput(db: DatabaseSync, run: Run): Pick<z.infer<typeof jobSchema>, "prompt" | "instructions" | "processorId"> {
   const input = contextSchema.parse(JSON.parse(run.input));
+  if (!input.processorId) throw new ShopError(409, "缺少主模型接收方，请重新提交。");
   const windows = diagnosisWindows(run.period, new Date(run.as_of));
   const files = input.files.length ? runFiles(db, run.owner, run.scope, run.session, run.turn_id) : [];
   if (files.length !== input.files.length) throw new ShopError(410, "选中的资料版本已失效。");
@@ -202,8 +233,13 @@ export function executionInput(db: DatabaseSync, run: Run): { prompt: string; in
   );
   const prompt = JSON.stringify({
     本轮补录: supplementPrompt(db, run.id),
-    ...previousContext(db, run, input), 问题: input.original ?? input.message, 本轮补充: input.original ? input.message : undefined,
+    ...previousContext(db, run, input), 问题: input.original ?? input.message,
+    本轮补充: input.original && input.original !== input.message ? input.message : undefined,
     已回答: responses, 已跳过: input.skip, 经营者标注: input.location, 选中文件: files,
+    仅供预览未附画面: files.some(
+      /** 图片目录只代表选中的原件，模型当前仅收到文字。 */
+      (file: typeof files[number]): boolean => file.mime.startsWith("image/"),
+    ) || undefined,
   });
-  return { prompt, instructions };
+  return { prompt, instructions, processorId: input.processorId };
 }

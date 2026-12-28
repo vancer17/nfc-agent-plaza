@@ -101,12 +101,17 @@ const metric = metricFields.refine(
   "请按指标类型指定所需列和状态。",
 );
 
-/** 一个数据集引用只对应一页，描述工具不接受任意字段名。 */
-export const describeDatasetSchema = z.strictObject({
+/** 一个数据集引用只对应一页。 */
+const dataset = z.strictObject({
   datasetId: z.uuid().describe("本轮打开工作表时返回的数据集编号。"),
 });
 
-const aggregationFields = describeDatasetSchema.extend({
+/** 默认只描述字段，只有指定的少量列可以回传短样本。 */
+export const describeDatasetSchema = dataset.extend({
+  sampleFields: z.array(field).min(1).max(3).optional().describe("需核对原始取值时指定最多三列，仅返回前三行短样本。"),
+});
+
+const aggregationFields = dataset.extend({
   metric,
   groupBy: z.array(field).max(2).optional().describe("按一到两个列编号分组，省略时只给总计。"),
   includeTotals: z.boolean().optional().describe("分组时是否同时计算全表总计，默认是。"),

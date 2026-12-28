@@ -1,5 +1,6 @@
 // @vitest-environment node
 /** B1 真实路由与临时门店库联测。仅替换登录上下文，验证授权、受理、追问、失租及断线恢复。 */
+import { fixtureProcessorId } from "@/test/b1-processor";
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,6 +26,7 @@ import { shareWorkspaceItem, getWorkspaceItem, insertWorkspaceNote, workspaceSch
 import { deleteHistory, historyDetail } from "./history";
 import { findRun } from "./chat-runs";
 import { claimJob } from "./chat-execution";
+import { diagnosisCapabilities } from "./capabilities";
 import { seedSupplement } from "@/test/b1-supplement";
 import { cleanupSnapshots } from "./run-snapshot";
 import { guardChatEvents } from "./chat-events-http";
@@ -36,7 +38,7 @@ vi.mock("@/server/merchant-context",
 );
 
 const owner = "runs-owner", base = "https://example.test", token = randomBytes(32).toString("hex");
-let dir: string, shop: string;
+let dir: string, shop: string, processorId: string;
 beforeEach(
   /** 每例独立初始化业务库，不加载本机模型或经营数据。 */
   (): void => {
@@ -44,6 +46,7 @@ beforeEach(
     vi.stubEnv("SHOP_DATA_DIR", dir);
     vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
     vi.stubEnv("B1_WORKER_TOKEN", token);
+    processorId = fixtureProcessorId();
     shop = createShop(owner, { name: "一店样本", category: "hotel" }).merchant.id;
   },
 );
@@ -68,9 +71,9 @@ function seedNote(note: Parameters<typeof insertWorkspaceNote>[3]): { id: string
 }
 
 /** 组装来自工作台页面的请求，默认按一次独立提交分配业务编号。 */
-function req(path: string, method = "GET", data?: object, requestId: string = randomUUID()): Request {
+function req(path: string, method: string = "GET", data?: object, requestId: string = randomUUID()): Request {
   return new Request(base + path, { method, headers: { Origin: base, "X-B1-Request-Id": requestId },
-    body: data && JSON.stringify(data) });
+    body: data && JSON.stringify("message" in data ? { processorId, ...data } : data) });
 }
 
 /** 在指定门店下提交问题，使用真实路由校验受理格式。 */
@@ -319,12 +322,13 @@ it("带文件只答第二题，保持题目和选项归属，不继承上一轮�
       new File(["预约数\n173\n"], "本期预约.csv", { type: "text/csv" }), "session", randomUUID());
     const hidden = await saveWorkspaceUpload(owner, shop, { sessionId },
       new File(["会员专属"], "未选.csv", { type: "text/csv" }), "session", randomUUID());
-    const input = { sessionId, message: "线上，只看午市", clarificationId: pending.id,
+    const input = { sessionId, message: "只看午市", clarificationId: pending.id, confirmedGoal: "统计预约数",
       workspaceFileIds: [file.id], evidenceScope: "selectedFiles", attachmentsOnly: false };
-    const response = { questionId: pending.questionIds[1], text: "只看午市", choiceIds: [pending.choiceIds[1][0]] };
+    const response = { questionId: pending.questionIds[1], text: "只看午市", choiceIds: [] };
     const ctx = { params: Promise.resolve({ id: shop }) };
     for (const extra of [{ responses: [response, response] }, { responses: [{ ...response, choiceIds: pending.choiceIds[0] }] },
-      { skip: true }, { responses: [{ ...response, questionId: randomUUID() }] }]) {
+      { skip: true }, { responses: [{ ...response, questionId: randomUUID() }] }, { confirmedGoal: undefined },
+      { responses: [{ ...response, choiceIds: [pending.choiceIds[1][0]] }] }]) {
       expect((await POST(req("/", "POST", { ...input, ...extra }), ctx)).status).toBe(422);
     }
     const submission = { ...input, responses: [response] };
@@ -333,10 +337,11 @@ it("带文件只答第二题，保持题目和选项归属，不继承上一轮�
     const job = await claim();
     expect(job.instructions).not.toMatch(/86753|54321|本期预约\.csv|只看午市/);
     expect(job.prompt).toContain("本期预约.csv");
+    expect(JSON.parse(job.prompt).问题).toBe("统计预约数");
     expect(job.prompt).not.toMatch(/86753|54321|未选.csv|会员专属/);
     expect(JSON.parse(job.prompt).已回答).toEqual([
       { position: 1, choices: [], text: "" },
-      { position: 2, choices: ["线上"], text: "只看午市" },
+      { position: 2, choices: [], text: "只看午市" },
     ]);
     const tools = await tool(job.access);
     expect(tools).toContain("open_workspace_file");
@@ -346,7 +351,10 @@ it("带文件只答第二题，保持题目和选项归属，不继承上一轮�
     const catalog = await tool(job.access, "open_workspace_file", { id: file.id });
     const page = z.object({ data: z.object({ sheets: z.array(z.object({ datasetId: z.uuid() })) }) }).parse(JSON.parse(catalog));
     const { datasetId } = page.data.sheets[0];
-    expect(await tool(job.access, "describe_dataset", { datasetId })).toContain("173");
+    const fields = await tool(job.access, "describe_dataset", { datasetId });
+    expect(JSON.parse(fields).data).not.toHaveProperty("sample");
+    expect(JSON.parse(await tool(job.access, "describe_dataset", { datasetId, sampleFields: ["c1"] })).data.sample)
+      .toEqual([{ c1: "173" }]);
     expect(await tool(job.access, "get_business_records")).not.toContain("经营者填报");
     await report(job, 2, done);
     const detail = historyDetail(owner, shop, sessionId);
@@ -376,6 +384,8 @@ it("草稿版本与追问同时绑定，跳过保留原问题和选中文件且�
     const ctx = { params: Promise.resolve({ id: shop }) };
     expect((await POST(req("/", "POST", { ...next, evidenceScope: "store" }), ctx)).status).toBe(403);
     expect((await POST(req("/", "POST", { ...next, message: "跳过", skip: false }), ctx)).status).toBe(422);
+    const empty = { ...next, skip: false, workspaceFileIds: [file.id], responses: [] };
+    expect((await POST(req("/", "POST", empty), ctx)).status).toBe(422);
     expect((await accept(next)).workspaceFileIds).toEqual([file.id]);
     const job = await claim();
     expect(JSON.parse(job.prompt)).toMatchObject({ 问题: "只看预约表", 本轮补充: next.message, 已跳过: true });
@@ -459,6 +469,7 @@ it("仅附件通过真实 MCP 核对第二页取消率，复用同轮结果并�
     const { datasetId } = catalog.data.sheets[1];
     const fields = await tool(job.access, "describe_dataset", { datasetId });
     expect(fields).toContain("渠道");
+    expect(JSON.parse(fields).data).not.toHaveProperty("sample");
     expect(fields).not.toMatch(/982671|98765|892317/);
     const args = { datasetId, periodField: "c1", groupBy: ["c2"], metric: { kind: "ratioOfSums", numerator: "c4", denominator: "c3" } };
     const result = await tool(job.access, "compare_periods", args, "compare");
@@ -730,5 +741,134 @@ it("同轮保留待确认笔记和独立经营报告，未保存补录不进入�
     expect(first).toContain("27193");
     expect(first).not.toContain("51234");
     expect(await (await getReport(req(links[1]), ctx)).text()).toContain("51234");
+  },
+);
+
+it("主模型接收方在受理和领取时复核，变更端点不允许已提交资料发往新地址",
+  /** 保持域名和模型不变，只修改处理路径。旧请求键仍可查到原回执，新的派发不能复用旧确认。 */
+  async (): Promise<void> => {
+    vi.stubEnv("B1_RESPONSES_MODEL", "fixture-model");
+    vi.stubEnv("B1_RESPONSES_URL", "https://fixture.test/first");
+    const processorId = diagnosisCapabilities(shop).processor?.id;
+    const question = { message: "分析授权的本店资料", processorId };
+    const ctx = { params: Promise.resolve({ id: shop }) };
+    expect((await POST(req("/", "POST", { message: question.message, processorId: undefined }), ctx)).status).toBe(422);
+    const admitted = await accept(question);
+    vi.stubEnv("B1_RESPONSES_URL", "https://fixture.test/second");
+    expect(await accept(question, admitted.requestId)).toEqual(admitted);
+    expect(claimJob()).toBeNull();
+    expect(historyDetail(owner, shop, admitted.sessionId).turns[0].errorCode).toBe("processor_changed");
+    expect((await POST(req("/", "POST", question), ctx)).status).toBe(409);
+  },
+);
+
+it.each(["store", "selectedFiles"])("图片在 %s 范围内仅供预览，旧授权、口头请求和缓存均不能打开识别",
+  /** 即使站点有其他业务的视觉配置和旧识别结果，也不能通过资料、评价或照片工具读取图片内容。 */
+  async (evidenceScope: string): Promise<void> => {
+    vi.stubEnv("B1_VISION_API_KEY", "other-service");
+    const draftId = randomUUID();
+    const file = await saveWorkspaceUpload(owner, shop, { draftId }, new File(["仅本人可见"], "原件.jpg"), "session", randomUUID());
+    const body = { draftId, message: "同意发送照片", workspaceFileIds: [file.id], evidenceScope };
+    const ctx = { params: Promise.resolve({ id: shop }) };
+    const photoInspection = { recipientId: "1".repeat(64), fileIds: [file.id] };
+    expect((await POST(req("/", "POST", { ...body, photoInspection }), ctx)).status).toBe(422);
+    withShopDb(
+      /** 模拟旧版已经创建的识别缓存，验证目录和工具均不会复用。 */
+      (db: DatabaseSync): void => {
+        db.exec("CREATE TABLE b1_photo_versions(file TEXT PRIMARY KEY, image BLOB NOT NULL, result TEXT)");
+        db.prepare("INSERT INTO b1_photo_versions VALUES(?,?,?)").run(file.id, Buffer.from("图片内容"), "历史缓存");
+      },
+    );
+    const run = await accept(body);
+    const job = await claim();
+    expect(job.prompt).toContain("原件.jpg");
+    expect(job.prompt).not.toMatch(/仅本人可见|历史缓存/);
+    expect(await tool(job.access)).not.toContain("inspect_field_photo");
+    await report(job, 1, started);
+    const args = { id: file.id };
+    expect(await tool(job.access, "inspect_field_photo", args)).not.toMatch(/仅本人可见|历史缓存/);
+    expect(await tool(job.access, "open_workspace_file", args)).toContain("仅支持在资料区预览");
+    expect(await tool(job.access, "read_review_samples", args)).not.toMatch(/仅本人可见|历史缓存/);
+    expect(await tool(job.access, "cite_sources", { ids: [file.id] })).toContain("只能引用");
+    await report(job, 2, done);
+    expect(historyDetail(owner, shop, run.sessionId).turns[0].sources).toMatchObject([
+      { fileId: file.id, stage: "provided", summary: expect.stringContaining("仅供预览") },
+    ]);
+  },
+);
+
+it("最终清单决定续答文件顺序、容量和删除，拒绝后的草稿和原追问仍能继续",
+  /** 先补件至八份，再移除一项并重新确认目标。检查实际派发内容和 MCP 访问权。 */
+  async (): Promise<void> => {
+    const draft = randomUUID();
+    const first = await saveWorkspaceUpload(owner, shop, { draftId: draft },
+      new File(["原文件"], "1.txt"), "session", randomUUID());
+    const { run, pending } = await waiting({ message: "按顺序核对文件", draftId: draft, workspaceFileIds: [first.id] });
+    const { sessionId } = run, draftId = randomUUID();
+    const files = [first.id];
+    for (let i = 2; i <= 9; i++) {
+      const item = await saveWorkspaceUpload(owner, shop, { sessionId, draftId },
+        new File(["内容" + i], i + ".txt"), "session", randomUUID());
+      files.push(item.id);
+    }
+    const input = { sessionId, draftId, clarificationId: pending.id, evidenceScope: "selectedFiles", message: "补充附件" };
+    const ctx = { params: Promise.resolve({ id: shop }) };
+    for (const workspaceFileIds of [files, [first.id, first.id], files.slice(1, 4)]) {
+      expect((await POST(req("/", "POST", { ...input, workspaceFileIds }), ctx)).status).toBe(422);
+    }
+    const selected = files.slice(0, 8);
+    const accepted = await accept({ ...input, workspaceFileIds: selected });
+    expect(accepted.original).toBe("按顺序核对文件");
+    expect(accepted.workspaceFileIds).toEqual(selected);
+    expect(
+      /** 受理后会话不能取回未选中的第九份暂存件。 */
+      (): void => { getWorkspaceItem(owner, shop, { sessionId }, files[8]); },
+    ).toThrow("找不到这份资料");
+    const job = await claim();
+    expect(JSON.parse(job.prompt).选中文件).toMatchObject(selected.map(
+      /** 每个显示位置都应对应同一份不可变原件。 */
+      (id: string): { id: string } => ({ id }),
+    ));
+    await report(job, 1, started);
+    expect(await tool(job.access, clarificationTool, ask)).toContain("等待经营者");
+    const next = clarificationSchema.parse(historyDetail(owner, shop, sessionId).turns.at(-1)?.clarification);
+    const reply = { sessionId, message: "只看第二份", confirmedGoal: "只看第二份", clarificationId: next.id,
+      workspaceFileIds: [files[1]], evidenceScope: "selectedFiles" };
+    const limited = await accept(reply);
+    expect(limited.original).toBe(reply.confirmedGoal);
+    const last = await claim();
+    expect(last.prompt).not.toMatch(/1\.txt|按顺序核对文件|54321/);
+    expect(last.prompt).toContain("2.txt");
+    await report(last, 1, started);
+    expect(await tool(last.access, "open_workspace_file", { id: first.id })).toContain("请选择本轮授权");
+    await report(last, 2, done);
+  },
+);
+
+it.each(["跳过", "续答", "重新选择"])("临时入口和仅本轮补录在%s时不从追问题干或历史回执继承",
+  /** 仅在主动重新提交时生成新的本轮依据，普通下一问也不继承临时资料。 */
+  async (action: string): Promise<void> => {
+    const location = { label: "临时南入口", latitude: 30.45678, longitude: 120.12345 };
+    const supplement = { scope: "本店", estimated: false, saveToShop: false, metrics: [{ metric: "revenue", current: 27193 }] };
+    const { run, pending } = await waiting({ message: "比较本周经营状况", location, supplement });
+    const reply = { sessionId: run.sessionId, clarificationId: pending.id, message: "继续分析",
+      ...(action === "跳过" ? { skip: true } : { responses: [{ questionId: pending.questionIds[0], text: "午市", choiceIds: [] }] }),
+      ...(action === "重新选择" ? { location, supplement } : {}) };
+    const accepted = await accept(reply);
+    expect(await accept(reply, accepted.requestId)).toEqual(accepted);
+    const job = await claim();
+    expect(job.prompt).not.toContain("54321");
+    if (action === "重新选择") {
+      expect(job.prompt).toContain("27193");
+      expect(JSON.parse(job.prompt).经营者标注).toEqual(location);
+    } else expect(job.prompt).not.toMatch(/27193|临时南入口|30\.45678/);
+    await report(job, 1, started);
+    await report(job, 2, done);
+    await accept({ sessionId: run.sessionId, message: "核对周末" });
+    const next = await claim();
+    expect(next.prompt).not.toMatch(/27193|临时南入口|30\.45678/);
+    await report(next, 1, started);
+    expect(await tool(next.access, "get_business_records")).not.toContain("27193");
+    await report(next, 2, done);
   },
 );
