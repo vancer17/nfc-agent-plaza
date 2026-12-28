@@ -87,6 +87,7 @@ class ComposeTests(unittest.TestCase):
         self.assertFalse(worker.get("privileged"))
         self.assertIn("no-new-privileges:true", worker["security_opt"])
         self.assertIn("seccomp=./config/b1-worker-seccomp.json", worker["security_opt"])
+        self.assertIn("apparmor=plaza-b1-worker", worker["security_opt"])
         self.assertTrue(all(item["read_only"] for item in worker["volumes"]))
         self.assertEqual({Path(item["source"]).name for item in worker["volumes"]}, {"b1-worker.env", "b1-worker.json"})
         self.assertTrue(worker["healthcheck"])

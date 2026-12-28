@@ -88,7 +88,8 @@ def _signature(spec: dict[str, Any], name: str, data: dict[str, Any]) -> str:
     if name in {"web", "b1-worker"}:
         digest.update(spec["image"].encode())
     if name == "b1-worker":
-        digest.update((ROOT / "deploy/config/b1-worker-seccomp.json").read_bytes())
+        for policy in ("b1-worker-seccomp.json", "b1-worker.apparmor"):
+            digest.update((ROOT / "deploy/config" / policy).read_bytes())
     for mount in spec.get("volumes", []):
         if mount["type"] != "bind":
             continue
@@ -142,6 +143,7 @@ def _publish(args: argparse.Namespace, config: Path, secrets: Path, state: Path,
         _run(["docker", "run", "--rm", "--pull", "never", "--network", "none", "--user", worker["user"],
               "--read-only", "--cap-drop", "ALL", "--pids-limit", str(worker["pids_limit"]),
               "--tmpfs", worker["tmpfs"][0], "--security-opt", "no-new-privileges",
+              "--security-opt", "apparmor=plaza-b1-worker",
               "--security-opt", f"seccomp={ROOT}/deploy/config/b1-worker-seccomp.json", worker["image"], "--probe"], 45)
     # 在回环监听器启动前核对端口归属，旧栈在线时只允许迁移预演。
     running = set(_run(command + ["ps", "--services", "--status", "running"], capture=True).splitlines())

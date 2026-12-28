@@ -481,6 +481,8 @@ services:
       - no-new-privileges:true
       # 允许无特权用户命名空间中的 bubblewrap 建立隔离挂载，未列出的系统调用默认拒绝。
       - seccomp=./config/b1-worker-seccomp.json
+      # 启用了 AppArmor 的主机须先加载随版本发布的同名策略。
+      - apparmor=plaza-b1-worker
     logging: *default-logging
     environment:
       TZ: ${PLAZA_TZ:-Asia/Shanghai}
