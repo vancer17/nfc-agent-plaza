@@ -94,3 +94,21 @@ npm run test:e2e -- e2e/b2.spec.ts e2e/b-end.spec.ts e2e/a1.spec.ts
 ```
 
 核对跟随与恢复偏好、非连续星级与无评分组合、全选和清空、快速点选与失败回退、范围外草稿、后台起草、敏感反馈隔离、行内与批量审核、撤销、长列表滚动和翻页、导入定位、编辑同步、改写和跨窗口读取。复制后检查剪贴板与当前草稿是否一致，确认复制、实际回复和处理进展分别记录。模型故障时应保留原稿与补充内容。浏览器测试替身用于验证页面和数据流，真实模型的语气和事实准确性需另用获授权的样本核查。
+
+### 合成评价回放
+
+`src/server/b2/reply-flow.test.ts` 覆盖详情改写、A1 自动起草和同店批次。测试在临时 SQLite 库注册商家，经过实际路由或后台执行器、模型 SDK 和独立审校，只有供应商使用本机回环替身。`test/fixtures/b2-reply.ts` 提供 8 组共 40 条合成评价，每条在单独的门店回放。
+
+```bash
+B2_EVAL_REPORT=1 npm test -- src/server/b2/reply-evaluation.test.ts --disableConsoleIntercept
+```
+
+从控制台的 `[B2] 评测目录` 打开临时目录中的 `metrics.json`。每条记录包含消息路由耗时、交付结果、人工核实标记和逐次模型调用。请求体、消息和工具声明按 UTF-8 字节计量。工具请求名来自供应商响应，工具回执数按后续模型输入中新出现的调用编号去重。回环替身返回固定正文，耗时只反映本机测试链路，用量留空。
+
+仅在已获授权并确认预算后运行真实模型。先通过安全的环境变量注入方式提供 `B2_LLM_BASE_URL`（HTTPS）、`B2_LLM_API_KEY` 和 `B2_LLM_MODEL`。测试不回退到共享密钥。下例只发送一条合成评价，可能产生多次计费调用。
+
+```bash
+B2_LIVE_TEST=1 B2_EVAL_SAMPLE=short-plain npm test -- src/server/b2/reply-evaluation.test.ts -t '真实供应商' --disableConsoleIntercept
+```
+
+`B2_EVAL_SAMPLE` 接受样本编号或显式的 `all`。真实评测另生成打乱顺序的 `review.json`，只将该文件交给盲评者，按卡号与指标配对。核对事实、承诺、隐私和核实需求，标注可直接采用、需轻改、需重写或不可交付。供应商未返回的 Token 用量记为空值，缓存命中量已计入输入量。评测文件保存在仓库外，用完后删除。
