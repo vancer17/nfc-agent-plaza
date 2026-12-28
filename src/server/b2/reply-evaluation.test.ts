@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { z } from "zod";
 import { POST as send } from "@/app/api/b2/tasks/[id]/messages/route";
-import { b2ReviewFlag, EMPTY_B2_FACTS, type B2Task } from "@/domain/b2/schema";
+import { b2ReviewFlag, EMPTY_B2_FACTS, type B2SendMessage } from "@/domain/b2/schema";
 import { recordVisit } from "@/server/shops/activity";
 import { b2Post, openB2Shop, setupB2Baseline } from "@/test/b2-baseline";
 import { b2ReplySamples, type B2ReplySample } from "../../../test/fixtures/b2-reply";
@@ -19,8 +19,8 @@ import {
   beginB2Run, createB2Task, failB2Run, getB2Task, importB2Reviews, patchB2Task, saveB2Preferences,
 } from "./repository";
 
-/** 每次用实际入口保存样本，只投影业务字段，评测标注与样本编号留在本地。 */
-function prepareTask(owner: string, sample: B2ReplySample): B2Task {
+/** 通过真实仓储建立样本，返回详情端本轮要发送的操作。评测标注与样本编号留在本地。 */
+function prepareTask(owner: string, sample: B2ReplySample): { taskId: string; command: B2SendMessage } {
   const shop = openB2Shop(owner);
   const shopId = shop.merchant.id;
   saveB2Preferences(owner, {
@@ -54,12 +54,18 @@ function prepareTask(owner: string, sample: B2ReplySample): B2Task {
   if (sample.draft) {
     task = patchB2Task(owner, task.id, { action: "save_draft", revision: task.revision, draft: sample.draft });
   }
-  if (sample.failedMessage) {
-    const pending = beginB2Run(owner, task.id, { revision: task.revision, message: sample.failedMessage });
+  if (sample.failedMessage !== undefined) {
+    const pending = beginB2Run(owner, task.id, { action: "revise", revision: task.revision, message: sample.failedMessage });
     if (!pending.run) throw new Error("未能建立上次请求的运行记录");
     task = failB2Run(owner, task.id, pending.run.id, "上次改写未能完成。");
+    if (!task.request) throw new Error("未能取得失败请求的重试凭证");
+    return { taskId: task.id, command: { action: "retry", revision: task.revision, requestId: task.request.id } };
   }
-  return task;
+  const { id: taskId, revision } = task;
+  const command: B2SendMessage = sample.message === undefined
+    ? { action: "draft", revision }
+    : { action: "revise", revision, message: sample.message };
+  return { taskId, command };
 }
 
 // 保留完整的工具描述和参数 Schema，否则统计值只包含工具名称。
@@ -169,28 +175,26 @@ async function evaluate(samples: readonly B2ReplySample[], live: boolean): Promi
   const metrics = [];
   const reviews = [];
   for (const sample of samples) {
-    const task = prepareTask(owner, sample);
-    const path = "tasks/" + task.id + "/messages";
-    const message = sample.message ?? "请直接起草完整的商家回复。";
-    const request = b2Post(cookie, path, { revision: task.revision, message });
+    const { taskId, command } = prepareTask(owner, sample);
+    const request = b2Post(cookie, "tasks/" + taskId + "/messages", command);
     const steps = observeCalls(config.baseUrl, live, sample);
     const started = performance.now();
     let response: Response;
     try {
-      response = await send(request, { params: Promise.resolve({ id: task.id }) });
+      response = await send(request, { params: Promise.resolve({ id: taskId }) });
     } finally {
       vi.unstubAllGlobals();
     }
     const durationMs = Math.round(performance.now() - started);
-    const current = getB2Task(owner, task.id);
+    const current = getB2Task(owner, taskId);
     const delivered = response.ok && !current.run && !current.runError && !!current.draft.trim();
-    const { id, group, check, needsHuman, ...material } = sample;
+    const { id, group, check, needsHuman, failedMessage, message, ...material } = sample;
     const card = randomUUID();
     metrics.push({
       card, id, group, durationMs, status: response.status, delivered, steps,
       expectedHuman: needsHuman, flagged: delivered ? !!b2ReviewFlag(current) : null,
     });
-    if (live) reviews.push({ card, material: { ...material, message }, check, reply: delivered ? current.draft : null });
+    if (live) reviews.push({ card, material: { ...material, message: failedMessage ?? message }, check, reply: delivered ? current.draft : null });
   }
   if (live || process.env.B2_EVAL_REPORT === "1") {
     const root = await mkdtemp(join(tmpdir(), "b2-evaluation-"));

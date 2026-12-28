@@ -7,9 +7,10 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import {
-  B2_PAGE_SIZE, b2CanBatch, b2CreateTaskSchema, b2GenerationResultSchema, b2ReviewSchema,
+  B2_PAGE_SIZE, b2CanBatch, b2CreateTaskSchema, b2GenerationResultSchema, b2RequestMessage, b2RequestSchema, b2ReviewSchema,
   b2SavePreferencesSchema, b2SendMessageSchema, b2Status, b2TaskPatchSchema, EMPTY_B2_FACTS, EMPTY_B2_PREFERENCES,
-  type B2Filters, type B2ImportRow, type B2GenerationResult, type B2Preferences, type B2Review, type B2Task, type B2Workspace,
+  type B2Filters, type B2ImportRow, type B2GenerationResult, type B2Message, type B2Preferences, type B2Request,
+  type B2Review, type B2SendMessage, type B2Task, type B2Workspace,
 } from "@/domain/b2/schema";
 import type { ShopConfig } from "@/domain/shops";
 import { activeBatchProgress, ensureBatchTable, syncBatchOutcome } from "./batch-progress";
@@ -24,6 +25,8 @@ import type { B2GenerationInput } from "./generate";
 
 /** 过期的人工运行可以重试，自动运行由调度器按尝试次数恢复。 */
 export const B2_RUN_LEASE_MS = 120_000;
+/** 商家输入、回复说明和错误共用原有的单任务消息上限。 */
+const MAX_MESSAGES = 160;
 const EXPIRED_MESSAGE = "上次生成未能完成，已保留草稿和补充内容，可以重试。";
 
 /** 允许在 A1 已有数据库事务里初始化 B2，旧预演记录不迁移、不删除。 */
@@ -70,9 +73,12 @@ export function saveTask(db: DatabaseSync, owner: string, task: B2Task, generate
   syncBatchOutcome(db, task, generated);
 }
 
-/** 旧版人工回复仅在正文未改时保留时间，可补全当时快照；旧版文案确认不推断为采纳。 */
+/** 补齐历史任务的快照。缺失、损坏或指向其他任务的请求不具备重试资格。 */
 export function storedTask(payload: string): B2Task {
   const task = JSON.parse(payload) as B2Task;
+  const request = task.request && b2RequestSchema.safeParse(task.request);
+  if (!request?.success || ("messageId" in request.data && !b2RequestMessage(task)) ||
+      ("shortcut" in request.data && !task.draft.trim())) task.request = null;
   return {
     ...task, decision: task.decision ?? null, automation: task.automation ?? null,
     copiedDraftVersion: task.copiedDraftVersion === undefined ? (task.copiedAt ? task.draftVersion : null) : task.copiedDraftVersion,
@@ -121,8 +127,24 @@ function clearAnalysis(task: B2Task): void {
 /** 人工编辑和主动停止均使排队、重试以及迟到的结果失效。 */
 export function stopRun(task: B2Task): void {
   task.run = null;
+  task.request = null;
   task.runError = null;
   task.automation = null;
+}
+
+/** 商家原话优先占用剩余空间，满额时仍在任务上单独保存最新说明或错误。 */
+function appendAssistantMessage(task: B2Task, kind: B2Message["kind"], content: string): void {
+  if (!content || task.messages.length >= MAX_MESSAGES) return;
+  task.messages.push({ id: randomUUID(), role: "assistant", kind, content, createdAt: new Date().toISOString() });
+}
+
+/** 终止一次执行，仅为仍可重试的手动失败保留请求。调用方在原事务中递增版本并落库。 */
+export function recordB2Failure(task: B2Task, message: string): void {
+  const request = task.automation ? null : task.request;
+  stopRun(task);
+  task.runError = message;
+  appendAssistantMessage(task, "error", message);
+  if (b2Status(task) === "failed" && task.messages.length < MAX_MESSAGES) task.request = request;
 }
 
 /** 手动运行从启动时间算起。损坏的时间不能让旧任务无限期占用编辑权。 */
@@ -149,20 +171,18 @@ export function activeB2Run(
   const task = findB2Task(db, owner, id);
   if (!task?.run || task.run.id !== runId || !matchesB2Batch(db, task)) return null;
   if (expected && (task.shopId !== expected.shopId || task.review.id !== expected.review.id ||
-      task.automation?.batchId !== expected.automation?.batchId)) return null;
-  // 只有已领取的后台运行才把 nextAt 作为截止时刻，排队和退避任务没有运行编号。
+      task.automation?.batchId !== expected.automation?.batchId || !isDeepStrictEqual(task.request, expected.request))) return null;
+  // 已领取的后台任务按 nextAt 到期。手动执行必须持有完整请求，损坏时不能降级为普通起草。
   if (task.automation) {
-    if (!Number.isFinite(task.automation.nextAt) || Date.now() >= task.automation.nextAt) return null;
-  } else if (isExpiredManualRun(task)) return null;
+    if (task.request || !Number.isFinite(task.automation.nextAt) || Date.now() >= task.automation.nextAt) return null;
+  } else if (!task.request || isExpiredManualRun(task)) return null;
   return task;
 }
 
-/** 读取时恢复过期的手工运行；保留商家输入，不伪造模型正文。 */
+/** 读取时恢复过期的手工运行，保留原请求与商家输入。 */
 function recoverExpired(db: DatabaseSync, owner: string, task: B2Task): B2Task {
   if (isExpiredManualRun(task)) {
-    task.run = null;
-    task.runError = EXPIRED_MESSAGE;
-    task.messages.push({ id: randomUUID(), role: "assistant", kind: "error", content: EXPIRED_MESSAGE, createdAt: new Date().toISOString() });
+    recordB2Failure(task, EXPIRED_MESSAGE);
     touch(task);
     saveTask(db, owner, task);
   }
@@ -350,7 +370,7 @@ export function findOrCreateB2Task(db: DatabaseSync, owner: string, shopId: stri
     draft: "", draftVersion: 0, approvedVersion: null, approvedAt: null, copiedAt: null, manuallyRepliedAt: null,
     copiedDraftVersion: null, repliedDraftVersion: null, repliedDraft: "",
     handlingStatus: "pending", handlingNote: "", replyNote: "", analysis: null, questions: [], messages: [],
-    revision: 1, run: null, runError: null, createdAt: now, updatedAt: now,
+    revision: 1, request: null, run: null, runError: null, createdAt: now, updatedAt: now,
   };
   const result = db.prepare(`INSERT INTO b2_reply_tasks(id,owner,shop,source_key,payload,updated) VALUES(?,?,?,?,?,?)
     ON CONFLICT(owner,shop,source_key) DO NOTHING`)
@@ -399,7 +419,7 @@ export function reviewB2Tasks(owner: string, input: unknown): B2Task[] {
           if (action === "adopt" && !task.draft.trim()) throw new ShopError(409, "请先准备完整的回复正文。");
           task.decision = { kind: action, at, draftVersion: task.draftVersion, draft: task.draft };
         }
-        if (task.automation) stopRun(task);
+        if (task.automation || task.request) stopRun(task);
         touch(task);
         saveTask(db, owner, task);
         tasks.push(task);
@@ -449,7 +469,7 @@ export function patchB2Task(owner: string, id: string, input: unknown): B2Task {
             task.copiedAt = new Date().toISOString();
             task.copiedDraftVersion = task.draftVersion;
           } else {
-            task.automation = null;
+            stopRun(task);
             task.manuallyRepliedAt = new Date().toISOString();
             task.repliedDraftVersion = task.draftVersion;
             task.repliedDraft = task.draft;
@@ -458,6 +478,9 @@ export function patchB2Task(owner: string, id: string, input: unknown): B2Task {
         case "set_handling":
           if (patch.handlingStatus === "resolved" && !patch.handlingNote.trim()) {
             throw new ShopError(422, "请补充实际处理结果，再登记为已解决。");
+          }
+          if (task.request && (task.handlingStatus !== patch.handlingStatus || task.handlingNote !== patch.handlingNote)) {
+            stopRun(task);
           }
           task.handlingStatus = patch.handlingStatus;
           task.handlingNote = patch.handlingNote;
@@ -473,7 +496,29 @@ export function patchB2Task(owner: string, id: string, input: unknown): B2Task {
     }));
 }
 
-/** 将商家本轮输入先持久保存，接管自动起草并取得手动运行租约。 */
+/** 重试只能复用本任务当前失败的请求。新要求签发独立编号，仅显式输入追加商家原话。 */
+function requestForRun(task: B2Task, command: B2SendMessage, createdAt: string): B2Request {
+  const { action } = command;
+  if (action === "retry") {
+    if (b2Status(task) !== "failed" || task.request?.id !== command.requestId) {
+      throw new ShopError(409, "本次请求已失效，请刷新后重新起草或补充要求。");
+    }
+    return task.request;
+  }
+  const id = randomUUID();
+  if (action === "draft") return { id, action };
+  if ("shortcut" in command) {
+    if (!task.draft.trim()) throw new ShopError(409, "请先起草回复，再使用快捷改写。");
+    return { id, action, shortcut: command.shortcut };
+  }
+  const messageId = randomUUID();
+  task.messages.push({
+    id: messageId, source: "merchant", role: "user", kind: "message", content: command.message, createdAt,
+  });
+  return { id, action, messageId };
+}
+
+/** 在同一事务接管自动起草、落库逻辑请求，为本次尝试签发新的手动运行租约。 */
 export function beginB2Run(owner: string, id: string, input: unknown): B2Task {
   const parsed = b2SendMessageSchema.parse(input);
   return withB2Db(/** 调用者在事务结束后执行模型。 */ (db: DatabaseSync): B2Task =>
@@ -481,9 +526,9 @@ export function beginB2Run(owner: string, id: string, input: unknown): B2Task {
       const task = recoverExpired(db, owner, taskRow(db, owner, id));
       if (parsed.revision !== task.revision) throw new ShopError(409, "任务已有更新，请重新载入后再发送。");
       if (task.run && !task.automation) throw new ShopError(409, "正在生成这条回复，请等待完成或先停止。");
-      if (task.messages.length >= 160) throw new ShopError(422, "当前任务的讨论已较长，请保存需要的内容后继续人工编辑。");
+      if (task.messages.length >= MAX_MESSAGES) throw new ShopError(422, "当前任务的讨论已较长，请保存需要的内容后继续人工编辑。");
       const now = new Date().toISOString();
-      task.messages.push({ id: randomUUID(), role: "user", kind: "message", content: parsed.message, createdAt: now });
+      task.request = requestForRun(task, parsed, now);
       task.automation = null;
       task.run = { id: randomUUID(), startedAt: now };
       task.runError = null;
@@ -509,9 +554,7 @@ export function finishB2Run(owner: string, id: string, runId: string, output: B2
       task.analysis = result.analysis;
       task.questions = result.questions;
       task.replyNote = result.message;
-      if (result.message) task.messages.push({
-        id: randomUUID(), role: "assistant", kind: "message", content: result.message, createdAt: new Date().toISOString(),
-      });
+      appendAssistantMessage(task, "message", result.message);
       stopRun(task);
       task.decision = null;
       revokeApproval(task);
@@ -521,16 +564,15 @@ export function finishB2Run(owner: string, id: string, runId: string, output: B2
     }));
 }
 
-/** 手工改写失败只登记可读错误，已有稿件、审核决定与商家输入继续保留。 */
-export function failB2Run(owner: string, id: string, runId: string, message: string): B2Task {
+/** 手动执行失败时登记可读错误，取消时传入空值并撤销重试资格。已有稿件、决定和输入均保留。 */
+export function failB2Run(owner: string, id: string, runId: string, message: string | null): B2Task {
   return withB2Db(/** 只处理当前请求持有的运行。 */ (db: DatabaseSync): B2Task =>
     transaction(db, /** 迟到失败不得中断后来的生成。 */ (): B2Task => {
       const task = taskRow(db, owner, id);
       if (task.automation || task.run?.id !== runId || !matchesB2Batch(db, task)) return task;
       if (isExpiredManualRun(task)) return recoverExpired(db, owner, task);
-      stopRun(task);
-      task.runError = message;
-      task.messages.push({ id: randomUUID(), role: "assistant", kind: "error", content: message, createdAt: new Date().toISOString() });
+      if (message === null) stopRun(task);
+      else recordB2Failure(task, message);
       touch(task);
       saveTask(db, owner, task);
       return task;
@@ -565,6 +607,6 @@ export function getB2GenerationContext(owner: string, task: B2Task): B2Generatio
       /** 比对原运行对应的门店、原评和批次，连接中不执行外部调用。 */
       (connection: DatabaseSync): boolean => activeB2Run(connection, owner, id, runId, current) !== null,
     );
-    return { task: current, shop, preferences, relatedFeedback, acceptedReplies, requestId: runId, isActive };
+    return { task: current, shop, preferences, relatedFeedback, acceptedReplies, runId, isActive };
   });
 }

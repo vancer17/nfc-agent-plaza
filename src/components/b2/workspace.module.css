@@ -89,6 +89,9 @@
 .original blockquote, .snapshot { margin: 0; color: #26364f; font-size: .94rem; line-height: 1.75; white-space: pre-wrap; }
 .draftHead { justify-content: space-between; flex-wrap: wrap; }
 .draftHead h3 { display: inline-flex; align-items: center; gap: .4rem; }
+.conflictNotice { color: #83470e; background: #fff5e5; border-radius: .6rem; padding: .65rem .85rem; font-size: .86rem; line-height: 1.65; }
+.serverDraft { min-width: 0; background: #f5f8fc; padding: .25rem .85rem .75rem; border-radius: .6rem; }
+.serverDraft .snapshot { max-height: 28dvh; overflow: auto; }
 .draftHead small, .preference small, .field small, .replyNote { color: var(--muted); font-size: .79rem; line-height: 1.6; }
 .field > span, .preference > label { font-size: .88rem; font-weight: 550; }
 .preference > label { display: inline-flex; align-items: center; gap: .55rem; min-height: 2.6rem; }

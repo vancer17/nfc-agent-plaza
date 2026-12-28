@@ -49,7 +49,7 @@ it("没有到店记录也可导入平台评价，去重，起草并登记回复�
   expect(claimB2Draft()).toBeNull();
   const pending = createB2Task(owner, { shopId, mode: "feedback", feedbackId: result.feedbackId });
   expect(pending.review).toMatchObject({ ...platform, sourceKind: "platform_review", sourceLabel: "大众点评" });
-  const running = beginB2Run(owner, pending.id, { revision: pending.revision, message: "请直接起草。" });
+  const running = beginB2Run(owner, pending.id, { action: "draft", revision: pending.revision });
   expect(getB2GenerationContext(owner, running).relatedFeedback).toEqual([]);
   const ready = patchB2Task(owner, pending.id, { revision: running.revision, action: "save_draft", draft: "谢谢您的认可！" });
   expect(countReadyReplies(owner, { shop: shopId }, new Headers())).toBe(1);

@@ -3,7 +3,7 @@
 import type { LanguageModelV3GenerateResult } from "@ai-sdk/provider";
 import { MockLanguageModelV3 } from "ai/test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { B2Analysis, B2GenerationResult, B2Task } from "@/domain/b2/schema";
+import type { B2Analysis, B2GenerationResult, B2Message, B2Task } from "@/domain/b2/schema";
 import type { ShopConfig } from "@/domain/shops";
 import { B2GenerationError, generateB2Reply, type B2GenerationInput } from "./generate";
 import type { B2ServerConfig } from "./config";
@@ -23,7 +23,8 @@ const task: B2Task = {
   draft: "", draftVersion: 0, approvedVersion: null, approvedAt: null, copiedAt: null, manuallyRepliedAt: null,
   handlingStatus: "pending", handlingNote: "", analysis: null, questions: [], revision: 1, run: null, runError: null,
   createdAt: "2026-12-09T00:00:00.000Z", updatedAt: "2026-12-09T00:00:00.000Z",
-  messages: [{ id: "message-a", role: "user", kind: "message", content: "请帮我写一版回复。", createdAt: "2026-12-09T00:00:00.000Z" }],
+  messages: [],
+  request: { id: crypto.randomUUID(), action: "draft" },
 };
 const answer: B2GenerationResult & { analysis: B2Analysis } = {
   message: "",
@@ -52,7 +53,7 @@ function toolResponse(name: string, input: object = {}): LanguageModelV3Generate
 /** 每例独享可修改的原评与偏好，默认运行仍持有本轮授权。 */
 function input(): B2GenerationInput {
   return { task: structuredClone(task), shop: structuredClone(shop), preferences: { voice: "", policy: "", contact: "", examples: [], version: 0 },
-    relatedFeedback: [], acceptedReplies: [], requestId: "test-request",
+    relatedFeedback: [], acceptedReplies: [], runId: "test-run",
     /** 生成器用例只模拟授权结果，真实撤权与期限由仓储联调覆盖。 */
     isActive: vi.fn<B2GenerationInput["isActive"]>().mockReturnValue(true),
   };
@@ -231,20 +232,25 @@ describe("B2 原生模型与工具调用", /** 隔离验证两阶段交付、资
     expect(model.doGenerateCalls[1].toolChoice).toEqual({ type: "tool", toolName: "submitReply" });
   });
 
-  it("实际交付审校稿，审校上下文不把建议与旧助手消息当作事实", async () => {
+  it("实际交付审校稿，审校上下文不把建议与旧助手消息当作事实", /** 核验两阶段使用同一条商家要求。 */ async (): Promise<void> => {
     const candidate = { ...answer, draft: "我们已经让后厨复盘了。", analysis: { ...answer.analysis, suggestedActions: ["内部建议样本，不是动作授权"] } };
     const model = new MockLanguageModelV3({ doGenerate: [finalResponse(candidate), reviewedResponse()] });
     provider.mockReturnValue(model);
     const request = input();
     request.preferences.voice = "直接说事，不用品牌欢迎词。";
     request.preferences.examples = ["小炒肉合您口味就好，谢谢您夸我们！"];
+    request.task.draft = "让你等了这么久，实在抱歉。";
     request.task.messages.unshift({ id: "old", role: "assistant", kind: "message", content: "历史助手虚构的处理记录", createdAt: task.createdAt });
-    request.task.messages.push({ id: "latest", role: "user", kind: "message", content: "当时没致歉，太忙了", createdAt: task.createdAt });
+    const messageId = crypto.randomUUID();
+    request.task.request = { id: crypto.randomUUID(), action: "revise", messageId };
+    request.task.messages.push({ id: messageId, role: "user", kind: "message", source: "merchant", content: "当时没致歉，太忙了", createdAt: task.createdAt });
     const result = await generateB2Reply(request, config);
     expect(result.draft).toBe(answer.draft);
     expect(model.doGenerateCalls).toHaveLength(2);
-    const reviewInput = JSON.stringify(model.doGenerateCalls[1].prompt.filter(message => message.role === "user"));
+    const reviewInput = JSON.stringify(model.doGenerateCalls[1].prompt.filter(
+      /** 提取审校阶段的可核对数据。 */ (message): boolean => message.role === "user"));
     expect(reviewInput).toContain(candidate.draft);
+    expect(reviewInput).toContain(request.task.draft);
     expect(reviewInput).not.toContain("内部建议样本");
     expect(reviewInput).not.toContain("历史助手虚构");
     expect(reviewInput).toContain(request.preferences.voice);
@@ -252,11 +258,67 @@ describe("B2 原生模型与工具调用", /** 隔离验证两阶段交付、资
     expect(reviewInput).toContain("当时没致歉，太忙了");
     expect(reviewInput).toContain("currentInput");
     expect(reviewInput).toContain("history");
-    const initialInput = JSON.stringify(model.doGenerateCalls[0].prompt.filter(message => message.role === "user"));
+    const initialInput = JSON.stringify(model.doGenerateCalls[0].prompt.filter(
+      /** 提取初稿阶段的商家表达。 */ (message): boolean => message.role === "user"));
     expect(initialInput).toContain("当时没致歉，太忙了");
+    expect(initialInput).toContain(request.task.draft);
     expect(initialInput).not.toContain("历史助手虚构");
     expect(model.doGenerateCalls[1].toolChoice).toEqual({ type: "tool", toolName: "submitReviewedDraft" });
   });
+
+  it("按请求引用截取本轮前的历史，真实输入与旧按钮同文也仅保留一次",
+    /** 排除助手、错误、存量模板、超额和晚于本轮的消息，覆盖起草、工具回填与独立审校。 */
+    async (): Promise<void> => {
+      const request = input();
+      const model = new MockLanguageModelV3({ doGenerate: [toolResponse("getHandlingRecord"), finalResponse(), reviewedResponse()] });
+      provider.mockReturnValue(model);
+      const history = Array.from({ length: 25 },
+        /** 用可独立定位的商家补充验证最近 24 条总额。 */
+        (_: unknown, index: number): B2Message => ({
+          id: crypto.randomUUID(), role: "user", kind: "message", content: "商家记录[" + index + "]", createdAt: task.createdAt,
+        }));
+      const content = "请重试上一条尚未完成的回复请求，沿用已有资料和当前草稿。";
+      const messageId = crypto.randomUUID();
+      request.task.request = { id: crypto.randomUUID(), action: "revise", messageId };
+      request.task.messages = [
+        ...history,
+        { id: "old-retry", role: "user", kind: "message", content, createdAt: task.createdAt },
+        { id: "failure", role: "assistant", kind: "error", content: "旧错误回执", createdAt: task.createdAt },
+        { id: messageId, role: "user", kind: "message", source: "merchant", content, createdAt: task.createdAt },
+        { id: "later", role: "user", kind: "message", content: "后来的另一条输入", createdAt: task.createdAt },
+      ];
+      await generateB2Reply(request, config);
+      const inputs: string[] = [];
+      for (const call of model.doGenerateCalls) {
+        for (const message of call.prompt) {
+          if (message.role === "tool" || message.role === "user") inputs.push(JSON.stringify(message.content));
+        }
+      }
+      expect(inputs).toHaveLength(4);
+      for (const data of inputs) {
+        expect(data.split(content)).toHaveLength(2);
+        expect(data).toContain(history[2].content);
+        expect(data).toContain(history[24].content);
+        expect(data).not.toContain(history[1].content);
+        expect(data).not.toMatch(/后来的另一条输入|旧错误回执/);
+        expect(data).not.toContain(messageId);
+        expect(data).not.toContain(request.task.request.id);
+      }
+    });
+
+  it("商家消息引用失效时不以最近一句代替",
+    /** 指向助手消息的请求不能进入供应商或触发无条件起草。 */
+    async (): Promise<void> => {
+      const request = input();
+      const messageId = crypto.randomUUID();
+      request.task.request = { id: crypto.randomUUID(), action: "revise", messageId };
+      request.task.messages = [
+        { id: messageId, role: "assistant", kind: "message", content: "旧助手说明", createdAt: task.createdAt },
+        { id: "later", role: "user", kind: "message", content: "其他改写要求", createdAt: task.createdAt },
+      ];
+      await expect(generateB2Reply(request, config)).rejects.toMatchObject({ status: 409 });
+      expect(provider).not.toHaveBeenCalled();
+    });
 
   it("审校不允许交付时返回安全错误，保留已有正文", /** 验证拒稿不以候选稿补位。 */ async (): Promise<void> => {
     provider.mockReturnValue(new MockLanguageModelV3({ doGenerate: [finalResponse(), reviewedResponse(null)] }));

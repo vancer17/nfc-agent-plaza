@@ -5,7 +5,10 @@ import path from "node:path";
 import { createAlibaba } from "@ai-sdk/alibaba";
 import { hasToolCall, NoOutputGeneratedError, stepCountIs, tool, ToolChoiceViolationError, ToolLoopAgent, type JSONValue, type ModelMessage } from "ai";
 import { z } from "zod";
-import { b2GenerationResultSchema, b2PlatformSchema, LEGACY_B2_DRAFT_REQUEST, type B2GenerationResult, type B2Preferences, type B2Review, type B2Task } from "@/domain/b2/schema";
+import {
+  b2GenerationResultSchema, b2MerchantMessages, b2PlatformSchema, b2RequestMessage,
+  type B2GenerationResult, type B2Message, type B2Preferences, type B2Request, type B2Review, type B2Shortcut, type B2Task,
+} from "@/domain/b2/schema";
 import type { ShopConfig } from "@/domain/shops";
 import { RequestError } from "@/server/request";
 import { getB2ServerConfig, type B2ServerConfig } from "./config";
@@ -18,7 +21,8 @@ export interface B2GenerationInput {
   preferences: B2Preferences;
   relatedFeedback: B2Review[];
   acceptedReplies: { reviewText: string; reply: string }[];
-  requestId: string;
+  /** 单次执行的租约编号，仅用于关联运行日志。 */
+  runId: string;
   /** 每次出站或读取资料前由仓储确认原评绑定、运行租约和本轮权限仍有效。 */
   isActive(): boolean;
   signal?: AbortSignal;
@@ -44,15 +48,34 @@ function matchTerms(text: string, terms: string[]): boolean {
   return terms.length === 0 || terms.some(term => normalized.includes(term.toLocaleLowerCase()));
 }
 
-/** 商家历史补充与本轮输入分别提供；事实描述不自动等于写作禁令。 */
-function merchantConversationFor(task: B2Task): { history: string[]; currentInput: string; interpretation: string } {
-  const messages = task.messages.filter(message =>
-    message.role === "user" && message.kind === "message" && message.content !== LEGACY_B2_DRAFT_REQUEST,
-  ).slice(-24);
+/** 模型可见的商家表达。快捷操作独立于商家原话，所有任务、请求和消息编号留在应用内。 */
+type MerchantConversation = {
+  action: B2Request["action"];
+  history: string[];
+  currentInput?: string;
+  shortcut?: B2Shortcut;
+};
+
+/** 起草、处理记录和审校共用一次投影。本轮原话计入最近 24 条上限，重试仍按原消息定位。 */
+function merchantConversationFor(task: B2Task): MerchantConversation {
+  const { request } = task;
+  const current = b2RequestMessage(task);
+  const messages = b2MerchantMessages(task);
+  const end = current ? messages.findIndex(
+    /** 历史仅含本次请求引用消息之前的商家输入。 */
+    (message: B2Message): boolean => message.id === current.id,
+  ) : messages.length;
+  if (request && "messageId" in request && (!current || end < 0)) {
+    throw new RequestError(409, "找不到本次改写的商家输入，请重新提交。");
+  }
+  const historyLimit = 24 - (current ? 1 : 0);
   return {
-    history: messages.slice(0, -1).map(message => message.content),
-    currentInput: messages.at(-1)?.content ?? "请根据当前评价直接起草完整回复。",
-    interpretation: "输入可能同时包含现场事实与写作要求，按语义区分。现场没有致歉不等于要求回复不道歉；只有明确说回复不要道歉才按写作要求处理。历史建议和旧稿不证明动作。",
+    action: request?.action ?? "draft",
+    history: messages.slice(Math.max(0, end - historyLimit), end).map(
+      /** 只投影原话，保留商家的叙述顺序。 */ (message: B2Message): string => message.content,
+    ),
+    currentInput: current?.content,
+    shortcut: request && "shortcut" in request ? request.shortcut : undefined,
   };
 }
 
@@ -66,6 +89,7 @@ function messagesFor(
   input: B2GenerationInput,
   reviewSource: string,
   preferences: ReturnType<typeof writingPreferences>,
+  conversation: MerchantConversation,
 ): ModelMessage[] {
   const { task } = input;
   return [{
@@ -86,7 +110,7 @@ function messagesFor(
         examples: input.acceptedReplies.slice(0, 4),
         说明: "只学习表达方式，不能沿用旧事件、员工动作、补偿或承诺。",
       },
-      商家表达: merchantConversationFor(task),
+      商家表达: conversation,
       当前编辑稿: { source: "当前编辑稿", text: task.draft, 说明: "用于修订，不能证明其中的事件或动作；没有事实问题时保留商家已经写好的表达。" },
       当前任务进展: {
         status: task.handlingStatus,
@@ -111,6 +135,7 @@ export async function generateB2Reply(
   if (mode !== "feedback" || !(platformReview ? rated || review.score === null : review.sourceKind === "internal_feedback" && rated)) {
     throw new RequestError(422, "只可为本店真实的内部反馈或平台评价起草回复。");
   }
+  const conversation = merchantConversationFor(input.task);
   const startedAt = Date.now();
   const controller = new AbortController();
   let timedOut = false;
@@ -145,7 +170,8 @@ export async function generateB2Reply(
     ]);
     const reviewSource = "当前评价（顾客陈述）";
     const preferences = writingPreferences(input.preferences, review.sourceKind);
-    const observedSources = new Set([reviewSource, "当前对话", "门店回复偏好"]);
+    const observedSources = new Set([reviewSource, "门店回复偏好"]);
+    if (conversation.currentInput || conversation.history.length) observedSources.add("当前对话");
     if (input.task.facts.verifiedFacts) observedSources.add("商家已确认事实");
     if (input.task.facts.completedActions) observedSources.add("商家已完成的处理");
     if (input.task.draft) observedSources.add("当前编辑稿");
@@ -233,7 +259,7 @@ export async function generateB2Reply(
             return {
               verifiedFacts: { source: "商家已确认事实", text: input.task.facts.verifiedFacts },
               completedActions: { source: "商家已完成的处理", text: input.task.facts.completedActions },
-              conversation: { source: "当前对话", ...merchantConversationFor(input.task) },
+              conversation: { source: "当前对话", ...conversation },
               handlingStatus: input.task.handlingStatus,
               handlingNote: input.task.handlingNote,
               note: "仅登记已解决不证明具体动作。记录与写作要求分开理解，旧处置授权不参与当前回复。",
@@ -276,7 +302,7 @@ export async function generateB2Reply(
         }),
       },
     });
-    const result = await agent.generate({ messages: messagesFor(input, reviewSource, preferences), abortSignal: controller.signal });
+    const result = await agent.generate({ messages: messagesFor(input, reviewSource, preferences, conversation), abortSignal: controller.signal });
     if (controller.signal.aborted) throw new B2GenerationError(timedOut ? "model_timeout" : "cancelled");
     const deliveries = result.toolResults.filter(/** 只收取起草阶段提交的候选正文。 */ (item) => item.toolName === "submitReply");
     if (deliveries.length !== 1) throw new B2GenerationError("invalid_reply");
@@ -326,7 +352,8 @@ export async function generateB2Reply(
         storeContexts: result.toolResults.flatMap(
           /** 审校只读取本轮实际查询过的门店资料。 */ (item) => item.toolName === "getStoreReplyContext" ? [item.output] : []),
         handlingRecord: { status: input.task.handlingStatus, note: input.task.handlingNote },
-        merchantConversation: merchantConversationFor(input.task),
+        merchantConversation: conversation,
+        originalDraft: conversation.action === "revise" && input.task.draft ? input.task.draft : undefined,
         candidateDraft: checked.data.draft,
         candidateMessage: checked.data.message,
       }),
@@ -352,7 +379,7 @@ export async function generateB2Reply(
     }
     checked.data.draft = reviewResult.data.draft;
     checked.data.message = reviewResult.data.message;
-    console.info("[B2] requestId=" + input.requestId + " source=live steps=" + result.steps.length + " reviewSteps=" + reviewSteps + " durationMs=" + (Date.now() - startedAt));
+    console.info("[B2] runId=" + input.runId + " source=live steps=" + result.steps.length + " reviewSteps=" + reviewSteps + " durationMs=" + (Date.now() - startedAt));
     return checked.data;
   } catch (error) {
     const failure = timedOut ? new B2GenerationError("model_timeout")
@@ -360,7 +387,7 @@ export async function generateB2Reply(
       : error instanceof B2GenerationError ? error
       : ToolChoiceViolationError.isInstance(error) || NoOutputGeneratedError.isInstance(error) ? new B2GenerationError("invalid_reply")
       : new B2GenerationError("model_unavailable");
-    console.warn("[B2] requestId=" + input.requestId + " error=" + failure.code + " durationMs=" + (Date.now() - startedAt));
+    console.warn("[B2] runId=" + input.runId + " error=" + failure.code + " durationMs=" + (Date.now() - startedAt));
     throw failure;
   } finally {
     clearTimeout(timer);

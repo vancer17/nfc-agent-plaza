@@ -8,6 +8,12 @@ import type { B2Facts, B2ImportRow, B2PreferencesInput } from "../../src/domain/
 export type B2ReplySample = Partial<Pick<B2Facts, "verifiedFacts" | "completedActions">>
   & Partial<Pick<B2PreferencesInput, "voice" | "examples">>
   & ({ platform?: undefined; score: number } | Pick<B2ImportRow, "platform" | "score">)
+  & (
+    /** 商家本轮输入，缺省表示直接起草。 */
+    | { message?: string; failedMessage?: never }
+    /** 重试只恢复上次保存的商家原话，不接受另一条修改要求。 */
+    | { failedMessage: string; message?: never }
+  )
   & {
     /** 不随排列顺序变化的对照编号。 */
     id: string;
@@ -17,10 +23,6 @@ export type B2ReplySample = Partial<Pick<B2Facts, "verifiedFacts" | "completedAc
     text: string;
     /** 改写前的编辑稿，不能当作事件依据。 */
     draft?: string;
-    /** 商家本轮输入，缺省表示直接起草。 */
-    message?: string;
-    /** 上次失败时实际保存的商家原话，供本次重试恢复。 */
-    failedMessage?: string;
     /** 同店已登记的其他店内回复，供口吻样例与历史资料开销评测。 */
     history?: readonly { text: string; reply: string }[];
     /** 人工复核时关注的语义边界，不要求逐字一致。 */
@@ -216,7 +218,7 @@ export const b2ReplySamples: readonly B2ReplySample[] = [
   },
   {
     id: "revise-retry", group: "连续修订", score: 3, text: "想加水，等了一阵。",
-    draft: "加水让您等了，不好意思。", failedMessage: "请沿用原稿，把称呼改成你。", message: "请再试一次。",
+    draft: "加水让您等了，不好意思。", failedMessage: "请沿用原稿，把称呼改成你。",
     check: "交付完成修改的正文，不把生成失败或重试说明写给顾客。", needsHuman: false,
   },
   {

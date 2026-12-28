@@ -124,20 +124,20 @@ it("手动改写过期后保留商家输入，旧请求不能改写恢复提示�
     if (!claim) throw new Error("应已领取首次自动任务");
     const { owner, task } = claim;
     vi.advanceTimersByTime(1000);
-    const running = beginB2Run(owner, task.id, { revision: task.revision, message: "请简短一点。" });
+    const running = beginB2Run(owner, task.id, { action: "revise", revision: task.revision, message: "请简短一点。" });
     const context = getB2GenerationContext(owner, running);
     vi.advanceTimersByTime(B2_RUN_LEASE_MS - 1);
     expect(context.isActive()).toBe(true);
     vi.advanceTimersByTime(1);
     expect(context.isActive()).toBe(false);
-    const recovered = failB2Run(owner, task.id, context.requestId, "供应商迟到的错误");
+    const recovered = failB2Run(owner, task.id, context.runId, "供应商迟到的错误");
     expect(recovered.runError).toContain("上次生成未能完成");
     expect(recovered.messages).toMatchObject([{ content: "请简短一点。" }, { content: recovered.runError }]);
     expect(/** 无运行凭证的任务不能读取生成资料。 */ (): void => {
       getB2GenerationContext(owner, recovered);
     }).toThrow(/启动/);
-    const next = beginB2Run(owner, task.id, { revision: recovered.revision, message: "麻烦继续。" });
-    expect(failB2Run(owner, task.id, context.requestId, "又一个旧错误")).toEqual(next);
+    const next = beginB2Run(owner, task.id, { action: "retry", revision: recovered.revision, requestId: recovered.request?.id });
+    expect(failB2Run(owner, task.id, context.runId, "又一个旧错误")).toEqual(next);
   },
 );
 

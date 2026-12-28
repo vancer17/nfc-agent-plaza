@@ -24,7 +24,7 @@ export async function runB2Reply(
         if (!context.isActive()) controller.abort();
       } catch (error) {
         // 无法核实授权时保守中止，最终写回仍有独立的事务校验。
-        console.warn("[B2] 无法核对运行授权", context.requestId, error instanceof Error ? error.name : "unknown");
+        console.warn("[B2] 无法核对运行授权", context.runId, error instanceof Error ? error.name : "unknown");
         controller.abort();
       }
     },
@@ -35,7 +35,7 @@ export async function runB2Reply(
     const result = await generateB2Reply({
       ...context, signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
     }, config);
-    return finishB2Run(owner, task.id, context.requestId, result);
+    return finishB2Run(owner, task.id, context.runId, result);
   } finally {
     clearInterval(guard);
   }

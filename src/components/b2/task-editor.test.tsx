@@ -129,67 +129,180 @@ describe("评价回复的直接生成与本地编辑", () => {
     expect(screen.getByText("已自动保存")).toBeInTheDocument();
   });
 
-  it("外部较新草稿到达时保留本标签页尚未保存的输入", async () => {
-    let serverTask = fixture();
-    vi.stubGlobal("fetch", vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
-      const body = JSON.parse(String(init?.body)) as { draft: string };
-      serverTask = { ...serverTask, draft: body.draft, draftVersion: 3, revision: 3 };
-      return Response.json({ task: serverTask });
-    }));
-    const onTask = vi.fn(), view = render(<TaskEditor task={serverTask} onTask={onTask} />);
-    const editor = screen.getByRole("textbox", { name: "回复草稿" });
-    fireEvent.change(editor, { target: { value: "本标签页尚未保存的回复。" } });
-    serverTask = { ...serverTask, revision: 2, draftVersion: 2, draft: "另一标签页保存的草稿。" };
-    view.rerender(<TaskEditor task={serverTask} onTask={onTask} />);
-    expect(editor).toHaveValue("本标签页尚未保存的回复。");
-    expect(screen.getByRole("button", { name: "复制回复" })).toBeEnabled();
-    await waitFor(() => expect(onTask).toHaveBeenCalled(), { timeout: 1500 });
-  });
+  it("外部新版到达后停止防抖和卸载补写，重新打开可找回原编辑起点",
+    /** 先输入再收到外层新版，模拟轮询与切换任务竞争。 */
+    async (): Promise<void> => {
+      vi.useFakeTimers();
+      const initial = fixture(), local = "本标签页尚未保存的回复。";
+      const server = fixture({ revision: 2, draftVersion: 2, draft: "另一标签页保存的草稿。" });
+      const transport = vi.fn<typeof fetch>();
+      vi.stubGlobal("fetch", transport);
+      const onTask = vi.fn(), view = render(<TaskEditor task={initial} onTask={onTask} />);
+      fireEvent.change(screen.getByLabelText("回复草稿"), { target: { value: local } });
+      view.rerender(<TaskEditor task={server} onTask={onTask} />);
+      expect(screen.getByLabelText("你的编辑")).toHaveValue(local);
+      expect(screen.getByLabelText("服务器新版")).toHaveTextContent(server.draft);
+      expect(screen.getByRole("button", { name: "换个说法" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "登记已人工回复" })).toBeDisabled();
+      await act(/** 等待旧的防抖窗口结束。 */ async (): Promise<void> => { await vi.advanceTimersByTimeAsync(1000); });
+      view.unmount();
+      render(<StatefulEditor initial={server} />);
+      expect(screen.getByLabelText("你的编辑")).toHaveValue(local);
+      fireEvent.click(screen.getByRole("button", { name: "使用服务器新版" }));
+      expect(screen.getByLabelText("回复草稿")).toHaveValue(server.draft);
+      await act(/** 核实关闭和选择新版都不会回写本地编辑。 */ async (): Promise<void> => { await vi.runAllTimersAsync(); });
+      expect(transport).not.toHaveBeenCalled();
+    });
 
-  it("新任务只自动起草一次，已有草稿恢复时不再次调用生成", async () => {
+  it("保存收到无任务的 409 只读取一次，排队的改写不得补写或继续生成",
+    /** 保存仍未返回时请求改写，模拟旧写队列迟到。 */
+    async (): Promise<void> => {
+      vi.useFakeTimers();
+      const local = "让你等了这么久，很抱歉。";
+      const server = fixture({ revision: 2, draftVersion: 2, draft: "上菜让您久等了，很抱歉。" });
+      const first = deferred<Response>(), requests: string[] = [];
+      vi.stubGlobal("fetch", vi.fn<typeof fetch>(
+        /** 第一次保存不附任务，读取才返回另一标签页的正文。 */
+        async (_url: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+          requests.push(init?.method ?? "GET");
+          return init?.method === "PATCH" ? first.promise : Response.json({ task: server });
+        }));
+      render(<StatefulEditor initial={fixture()} />);
+      fireEvent.change(screen.getByLabelText("回复草稿"), { target: { value: local } });
+      await act(/** 触发首次自动保存。 */ async (): Promise<void> => { await vi.advanceTimersByTimeAsync(650); });
+      fireEvent.click(screen.getByRole("button", { name: "简短一些" }));
+      await act(/** 先完成冲突读取，再检查已排队的请求。 */ async (): Promise<void> => {
+        first.resolve(Response.json({ error: "任务已有更新。" }, { status: 409 }));
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(screen.getByLabelText("你的编辑")).toHaveValue(local);
+      expect(screen.getByLabelText("服务器新版")).toHaveTextContent(server.draft);
+      expect(screen.queryByRole("button", { name: "重新保存" })).toBeNull();
+      expect(requests).toEqual(["PATCH", "GET"]);
+    });
+
+  it("保存响应丢失后读取同文新版即可同步，下一次编辑基于已保存版本",
+    /** 第一次 PATCH 已成功但连接中断，避免重复提交。 */
+    async (): Promise<void> => {
+      vi.useFakeTimers();
+      const server = fixture({ revision: 2, draftVersion: 2, draft: "上菜让您久等了，很抱歉。" });
+      const transport = vi.fn<typeof fetch>().mockRejectedValueOnce(new TypeError("连接中断"))
+        .mockResolvedValueOnce(Response.json({ task: server }))
+        .mockResolvedValueOnce(Response.json({ task: { ...server, revision: 3, draftVersion: 3, draft: "很抱歉。" } }));
+      vi.stubGlobal("fetch", transport);
+      render(<StatefulEditor initial={fixture()} />);
+      fireEvent.change(screen.getByLabelText("回复草稿"), { target: { value: server.draft } });
+      await act(/** 等待同文核对和下一轮可能的定时保存。 */ async (): Promise<void> => { await vi.advanceTimersByTimeAsync(2000); });
+      expect(screen.getByText("已自动保存")).toBeVisible();
+      expect(transport).toHaveBeenCalledTimes(2);
+      expect(transport.mock.calls[1][1]?.method).toBeUndefined();
+      fireEvent.change(screen.getByLabelText("回复草稿"), { target: { value: "很抱歉。" } });
+      await act(/** 新输入重新开启正常防抖。 */ async (): Promise<void> => { await vi.advanceTimersByTimeAsync(650); });
+      expect(JSON.parse(String(transport.mock.calls[2][1]?.body))).toEqual({ revision: 2, action: "save_draft", draft: "很抱歉。" });
+    });
+
+  it.each(["adopt", "skip", "replied"] as const)("有未同步编辑时收到 %s 决定，保留快照与本地稿且只可复制",
+    /** 完成决定后的另一窗口不能被自动保存、移回或登记所改变。 */
+    async (decision: "adopt" | "skip" | "replied"): Promise<void> => {
+      vi.useFakeTimers();
+      const base = fixture(), local = "未同步的道歉。", snapshot = "本次决定的正文。";
+      const server = fixture({ revision: 3, ...(decision === "replied"
+        ? { manuallyRepliedAt: base.updatedAt, repliedDraft: snapshot }
+        : { decision: { kind: decision, draftVersion: 1, at: base.updatedAt, draft: snapshot } }) });
+      const copied = clipboard();
+      const transport = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ error: "已处理", task: server }, { status: 409 }));
+      vi.stubGlobal("fetch", transport);
+      render(<StatefulEditor initial={base} />);
+      fireEvent.change(screen.getByLabelText("回复草稿"), { target: { value: local } });
+      await act(/** 冲突回执已包含可信快照，无需再读。 */ async (): Promise<void> => { await vi.advanceTimersByTimeAsync(650); });
+      expect(screen.getByLabelText("服务器新版")).toHaveTextContent(snapshot);
+      expect(screen.getByLabelText("你的编辑")).toHaveValue(local);
+      expect(screen.queryByRole("button", { name: "保存我的编辑" })).toBeNull();
+      await act(/** 复制只能进入本地剪贴板。 */ async (): Promise<void> => {
+        fireEvent.click(screen.getByRole("button", { name: "复制我的编辑" }));
+        await vi.runAllTimersAsync();
+      });
+      expect(copied).toHaveBeenCalledWith(local);
+      expect(transport).toHaveBeenCalledTimes(1);
+    });
+
+  it("未受理的补充继续留在输入框，旧失败没有可猜测的重试目标",
+    /** 商家两次输入相同原话，旧记录不能证明新提交已保存。 */
+    async (): Promise<void> => {
+      const message = "上一稿太长，简短些。";
+      const initial = fixture({ runError: "旧版起草失败。", messages: [
+        { role: "user", source: "merchant", kind: "message", id: "prior", content: message, createdAt: fixture().updatedAt },
+      ] });
+      const transport = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ error: "暂时不能提交。" }, { status: 422 }))
+        .mockResolvedValueOnce(Response.json({ task: initial }));
+      vi.stubGlobal("fetch", transport);
+      render(<StatefulEditor initial={initial} />);
+      expect(screen.queryByRole("button", { name: "重试生成" })).toBeNull();
+      expect(screen.getByRole("button", { name: "重新起草" })).toBeEnabled();
+      const input = screen.getByLabelText("补充或修改要求");
+      fireEvent.change(input, { target: { value: message } });
+      fireEvent.click(screen.getByRole("button", { name: "发送修改要求" }));
+      expect(await screen.findByText("暂时不能提交。")).toBeVisible();
+      expect(input).toHaveValue(message);
+      expect(JSON.parse(String(transport.mock.calls[0][1]?.body))).toEqual({ action: "revise", revision: 1, message });
+    });
+
+  it("新任务只自动起草一次，已有草稿和取消后的空任务不自动重新调用",
+    /** 直接起草不再写入占位消息，恢复取消任务时也不能依据空历史重复生成。 */ async (): Promise<void> => {
     const initial = fixture({ draft: "", draftVersion: 0 });
     const generated = { ...initial, draft: "结账让你久等了，不好意思。", draftVersion: 1, revision: 3 };
-    const fetchMock = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const fetchMock = vi.fn(/** 验证直接起草仅使用结构化动作。 */ async (_url: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       expect(init?.method).toBe("POST");
+      expect(JSON.parse(String(init?.body))).toEqual({ action: "draft", revision: 1 });
       return Response.json({ task: generated });
     });
     vi.stubGlobal("fetch", fetchMock);
     const view = render(<StrictMode><StatefulEditor initial={initial} autoGenerate /></StrictMode>);
-    await waitFor(() => expect(screen.getByRole("textbox", { name: "回复草稿" })).toHaveValue(generated.draft));
+    await waitFor(/** 确认初稿已回填。 */ (): void => { expect(screen.getByLabelText("回复草稿")).toHaveValue(generated.draft); });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     view.unmount();
-    render(<TaskEditor task={generated} onTask={vi.fn()} autoGenerate />);
+    render(<TaskEditor task={generated} onTask={vi.fn()} autoGenerate />).unmount();
+    await act(/** 重新打开已经停止的无稿任务。 */ async (): Promise<void> => {
+      render(<StatefulEditor initial={{ ...initial, revision: 3 }} autoGenerate />);
+    });
+    expect(screen.getByRole("button", { name: "生成回复" })).toBeEnabled();
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("快捷改写一击发出，无助手说明的完成结果仍可撤销", async () => {
+  it("快捷动作与展示文字无关，无助手说明的结果仍可撤销",
+    /** 改动按钮文字，验证同一动作码仍提交且撤销走正常防抖。 */ async (): Promise<void> => {
     vi.useFakeTimers();
     let serverTask = fixture();
-    const response = deferred<Response>(), sent: string[] = [];
-    vi.stubGlobal("fetch", vi.fn((_url: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-      if (init?.method === "POST") {
-        const body = JSON.parse(String(init.body)) as { message: string };
-        sent.push(body.message);
-        serverTask = { ...serverTask, revision: 2, run: { id: "run-1", startedAt: serverTask.updatedAt },
-          messages: [{ id: "user-1", role: "user", kind: "message", content: body.message, createdAt: serverTask.updatedAt }] };
-        return response.promise;
-      }
-      if (init?.method === "PATCH") {
-        const body = JSON.parse(String(init.body)) as { draft: string };
-        serverTask = { ...serverTask, draft: body.draft, revision: serverTask.revision + 1, draftVersion: serverTask.draftVersion + 1 };
-      }
-      return Promise.resolve(Response.json({ task: serverTask }));
-    }));
+    const response = deferred<Response>(), sent: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>(/** 挂起快捷改写，轮询返回运行凭证，撤销时记录保存内容。 */
+      async (_url: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        if (init?.method === "POST") {
+          sent.push(JSON.parse(String(init.body)));
+          serverTask = { ...serverTask, revision: 2, run: { id: "run-1", startedAt: serverTask.updatedAt } };
+          return response.promise;
+        }
+        if (init?.method === "PATCH") {
+          sent.push(JSON.parse(String(init.body)));
+          serverTask = { ...serverTask, draft: fixture().draft, revision: 4, draftVersion: 3 };
+        }
+        return Response.json({ task: serverTask });
+      }));
     render(<StatefulEditor initial={serverTask} />);
-    fireEvent.click(screen.getByRole("button", { name: "简短一些" }));
-    await act(async () => { await vi.advanceTimersByTimeAsync(700); });
-    expect(sent).toEqual(["简短一些"]);
+    const unsent = screen.getByLabelText("补充或修改要求");
+    fireEvent.change(unsent, { target: { value: "尚未发出的补充" } });
+    const button = screen.getByRole("button", { name: "简短一些" });
+    button.textContent = "精简正文";
+    fireEvent.click(button);
+    await act(/** 轮询不能再次发送商家请求。 */ async (): Promise<void> => { await vi.advanceTimersByTimeAsync(700); });
+    expect(sent).toEqual([{ action: "revise", revision: 1, shortcut: "shorten" }]);
     serverTask = { ...serverTask, draft: "让你久等了，不好意思。", draftVersion: 2, revision: 3, run: null };
-    await act(async () => { response.resolve(Response.json({ task: serverTask })); });
-    expect(screen.getByRole("textbox", { name: "回复草稿" })).toHaveValue(serverTask.draft);
+    await act(/** 成功回传完整正文。 */ async (): Promise<void> => { response.resolve(Response.json({ task: serverTask })); });
+    expect(screen.getByLabelText("回复草稿")).toHaveValue(serverTask.draft);
+    expect(unsent).toHaveValue("尚未发出的补充");
     fireEvent.click(screen.getByRole("button", { name: "撤销改写" }));
-    expect(screen.getByRole("textbox", { name: "回复草稿" })).toHaveValue(fixture().draft);
-    await act(async () => { await vi.advanceTimersByTimeAsync(650); });
+    expect(screen.getByLabelText("回复草稿")).toHaveValue(fixture().draft);
+    await act(/** 撤销也需要持久化。 */ async (): Promise<void> => { await vi.advanceTimersByTimeAsync(650); });
+    expect(sent[1]).toEqual({ action: "save_draft", revision: 3, draft: fixture().draft });
   });
 
   it("剪贴板授权延迟期间的新输入已保存时，不为复制旧快照回写旧稿", async () => {
@@ -217,6 +330,29 @@ describe("评价回复的直接生成与本地编辑", () => {
     expect(editor).toHaveValue(serverTask.draft);
     expect(screen.getByText("已复制回复")).toBeInTheDocument();
   });
+
+  it.each(["另一份正文", "同文已跳过"])("复制回执带回%s时不能把排队的登记移到新版本",
+    /** 模拟商家复制后立即登记，而复制的回执显示另一标签页已抢先处理。 */
+    async (scenario: string): Promise<void> => {
+      const initial = fixture(), pending = deferred<Response>();
+      const same = scenario === "同文已跳过";
+      const changed = same
+        ? fixture({ revision: 2, decision: { kind: "skip", draft: initial.draft, draftVersion: 1, at: initial.updatedAt } })
+        : fixture({ revision: 2, draftVersion: 2, draft: "抱歉，耽误了你的时间。" });
+      const transport = vi.fn<typeof fetch>().mockReturnValueOnce(pending.promise)
+        .mockResolvedValueOnce(Response.json({ task: changed }));
+      vi.stubGlobal("fetch", transport);
+      clipboard();
+      render(<StatefulEditor initial={initial} />);
+      fireEvent.click(screen.getByRole("button", { name: "复制回复" }));
+      await waitFor(/** 确认复制登记正在等待响应。 */ (): void => { expect(transport).toHaveBeenCalledOnce(); });
+      fireEvent.click(screen.getByRole("button", { name: "登记已人工回复" }));
+      await act(/** 同文复制可成功，不同正文则需要回读。 */ async (): Promise<void> => {
+        pending.resolve(same ? Response.json({ task: changed }) : Response.json({ error: "版本冲突" }, { status: 409 }));
+      });
+      expect(screen.getByRole("alert")).toHaveTextContent("请核对后再操作");
+      expect(transport).toHaveBeenCalledTimes(same ? 1 : 2);
+    });
 
   it("复制登记遇到无任务体的版本冲突会读取新版本，同文补记不会取消生成", async () => {
     const initial = fixture({ run: { id: "run-1", startedAt: "2026-12-09T04:00:00.000Z" } });

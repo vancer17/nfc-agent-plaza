@@ -3,8 +3,9 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { B2_PAGE_SIZE, b2Status, type B2GenerationResult, type B2ReviewInput, type B2Task } from "@/domain/b2/schema";
+import { B2_PAGE_SIZE, b2Status, type B2GenerationResult, type B2Message, type B2ReviewInput, type B2Task } from "@/domain/b2/schema";
 import type { ShopConfig } from "@/domain/shops";
 import { applyB2Batch, getB2BatchProgress } from "./batch";
 import { claimB2Draft } from "./queue";
@@ -56,7 +57,7 @@ function result(draft = "谢谢您认可菜品，也很抱歉让您等了这么�
 
 /** 通过正式手动入口领取本次任务，读取生成资料与交付使用同一个运行编号。 */
 function startDraft(task: B2Task): B2Task {
-  return beginB2Run("owner", task.id, { revision: task.revision, message: "帮我起草一版回复。" });
+  return beginB2Run("owner", task.id, { action: "draft", revision: task.revision });
 }
 
 /** 写入通过审校的草稿，返回后续编辑所需的任务版本。 */
@@ -132,8 +133,7 @@ it("旧预演保留在库中，但新建、按编号访问、审核、生成与�
     expect(/** 详情接口不返回预演。 */ () => getB2Task("owner", legacy.id)).toThrow(/找不到/);
     expect(/** 禁止旧任务继续编辑。 */ () => patchB2Task("owner", legacy.id,
       { action: "save_draft", revision: 1, draft: "新稿" })).toThrow(/找不到/);
-    expect(/** 禁止预演发起生成。 */ () => beginB2Run("owner", legacy.id,
-      { revision: 1, message: "起草" })).toThrow(/找不到/);
+    expect(/** 禁止预演发起生成。 */ (): B2Task => startDraft(legacy)).toThrow(/找不到/);
     expect(/** 禁止通过审核入口恢复预演。 */ () => reviewB2Tasks("owner", decision([legacy], "reopen"))).toThrow(/找不到/);
     expect(readActivity([store])).toEqual(before);
     expect(getB2Workspace("owner")).toMatchObject({ tasks: [{ id: task.id }], historyCount: 0 });
@@ -142,11 +142,11 @@ it("旧预演保留在库中，但新建、按编号访问、审核、生成与�
       db.prepare("SELECT payload FROM b2_reply_tasks WHERE id=?").get(legacy.id)?.payload)).toBe(JSON.stringify(legacy));
   });
 
-it("其他经营者不能读取、修改、确认或生成同一任务，不能获取门店偏好", () => {
+it("其他经营者不能读取、修改、确认或生成同一任务，不能获取门店偏好", /** 通过仓储核对经营者归属。 */ (): void => {
   const { store, task } = feedbackTask();
   expect(() => getB2Task("other", task.id)).toThrow(/找不到/);
   expect(() => patchB2Task("other", task.id, { action: "save_draft", revision: task.revision, draft: "改写" })).toThrow(/找不到/);
-  expect(() => beginB2Run("other", task.id, { revision: task.revision, message: "起草回复" })).toThrow(/找不到/);
+  expect(/** 越权者不能获取执行租约。 */ (): B2Task => beginB2Run("other", task.id, { action: "draft", revision: task.revision })).toThrow(/找不到/);
   expect(() => getB2Preferences("other", store.merchant.id)).toThrow(/找不到/);
 });
 
@@ -182,42 +182,48 @@ it("修改正文或关键事实都会取消旧确认，旧窗口版本不能覆�
   expect(task.analysis).toBeNull();
 });
 
-it("并发生成互斥；人工编辑期间迟到的模型结果不会覆盖最新文字", () => {
+it("并发生成互斥，人工编辑期间迟到的模型结果不会覆盖最新文字", /** 通过真实编辑撤销手动租约。 */ (): void => {
   const { task } = feedbackTask();
-  const running = beginB2Run("owner", task.id, { revision: task.revision, message: "起草" });
+  const running = beginB2Run("owner", task.id, { action: "revise", revision: task.revision, message: "起草" });
   expect(getB2Task("owner", task.id).messages[0].content).toBe("起草");
-  expect(() => beginB2Run("owner", task.id, { revision: running.revision, message: "重复起草" })).toThrow(/正在生成/);
+  expect(/** 持有效版本也不能重复启动。 */ (): B2Task => startDraft(running)).toThrow(/正在生成/);
   const edited = patchB2Task("owner", task.id, { action: "save_draft", revision: running.revision, draft: "我已人工处理，不用继续生成。" });
   expect(edited.run).toBeNull();
-  expect(() => finishB2Run("owner", task.id, running.run!.id, result("迟到的草稿"))).toThrow(/未覆盖/);
+  expect(edited.request).toBeNull();
+  expect(/** 迟到结果丧失写入权。 */ (): B2Task => finishB2Run("owner", task.id, running.run!.id, result("迟到的草稿"))).toThrow(/未覆盖/);
   expect(failB2Run("owner", task.id, running.run!.id, "旧请求错误").draft).toBe(edited.draft);
   expect(getB2Task("owner", task.id).messages).toHaveLength(1);
 });
 
-it("运行租约过期后恢复，原输入保留；旧结果不能抢占新一轮生成", () => {
+it("运行租约过期后恢复，原输入保留且旧结果不能抢占新一轮生成", /** 模拟进程重启后重取已保存的逻辑请求。 */ (): void => {
   const { task } = feedbackTask();
-  const running = beginB2Run("owner", task.id, { revision: task.revision, message: "起草回复" });
+  const running = beginB2Run("owner", task.id, { action: "revise", revision: task.revision, message: "起草回复" });
   vi.useFakeTimers();
   vi.setSystemTime(Date.now() + B2_RUN_LEASE_MS + 1000);
   const recovered = getB2Task("owner", task.id);
   expect(recovered.run).toBeNull();
   expect(recovered.runError).toMatch(/保留/);
   expect(recovered.messages[0].content).toBe("起草回复");
-  const retried = beginB2Run("owner", task.id, { revision: recovered.revision, message: "请继续" });
-  expect(() => finishB2Run("owner", task.id, running.run!.id, result())).toThrow(/未覆盖/);
+  if (!recovered.request) throw new Error("过期的手动请求未保留。");
+  const retried = beginB2Run("owner", task.id, { action: "retry", revision: recovered.revision, requestId: recovered.request.id });
+  expect(retried.request).toEqual(running.request);
+  expect(retried.messages).toEqual(recovered.messages);
+  expect(retried.run?.id).not.toBe(running.run?.id);
+  expect(/** 重试复用输入但不继承写入权。 */ (): B2Task => finishB2Run("owner", task.id, running.run!.id, result())).toThrow(/未覆盖/);
   expect(finishB2Run("owner", task.id, retried.run!.id, result()).draftVersion).toBe(1);
 });
 
-it("模型失败保留已有草稿与本轮补充，重试直接交付完整回复", () => {
+it("模型失败保留已有草稿与本轮补充，新指令取代旧请求后交付完整回复", /** 一次失败后允许提出不同要求。 */ (): void => {
   let { task } = feedbackTask();
   task = generated(task);
   const draft = task.draft;
-  let running = beginB2Run("owner", task.id, { revision: task.revision, message: "说得自然一些" });
+  let running = beginB2Run("owner", task.id, { action: "revise", revision: task.revision, message: "说得自然一些" });
   task = failB2Run("owner", task.id, running.run!.id, "服务暂时不可用，请重试。");
   expect(task.draft).toBe(draft);
   expect(task.messages.at(-2)?.content).toBe("说得自然一些");
   expect(task.messages.at(-1)?.kind).toBe("error");
-  running = beginB2Run("owner", task.id, { revision: task.revision, message: "短一点，直接回应等待。" });
+  running = beginB2Run("owner", task.id, { action: "revise", revision: task.revision, message: "短一点，直接回应等待。" });
+  expect(running.request?.id).not.toBe(task.request?.id);
   const revised = "结账让你等了这么久，不好意思，耽误你时间了。";
   task = finishB2Run("owner", task.id, running.run!.id, { draft: revised, message: "", analysis: null, questions: [] });
   expect(task.draft).toBe(revised);
@@ -226,7 +232,96 @@ it("模型失败保留已有草稿与本轮补充，重试直接交付完整回�
   expect(task.replyNote).toBe("");
   expect(task.questions).toEqual([]);
   expect(task.messages.at(-1)?.role).toBe("user");
+  expect(task.request).toBeNull();
 });
+
+it("跨任务、跨经营者及损坏的消息引用不能重试，也不能降级为普通起草",
+  /** 在真实执行期间替换消息引用，覆盖授权轮询、提交和旧失败恢复。 */
+  (): void => {
+    const { store, task } = feedbackTask();
+    const first = beginB2Run("owner", task.id, { action: "revise", revision: task.revision, message: "回应口味。" });
+    if (!first.run || !first.request || !("messageId" in first.request)) throw new Error("缺少首次请求及原话。");
+    const failed = failB2Run("owner", task.id, first.run.id, "未生成");
+    const retry = { action: "retry", revision: failed.revision, requestId: first.request.id };
+    expect(/** 即使持有请求编号也必须核对归属。 */ (): B2Task => beginB2Run("other", task.id, retry)).toThrow(/找不到/);
+    const other = anotherTask(store);
+    const second = beginB2Run("owner", other.id, { action: "revise", revision: other.revision, message: "回应等待。" });
+    if (!second.run || !second.request) throw new Error("缺少另一条评价的请求。");
+    const { id: runId } = second.run;
+    const context = getB2GenerationContext("owner", second);
+    const wrongMessageId = first.request.messageId;
+    withShopDb(/** 模拟存储损坏，消息编号来自同店另一任务。 */ (db: DatabaseSync): void => {
+      db.prepare("UPDATE b2_reply_tasks SET payload=json_set(payload,'$.request.messageId',?) WHERE id=?")
+        .run(wrongMessageId, other.id);
+    });
+    expect(context.isActive()).toBe(false);
+    expect(/** 即使取得旧上下文也不能提交。 */ (): B2Task => finishB2Run("owner", other.id, runId, result())).toThrow(/未覆盖/);
+    const invalid = failB2Run("owner", other.id, runId, "未生成");
+    expect(invalid.request).toBeNull();
+    expect(/** 损坏的消息引用不能回退到最后一条用户消息。 */ (): B2Task => beginB2Run("owner", other.id,
+      { action: "retry", revision: invalid.revision, requestId: second.request?.id })).toThrow(/失效/);
+    expect(/** 同店另一任务的请求也不能复用。 */ (): B2Task => beginB2Run("owner", task.id,
+      { ...retry, requestId: second.request?.id })).toThrow(/失效/);
+    expect(getB2Task("owner", task.id)).toEqual(failed);
+  });
+
+it("失败后修改资料、处理进展、审核或登记均撤销快捷要求，复制保留原请求",
+  /** 连续在同一草稿上产生失败，确保旧请求不会随新版本复活。 */
+  (): void => {
+    /** 通过真实快捷入口生成可重试失败，不追加按钮文字。 */
+    function failedRevision(input: B2Task): B2Task {
+      const current = beginB2Run("owner", input.id, { action: "revise", revision: input.revision, shortcut: "rephrase" });
+      if (!current.run) throw new Error("未取得运行凭证。");
+      expect(current.messages).toEqual(input.messages);
+      return failB2Run("owner", input.id, current.run.id, "模型未交付。");
+    }
+    const { task } = feedbackTask();
+    const first = failedRevision(generated(task));
+    expect(first.request?.action).toBe("revise");
+    const copied = patchB2Task("owner", task.id, { action: "copied", revision: first.revision, draftVersion: first.draftVersion });
+    expect(copied.request).toEqual(first.request);
+    const changed = patchB2Task("owner", task.id, { action: "save_facts", revision: copied.revision,
+      facts: { ...copied.facts, verifiedFacts: "已确认到店时间。" } });
+    expect(changed.request).toBeNull();
+    const second = failedRevision(changed);
+    expect(/** 新失败不能激活第一次的快捷要求。 */ (): B2Task => beginB2Run("owner", task.id,
+      { action: "retry", requestId: first.request?.id, revision: second.revision })).toThrow(/失效/);
+    const noted = patchB2Task("owner", task.id, { action: "set_handling", revision: second.revision,
+      handlingStatus: "in_progress", handlingNote: "正在联系当班同事。" });
+    expect(noted.request).toBeNull();
+    const [accepted] = reviewB2Tasks("owner", decision([failedRevision(noted)], "adopt"));
+    expect(accepted.request).toBeNull();
+    const [reopened] = reviewB2Tasks("owner", decision([accepted], "reopen"));
+    const third = failedRevision(reopened);
+    const replied = patchB2Task("owner", task.id, { action: "mark_replied", revision: third.revision, draftVersion: third.draftVersion });
+    expect(replied.request).toBeNull();
+    expect(failedRevision(replied)).toMatchObject({ request: null, repliedDraft: replied.draft, runError: "模型未交付。" });
+  });
+
+it("接近讨论上限时优先保留商家输入，错误和说明不超限",
+  /** 通过已有长对话验证最后一个位置以及之后的拒绝边界。 */
+  (): void => {
+    const { store, task } = feedbackTask();
+    const messages = Array.from({ length: 159 }, /** 模拟旧版任务的说明。 */ (): B2Message => ({
+      id: randomUUID(), role: "assistant", kind: "message", content: "此前的回复说明。", createdAt: task.createdAt,
+    }));
+    for (const entry of [task, anotherTask(store)]) {
+      withShopDb(/** 仅替换历史，不覆盖当前任务版本。 */ (db: DatabaseSync): void => {
+        db.prepare("UPDATE b2_reply_tasks SET payload=json_set(payload,'$.messages',json(?)) WHERE id=?")
+          .run(JSON.stringify(messages), entry.id);
+      });
+      const current = beginB2Run("owner", entry.id, { action: "revise", revision: entry.revision, message: "最后一句原话" });
+      if (!current.run) throw new Error("未取得本次运行。");
+      const saved = entry.id === task.id
+        ? finishB2Run("owner", entry.id, current.run.id, result())
+        : failB2Run("owner", entry.id, current.run.id, "本次未生成。");
+      expect(saved.messages).toHaveLength(160);
+      expect(saved.messages.at(-1)).toMatchObject({ source: "merchant", content: "最后一句原话" });
+      expect(saved.request).toBeNull();
+      expect(saved.runError || saved.replyNote).toBeTruthy();
+      expect(/** 满额后不能发起新请求。 */ (): B2Task => startDraft(saved)).toThrow(/讨论已较长/);
+    }
+  });
 
 it("偏好按版本保存；生成上下文仅包含同店真实已确认回复", () => {
   const initial = feedbackTask();
@@ -391,11 +486,11 @@ it("改写、资料和偏好更新保留真实回复快照，口吻样本不会�
   expect(getB2GenerationContext("owner", startDraft(another)).acceptedReplies).toEqual([{ reviewText: task.review.text, reply: delivered }]);
 });
 
-it("生成期间仍可记录已复制的旧稿，记录不取消运行也不误指向后来生成的版本", () => {
+it("生成期间仍可记录已复制的旧稿，记录不取消运行也不误指向后来生成的版本", /** 复制独立于快捷改写租约。 */ (): void => {
   let { task } = feedbackTask();
   task = generated(task);
   const oldVersion = task.draftVersion;
-  task = beginB2Run("owner", task.id, { revision: task.revision, message: "再简短一些。" });
+  task = beginB2Run("owner", task.id, { action: "revise", revision: task.revision, shortcut: "shorten" });
   const runId = task.run!.id;
   task = patchB2Task("owner", task.id, { action: "save_draft", revision: task.revision, draft: task.draft });
   expect(task.run?.id).toBe(runId);
@@ -488,10 +583,13 @@ it("编辑和改写成功使旧决定失效，失败保留旧稿与决定",
   /** 不把改写中间态当成商家新决定。 */ (): void => {
     const { task } = feedbackTask();
     const [accepted] = reviewB2Tasks("owner", decision([generated(task)], "adopt"));
-    const running = beginB2Run("owner", accepted.id, { revision: accepted.revision, message: "短些" });
+    const running = beginB2Run("owner", accepted.id, { action: "revise", revision: accepted.revision, shortcut: "shorten" });
     const failed = failB2Run("owner", task.id, running.run!.id, "改写失败");
     expect(failed.decision).toEqual(accepted.decision);
-    const retry = beginB2Run("owner", accepted.id, { revision: failed.revision, message: "短些" });
+    expect(failed.request).toBeNull();
+    expect(/** 不能重试已决定的回复。 */ (): B2Task => beginB2Run("owner", failed.id,
+      { action: "retry", revision: failed.revision, requestId: running.request?.id })).toThrow(/失效/);
+    const retry = beginB2Run("owner", accepted.id, { action: "revise", revision: failed.revision, shortcut: "shorten" });
     const newDraft = finishB2Run("owner", task.id, retry.run!.id, result("抱歉让您久等了。"));
     expect(newDraft.decision).toBeNull();
     const [skipped] = reviewB2Tasks("owner", decision([newDraft], "skip"));
@@ -559,19 +657,18 @@ it("同店低分反馈先关联任务再分页，超过 200 条的旧任务、�
     expect(pending.tasks).toHaveLength(B2_PAGE_SIZE - 1);
   });
 
-it("人工核实、可审核、失败、生成和待起草按优先级排列，过期手动任务按失败处理", () => {
+it("人工核实、可审核、失败、生成和待起草按优先级排列，过期手动任务按失败处理", /** 用多条真实任务核对排列。 */ (): void => {
   vi.useFakeTimers();
   const { store, task } = feedbackTask();
-  const start = (entry: B2Task) => beginB2Run("owner", entry.id, { revision: entry.revision, message: "起草回复" });
-  const expired = start(task);
+  const expired = startDraft(task);
   vi.setSystemTime(Date.now() + B2_RUN_LEASE_MS);
   const manual = anotherTask(store, "应核实的问题");
-  const run = start(manual);
+  const run = startDraft(manual);
   finishB2Run("owner", manual.id, run.run!.id, { ...result(), questions: ["具体日期是否属实？"] });
   const normal = generated(anotherTask(store, "已经收到。"));
-  const failed = start(anotherTask(store, "起草失败。"));
+  const failed = startDraft(anotherTask(store, "起草失败。"));
   failB2Run("owner", failed.id, failed.run!.id, "生成失败。");
-  const running = start(anotherTask(store, "起草中。"));
+  const running = startDraft(anotherTask(store, "起草中。"));
   const queued = anotherTask(store, "排队中。");
   const blocked = anotherTask(store, "怀疑重复扣款。");
   const blank = anotherTask(store, "等待手动起草。");
@@ -587,14 +684,14 @@ it("修改事实或偏好不能消除模型核实标记，只有成功改写后�
     const candidate = result();
     const analysis = candidate.analysis;
     if (!analysis) throw new Error("需要带分析的起草样本。");
-    const started = beginB2Run("owner", task.id, { revision: task.revision, message: "起草" });
+    const started = startDraft(task);
     const flagged = finishB2Run("owner", task.id, started.run!.id, { ...candidate, analysis: { ...analysis, needsHuman: true } });
     const changed = patchB2Task("owner", flagged.id, {
       action: "save_facts", revision: flagged.revision, facts: { ...flagged.facts, verifiedFacts: "顾客已离店。" },
     });
     expect(changed.analysis).toMatchObject({ summary: "", needsHuman: true });
     const other = anotherTask(store);
-    const secondRun = beginB2Run("owner", other.id, { revision: other.revision, message: "起草" });
+    const secondRun = startDraft(other);
     finishB2Run("owner", other.id, secondRun.run!.id, { ...candidate, questions: ["本次处理结果是什么？"] });
     saveB2Preferences("owner", { shopId: task.shopId, voice: "自然", examples: [], version: 0 });
     for (const id of [task.id, other.id]) {

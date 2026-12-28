@@ -1,266 +1,251 @@
-/** 单条评价直接起草与轻量改写；当前编辑即时可复制，后台串行保存不覆盖新输入。 */
+/** B2 单条评价编辑。详情传递商家主动选择的意图，正式版本由保存队列和服务器回执确定。 */
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactElement } from "react";
+import { useEffect, useEffectEvent, useRef, useState, type FormEvent, type ReactElement } from "react";
 import { ArrowUp, CheckCheck, ChevronDown, Copy, History, LoaderCircle, MessageCircle, RotateCcw, Save, Sparkles, Square, Star } from "lucide-react";
 import { copyText } from "@/lib/clipboard";
 import { ReplyLaunch } from "./reply-launch";
 import { EditorDrawer } from "@/components/merchant-shell/editor-drawer";
-import { LEGACY_B2_DRAFT_REQUEST, b2ReviewFlag, type B2ReviewInput, type B2HandlingStatus, type B2Task, type B2TaskPatch } from "@/domain/b2/schema";
+import {
+  b2MerchantMessages, b2RequestMessage, b2RequestSchema, b2ReviewFlag, b2ShortcutSchema,
+  type B2HandlingStatus, type B2Message, type B2ReviewInput, type B2SendMessage, type B2Shortcut, type B2Task,
+} from "@/domain/b2/schema";
 import { B2ApiError, b2Request, b2Time } from "./api";
+import { useTaskDraft } from "./use-task-draft";
 import styles from "./workspace.module.css";
 
-type WithoutRevision<T> = T extends unknown ? Omit<T, "revision"> : never;
-type PatchAction = WithoutRevision<B2TaskPatch>;
-interface DraftBuffer { base: string; value: string; }
+/** 编辑器收集意图，版本须等排队的正文保存完毕后再附上。 */
+type Intent<T = B2SendMessage> = T extends B2SendMessage ? Omit<T, "revision"> : never;
+/** 快捷按钮与失败回显共用展示文字，交互只发送动作码。 */
+const shortcutLabels: Record<B2Shortcut, string> = {
+  /** 缩短当前稿。 */
+  shorten: "简短一些",
+  /** 调整当前表达。 */
+  rephrase: "换个说法",
+};
+
 /** 回执由列表同步，单条审核必须先取得最新已保存版本。 */
 interface TaskEditorProps {
   task: B2Task; onTask: (next: B2Task) => void; autoGenerate?: boolean;
   onDismiss?: () => void;
   onReview?: (action: B2ReviewInput["action"], current: B2Task) => Promise<void>;
 }
-const INITIAL_MESSAGE = "请根据这条评价直接写一段自然、可使用的商家回复。已有信息足够回应的部分先完整写好，不需要补充原因或处理记录。";
 
-/** 浏览器暂存只保存当前标签页的编辑，服务器仍是正式任务记录。 */
-function readBuffer(key: string, base: string): string {
-  if (typeof window === "undefined") return base;
-  try {
-    const value = JSON.parse(sessionStorage.getItem(key) || "null") as DraftBuffer | null;
-    return value && value.base === base && typeof value.value === "string" ? value.value : base;
-  } catch { return base; }
+/** 只展示有可信目标的重试。旧任务无法确定当时的输入时，要求商家重新选择。 */
+function retryTarget(task: B2Task): { id: string; label: string } | undefined {
+  if (!task.runError) return undefined;
+  const request = b2RequestSchema.safeParse(task.request).data;
+  if (!request) return undefined;
+  const label = request.action === "draft" ? "起草回复" :
+    "shortcut" in request ? shortcutLabels[request.shortcut] : b2RequestMessage(task)?.content;
+  return label ? { id: request.id, label } : undefined;
 }
-/** 仅保留相对服务器原稿仍存在变化的正文。 */
-function writeBuffer(key: string, base: string, value: string): void {
-  try {
-    if (value === base) sessionStorage.removeItem(key);
-    else sessionStorage.setItem(key, JSON.stringify({ base, value }));
-  } catch { /* 浏览器禁用存储时仍保留当前组件的编辑内容。 */ }
-}
+
 /** 任务切换时独立保存组件状态，旧请求不能写入新任务的编辑框。 */
 export function TaskEditor(props: TaskEditorProps): ReactElement {
   return <TaskEditorSession key={props.task.id} {...props} />;
 }
 
 /** 保存、改写与处理记录共享服务器版本；复制不依赖保存或确认成功。 */
-function TaskEditorSession({ task, onTask, autoGenerate = false, onDismiss, onReview }: TaskEditorProps): ReactElement {
-  const endpoint = "/api/b2/tasks/" + encodeURIComponent(task.id);
-  const draftKey = "b2:unsaved-draft:" + task.id;
-  const [draft, setDraft] = useState(() => readBuffer(draftKey, task.draft));
+function TaskEditorSession({ task: incoming, onTask, autoGenerate = false, onDismiss, onReview }: TaskEditorProps): ReactElement {
+  const [busy, setBusy] = useState(""), [cancelling, setCancelling] = useState(false);
+  const { state, latest, live, saving, endpoint, editDraft, takeServer, accept, enqueue, patch, saveDraft, readLatest } =
+    useTaskDraft(incoming, onTask, Boolean(busy || (incoming.run && !incoming.automation)));
+  const { task, edit, pause, previous } = state;
+  const draft = edit?.value ?? task.draft;
+  const conflict = pause === "conflict";
   const [composer, setComposer] = useState("");
-  const [previousVersion, setPreviousVersion] = useState<string | null>(null);
   const handlingBase = JSON.stringify([task.handlingStatus, task.handlingNote]);
   const [handlingEdit, setHandlingEdit] = useState<{ base: string; status: B2HandlingStatus; note: string } | null>(null);
   const handlingStatus = handlingEdit?.base === handlingBase ? handlingEdit.status : task.handlingStatus;
   const handlingNote = handlingEdit?.base === handlingBase ? handlingEdit.note : task.handlingNote;
-  const [busy, setBusy] = useState(""), [cancelling, setCancelling] = useState(false);
-  const [saving, setSaving] = useState(false), [copying, setCopying] = useState(false);
-  const [error, setError] = useState(""), [notice, setNotice] = useState("");
-  const [saveError, setSaveError] = useState(""), [pollError, setPollError] = useState("");
-  const current = useRef(task), localDraft = useRef(draft), live = useRef(true);
+  const [copying, setCopying] = useState(false);
+  const [error, setError] = useState(""), [notice, setNotice] = useState(""), [pollError, setPollError] = useState("");
   const busyRef = useRef(""), copyingRef = useRef(false), autoStarted = useRef(false);
-  const writes = useRef<Promise<unknown>>(Promise.resolve());
   const messageRequest = useRef<AbortController | null>(null);
   const archived = Boolean(task.manuallyRepliedAt || task.decision);
-  const snapshot = task.repliedDraft || task.decision?.draft || task.draft;
+  const snapshot = task.manuallyRepliedAt ? task.repliedDraft ?? task.draft : task.decision?.draft ?? task.draft;
   const flag = archived ? "" : b2ReviewFlag({ ...task, draft });
-  const draftDirty = !archived && draft.trim() !== task.draft;
+  const draftDirty = draft.trim() !== task.draft;
   const generating = busy === "send" || Boolean(task.run || task.automation);
-  const disabled = Boolean(busy) || generating;
-  const editingBlocked = Boolean(busy) || Boolean(task.run && !task.automation);
-  const history = task.messages.filter(message => message.role === "user" &&
-    message.content !== INITIAL_MESSAGE && message.content !== LEGACY_B2_DRAFT_REQUEST);
+  const disabled = Boolean(busy || generating || pause);
+  const editingBlocked = Boolean(busy || (task.run && !task.automation));
+  const history = b2MerchantMessages(task);
+  const retry = retryTarget(task);
   const hasSupplement = history.length > 0 || Boolean(task.facts.verifiedFacts || task.facts.completedActions);
 
-  /** 保存回执只推进服务端基线；只有无人编辑的正文才接收新生成结果。 */
-  const accept = useCallback((next: B2Task, preserveDraft = false, notify = true): void => {
-    const previous = current.current;
-    if (next.id !== previous.id || next.revision < previous.revision) return;
-    current.current = next;
+  /** 未受理的操作不清空输入，连接异常时读取一次以确认实际保存情况。 */
+  async function recover(failure: unknown): Promise<void> {
     if (!live.current) return;
-    if (!preserveDraft && next.draft !== previous.draft && localDraft.current.trim() === previous.draft) {
-      if (previous.draft && (busyRef.current === "send" || previous.run)) setPreviousVersion(previous.draft);
-      localDraft.current = next.draft; setDraft(next.draft);
-    }
-    if (notify) onTask(next);
-  }, [onTask]);
-
-  useEffect(() => { accept(task, false, false); }, [accept, task]);
-  useEffect(() => { writeBuffer(draftKey, task.draft, draft); }, [draftKey, task.draft, draft]);
-
-  /** 同一编辑器的修改按顺序提交，避免自动保存与按钮操作争抢同一版本。 */
-  const enqueue = useCallback(<T,>(operation: () => Promise<T>): Promise<T> => {
-    const result = writes.current.then(operation, operation);
-    writes.current = result.catch(() => undefined);
-    return result;
-  }, []);
-  const patch = useCallback(async (action: PatchAction): Promise<B2Task> => {
-    try {
-      const body = await b2Request<{ task: B2Task }>(endpoint, {
-        method: "PATCH", body: JSON.stringify({ ...action, revision: current.current.revision }),
-      });
-      accept(body.task, action.action === "save_draft");
-      return body.task;
-    } catch (failure) {
-      if (failure instanceof B2ApiError && failure.task) accept(failure.task, action.action === "save_draft");
-      throw failure;
-    }
-  }, [accept, endpoint]);
-  const saveDraft = useCallback(async (value: string): Promise<B2Task> => {
-    if (value.trim() === current.current.draft) return current.current;
-    if (live.current) { setSaving(true); setSaveError(""); }
-    try { return await patch({ action: "save_draft", draft: value }); }
-    catch (failure) {
-      if (live.current) setSaveError(failure instanceof Error ? failure.message : "暂时无法同步草稿。");
-      throw failure;
-    } finally { if (live.current) setSaving(false); }
-  }, [patch]);
-  const recover = useCallback(async (failure: unknown): Promise<void> => {
-    if (failure instanceof B2ApiError && failure.task) accept(failure.task, true);
+    if (failure instanceof B2ApiError && failure.task) accept(failure.task);
     else {
-      try { accept((await b2Request<{ task: B2Task }>(endpoint)).task); } catch { /* 保留现有任务与编辑。 */ }
+      try { accept((await b2Request<{ task: B2Task }>(endpoint)).task); } catch { /* 保留当前任务与编辑。 */ }
     }
-    if (live.current) setError(failure instanceof Error ? failure.message : "操作未完成，请重试。");
-  }, [accept, endpoint]);
+    if (live.current && !(failure instanceof B2ApiError && failure.task?.runError)) {
+      setError(failure instanceof Error ? failure.message : "操作未完成，请重试。");
+    }
+  }
 
-  /** 停止输入后自动保存；切换前同步暂存，迟到回执不能覆盖下一条任务。 */
-  useEffect(() => {
-    if (!draftDirty || editingBlocked || saveError) return;
-    const timer = setTimeout(() => { void enqueue(() => saveDraft(localDraft.current)).catch(() => undefined); }, 650);
-    return () => clearTimeout(timer);
-  }, [editingBlocked, draft, draftDirty, enqueue, saveDraft, saveError]);
-  useEffect(() => {
-    live.current = true;
-    return () => {
-      live.current = false;
-      const value = localDraft.current;
-      writeBuffer(draftKey, current.current.draft, value);
-      if (!current.current.decision && !current.current.manuallyRepliedAt && value.trim() !== current.current.draft) void enqueue(() => saveDraft(value)).catch(() => undefined);
-    };
-  }, [draftKey, enqueue, saveDraft]);
-
-  /** 轮询持久状态，刷新页面或请求中断后仍能观察原来的生成。 */
-  useEffect(() => {
+  useEffect(/** 轮询运行中的任务，外部新版也要保留编辑起点。 */ (): (() => void) | undefined => {
     if (!generating) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
+    /** 等上一次读取完成再安排下一次，避免轮询堆积。 */
     async function poll(): Promise<void> {
       try {
         const body = await b2Request<{ task: B2Task }>(endpoint, { signal: controller.signal });
         if (!controller.signal.aborted) { accept(body.task); setPollError(""); }
       } catch (failure) {
         if (!controller.signal.aborted) setPollError(failure instanceof Error ? failure.message : "连接暂时中断，正在重新读取任务。");
-      } finally { if (!controller.signal.aborted) timer = setTimeout(() => { void poll(); }, 1800); }
+      } finally { if (!controller.signal.aborted) timer = setTimeout(poll, 1800); }
     }
-    timer = setTimeout(() => { void poll(); }, 700);
-    return () => { controller.abort(); clearTimeout(timer); };
+    timer = setTimeout(poll, 700);
+    return /** 切换任务或结束运行时中止旧轮询。 */ (): void => { controller.abort(); clearTimeout(timer); };
   }, [accept, endpoint, generating]);
 
-  const send = useCallback(async (message: string): Promise<void> => {
-    if (!message.trim() || busyRef.current || current.current.run) return;
-    busyRef.current = "send"; setBusy("send"); setError(""); setNotice(""); setPollError("");
+  /** 队列等待期间可能收到复制或轮询回执。除本地编辑同步外，新版本必须由商家重新确认。 */
+  function stillCurrent(): boolean {
+    if (!live.current) return false;
+    const current = latest.current;
+    if (current.task.revision === task.revision) return true;
+    if (current.pause) return false;
+    if (draftDirty && !current.task.run && !current.task.decision && !current.task.manuallyRepliedAt &&
+      (current.edit?.value ?? current.task.draft).trim() === draft.trim()) return true;
+    setError("这条回复有更新，请核对后再操作。");
+    return false;
+  }
+
+  /** 单次点击只发送一种意图。未被服务器受理的商家文字仍可修改或重发。 */
+  async function send(intent: Intent): Promise<void> {
+    const input = "message" in intent ? intent.message : undefined;
+    if (input === "" || busyRef.current || latest.current.task.run || latest.current.pause) return;
+    busyRef.current = "send"; setBusy("save"); setError(""); setNotice(""); setPollError("");
     try {
-      const next = await enqueue(() => saveDraft(localDraft.current));
-      if (!live.current) return;
-      setComposer("");
+      const next = await enqueue(/** 只按点击时核对的正文请求生成。 */ async (): Promise<B2Task | null> =>
+        stillCurrent() ? saveDraft() : null);
+      if (!next || !live.current || latest.current.pause || next.decision || next.manuallyRepliedAt) return;
+      setBusy("send");
       const controller = new AbortController();
       messageRequest.current = controller;
       try {
         const body = await b2Request<{ task: B2Task }>(endpoint + "/messages", {
-          method: "POST", signal: controller.signal,
-          body: JSON.stringify({ revision: next.revision, message: message.trim() }),
+          method: "POST", signal: controller.signal, body: JSON.stringify({ revision: next.revision, ...intent }),
         });
-        if (!controller.signal.aborted) accept(body.task);
+        if (!controller.signal.aborted) {
+          accept(body.task, "generated");
+          if (input && live.current) setComposer("");
+        }
       } catch (failure) {
-        if (controller.signal.aborted) return;
-        if (live.current && message !== INITIAL_MESSAGE) setComposer(message);
-        throw failure;
-      } finally {
-        if (messageRequest.current === controller) messageRequest.current = null;
-      }
+        if (!controller.signal.aborted) await recover(failure);
+        const rejected = failure instanceof B2ApiError && !failure.task && failure.status < 500;
+        if (input && live.current && !rejected) {
+          const messages = b2MerchantMessages(latest.current.task);
+          const saved = messages.some(/** 新原话必须属于这次提交后的回执。 */ (entry: B2Message): boolean =>
+            entry.source === "merchant" && entry.content === input &&
+            !next.messages.some(/** 相同历史文字不能证明这次提交成功。 */ (old: B2Message): boolean => old.id === entry.id));
+          if (saved) { setComposer(""); setNotice("补充内容已保留。"); }
+        }
+      } finally { messageRequest.current = null; }
+    } finally { busyRef.current = ""; if (live.current) setBusy(""); }
+  }
+
+  const startDraft = useEffectEvent(/** 新建入口采用本次渲染的最新队列。 */ (): void => { void send({ action: "draft" }); });
+  useEffect(/** 仅新建入口主动起草，恢复、刷新和失败不自动重试。 */ (): void => {
+    if (archived || pause || task.revision !== 1 || task.automation || !autoGenerate || autoStarted.current || draft.trim() ||
+      task.messages.length || task.run || task.runError) return;
+    autoStarted.current = true;
+    startDraft();
+  }, [archived, autoGenerate, draft, pause, task]);
+
+  /** 串行执行处理进展和审核操作，冲突时仅接受明确的保存选择。 */
+  async function action(name: string, operation: () => Promise<void>): Promise<void> {
+    const current = latest.current;
+    if (busyRef.current || (current.pause && name !== "resolve") ||
+      (current.task.run && !(current.task.automation && (name === "save" || name === "skip")))) return;
+    busyRef.current = name; setBusy(name); setError(""); setNotice("");
+    try {
+      await enqueue(/** 只对商家操作时看到的版本执行决定。 */ async (): Promise<void> => {
+        if (stillCurrent()) await operation();
+      });
     } catch (failure) { await recover(failure); }
     finally { busyRef.current = ""; if (live.current) setBusy(""); }
-  }, [accept, endpoint, enqueue, recover, saveDraft]);
-
-  /** 仅新建入口主动起草；恢复历史、刷新和失败重试都不会自动再生成。 */
-  useEffect(() => {
-    if (archived || task.automation || !autoGenerate || autoStarted.current || task.draft || task.messages.length || task.run || task.runError || localDraft.current.trim()) return;
-    autoStarted.current = true;
-    void send(INITIAL_MESSAGE);
-  }, [archived, autoGenerate, send, task.automation, task.draft, task.messages.length, task.run, task.runError]);
-
-  /** 串行执行处理进展和审核操作，失败时保留编辑内容。 */
-  async function action(name: string, operation: () => Promise<void>): Promise<void> {
-    if (busyRef.current || (current.current.run && !(current.current.automation && (name === "save" || name === "skip")))) return;
-    busyRef.current = name; setBusy(name); setError(""); setNotice("");
-    try { await enqueue(operation); } catch (failure) { await recover(failure); }
-    finally { busyRef.current = ""; if (live.current) setBusy(""); }
   }
+
+  /** 提交基于屏幕上正在核对的版本，二次冲突重新展示双方正文。 */
+  function confirmEdit(): void {
+    void action("resolve", /** 按商家选择重试写入，保存函数负责核对回执。 */ async (): Promise<void> => {
+      await saveDraft(task.revision);
+    });
+  }
+
   /** 等待自动起草和已在执行的任务均可取消。 */
   async function cancelRun(): Promise<void> {
-    if ((!current.current.run && !current.current.automation) || cancelling) return;
+    if ((!task.run && !task.automation) || cancelling || pause) return;
     setCancelling(true); setError("");
     try {
-      await enqueue(() => patch({ action: "cancel_run" }));
+      const stopped = await enqueue(/** 仅停止商家刚确认的本次运行。 */ async (): Promise<B2Task | null> =>
+        stillCurrent() ? patch({ action: "cancel_run" }) : null);
+      if (!stopped) return;
       messageRequest.current?.abort();
       if (live.current) setNotice("已停止本次生成，现有草稿已保留。");
     } catch (failure) { await recover(failure); }
     finally { if (live.current) setCancelling(false); }
   }
 
-  /** 本地复制完成后再保存同一份正文；后续输入和新版草稿均不会被回执覆盖。 */
-  async function copyDraft(beforeLaunch = false): Promise<boolean> {
-    const value = archived ? snapshot : localDraft.current, needsSave = !archived && value.trim() !== current.current.draft;
+  /** 本地复制先行。冲突中的编辑只进入剪贴板，不能登记成复制了其他版本。 */
+  async function copyDraft(beforeLaunch: boolean = false): Promise<boolean> {
+    const value = archived && !pause ? snapshot : draft;
     if (!value.trim() || copyingRef.current) return false;
     copyingRef.current = true; setCopying(true); setError("");
     try {
       if (!await copyText(value, beforeLaunch)) throw new Error("浏览器未允许复制，请选中回复正文后手动复制。");
-      if (live.current) setNotice("已复制回复");
-      void enqueue(async () => {
-        // 剪贴板授权可能耗时；继续输入后不能为登记旧快照而回写旧正文。
-        if (!live.current || (needsSave && localDraft.current !== value)) return;
-        if (needsSave) await saveDraft(value);
-        // 生成可能已经完成；不能把复制旧稿登记为复制了新稿。
-        if (current.current.draft !== value.trim()) return;
-        try { await patch({ action: "copied", draftVersion: current.current.draftVersion }); }
+      if (live.current) setNotice(pause ? "已复制你的编辑" : "已复制回复");
+      if (pause || latest.current.pause) return false;
+      void enqueue(/** 剪贴板授权期间可能又有新输入，不能为旧稿回写正文。 */ async (): Promise<void> => {
+        const current = latest.current;
+        if (!live.current || current.pause || (!archived && (current.edit?.value ?? current.task.draft) !== value)) return;
+        const next = archived ? current.task : await saveDraft();
+        if (!next) throw new Error("正文尚未同步。");
+        if (next.draft !== value.trim()) return;
+        try { await patch({ action: "copied", draftVersion: next.draftVersion }); }
         catch (failure) {
-          // 复制不改变正文，同文版本冲突可使用最新状态补记一次。
           if (!(failure instanceof B2ApiError && failure.status === 409)) throw failure;
-          const latest = failure.task ?? (await b2Request<{ task: B2Task }>(endpoint)).task;
-          accept(latest);
-          if (current.current.draft !== value.trim()) return;
-          await patch({ action: "copied", draftVersion: current.current.draftVersion });
+          const fresh = failure.task ?? (await b2Request<{ task: B2Task }>(endpoint)).task;
+          accept(fresh);
+          if (latest.current.pause || latest.current.task.draft !== value.trim()) return;
+          await patch({ action: "copied", draftVersion: latest.current.task.draftVersion });
         }
-      }).catch(() => { if (live.current) setNotice("已复制回复，保存记录暂未同步。"); });
-      return live.current && (archived || localDraft.current === value);
+      }).catch(/** 已完成本机复制，登记失败单独提示。 */ (): void => {
+        if (live.current) setNotice("已复制回复，保存记录暂未同步。");
+      });
+      return live.current && (archived || (latest.current.edit?.value ?? latest.current.task.draft) === value);
     } catch (failure) {
       if (live.current) setError(failure instanceof Error ? failure.message : "复制未完成，请手动复制正文。");
       return false;
     } finally { copyingRef.current = false; if (live.current) setCopying(false); }
   }
-  /** 当前输入立即写入浏览器暂存。 */
-  function editDraft(value: string): void {
-    localDraft.current = value; setDraft(value); setSaveError("");
-    writeBuffer(draftKey, current.current.draft, value);
+
+  /** 仅手动输入进入消息，按钮文案不参与意图判断。 */
+  function submit(event: FormEvent): void {
+    event.preventDefault();
+    void send({ action: "revise", message: composer.trim() });
   }
-  /** 发送补充说明或改写请求。 */
-  function submit(event: FormEvent): void { event.preventDefault(); void send(composer); }
 
   /** 审核前等待手改稿落库，并以服务端实际回执作为本次审核依据。 */
   function review(choice: B2ReviewInput["action"]): void {
-    if (!onReview || (choice === "skip" ? editingBlocked : disabled)) return;
+    if (!onReview || pause || (choice === "skip" ? editingBlocked : disabled)) return;
     void action(choice, /** 移回时不重写历史快照。 */ async (): Promise<void> => {
-      const next = archived ? current.current : await saveDraft(localDraft.current);
-      await onReview(choice, next);
+      const next = archived ? task : await saveDraft();
+      if (next && live.current) await onReview(choice, next);
     });
   }
 
-  /** 关闭抽屉时同步尚在防抖窗口内的编辑；失败时留在当前任务供重试。 */
+  /** 冲突和离线编辑仅在本标签暂存，正常关闭先补存防抖窗口内的编辑。 */
   function close(): void {
     if (!onDismiss) return;
-    if (!draftDirty && !saving) { onDismiss(); return; }
+    if (pause || (!draftDirty && !saving)) { onDismiss(); return; }
     void action("save", /** 编辑完毕才离开，防止列表展示旧版本。 */ async (): Promise<void> => {
-      await saveDraft(localDraft.current);
-      onDismiss();
+      if (await saveDraft() && live.current) onDismiss();
     });
   }
 
@@ -272,7 +257,7 @@ function TaskEditorSession({ task, onTask, autoGenerate = false, onDismiss, onRe
       return;
     }
     void action("handling", /** 先保存正文，避免提交过程中丢失编辑。 */ async (): Promise<void> => {
-      if (!archived) await saveDraft(localDraft.current);
+      if (!archived && !await saveDraft()) return;
       await patch({ action: "set_handling", handlingStatus, handlingNote });
       setNotice("处理记录已保存。");
     });
@@ -281,7 +266,8 @@ function TaskEditorSession({ task, onTask, autoGenerate = false, onDismiss, onRe
   /** 只有人工登记才记录实际回复的时间和正文。 */
   function markReplied(): void {
     void action("replied", /** 使用实际保存过的回复版本。 */ async (): Promise<void> => {
-      const next = archived ? current.current : await saveDraft(localDraft.current);
+      const next = archived ? task : await saveDraft();
+      if (!next) return;
       await patch({ action: "mark_replied", draftVersion: next.draftVersion });
       setNotice("已登记人工回复。");
     });
@@ -304,61 +290,82 @@ function TaskEditorSession({ task, onTask, autoGenerate = false, onDismiss, onRe
       </div>
       <blockquote>{task.review.text}</blockquote>
     </section>
-    {!skip && <section className={styles.draft} aria-label="回复内容">
+    {(!skip || conflict) && <section className={styles.draft} aria-label="回复内容">
+      {conflict && <>
+        <p role="alert" className={styles.conflictNotice}>{archived
+          ? "这条反馈已有处理记录。你的编辑仍可复制，不会改动原记录。"
+          : "回复有更新。可选用新版，或合并后保存。"}</p>
+        <section className={styles.serverDraft} aria-label="服务器新版">
+          <div className={styles.draftHead}>
+            <h3>服务器新版</h3>
+            <button type="button" className={styles.textButton} disabled={saving || Boolean(busy)}
+              onClick={takeServer}>使用服务器新版</button>
+          </div>
+          <p className={styles.snapshot}>{(archived ? snapshot : task.draft) || "暂无正文"}</p>
+        </section>
+      </>}
       <div className={styles.draftHead}>
-        <h3><MessageCircle size={16} aria-hidden="true" />{archived ? "回复记录" : "回复草稿"}</h3>
-        <small>{archived ? b2Time(task.manuallyRepliedAt ?? task.decision?.at ?? null) : saving ? "正在保存…" :
-          saveError || draftDirty ? "修改已暂存" : draft ? "已自动保存" : ""}</small>
+        <h3><MessageCircle size={16} aria-hidden="true" />{conflict ? "你的编辑" : archived ? "回复记录" : "回复草稿"}</h3>
+        <small>{saving ? "正在保存…" : pause ? "修改已暂存" : archived ? b2Time(task.manuallyRepliedAt ?? task.decision?.at ?? null) :
+          draftDirty ? "修改已暂存" : draft ? "已自动保存" : ""}</small>
       </div>
-      {archived ? <p className={styles.snapshot}>{snapshot}</p> :
-        <textarea aria-label="回复草稿" value={draft} maxLength={4000} rows={4} disabled={editingBlocked}
-          onChange={/** 手改稿优先于自动起草。 */ (event): void => editDraft(event.target.value)}
+      {archived && !conflict ? <p className={styles.snapshot}>{snapshot}</p> :
+        <textarea aria-label={conflict ? "你的编辑" : "回复草稿"} value={draft} maxLength={4000} rows={4} disabled={editingBlocked}
+          readOnly={archived} onChange={/** 手改稿优先于自动起草。 */ (event): void => editDraft(event.target.value)}
           placeholder={generating ? "正在起草，可直接手写回复" : "填写回复，或使用 AI 起草"} />}
       <div className={styles.actions}>
-        {!archived && previousVersion !== null && <button type="button" className={styles.textButton} disabled={disabled}
-          onClick={/** 撤回上一次模型改写。 */ (): void => { editDraft(previousVersion); setPreviousVersion(null); }}>
+        {!archived && previous && <button type="button" className={styles.textButton} disabled={disabled}
+          onClick={/** 撤回上一次模型改写，按手改稿正常保存。 */ (): void => editDraft(previous)}>
           <RotateCcw size={13} aria-hidden="true" />撤销改写</button>}
-        {!archived && !draft.trim() && !task.runError && !generating && <button type="button" className={styles.secondary}
-          disabled={disabled} onClick={/** 商家主动开始起草。 */ (): void => { void send(INITIAL_MESSAGE); }}>
+        {!archived && !draft.trim() && !task.runError && !generating && !pause && <button type="button" className={styles.secondary}
+          disabled={disabled} onClick={/** 商家主动开始起草。 */ (): void => { void send({ action: "draft" }); }}>
           <Sparkles size={14} aria-hidden="true" />生成回复</button>}
-        {!archived && onDismiss && <button type="button" className={styles.textButton} disabled={disabled || !draft.trim()}
+        {!archived && !pause && onDismiss && <button type="button" className={styles.textButton} disabled={disabled || !draft.trim()}
           onClick={close}>保存修改</button>}
-        <button type="button" className={styles.secondary} disabled={!(archived ? snapshot : draft.trim()) || copying}
+        <button type="button" className={styles.secondary} disabled={!(archived && !conflict ? snapshot : draft.trim()) || copying}
           onClick={/** 剪贴板操作独立于审核。 */ (): void => { void copyDraft(); }}>
-          <Copy size={14} aria-hidden="true" />复制回复</button>
+          <Copy size={14} aria-hidden="true" />{conflict ? "复制我的编辑" : "复制回复"}</button>
+        {conflict && !archived && <button type="button" className={styles.primary} disabled={saving || generating || Boolean(busy)}
+          onClick={confirmEdit}>保存我的编辑</button>}
       </div>
-      {task.review.sourceKind === "platform_review" && !task.manuallyRepliedAt &&
-        <ReplyLaunch review={task.review} copy={() => copyDraft(true)} disabled={!(archived ? snapshot : draft.trim()) || copying} />}
+      {task.review.sourceKind === "platform_review" && !task.manuallyRepliedAt && !pause &&
+        <ReplyLaunch review={task.review} copy={/** 先复制再由商家核对原评价。 */ (): Promise<boolean> => copyDraft(true)}
+          disabled={!(archived ? snapshot : draft.trim()) || copying} />}
     </section>}
-    {!archived && !generating && task.replyNote?.trim() && <p className={styles.replyNote}>{task.replyNote}</p>}
-    {saveError && <div className={styles.notice + " " + styles.error} role="alert">
-      草稿暂未同步，当前文字仍可复制。
-      <button type="button" className={styles.textButton} disabled={disabled || saving}
-        onClick={/** 不用旧的失败请求覆盖最新输入。 */ (): void => {
-          setSaveError("");
-          void enqueue(/** 保存当前文本。 */ (): Promise<B2Task> => saveDraft(localDraft.current))
-            .catch(/** 错误交由保存提示展示。 */ (): void => undefined);
-        }}>重新保存</button>
+    {!archived && !generating && !pause && task.replyNote?.trim() && <p className={styles.replyNote}>{task.replyNote}</p>}
+    {pause && !conflict && <div className={styles.notice + " " + styles.error} role="alert">
+      {pause === "reading" ? "正在核对是否已保存…" : pause === "offline" ? "暂时无法读取最新版本，编辑仍可复制。" : "草稿尚未保存，已确认服务器版本未变。"}
+      {pause === "offline" && <button type="button" className={styles.textButton}
+        onClick={/** 未拿到当前版本前只读不写。 */ (): void => { void readLatest(); }}>重新读取</button>}
+      {pause === "retry" && <button type="button" className={styles.textButton} disabled={saving || Boolean(busy)}
+        onClick={confirmEdit}>重新保存</button>}
     </div>}
-    {(error || (!archived && task.runError)) && !generating && <div className={styles.notice + " " + styles.error} role="alert">
+    {(error || (!archived && task.runError)) && !generating && !pause && <div className={styles.notice + " " + styles.error} role="alert">
       <p>{error || task.runError}</p>
-      {!archived && task.runError && <button className={styles.textButton} type="button" disabled={disabled}
-        onClick={/** 主动重试保留原始要求。 */ (): void => {
-          void send("请重试上一条尚未完成的回复请求，沿用已有资料和当前草稿。");
-        }}>重试生成</button>}
+      {!archived && task.runError && (retry ? <>
+        <p>重试内容为「{retry.label}」</p>
+        <button className={styles.textButton} type="button" disabled={disabled || draftDirty || saving}
+          onClick={/** 只重放已保存的同一请求。 */ (): void => {
+            void send({ action: "retry", requestId: retry.id });
+          }}>重试生成</button>
+      </> : <>
+        <p>如需沿用之前的要求，请在下方重新填写。</p>
+        <button className={styles.textButton} type="button" disabled={disabled}
+          onClick={/** 无可信请求时由商家明确重新发起。 */ (): void => { void send({ action: "draft" }); }}>重新起草</button>
+      </>)}
     </div>}
     {notice && <p role="status" className={styles.toast}>{notice}</p>}
     {generating && <div className={styles.running} role="status"><LoaderCircle size={15} className={styles.spinner} aria-hidden="true" />
       <span>{pollError ? "连接暂时中断，正在重新读取任务…" : task.automation && !task.run ? "等待起草…" :
         draft ? "正在调整回复…" : "正在起草回复…"}</span>
-      {(task.run || task.automation) && <button type="button" className={styles.textButton} disabled={cancelling}
+      {(task.run || task.automation) && <button type="button" className={styles.textButton} disabled={cancelling || Boolean(pause)}
         onClick={/** 停止后台请求并保留已有输入。 */ (): void => { void cancelRun(); }}><Square size={11} aria-hidden="true" />停止</button>}
     </div>}
     {!archived && <div>
       {draft.trim() && <div className={styles.quickActions} aria-label="快捷修改要求">
-        {["简短一些", "换个说法"].map(/** 立即发送快捷要求。 */ (text): ReactElement =>
-          <button key={text} type="button" disabled={disabled}
-            onClick={/** 复用完整改写流程。 */ (): void => { void send(text); }}>{text}</button>)}
+        {b2ShortcutSchema.options.map(/** 快捷动作直接使用契约码。 */ (shortcut: B2Shortcut): ReactElement =>
+          <button key={shortcut} type="button" disabled={disabled}
+            onClick={/** 复用完整改写流程。 */ (): void => { void send({ action: "revise", shortcut }); }}>{shortcutLabels[shortcut]}</button>)}
       </div>}
       <form className={styles.composer} onSubmit={submit}>
         <textarea aria-label="补充或修改要求" value={composer}
@@ -367,7 +374,7 @@ function TaskEditorSession({ task, onTask, autoGenerate = false, onDismiss, onRe
           onKeyDown={/** 中文输入法候选确认键不触发提交。 */ (event): void => {
             if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
               event.preventDefault();
-              void send(composer);
+              void send({ action: "revise", message: composer.trim() });
             }
           }} />
         <button type="submit" className={styles.send} aria-label="发送修改要求" disabled={disabled || !composer.trim()}>
@@ -380,7 +387,7 @@ function TaskEditorSession({ task, onTask, autoGenerate = false, onDismiss, onRe
       <div className={styles.disclosureBody}>
         {task.facts.verifiedFacts && <p>{task.facts.verifiedFacts}</p>}
         {task.facts.completedActions && <p>{task.facts.completedActions}</p>}
-        {history.map(/** 仅展示商家自己的输入。 */ (message): ReactElement => <div key={message.id}>
+        {history.map(/** 仅展示商家自己的输入。 */ (message: B2Message): ReactElement => <div key={message.id}>
           <time dateTime={message.createdAt}>{b2Time(message.createdAt)}</time><p>{message.content}</p>
         </div>)}
       </div>
@@ -419,7 +426,7 @@ function TaskEditorSession({ task, onTask, autoGenerate = false, onDismiss, onRe
   const controls = !task.manuallyRepliedAt && <div className={styles.decisions}>
     {archived ? <button type="button" className={styles.secondary} disabled={disabled}
       onClick={/** 将历史决定恢复为待处理。 */ (): void => review("reopen")}>移回待处理</button> : <>
-      <button type="button" className={styles.secondary} disabled={editingBlocked}
+      <button type="button" className={styles.secondary} disabled={editingBlocked || Boolean(pause)}
         onClick={/** 无稿也允许单条跳过。 */ (): void => review("skip")}>无需回复</button>
       <button type="button" className={styles.primary} disabled={disabled || !draft.trim()}
         onClick={/** 核实敏感内容后仅单条采用。 */ (): void => review("adopt")}>采用此条</button>

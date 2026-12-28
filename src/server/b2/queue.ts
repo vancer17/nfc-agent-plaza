@@ -8,7 +8,7 @@ import { autoDraftApplies } from "./preferences";
 import { transaction, withShopDb } from "@/server/shops/database";
 import {
   B2_RUN_LEASE_MS, activeB2Run, ensureB2Tables, findB2Task, findOrCreateB2Task, matchesB2Batch,
-  preferencesFromDb, saveTask, stopRun, storedTask, touch,
+  preferencesFromDb, recordB2Failure, saveTask, stopRun, storedTask, touch,
 } from "./repository";
 
 /** 多实例共享上限，单店至多一条同时执行。每次领取包含一次起草与独立审校。 */
@@ -25,7 +25,7 @@ export function enqueueB2Draft(db: DatabaseSync, shopId: string, feedbackId: str
   const row = db.prepare("SELECT payload FROM store_feedback WHERE shop=? AND visit=?").get(shopId, feedbackId);
   if (!row || !autoDraftApplies(settings, JSON.parse(String(row.payload)))) return;
   const task = findOrCreateB2Task(db, owner, shopId, feedbackId);
-  if (task.revision !== 1 || task.automation || task.draftVersion || task.run || task.decision || task.manuallyRepliedAt) return;
+  if (task.revision !== 1 || task.automation || task.draftVersion || task.run || task.request || task.decision || task.manuallyRepliedAt) return;
   task.automation = { attempts: 0, nextAt: Date.now() };
   saveTask(db, owner, task);
 }
@@ -37,17 +37,9 @@ export interface B2Claim {
   runId: string;
 }
 
-/** 自动任务超出次数、缺少配置或审校失败后留给商家手动重试。 */
-function stop(task: B2Task, message: string): void {
-  task.run = null;
-  task.automation = null;
-  task.runError = message;
-  task.messages.push({ id: randomUUID(), role: "assistant", kind: "error", content: message, createdAt: new Date().toISOString() });
-}
-
-/** 自动范围不控制商家已明确勾选的批次；只有仍属于该批次的无稿记录可以被领取。 */
+/** 后台不接管详情改写。显式勾选的批次独立于自动范围，仍需复核批次与风险。 */
 function eligible(db: DatabaseSync, owner: string, task: B2Task): boolean {
-  if (task.mode !== "feedback" || task.draft || task.decision || task.manuallyRepliedAt) return false;
+  if (task.mode !== "feedback" || task.draft || task.request || task.decision || task.manuallyRepliedAt) return false;
   if (!matchesB2Batch(db, task)) return false;
   if (task.automation?.batchId) return task.review.sourceKind !== "rehearsal" && !b2TaskRisk(task);
   return task.review.sourceKind === "internal_feedback" && !task.draftVersion &&
@@ -87,7 +79,7 @@ export function claimB2Draft(): B2Claim | null {
       if (!auto) return null;
       if (!eligible(db, owner, task)) stopRun(task);
       else if (auto.attempts >= maxAttempts) {
-        stop(task, "起草中断，请手动重试。");
+        recordB2Failure(task, "起草中断，请重新起草。");
       } else {
         task.run = { id: randomUUID(), startedAt: new Date(now).toISOString() };
         task.runError = null;
@@ -109,7 +101,7 @@ export function releaseB2Draft(claim: B2Claim, message: string, transient: boole
     if (transient && attempts < maxAttempts) {
       task.run = null;
       task.automation.nextAt = Date.now() + 5000 * 2 ** (attempts - 1);
-    } else stop(task, message);
+    } else recordB2Failure(task, message);
     touch(task);
     saveTask(db, claim.owner, task);
   }));

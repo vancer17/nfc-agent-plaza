@@ -9,7 +9,7 @@ import { z } from "zod";
 import { POST as batch } from "@/app/api/b2/batch/route";
 import { POST as review } from "@/app/api/b2/review/route";
 import { POST as send } from "@/app/api/b2/tasks/[id]/messages/route";
-import { B2_PAGE_SIZE, b2CanBatch } from "@/domain/b2/schema";
+import { B2_PAGE_SIZE, b2CanBatch, type B2Message, type B2SendMessage, type B2Task } from "@/domain/b2/schema";
 import { recordVisit } from "@/server/shops/activity";
 import { b2Post, openB2Shop, registerB2Merchant, setupB2Baseline, type B2Merchant } from "@/test/b2-baseline";
 import type { ToolCall as Call } from "../../../e2e/b2-provider.mjs";
@@ -27,6 +27,16 @@ function reviewed(draft: string | null, needsHuman = false): Call {
 
 /** 提取供应商实际收到的各条消息，检查工具回填与资料边界。 */
 const messages = z.object({ messages: z.array(z.object({ role: z.string(), content: z.unknown() })) });
+
+/** 从供应商收到的业务资料提取商家表达，分别验证起草与独立审校的输入。 */
+function merchantInput(body: string): unknown {
+  const user = messages.parse(JSON.parse(body)).messages.find(
+    /** 排除系统指令、模型回复和工具回执。 */ (entry): boolean => entry.role === "user",
+  );
+  const [part] = z.tuple([z.object({ type: z.literal("text"), text: z.string() })]).parse(user?.content);
+  const input = z.record(z.string(), z.unknown()).parse(JSON.parse(part.text));
+  return input.商家表达 ?? input.merchantConversation;
+}
 
 /** 按用例提供的回执模拟模型，按需留存出站正文供权限检查。 */
 function scriptedMerchant(script: Call[], requests?: string[]): Promise<B2Merchant> {
@@ -63,7 +73,7 @@ it.each([
     const saved = patchB2Task(owner, id, { action: "save_draft", revision: task.revision, draft: "让您等了。" });
     const path = "tasks/" + id + "/messages";
     const context = { params: Promise.resolve({ id }) };
-    const input = { revision: saved.revision, message: "把称呼改成你。" };
+    const input = { action: "revise", revision: saved.revision, message: "把称呼改成你。" };
     expect((await send(b2Post("", path, input), context)).status).toBe(401);
     expect((await send(b2Post(other.cookie, path, input), context)).status).toBe(404);
     const foreign = b2Post(cookie, path, input);
@@ -75,19 +85,68 @@ it.each([
     expect(denied.status).toBe(502);
     const failed = getB2Task(owner, id);
     expect(failed).toMatchObject({ draft: saved.draft, draftVersion: saved.draftVersion, run: null });
-    expect(failed.messages).toContainEqual(expect.objectContaining({ role: "user", content: input.message }));
+    if (!failed.request || !("messageId" in failed.request)) throw new Error("失败时应保留本轮商家消息引用");
+    const { messageId, id: requestId } = failed.request;
+    expect(failed.messages).toContainEqual(expect.objectContaining({ id: messageId, role: "user", source: "merchant", content: input.message }));
     expect(b2CanBatch(failed)).toBe(false);
 
-    const response = await send(b2Post(cookie, path, { revision: failed.revision, message: "请再调整一次。" }), context);
-    expect(response.status).toBe(200);
-    expect(getB2Task(owner, id)).toMatchObject({
+    const retry: B2SendMessage = { action: "retry", revision: failed.revision, requestId };
+    expect((await send(b2Post(cookie, path, { ...retry, requestId: randomUUID() }), context)).status).toBe(409);
+    expect(requests).toHaveLength(2);
+    const [first, second] = await Promise.all([send(b2Post(cookie, path, retry), context), send(b2Post(cookie, path, retry), context)]);
+    expect([first.status, second.status].sort()).toEqual([200, 409]);
+    const delivered = getB2Task(owner, id);
+    expect(delivered).toMatchObject({
       draft: final, draftVersion: saved.draftVersion + 1, runError: null, decision: null, manuallyRepliedAt: null,
     });
+    expect(delivered.request).toBeNull();
+    const merchant = delivered.messages.filter(/** 重试与双击不应重复写入原话。 */ (item: B2Message): boolean => item.role === "user");
+    expect(merchant).toMatchObject([{ id: messageId, content: input.message }]);
     expect(script).toHaveLength(0);
+    expect(requests).toHaveLength(4);
     for (const body of requests) {
       expect(body).toContain(task.review.text);
+      expect(merchantInput(body)).toEqual({ action: "revise", currentInput: input.message, history: [] });
+      expect(body).not.toContain(messageId);
+      expect(body).not.toContain(requestId);
       expect(body).not.toMatch(/店内专属暗号青瓷|private-platform-ref|i\.meituan\.com/);
     }
+  },
+);
+
+it("详情起草、输入改写、快捷改写和重试分别保留商家的实际意图",
+  /** 前一次补充在后续快捷改写中只作为历史，按钮和重试都不增加商家发言。 */
+  async (): Promise<void> => {
+    const script: Call[] = [];
+    const requests: string[] = [];
+    const { owner, cookie } = await scriptedMerchant(script, requests);
+    const shop = openB2Shop(owner);
+    const feedbackId = randomUUID();
+    recordVisit(shop.cards[0].cardId, feedbackId, { score: 5, text: "喜欢这里的窗边座位。", itemId: null, tagIds: [] });
+    const initial = createB2Task(owner, { shopId: shop.merchant.id, mode: "feedback", feedbackId });
+    const { id } = initial;
+    /** 每个操作都通过真实消息接口，核对两阶段的商家材料并回读权威任务。 */
+    async function apply(command: B2SendMessage, draft: string | null, expected: object): Promise<B2Task> {
+      script.push(candidate, reviewed(draft));
+      const response = await send(b2Post(cookie, "tasks/" + id + "/messages", command), { params: Promise.resolve({ id }) });
+      expect(response.status).toBe(draft === null ? 502 : 200);
+      expect(requests.splice(0).map(merchantInput)).toEqual([expected, expected]);
+      return getB2Task(owner, id);
+    }
+    const first = await apply({ action: "draft", revision: initial.revision }, "谢谢您喜欢这里。", { action: "draft", history: [] });
+    expect(first.messages).toEqual([]);
+    const message = "请保留窗边座位。";
+    const saved = await apply({ action: "revise", revision: first.revision, message }, "谢谢您喜欢我们的窗边座位。",
+      { action: "revise", history: [], currentInput: message });
+    const shorten = { action: "revise", shortcut: "shorten", history: [message] };
+    const failed = await apply({ action: "revise", revision: saved.revision, shortcut: "shorten" }, null, shorten);
+    if (!failed.request) throw new Error("快捷改写失败时应保留可重试的操作");
+    const shorter = await apply({ action: "retry", revision: failed.revision, requestId: failed.request.id }, "谢谢喜欢窗边座位。", shorten);
+    const final = await apply({ action: "revise", revision: shorter.revision, shortcut: "rephrase" }, "窗边座位合你心意就好。",
+      { action: "revise", shortcut: "rephrase", history: [message] });
+    expect(final.request).toBeNull();
+    expect(final.messages.filter(/** 仅统计真实输入。 */ (entry: B2Message): boolean => entry.role === "user"))
+      .toMatchObject([{ content: message, source: "merchant" }]);
   },
 );
 
@@ -145,6 +204,7 @@ it("到店反馈重复提交只自动起草一次，同店工具回填后审校�
     // 只在工具回执中检查门店名，避免把初始指令当成查询证据。
     const returned: string[] = [];
     for (const body of requests) {
+      expect(merchantInput(body)).toEqual({ action: "draft", history: [] });
       for (const entry of messages.parse(JSON.parse(body)).messages) {
         if (entry.role === "tool") returned.push(JSON.stringify(entry.content));
       }

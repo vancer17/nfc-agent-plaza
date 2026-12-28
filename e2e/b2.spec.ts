@@ -3,9 +3,10 @@
  * 使用隔离门店数据库；成功生成仅替代模型边界，真实生成质量单独验收。
  */
 import { randomUUID } from "node:crypto";
-import { expect, test, type APIRequestContext, type Page } from "./fixtures";
+import type { BrowserContext, Response, TestInfo } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Page, type Request } from "./fixtures";
 import type { ShopConfig } from "../src/domain/shops";
-import type { B2Task, B2Workspace } from "../src/domain/b2/schema";
+import { b2SendMessageSchema, type B2Message, type B2SendMessage, type B2Task, type B2Workspace } from "../src/domain/b2/schema";
 import { reviewReady } from "../test/fixtures/review";
 
 /** 使用实际门店接口为当前经营者准备可提交内部反馈的门店。 */
@@ -77,20 +78,37 @@ async function patchTask(request: APIRequestContext, task: B2Task, patch: Record
   return (await response.json()).task;
 }
 
-/** 替代模型输出，仍由真实草稿接口保存正文及版本，复制和刷新继续走真实接口。 */
-async function mockReplies(page: Page, drafts: readonly string[]): Promise<{ messages: string[] }> {
-  const captured = { messages: [] as string[] };
-  await page.route(/\/api\/b2\/tasks\/[^/]+\/messages$/, async route => {
-    const input = route.request().postDataJSON() as { revision: number; message: string };
-    captured.messages.push(input.message);
-    const taskId = decodeURIComponent(new URL(route.request().url()).pathname.split("/").at(-2)!);
-    const task = await currentTask(page.request, taskId);
-    const saved = await patchTask(page.request, { ...task, revision: input.revision }, {
-      action: "save_draft", draft: drafts[Math.min(captured.messages.length - 1, drafts.length - 1)],
-    });
-    await route.fulfill({ json: { task: saved } });
+/** 只观察浏览器提交的起草、改写与重试请求，生成和落库走实际服务。 */
+function replyRequests(page: Page): B2SendMessage[] {
+  const requests: B2SendMessage[] = [];
+  page.on("request", /** 严格解析详情接口的动作，拒绝用按钮文案冒充商家输入。 */ (request: Request): void => {
+    if (request.method() === "POST" && /\/api\/b2\/tasks\/[^/]+\/messages$/.test(request.url())) {
+      requests.push(b2SendMessageSchema.parse(request.postDataJSON()));
+    }
   });
-  return captured;
+  return requests;
+}
+
+/** 在触发输入或点击前监听指定任务的真实写回，确认保存状态及提交的正文。 */
+async function expectDraftSave(page: Page, id: string, draft: string, status: 200 | 409 = 200): Promise<void> {
+  const result = await page.waitForResponse(/** 排除同一任务的读取和其他任务的写入。 */ (response: Response): boolean =>
+    response.url().endsWith("/api/b2/tasks/" + id) && response.request().method() === "PATCH");
+  expect(result.request().postDataJSON()).toMatchObject({ action: "save_draft", draft });
+  expect(result.status()).toBe(status);
+}
+
+/** 读取当前页面的系统剪贴板，确认异步复制完成且内容属于指定版本。 */
+async function expectClipboard(page: Page, draft: string): Promise<void> {
+  await expect.poll(/** 等待浏览器写入。 */ (): Promise<string> =>
+    page.evaluate(/** 在活动标签页读取实际正文。 */ (): Promise<string> => navigator.clipboard.readText())).toBe(draft);
+}
+
+/** 给同一条催菜反馈准备正式手写稿，返回两个标签页可以共同打开的起始版本。 */
+async function savedReply(request: APIRequestContext): Promise<B2Task> {
+  const shop = await createShop(request);
+  const { feedbackId } = await addFeedback(request, shop);
+  const task = await createTask(request, shop.merchant.id, feedbackId);
+  return patchTask(request, task, { action: "save_draft", draft: "这次上菜让你等了这么久，实在不好意思，也谢谢你愿意告诉我们。" });
 }
 
 /** 桌面侧栏与手机菜单均由现有工作台提供。 */
@@ -123,32 +141,35 @@ test("清除浏览器凭据后须重新登录，恢复已有门店、回复草�
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()!.width);
 });
 
-test("真实反馈一次起草即可复制，人工编辑复制当前正文并自动保存", async ({ page, context }, testInfo) => {
+test("真实反馈一次起草即可复制，人工编辑复制当前正文并自动保存",
+  /** 从反馈入口发起真实起草，对照剪贴板和服务端正文验证改稿与刷新恢复。 */
+  async ({ page, context }: { page: Page; context: BrowserContext }, info: TestInfo): Promise<void> => {
   const shop = await createShop(page.request);
   const feedback = await addFeedback(page.request, shop);
-  const generated = "让你等了这么久，还得催菜，不好意思。也谢谢你喜欢我们做的菜。";
-  const model = await mockReplies(page, [generated]);
+  const requests = replyRequests(page);
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.goto("/merchant/reviews?shop=" + shop.merchant.id + "&type=internal");
   await page.getByRole("link", { name: "起草回复", exact: true }).first().click();
   await expect(page).toHaveURL(/\/agents\/review-reply/);
   const editor = page.getByRole("textbox", { name: "回复草稿", exact: true });
   const copy = page.getByRole("button", { name: "复制回复", exact: true });
-  await expect(editor).toHaveValue(generated);
-  expect(model.messages).toHaveLength(1);
+  await expect(editor).toHaveValue(/\S/, { timeout: 15_000 });
+  const generated = await editor.inputValue();
+  expect(requests).toMatchObject([{ action: "draft" }]);
   await expect(copy).toBeEnabled();
   await expect(page.getByRole("button", { name: "确认当前版本", exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "保存草稿", exact: true })).toHaveCount(0);
   await expect(page.getByRole("textbox", { name: "允许采取的措施", exact: true })).toHaveCount(0);
   await expect(page.getByText("使用补偿", { exact: true })).toHaveCount(0);
   await copy.click();
-  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(generated);
+  await expectClipboard(page, generated);
 
   const revised = "上菜让你等久了，不好意思，也谢谢你把情况告诉我们。";
   await editor.fill(revised);
   await copy.click();
-  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(revised);
-  await expect.poll(async () => (await workspace(page.request, shop.merchant.id)).tasks[0]?.draft).toBe(revised);
+  await expectClipboard(page, revised);
+  await expect.poll(/** 等待手改正文同步到工作台。 */ async (): Promise<string | undefined> =>
+    (await workspace(page.request, shop.merchant.id)).tasks[0]?.draft).toBe(revised);
   const first = (await workspace(page.request, shop.merchant.id)).tasks[0];
   expect(first.review.id).toBe(feedback.feedbackId);
   expect(first.copiedAt).toBeTruthy();
@@ -157,11 +178,11 @@ test("真实反馈一次起草即可复制，人工编辑复制当前正文并�
 
   const autosaved = revised + " 这次影响你吃饭了。";
   await editor.fill(autosaved);
-  await expect.poll(async () => (await currentTask(page.request, first.id)).draft).toBe(autosaved);
+  await expect.poll(/** 等待防抖保存完成。 */ async (): Promise<string> => (await currentTask(page.request, first.id)).draft).toBe(autosaved);
   await page.reload();
   await expect(editor).toHaveValue(autosaved);
   await expect(copy).toBeEnabled();
-  expect(model.messages).toHaveLength(1);
+  expect(requests).toHaveLength(1);
   await page.getByRole("button", { name: "关闭反馈详情" }).click();
   await page.getByRole("button", { name: "门店回复偏好", exact: true }).click();
   await expect(page.getByRole("checkbox", { name: "自动起草回复" })).not.toBeChecked();
@@ -173,26 +194,124 @@ test("真实反馈一次起草即可复制，人工编辑复制当前正文并�
   await page.getByRole("button", { name: "关闭反馈详情" }).click();
   await expect(page.getByRole("heading", { name: /评价回复/, level: 1 })).toBeVisible();
   await expectNavigation(page);
-  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()!.width);
-  await page.screenshot({ path: testInfo.outputPath("workspace.png"), fullPage: true });
+  expect(await page.evaluate(/** 读取文档宽度以检查横向溢出。 */ (): number => document.documentElement.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()!.width);
+  await page.screenshot({ path: info.outputPath("workspace.png"), fullPage: true, scale: "css" });
 });
 
-test("快捷改写点击即执行，无需把要求再次发送", async ({ page }) => {
-  const shop = await createShop(page.request);
-  const { feedbackId } = await addFeedback(page.request, shop);
-  const task = await createTask(page.request, shop.merchant.id, feedbackId);
-  await patchTask(page.request, task, { action: "save_draft", draft: "这次让你等了这么久，实在不好意思，也谢谢你愿意告诉我们。" });
-  const drafts = ["不好意思，让你久等了。", "结账让你多等了，抱歉。"];
-  const model = await mockReplies(page, drafts);
-  await page.goto("/agents/review-reply?shop=" + shop.merchant.id + "&task=" + task.id);
+test("快捷改写按动作提交，撤销恢复手写稿且不伪造商家原话",
+  /** 通过编辑器完成两次改写，核对中间撤销的服务端正文及最终消息历史。 */
+  async ({ page }: { page: Page }, info: TestInfo): Promise<void> => {
+  const task = await savedReply(page.request);
+  const requests = replyRequests(page);
+  await page.goto("/agents/review-reply?shop=" + task.shopId + "&task=" + task.id);
+  const editor = page.getByRole("textbox", { name: "回复草稿", exact: true });
+  const undo = page.getByRole("button", { name: "撤销改写", exact: true });
   await page.getByRole("button", { name: "简短一些", exact: true }).click();
-  await expect(page.getByRole("textbox", { name: "回复草稿", exact: true })).toHaveValue(drafts[0]);
-  expect(model.messages).toHaveLength(1);
-  expect(model.messages[0]).toContain("简短");
+  await expect(undo).toBeEnabled();
+  const revised = await currentTask(page.request, task.id);
+  expect(revised.draft).not.toBe(task.draft);
+  await expect(editor).toHaveValue(revised.draft);
+  await page.screenshot({ path: info.outputPath("reply-rewritten.png"), scale: "css" });
+  await Promise.all([expectDraftSave(page, task.id, task.draft), undo.click()]);
+  await expect(editor).toHaveValue(task.draft);
+  expect((await currentTask(page.request, task.id)).draft).toBe(task.draft);
+  await expect(undo).toHaveCount(0);
   await page.getByRole("button", { name: "换个说法", exact: true }).click();
-  await expect(page.getByRole("textbox", { name: "回复草稿", exact: true })).toHaveValue(drafts[1]);
-  expect(model.messages).toHaveLength(2);
+  await expect(undo).toBeEnabled();
+  expect(requests).toMatchObject([{ action: "revise", shortcut: "shorten" }, { action: "revise", shortcut: "rephrase" }]);
+  const result = await currentTask(page.request, task.id);
+  await expect(editor).toHaveValue(result.draft);
+  expect(result.messages).not.toContainEqual(expect.objectContaining({ role: "user" }));
   await expect(page.getByRole("textbox", { name: "补充或修改要求", exact: true })).toHaveValue("");
+});
+
+test("双标签页冲突时可复制、重开并合并，二次冲突须再次核对，也能放弃本地稿",
+  /** 同一账号的两个真实页面轮流写入，核实冲突期间的本地暂存与服务端正文各自独立。 */
+  async ({ page, context }: { page: Page; context: BrowserContext }, info: TestInfo): Promise<void> => {
+  const task = await savedReply(page.request);
+  const url = "/agents/review-reply?shop=" + task.shopId + "&task=" + task.id;
+  const peer = await context.newPage();
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await Promise.all([page.goto(url), peer.goto(url)]);
+  const editor = page.getByRole("textbox", { name: "回复草稿", exact: true });
+  const other = peer.getByRole("textbox", { name: "回复草稿", exact: true });
+  await expect(editor).toHaveValue(task.draft);
+  await expect(other).toHaveValue(task.draft);
+
+  const remote = "等了四十分钟才上菜，实在抱歉。";
+  const local = "还让你催了两次菜，对不起。";
+  await Promise.all([expectDraftSave(peer, task.id, remote), other.fill(remote)]);
+  await page.bringToFront();
+  await Promise.all([expectDraftSave(page, task.id, local, 409), editor.fill(local)]);
+  const mine = page.getByRole("textbox", { name: "你的编辑", exact: true });
+  const server = page.getByRole("region", { name: "服务器新版" });
+  const save = page.getByRole("button", { name: "保存我的编辑" });
+  await expect(mine).toHaveValue(local);
+  await expect(server).toContainText(remote);
+  await expect(save).toBeEnabled();
+  for (const name of ["简短一些", "采用此条", "登记已人工回复"]) {
+    await expect(page.getByRole("button", { name, exact: true })).toBeDisabled();
+  }
+  await page.screenshot({ path: info.outputPath("reply-conflict.png"), scale: "css" });
+  await page.getByRole("button", { name: "复制我的编辑" }).click();
+  await expectClipboard(page, local);
+  await page.getByRole("button", { name: "关闭反馈详情" }).click();
+  await page.getByRole("article").getByRole("button", { name: "编辑", exact: true }).click();
+  await expect(mine).toHaveValue(local);
+  await page.reload();
+  await expect(mine).toHaveValue(local);
+  await expect(server).toContainText(remote);
+  expect(await currentTask(page.request, task.id)).toMatchObject({ draft: remote, copiedAt: null });
+
+  const merged = "让你等了四十分钟，还催了两次菜，实在抱歉。";
+  const updated = remote + "谢谢你喜欢菜的口味。";
+  await mine.fill(merged);
+  await Promise.all([expectDraftSave(peer, task.id, updated), other.fill(updated)]);
+  await Promise.all([expectDraftSave(page, task.id, merged, 409), save.click()]);
+  await expect(server).toContainText(updated);
+  await expect(mine).toHaveValue(merged);
+  const finalDraft = merged + "也谢谢你对菜品口味的肯定。";
+  await mine.fill(finalDraft);
+  await Promise.all([expectDraftSave(page, task.id, finalDraft), save.click()]);
+  await expect(editor).toHaveValue(finalDraft);
+  const saved = await currentTask(page.request, task.id);
+  expect(saved.draft).toBe(finalDraft);
+
+  await Promise.all([expectDraftSave(peer, task.id, remote, 409), other.fill(remote)]);
+  await expect(peer.getByRole("region", { name: "服务器新版" })).toContainText(finalDraft);
+  await peer.getByRole("button", { name: "使用服务器新版" }).click();
+  await expect(other).toHaveValue(finalDraft);
+  await peer.reload();
+  await expect(other).toHaveValue(finalDraft);
+  expect((await currentTask(page.request, task.id)).revision).toBe(saved.revision);
+  await peer.close();
+});
+
+test("离线编辑保留本地正文，恢复连接先读取原稿，确认未写入后再保存",
+  /** 断开真实浏览器网络，确认恢复步骤不会在商家重试前覆盖正式稿。 */
+  async ({ page, context }: { page: Page; context: BrowserContext }, info: TestInfo): Promise<void> => {
+  const task = await savedReply(page.request);
+  await page.goto("/agents/review-reply?shop=" + task.shopId + "&task=" + task.id);
+  const editor = page.getByRole("textbox", { name: "回复草稿", exact: true });
+  const read = page.getByRole("button", { name: "重新读取", exact: true });
+  const save = page.getByRole("button", { name: "重新保存", exact: true });
+  const draft = "上菜慢，耽误你吃饭了，真不好意思。";
+  await expect(editor).toHaveValue(task.draft);
+  await context.setOffline(true);
+  try {
+    await editor.fill(draft);
+    await expect(read).toBeEnabled();
+    await expect(save).toHaveCount(0);
+    await page.screenshot({ path: info.outputPath("reply-offline.png"), scale: "css" });
+  } finally { await context.setOffline(false); }
+  await read.click();
+  await expect(save).toBeEnabled();
+  expect((await currentTask(page.request, task.id)).revision).toBe(task.revision);
+  await Promise.all([expectDraftSave(page, task.id, draft), save.click()]);
+  await expect(editor).toHaveValue(draft);
+  expect((await currentTask(page.request, task.id)).draft).toBe(draft);
+  await page.reload();
+  await expect(editor).toHaveValue(draft);
 });
 
 test("不打开工作台即可自动起草，列表可选、撤销并批量审核，敏感反馈需逐条确认", async ({ page }) => {
@@ -252,25 +371,41 @@ test("不打开工作台即可自动起草，列表可选、撤销并批量审�
   }
 });
 
-test("改写服务失败保留旧稿及商家输入，仍可复制并刷新恢复", async ({ page }) => {
-  const shop = await createShop(page.request);
-  const { feedbackId } = await addFeedback(page.request, shop);
-  const created = await createTask(page.request, shop.merchant.id, feedbackId);
-  const draft = "上菜让你等了这么久，不好意思。";
-  const task = await patchTask(page.request, created, { action: "save_draft", draft });
-  await page.goto("/agents/review-reply?shop=" + shop.merchant.id + "&task=" + task.id);
+test("改写失败保留旧稿与原话，刷新后按请求重试且不重复追加原话",
+  /** 由回环供应商触发故障，核对输入框、失败回执、重试凭证及持久历史。 */
+  async ({ page }: { page: Page }): Promise<void> => {
+  const task = await savedReply(page.request);
+  const { draft } = task;
+  const requests = replyRequests(page);
+  await page.goto("/agents/review-reply?shop=" + task.shopId + "&task=" + task.id);
   const editor = page.getByRole("textbox", { name: "回复草稿", exact: true });
-  await page.getByRole("textbox", { name: "补充或修改要求", exact: true }).fill("语气再温和一点。");
+  const input = page.getByRole("textbox", { name: "补充或修改要求", exact: true });
+  const retry = page.getByRole("button", { name: "重试生成" });
+  const message = "语气再温和一点。";
+  await input.fill(message);
   await page.getByRole("button", { name: "发送修改要求", exact: true }).click();
-  await expect(page.getByRole("button", { name: "重试生成" })).toBeVisible({ timeout: 15_000 });
+  await expect(retry).toBeEnabled({ timeout: 15_000 });
+  await expect(input).toHaveValue("");
   await expect(editor).toHaveValue(draft);
   await expect(editor).toBeEditable();
   await expect(page.getByRole("button", { name: "复制回复", exact: true })).toBeEnabled();
   const failed = await currentTask(page.request, task.id);
   expect(failed.runError).toBeTruthy();
-  expect(failed.messages.some(message => message.role === "user" && message.content === "语气再温和一点。")).toBe(true);
-  expect(failed.messages.some(message => message.kind === "error")).toBe(true);
+  expect(failed.request).toMatchObject({ action: "revise", id: expect.any(String) });
+  expect(failed.messages).toContainEqual(expect.objectContaining({ kind: "error" }));
   await page.reload();
+  await expect(editor).toHaveValue(draft);
+  await expect(page.getByRole("alert").filter({ has: retry })).toContainText(message);
+  await Promise.all([page.waitForResponse("**/api/b2/tasks/" + task.id + "/messages"), retry.click()]);
+  await expect(retry).toBeEnabled();
+  expect(requests).toEqual([
+    { action: "revise", revision: task.revision, message },
+    { action: "retry", revision: failed.revision, requestId: failed.request?.id },
+  ]);
+  const retried = await currentTask(page.request, task.id);
+  expect(retried.request).toEqual(failed.request);
+  const users = retried.messages.filter(/** 按角色核实重试未额外写入按钮文案。 */ (entry: B2Message): boolean => entry.role === "user");
+  expect(users).toMatchObject([{ source: "merchant", content: message }]);
   await expect(editor).toHaveValue(draft);
   await page.getByRole("button", { name: "关闭反馈详情" }).click();
   const row = page.getByRole("article", { name: "第 1 条反馈" });
@@ -726,15 +861,16 @@ test("整页批量起草可刷新恢复和取消，排队中的评价不能重�
   expect(saved.tasks.every(task => !task.run && !task.automation && !task.decision)).toBe(true);
 });
 
-test("导入平台原评后起草并复制到原评入口，表格去重且不触发自动回复", async ({ page, context }, info) => {
+test("导入平台原评后起草并复制到原评入口，表格去重且不触发自动回复",
+  /** 观察平台评价生成请求与保存结果，确认只有手动选中的原评会起草一次。 */
+  async ({ page, context }: { page: Page; context: BrowserContext }, info: TestInfo): Promise<void> => {
   const shop = await createShop(page.request, true);
-  const draft = "谢谢你分享这次体验。";
-  const model = await mockReplies(page, [draft]);
+  const requests = replyRequests(page);
   const original = "https://www.dianping.com/review/123456789";
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
-  await page.addInitScript(() => {
+  await page.addInitScript(/** 记录原评链接，阻止离开隔离站点。 */ (): void => {
     /** 禁止测试实际离开本地页面或对外发送内容。 */
-    window.open = url => {
+    window.open = (url?: string | URL): null => {
       document.documentElement.dataset.testDestination = String(url);
       return null;
     };
@@ -746,23 +882,27 @@ test("导入平台原评后起草并复制到原评入口，表格去重且不�
   await page.getByRole("button", { name: "解析链接" }).click();
   await expect(page.getByRole("link", { name: "核对原评价" })).toHaveAttribute("href", original);
   await page.getByRole("combobox", { name: "评分", exact: true }).selectOption("5");
-  await page.getByLabel("评价原文").fill("今天体验不错，谢谢。");
+  const review = "口味不错，虽然等得久了些，还是值得。";
+  await page.getByLabel("评价原文").fill(review);
   await page.getByLabel("保存后为这条评价起草回复").check();
   await page.getByRole("button", { name: "保存并起草" }).click();
-  await expect(page.getByRole("textbox", { name: "回复草稿" })).toHaveValue(draft);
+  const editor = page.getByRole("textbox", { name: "回复草稿" });
+  await expect(editor).toHaveValue(/\S/, { timeout: 15_000 });
+  const draft = await editor.inputValue();
   await expect(page.getByRole("button", { name: "评价管理（暂未开放）" })).toBeDisabled();
   await page.getByRole("button", { name: "复制并查看原评价" }).click();
-  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(draft);
+  await expectClipboard(page, draft);
   await expect(page.locator("html")).toHaveAttribute("data-test-destination", original);
-  await expect.poll(async () => (await workspace(page.request, shop.merchant.id)).tasks[0]?.copiedAt).toBeTruthy();
-  await page.screenshot({ path: info.outputPath("reply-link.png") });
+  await expect.poll(/** 核对原评的复制记录已写入。 */ async (): Promise<string | null | undefined> =>
+    (await workspace(page.request, shop.merchant.id)).tasks[0]?.copiedAt).toBeTruthy();
+  await page.screenshot({ path: info.outputPath("reply-link.png"), scale: "css" });
   await page.getByRole("button", { name: "关闭反馈详情" }).click();
 
   await add.click();
   await page.getByRole("button", { name: "表格导入" }).click();
   await page.getByLabel("评价表格").setInputFiles({
     name: "reviews.csv", mimeType: "text/csv",
-    buffer: Buffer.from("平台,评价内容,评分,评价编号\r\n大众点评,今天体验不错，谢谢。,5,123456789\r\n小红书,希望环境能更安静一些,,56789\r\n"),
+    buffer: Buffer.from("平台,评价内容,评分,评价编号\r\n大众点评," + review + ",5,123456789\r\n小红书,希望环境能更安静一些,,56789\r\n"),
   });
   await page.getByRole("button", { name: "预览表格" }).click();
   await expect(page.getByLabel("导入预览")).toContainText("待核对 2 条");
@@ -775,11 +915,11 @@ test("导入平台原评后起草并复制到原评入口，表格去重且不�
   await scoreFilter(page).option("无评分").click();
   await expect(page.getByRole("article", { name: /条反馈/ })).toHaveCount(1);
   await expect(page.getByRole("article", { name: /条反馈/ })).toContainText("希望环境能更安静一些");
-  expect(model.messages).toHaveLength(1);
+  expect(requests).toMatchObject([{ action: "draft" }]);
   const saved = await workspace(page.request, shop.merchant.id);
   expect(saved.feedbacks).toHaveLength(2);
   expect(saved.tasks).toHaveLength(1);
-  expect(saved.tasks[0]).toMatchObject({ manuallyRepliedAt: null, decision: null });
-  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()!.width);
-  await page.screenshot({ path: info.outputPath("platform-list.png") });
+  expect(saved.tasks[0]).toMatchObject({ draft, manuallyRepliedAt: null, decision: null });
+  expect(await page.evaluate(/** 检查原评列表未超出视口。 */ (): number => document.documentElement.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()!.width);
+  await page.screenshot({ path: info.outputPath("platform-list.png"), scale: "css" });
 });

@@ -13,7 +13,7 @@ import { createShop, saveShop } from "@/server/shops/store";
 import { applyB2Batch, getB2BatchProgress } from "./batch";
 import { claimB2Draft, releaseB2Draft } from "./queue";
 import {
-  B2_RUN_LEASE_MS, beginB2Run, createB2Task, finishB2Run, getB2GenerationContext, getB2Task, getB2Workspace,
+  B2_RUN_LEASE_MS, beginB2Run, createB2Task, failB2Run, finishB2Run, getB2GenerationContext, getB2Task, getB2Workspace,
   importB2Reviews, patchB2Task, reviewB2Tasks, saveB2Preferences, withB2Db,
 } from "./repository";
 
@@ -114,14 +114,46 @@ it("无稿、已有草稿可一起标记无需回复并撤销，未授权或需�
   expect(claimB2Draft()).toBeNull();
 });
 
-it("跨批次取消只停止仍在本批的条目，保留已生成和人工接管的内容，拒绝迟到回写", () => {
+it("批次不能将失败的商家补充改为默认起草，接管普通起草时旧请求失效",
+  /** 经过真实批次提交、领取及失败，核对两类重试凭证彼此隔离。 */
+  (): void => {
+    const first = createB2Task(owner, { shopId, mode: "feedback", ...feedback() });
+    const second = createB2Task(owner, { shopId, mode: "feedback", ...feedback() });
+    const revise = beginB2Run(owner, first.id, { action: "revise", revision: first.revision, message: "重点回应服务体验。" });
+    const draft = beginB2Run(owner, second.id, { action: "draft", revision: second.revision });
+    if (!revise.run || !draft.run || !draft.request) throw new Error("缺少详情执行凭证。");
+    const pending = failB2Run(owner, first.id, revise.run.id, "改写失败。");
+    const ready = failB2Run(owner, second.id, draft.run.id, "起草失败。");
+    expect(/** 不合格条目导致本批完整回滚。 */ (): void => {
+      start([snapshot(ready), snapshot(pending)]);
+    }).toThrow(/单独处理/);
+    expect(getB2Task(owner, first.id)).toEqual(pending);
+    expect(getB2Task(owner, second.id)).toEqual(ready);
+    expect(claimB2Draft()).toBeNull();
+    const { tasks, batchId } = start([snapshot(ready)]);
+    expect(tasks[0].request).toBeNull();
+    const requestId = draft.request.id;
+    expect(/** 旧起草的编号不能抢占新批次。 */ (): B2Task => beginB2Run(owner, second.id,
+      { action: "retry", revision: tasks[0].revision, requestId })).toThrow(/失效/);
+    const claim = claimB2Draft();
+    if (!claim) throw new Error("普通起草失败后应可显式入队。");
+    expect(claim.task.request).toBeNull();
+    releaseB2Draft(claim, "本批未交付。", false);
+    const failed = getB2Task(owner, second.id);
+    expect(failed.request).toBeNull();
+    expect(/** 批次失败不恢复原详情请求。 */ (): B2Task => beginB2Run(owner, second.id,
+      { action: "retry", revision: failed.revision, requestId })).toThrow(/失效/);
+    expect(getB2BatchProgress(owner, { shopId, batchId }).retryItems).toEqual([snapshot(failed)]);
+  });
+
+it("跨批次取消只停止仍在本批的条目，保留已生成和人工接管的内容，拒绝迟到回写", /** 详情接管后批次不再拥有执行权。 */ (): void => {
   const { batchId, tasks } = start([feedback(), feedback(), feedback(), feedback(), feedback()]);
   const other = start([feedback()]);
   const one = claimB2Draft()!;
   finishB2Run(owner, one.task.id, one.runId, result);
   const running = claimB2Draft()!;
   const edited = patchB2Task(owner, tasks[2].id, { action: "save_draft", revision: tasks[2].revision, draft: "人工回复。" });
-  const manual = beginB2Run(owner, tasks[3].id, { revision: tasks[3].revision, message: "请简短一些" });
+  const manual = beginB2Run(owner, tasks[3].id, { action: "revise", revision: tasks[3].revision, message: "请简短一些" });
   expect(() => applyB2Batch("other", { shopId, action: "cancel", batchId })).toThrow(/找不到/);
   expect(() => getB2BatchProgress(owner, { shopId: randomUUID(), batchId })).toThrow(/找不到/);
   const cancel = () => applyB2Batch(owner, { shopId, action: "cancel", batchId });

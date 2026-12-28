@@ -4,8 +4,15 @@ import type { FeedbackKind } from "@/domain/a1/feedback-kind";
 const key = z.string().trim().min(1).max(120);
 const note = z.string().trim().max(4000);
 const revision = z.number().int().positive();
-/** 旧版自动插入的起草指令只保存在历史记录中，不再作为商家要求传给模型。 */
-export const LEGACY_B2_DRAFT_REQUEST = "请结合这条评价、门店资料和我补充的情况起草回复。如果缺少会影响承诺的关键信息，请具体询问；能够先起草的部分请先给出。";
+/** 旧页面和无来源标记的存量记录用过的完整指令，最后一条相关记录退役后删除。 */
+const legacyDrafts = new Set([
+  /** 旧版补问式起草。 */
+  "请结合这条评价、门店资料和我补充的情况起草回复。如果缺少会影响承诺的关键信息，请具体询问；能够先起草的部分请先给出。",
+  /** 旧版直接起草。 */
+  "请根据这条评价直接写一段自然、可使用的商家回复。已有信息足够回应的部分先完整写好，不需要补充原因或处理记录。",
+]);
+/** 存量重试按钮未携带原请求编号，不能反推商家想重试哪一次。 */
+const legacyRetry = "请重试上一条尚未完成的回复请求，沿用已有资料和当前草稿。";
 /** 持久化来源。旧版预演值仅供识别并排除存量数据。 */
 export type B2Mode = "feedback" | "rehearsal";
 /** 处理进展由商家登记，草稿生成和复制均不代表问题解决。 */
@@ -94,10 +101,33 @@ export const b2GenerationResultSchema = z.object({
   questions: z.array(z.string().trim().min(1).max(600)).max(1).default([]),
 }).strict();
 export type B2GenerationResult = z.infer<typeof b2GenerationResultSchema>;
+/** 新商家输入明确标注来源，和旧页面写入的按钮文案区分。 */
 export interface B2Message {
   id: string; role: "user" | "assistant"; kind: "message" | "error"; content: string; createdAt: string;
+  source?: "merchant";
 }
+/** 一次执行使用独立租约，同一逻辑请求重试时也要换发。 */
 export interface B2Run { id: string; startedAt: string; }
+/** 快捷要求由稳定动作码传递，界面和模型分别按用途表达。 */
+export const b2ShortcutSchema = z.enum([
+  /** 缩短正文。 */
+  "shorten",
+  /** 更换表达。 */
+  "rephrase",
+]);
+/** 可用快捷动作码。 */
+export type B2Shortcut = z.infer<typeof b2ShortcutSchema>;
+const draftAction = z.strictObject({ action: z.literal("draft") });
+const reviseAction = z.strictObject({ action: z.literal("revise") });
+const shortcutAction = reviseAction.extend({ shortcut: b2ShortcutSchema });
+/** 运行中或可重试的逻辑请求，只引用本任务里的商家原话。 */
+export const b2RequestSchema = z.union([
+  draftAction.extend({ id: z.uuid() }),
+  reviseAction.extend({ id: z.uuid(), messageId: z.uuid() }),
+  shortcutAction.extend({ id: z.uuid() }),
+]);
+/** 服务端签发的请求凭证，不接受客户端提供的消息引用。 */
+export type B2Request = z.infer<typeof b2RequestSchema>;
 /** revision 管理并发，draftVersion 标记正文版本；旧批准字段仅用于历史兼容。 */
 export interface B2Task {
   id: string; shopId: string; mode: B2Mode; title: string; review: B2Review; facts: B2Facts;
@@ -112,7 +142,23 @@ export interface B2Task {
   /** 本轮确有必要的短说明；旧版助手审计自述不会自动映射到此字段。 */
   replyNote?: string;
   analysis: B2Analysis | null; questions: string[]; messages: B2Message[]; revision: number;
+  /** 自动任务与旧任务没有详情请求，成功、取消或被编辑取代后清除。 */
+  request?: B2Request | null;
   run: B2Run | null; runError: string | null; createdAt: string; updatedAt: string;
+}
+/** 详情与生成器共用原话读取口径，仅对无来源历史过滤已知的完整按钮模板。 */
+export function b2MerchantMessages(task: B2Task): B2Message[] {
+  return task.messages.filter(/** 新输入允许与任何旧文案相同。 */ (message: B2Message): boolean =>
+    message.role === "user" && message.kind === "message" &&
+    (message.source === "merchant" || (!legacyDrafts.has(message.content) && message.content !== legacyRetry)));
+}
+
+/** 从同一任务解析本轮输入，缺失时绝不以最后一句历史代替。 */
+export function b2RequestMessage(task: B2Task): B2Message | undefined {
+  const request = task.request;
+  if (!request || !("messageId" in request)) return undefined;
+  return task.messages.find(/** 仅新契约产生带引用的真实商家消息。 */ (entry: B2Message): boolean =>
+    entry.id === request.messageId && entry.role === "user" && entry.kind === "message" && entry.source === "merchant");
 }
 /** 列表使用最小门店资料；所有实际读取仍在服务端核对经营者归属。 */
 export interface B2ShopOption { id: string; name: string; categoryLabel: string; }
@@ -145,9 +191,27 @@ export const b2TaskPatchSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("cancel_run"), revision }).strict(),
 ]);
 export type B2TaskPatch = z.infer<typeof b2TaskPatchSchema>;
-export const b2SendMessageSchema = z.object({
-  revision, message: z.string().trim().min(1).max(4000),
-}).strict();
+const merchantInput = z.strictObject({ revision, message: note.min(1) });
+/** 详情端每次只提交一种意图。重试只携带目标请求编号，不能替换其内容。 */
+export const b2SendMessageSchema = z.union([
+  draftAction.extend({ revision }),
+  reviseAction.extend(merchantInput.shape),
+  shortcutAction.extend({ revision }),
+  z.strictObject({ action: z.literal("retry"), revision, requestId: z.uuid() }),
+]);
+/** 含并发版本的单条起草、改写或重试指令。 */
+export type B2SendMessage = z.infer<typeof b2SendMessageSchema>;
+
+/** 仅识别升级前仍打开的详情页，旧页面退出后移除。新版及畸形输入交给仓储的严格契约。 */
+export function legacyB2Message(input: unknown): B2SendMessage | "unbound_retry" | undefined {
+  if (input && typeof input === "object" && "action" in input) return undefined;
+  const legacy = merchantInput.safeParse(input);
+  if (!legacy.success) return undefined;
+  if (legacy.data.message === legacyRetry) return "unbound_retry";
+  return legacyDrafts.has(legacy.data.message)
+    ? { action: "draft", revision: legacy.data.revision }
+    : { action: "revise", ...legacy.data };
+}
 export const b2SavePreferencesSchema = b2PreferencesInputSchema.partial({ policy: true, contact: true }).extend({
   shopId: key, version: z.number().int().nonnegative(),
 }).strict();
@@ -285,5 +349,7 @@ export function b2BatchState(review: B2Review, task?: B2Task): "draft" | "adopt"
       task.review.sourceKind !== review.sourceKind || task.review.text !== review.text || b2TaskRisk(task)) return "blocked";
   const status = b2Status(task);
   if (status === "ready") return "adopt";
+  // 即使还没有正文，也不能通过批量起草把失败的商家修改要求替换为默认起草。
+  if (status === "failed" && (task.request?.action === "revise" || (!task.request && b2MerchantMessages(task).length))) return "blocked";
   return !task.draft.trim() && (status === "pending" || status === "failed") ? "draft" : "blocked";
 }
