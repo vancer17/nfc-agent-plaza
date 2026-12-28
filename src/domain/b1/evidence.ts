@@ -35,21 +35,24 @@ export interface B1Evidence {
   traffic?: TrafficEvidence;
 }
 
-const WEEK = 7 * 86400_000;
-const SHANGHAI = 8 * 3600_000;
+/** 经营同期按北京时间的整周偏移对齐，单位为毫秒。 */
+export const diagnosisWeekMs = 7 * 86400_000;
+/** 诊断和快照采用的北京时间相对 UTC 的毫秒偏移。 */
+export const beijingOffsetMs = 8 * 3600_000;
 
 /** 本周截至诊断时刻与上周等长区间比较；上周整周与此前整周比较。 */
 export function diagnosisWindows(period: B1Period, asOf: Date): { current: B1Window; previous: B1Window } {
-  const local = new Date(asOf.getTime() + SHANGHAI);
-  const monday = Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate() - (local.getUTCDay() + 6) % 7) - SHANGHAI;
-  const start = period === "week" ? monday : monday - WEEK;
+  const local = new Date(asOf.getTime() + beijingOffsetMs);
+  const monday = Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate() - (local.getUTCDay() + 6) % 7) - beijingOffsetMs;
+  const start = period === "week" ? monday : monday - diagnosisWeekMs;
   const end = period === "week" ? asOf.getTime() : monday;
+  /** 将统计端点转换成统一的 UTC 时间戳，标签只供展示。 */
   const window = (from: number, to: number, label: string): B1Window => ({
     start: new Date(from).toISOString(), end: new Date(to).toISOString(), label,
   });
   return {
     current: window(start, end, period === "week" ? "本周截至诊断时刻" : "上周整周"),
-    previous: window(start - WEEK, end - WEEK, period === "week" ? "上周同期" : "上上周整周"),
+    previous: window(start - diagnosisWeekMs, end - diagnosisWeekMs, period === "week" ? "上周同期" : "上上周整周"),
   };
 }
 
@@ -65,6 +68,7 @@ const diagnosisDayFormat = new Intl.DateTimeFormat("zh-CN", {
 /** 将查询用的左闭右开区间转换为经营者实际填写的北京时间和完整营业日期。 */
 export function formatDiagnosisWindow(window:Pick<B1Window,"start"|"end">):string {
   const start=Date.parse(window.start),end=Date.parse(window.end);
+  /** 将毫秒时间转换为经营者可核对的本地截止时刻。 */
   function timestamp(time:number):string {
     const date=new Date(time);
     const fraction=date.getUTCMilliseconds();
@@ -73,7 +77,7 @@ export function formatDiagnosisWindow(window:Pick<B1Window,"start"|"end">):strin
   if(start===end)return "空区间（"+timestamp(start)+"，尚未累计）";
   if(end<start || !Number.isFinite(start) || !Number.isFinite(end))return "时间范围无效";
   const day=86_400_000;
-  if((start+SHANGHAI)%day===0 && (end+SHANGHAI)%day===0){
+  if((start+beijingOffsetMs)%day===0 && (end+beijingOffsetMs)%day===0){
     const first=diagnosisDayFormat.format(start),last=diagnosisDayFormat.format(end-1);
     return first===last?first+"（全天）":first+"至"+last+"（含首尾两天）";
   }

@@ -1,3 +1,4 @@
+/** 经营诊断后台运行的受理、执行进程租约及事件回放。会话归属由门店范围与工作台租约共同限定。 */
 import { currentRunScope, groupBindingKey, groupDatasource, runContext } from "./group-scope";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -7,7 +8,7 @@ import type { ShopConfig } from "@/domain/shops";
 import type { HistoryExchange } from "@/domain/b1/history";
 import { withShopDb } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
-import { chatSchema,chatWithHost,hostRequest,DispatchUncertain,type HostCheckpoint,type Input } from "./host-chat";
+import { chatSchema,chatWithHost,hostRequest,DispatchUncertain,type HostCheckpoint,type Input,type RunHooks } from "./host-chat";
 import { type ChatEvent,type PendingClarification } from "./host-chat-events";
 import { historySchema,historyTitle,reserveHostThread,transaction,releaseThread,type HostThread } from "./host-chat-store";
 import { hostDatasource } from "./host-datasource";
@@ -155,7 +156,8 @@ async function findNative(thread:HostThread,hash:string,datasource:string) {
   return matches.length===1?String(matches[0].id):null;
 }
 
-async function execute(id:string) {
+/** 以运行 ID 领取或恢复已受理的任务，通过租约保持单一执行方，并将 Host 进度写回事件流。 */
+async function execute(id:string): Promise<void> {
   if(workers.has(id)) return;
   const ticket=randomUUID(), now=Date.now();
   const claimed=withShopDb(db=>db.prepare(`UPDATE b1_chat_runs SET ticket=?,until_ms=?,status=CASE WHEN status='accepted' THEN 'running' ELSE status END
@@ -229,14 +231,29 @@ async function execute(id:string) {
   }
   function wake() {void checkStop();}
   workers.set(id,wake);
-  const heartbeat=setInterval(()=>{
-    const renewed=withShopDb(db=>transaction(db,()=>{
-      const hold=db.prepare("UPDATE b1_chat_runs SET until_ms=? WHERE id=? AND ticket=?").run(Date.now()+holdMs,id,ticket);
-      if(hold.changes) db.prepare("UPDATE b1_host_sessions SET until_ms=? WHERE id=? AND lease=?").run(Date.now()+16*60000,row.session,row.lease);
-      return hold.changes;
-    }));
-    if(renewed) wake(); else controller.abort();
-  },2000);
+  const heartbeat = setInterval(
+    /** 续租失败时中止当前执行，禁止延迟的心跳复活已到期的工具权限。 */
+    (): void => {
+      const renewed = withShopDb(
+        /** 在门店库中原子核验并续订两层租约，返回本进程是否仍能执行。 */
+        (db: DatabaseSync): boolean => transaction(db,
+          /** 只有任务票据、会话租约同时有效时才能推进各自的截止时间。 */
+          (): boolean => {
+            const now = Date.now();
+            const hold = db.prepare(`UPDATE b1_chat_runs SET until_ms=? WHERE id=? AND ticket=? AND until_ms>?
+              AND EXISTS (SELECT 1 FROM b1_host_sessions WHERE id=? AND lease=? AND until_ms>?)`)
+              .run(now + holdMs, id, ticket, now, row.session, row.lease, now);
+            if (!hold.changes) return false;
+            db.prepare("UPDATE b1_host_sessions SET until_ms=? WHERE id=? AND lease=?")
+              .run(now + 16 * 60000, row.session, row.lease);
+            return true;
+          },
+        ),
+      );
+      if (renewed) wake(); else controller.abort();
+    },
+    2000,
+  );
   heartbeat.unref();
   function retry() {
     withShopDb(db=>db.prepare("UPDATE b1_chat_runs SET ticket=NULL,until_ms=0,restart_ms=? WHERE id=? AND ticket=?").run(Date.now()+2500,id,ticket));
@@ -262,39 +279,63 @@ async function execute(id:string) {
     const datasource=group ? groupDatasource(group.bindingKey) : hostDatasource(shop);
     if (!withShopDb(db=>db.prepare("SELECT 1 FROM b1_host_sessions WHERE id=? AND datasource=?").get(row.session,datasource)))
       throw new ShopError(409,"经营数据源已变更，请重新发起分析。");
-    if(saved?.promptHash && !saved.native) {
-      let found:string|null=null;
-      try {found=await findNative(thread,saved.promptHash,datasource);} catch { /* 稍后按同一指纹继续对账 */ }
-      if(!found) {
-        event({type:"progress",kind:"stage",text:"正在核对已提交的分析请求"},"reconcile");
-        if(Date.now()-Number(row.attempt_ms??now)<120000) {retry();return;}
-        throw new ShopError(503,"暂未能确认原分析请求的执行结果。已保留本轮记录，请核对后再继续。");
-      }
-      saved={...saved,native:found};
-      withShopDb(db=>db.prepare("UPDATE b1_chat_runs SET native=?,checkpoint=? WHERE id=? AND ticket=?").run(found,JSON.stringify(saved),id,ticket));
-    }
-    await checkStop();
-    while(stopping && !saved && !controller.signal.aborted) {
-      await delay(500);await checkStop();
-    }
-    controller.signal.throwIfAborted();
-    event({type:"progress",kind:"stage",text:saved?"正在恢复本轮分析进度":"正在准备门店数据与本轮资料"},saved?"recovery":"preparing");
     const file=row.bytes?new File([new Uint8Array(row.bytes)],row.file_name??"附件",{type:row.file_type??""}):undefined;
-    const response=await chatWithHost(input,row.owner,shop,controller.signal,file,{
-      runId:id,requestId:row.request_id,createdAt:row.created_at,thread,resume:saved,event,group,
-      upstream:(upstream)=>{
-        if(!withShopDb(db=>db.prepare("UPDATE b1_host_sessions SET upstream=? WHERE id=? AND lease=?").run(upstream,row.session,row.lease)).changes)
-          throw new Error("session removed");
+    let attemptedAt = row.attempt_ms;
+    const hooks: RunHooks = {
+      runId:id,requestId:row.request_id,createdAt:row.created_at,thread,event,group,
+      /** 将新建的原生会话标识记录到本轮租约。 */
+      upstream(upstream: string): void {
+        const updated = withShopDb(
+          /** 仅更新仍由本次提交占用的会话，返回绑定是否成功。 */
+          (db: DatabaseSync): boolean => Boolean(db.prepare("UPDATE b1_host_sessions SET upstream=? WHERE id=? AND lease=?")
+            .run(upstream, row.session, row.lease).changes),
+        );
+        if (!updated) throw new Error("session removed");
       },
-      checkpoint:value=>{
+      /** 记录请求指纹及已确认的上游任务，保留首次派发时间作为对账截止时间的依据。 */
+      checkpoint(value: HostCheckpoint): void {
         if(stopping && !saved) throw new DispatchUncertain();
-        if(!withShopDb(db=>db.prepare(`UPDATE b1_chat_runs SET checkpoint=?,native=?,attempt_ms=coalesce(attempt_ms,?)
-          WHERE id=? AND ticket=?`).run(JSON.stringify(value),value.native??null,Date.now(),id,ticket)).changes) throw new Error("run removed");
+        const first = attemptedAt ??= Date.now();
+        const updated = withShopDb(
+          /** 仅允许原执行进程更新检查点，返回是否仍然持有任务。 */
+          (db: DatabaseSync): boolean => Boolean(db.prepare(`UPDATE b1_chat_runs SET checkpoint=?,native=?,attempt_ms=?
+            WHERE id=? AND ticket=? AND until_ms>?`).run(JSON.stringify(value),value.native??null,first,id,ticket,Date.now()).changes),
+        );
+        if (!updated) throw new Error("run removed");
         saved=value;
         if(stopping) wake();
       },
-    });
-    await response.arrayBuffer();
+    };
+    // POST 回执不确定时，只在原租约内按指纹对账。不得为重查而交还票据或重新发送问题。
+    for (;;) {
+      controller.signal.throwIfAborted();
+      if (saved?.promptHash && !saved.native) {
+        let found: string | null = null;
+        try { found = await findNative(thread, saved.promptHash, datasource); }
+        catch { /* 快照暂不可读时沿用同一指纹，在原有时限内重查。 */ }
+        if (!found) {
+          event({type:"progress",kind:"stage",text:"正在核对已提交的分析请求"},"reconcile");
+          if (Date.now() - (attemptedAt ?? now) >= 120000)
+            throw new ShopError(503,"暂未能确认原分析请求的执行结果。已保留本轮记录，请核对后再继续。");
+          await delay(2500, undefined, { signal: controller.signal });
+          continue;
+        }
+        hooks.checkpoint({ ...saved, native: found });
+      }
+      await checkStop();
+      while(stopping && !saved && !controller.signal.aborted) {
+        await delay(500);await checkStop();
+      }
+      controller.signal.throwIfAborted();
+      event({type:"progress",kind:"stage",text:saved?"正在恢复本轮分析进度":"正在准备门店数据与本轮资料"},saved?"recovery":"preparing");
+      try {
+        const response = await chatWithHost(input, row.owner, shop, controller.signal, file, { ...hooks, resume: saved });
+        await response.arrayBuffer();
+        break;
+      } catch (error) {
+        if (!(error instanceof DispatchUncertain && saved?.promptHash && !saved.native)) throw error;
+      }
+    }
   } catch(error) {
     if(error instanceof DispatchUncertain && !controller.signal.aborted) {retry();return;}
     const message=controller.signal.aborted?"已停止本轮诊断。":error instanceof ShopError?error.message:"本轮经营分析未能完成，请稍后重试。";

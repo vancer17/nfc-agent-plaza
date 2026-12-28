@@ -1,49 +1,79 @@
-/** 监控库独立只读，经营快照和工作台共用同一套门店、标定版本与质量检查。 */
+/** 经营诊断的客流观测与聚合。工作台和经营工具共享五分钟区间、有效性、加权与同期规则，只有原始采集入口访问监控库。 */
 import { join } from "node:path";
-import { DatabaseSync, type StatementSync, type SQLInputValue } from "node:sqlite";
+import { DatabaseSync, type StatementSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
 import { cameraNames, displayRules, savedTree } from "../monitor/display";
-import { analysisConfigSchema } from "../../domain/monitor-analytics";
-import type { B1Window } from "../../domain/b1/evidence";
+import { analysisConfigSchema, type AnalysisRule } from "../../domain/monitor-analytics";
+import { diagnosisWindows, type B1Window } from "../../domain/b1/evidence";
 import type { TrafficEvidence, TrafficMetrics, TrafficSeries } from "../../domain/b1/traffic";
-import { missingInterval, trafficPeriod as PERIOD } from "../../domain/traffic-display";
+import { dayStart, missingInterval, trafficPeriod as PERIOD } from "../../domain/traffic-display";
 
+/** 有效秒数由逐帧时长累加，允许微小浮点误差。 */
 const EPS = 1e-5;
-const floor = (seconds: number) => Math.floor(seconds / PERIOD) * PERIOD;
 
-type Scope = Pick<TrafficSeries,"camera"|"cameraName"|"quality"|"revision"|"area"|"label">;
-interface Bucket {
+/** 可完整落入查询窗口的五分钟区间范围，起止为 UTC 秒，左闭右开。 */
+export interface TrafficWindow {
   start: number;
-  valid_seconds: number;
-  unknown_seconds: number;
-  person_seconds: number;
-  occupied_seconds: number;
-  empty_seconds: number;
-  count_histogram: string;
-  entries: number;
-  exits: number;
-  uncertain: number;
+  end: number;
 }
 
-function valid(row: Bucket, zone: boolean): boolean {
-  const n = row.valid_seconds;
-  if (!Number.isSafeInteger(row.start) || row.start % PERIOD !== 0 || !(n >= 0 && n <= PERIOD + EPS)) return false;
-  if (!zone) return [row.entries,row.exits,row.uncertain].every(v => Number.isSafeInteger(v) && v >= 0);
-  return row.person_seconds >= 0 && Number.isFinite(row.person_seconds) && row.occupied_seconds >= 0 &&
-    row.empty_seconds >= 0 && Math.abs(row.occupied_seconds + row.empty_seconds - n) < EPS &&
-    row.unknown_seconds >= 0 && n + row.unknown_seconds <= PERIOD + EPS;
+/** 从经营查询窗口剔除两端被截断的五分钟区间，空窗不向前借用记录。 */
+export function trafficWindow(window: Pick<B1Window, "start" | "end">): TrafficWindow {
+  const end = Math.floor(Date.parse(window.end) / 1000 / PERIOD) * PERIOD;
+  const start = Math.ceil(Date.parse(window.start) / 1000 / PERIOD) * PERIOD;
+  return { start: Math.min(start, end), end };
 }
 
-function* buckets(query: StatementSync, params: SQLInputValue[], zone: boolean): Iterable<Bucket> {
+/** 由快照生成时刻确定本周及此前两周可导出的区间，供采集与查询共同核对覆盖范围。 */
+export function trafficSnapshotWindow(now: Date): TrafficWindow {
+  const { previous } = diagnosisWindows("lastWeek", now);
+  return trafficWindow({ start: previous.start, end: now.toISOString() });
+}
+
+/** 单店内经标定与质量核实的一个区域或门线，名称仅供展示。 */
+export type TrafficScope = Pick<TrafficSeries, "camera" | "quality" | "revision" | "area" | "label"> & {cameraName: string};
+
+/** 同一时段内的区域或门线记录。人数分布仅留在工作台，不随经营快照导出。 */
+export type TrafficBucket = { start: number; valid_seconds: number } & (
+  | { person_seconds: number; occupied_seconds: number; empty_seconds: number; unknown_seconds: number; count_histogram?: string }
+  | { entries: number; exits: number; uncertain: number }
+);
+
+/** 校验 SQLite 测量值，拒绝把缺列、空值或字符串按数值零使用。 */
+function nonnegative(value: SQLOutputValue): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+/** 校验监控原库或快照的一条观测，按来源只交付对应的经营字段，无法核实的时段视为缺测。 */
+export function trafficBucket(row: Record<string, SQLOutputValue>, zone: boolean): TrafficBucket | undefined {
+  const { start, valid_seconds } = row;
+  if (typeof start !== "number" || !Number.isSafeInteger(start) || start % PERIOD !== 0 ||
+      !nonnegative(valid_seconds) || valid_seconds > PERIOD + EPS) return;
+  if (!zone) {
+    const { entries, exits, uncertain } = row;
+    if (!nonnegative(entries) || !Number.isSafeInteger(entries) || !nonnegative(exits) || !Number.isSafeInteger(exits) ||
+        !nonnegative(uncertain) || !Number.isSafeInteger(uncertain)) return;
+    return { start, valid_seconds, entries, exits, uncertain };
+  }
+  const { person_seconds, occupied_seconds, empty_seconds, unknown_seconds, count_histogram } = row;
+  if (!nonnegative(person_seconds) || !nonnegative(occupied_seconds) || !nonnegative(empty_seconds) ||
+      !nonnegative(unknown_seconds) || Math.abs(occupied_seconds + empty_seconds - valid_seconds) >= EPS ||
+      occupied_seconds > person_seconds + EPS || (valid_seconds === 0 && person_seconds !== 0) ||
+      valid_seconds + unknown_seconds > PERIOD + EPS) return;
+  return { start, valid_seconds, person_seconds, occupied_seconds, empty_seconds, unknown_seconds,
+    ...(typeof count_histogram === "string" ? { count_histogram } : {}) };
+}
+
+/** 逐条读取已按门店和标定筛选的监控记录，向工作台与快照导出器提供校验后的观测。 */
+function* buckets(query: StatementSync, params: SQLInputValue[], zone: boolean): Iterable<TrafficBucket> {
   for (const raw of query.iterate(...params)) {
-    // 仅选取上面约定的标量字段。两类记录的可用值由 zone 限定。
-    const row = raw as unknown as Bucket;
-    if (valid(row,zone)) yield row;
+    const row = trafficBucket(raw, zone);
+    if (row) yield row;
   }
 }
 
 /** 每次只处理一个机位的一个统计区。来源编号仅作关联键，不导出绑定、地址、图像或编号轨迹。 */
 export function scanTraffic(source: DatabaseSync, root: string, shop: string, start: number, end: number,
-  accept: (scope: Scope, records: Iterable<Bucket>) => void): "ready" | "unavailable" | "unconfigured" {
+  accept: (scope: TrafficScope, records: Iterable<TrafficBucket>) => void): "ready" | "unavailable" | "unconfigured" {
   let db: DatabaseSync | undefined;
   try {
     if (!source.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='monitor_analytics'").get()) return "unconfigured";
@@ -52,9 +82,14 @@ export function scanTraffic(source: DatabaseSync, root: string, shop: string, st
     if (!config) return "unconfigured";
     const owner = String(config.owner);
     const all = analysisConfigSchema.parse(JSON.parse(String(config.payload))).cameras;
-    const rules = displayRules(source, owner, shop,
-      all.filter(r => r.enabled && r.revision > 0 && (r.door || r.zones.length)));
-    const names = cameraNames(source, owner, shop, all.map(r => r.cameraId), savedTree(source, owner, shop));
+    const rules = displayRules(source, owner, shop, all.filter(
+      /** 只读取已启用、已标定且配置了统计对象的机位。 */
+      (rule: AnalysisRule): boolean => rule.enabled && rule.revision > 0 && (!!rule.door || rule.zones.length > 0),
+    ));
+    const names = cameraNames(source, owner, shop, all.map(
+      /** 保留原机位顺序以读取门店登记的名称。 */
+      (rule: AnalysisRule): string => rule.cameraId,
+    ), savedTree(source, owner, shop));
     if (!rules.length) return "unconfigured";
     db = new DatabaseSync(join(root,"monitor","traffic.sqlite"), {readOnly:true});
     db.exec("PRAGMA busy_timeout=150; PRAGMA query_only=ON; BEGIN");
@@ -64,8 +99,9 @@ export function scanTraffic(source: DatabaseSync, root: string, shop: string, st
     const doors = db.prepare(`SELECT start,valid_seconds,entries,exits,uncertain FROM entrance_flow_5m ${filter} ORDER BY start`);
     for (const rule of rules) {
       const {cameraId:camera,sourceId,revision,quality} = rule;
-      const cameraName = names.get(camera)!.name;
-      const args = [shop,camera,sourceId,revision,quality,start,floor(end)];
+      const cameraName = names.get(camera)?.name;
+      if (!cameraName) throw new Error("无法取得机位名称");
+      const args = [shop,camera,sourceId,revision,quality,start,end];
       for (const {key:area,label} of rule.zones) {
         accept({camera,cameraName,revision,quality,area,label}, buckets(zones,[...args,area],true));
       }
@@ -78,6 +114,7 @@ export function scanTraffic(source: DatabaseSync, root: string, shop: string, st
   } finally { db?.close(); }
 }
 
+/** 一个机位同一标定口径下的原始量累加器。只在读出指标时除以总有效秒数。 */
 class Total {
   private previous?: number;
   private interrupted = false;
@@ -85,41 +122,50 @@ class Total {
   unknown = 0;
   person = 0;
   occupied = 0;
-  histogram = new Map<number,number>();
+  histogram = new Map<number, number>();
   entries = 0;
   exits = 0;
   uncertain = 0;
-  constructor(private zone:boolean) {}
 
-  add(row: Bucket, continuous = false) {
-    // 只在全天的原始连续序列中检查缺口。分时与同期筛选本身会跳过时段。
+  /** 指定区域或门线口径，使空序列和非本类指标保持未知。 */
+  constructor(private zone: boolean) {}
+
+  /** 累加一段观测。仅在未按小时或同期筛选的原序列中检查采集中断。 */
+  add(row: TrafficBucket, continuous: boolean = false): void {
     if (continuous) {
       this.interrupted ||= missingInterval(this.previous, row.start) || row.valid_seconds === 0;
       this.previous = row.start;
     }
+    if ("unknown_seconds" in row) this.unknown += row.unknown_seconds;
+    if (row.valid_seconds === 0) return;
     this.valid += row.valid_seconds;
-    if (!this.zone) {
+    if ("entries" in row) {
       this.entries += row.entries;
       this.exits += row.exits;
       this.uncertain += row.uncertain;
       return;
     }
-    this.unknown += row.unknown_seconds;
     this.person += row.person_seconds;
     this.occupied += row.occupied_seconds;
-    const counts: Record<string,number> = JSON.parse(row.count_histogram);
+    if (row.count_histogram === undefined) return;
+    const counts: unknown = JSON.parse(row.count_histogram);
+    if (!counts || typeof counts !== "object" || Array.isArray(counts)) throw new Error("人数分布无效");
     for (const [people, seconds] of Object.entries(counts)) {
-      if (!Number.isSafeInteger(+people) || +people < 0 || !Number.isFinite(seconds) || seconds < 0) {
+      if (!Number.isSafeInteger(+people) || +people < 0 || typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) {
         throw new Error("人数分布无效");
       }
-      this.histogram.set(+people,(this.histogram.get(+people) ?? 0) + seconds);
+      this.histogram.set(+people, (this.histogram.get(+people) ?? 0) + seconds);
     }
   }
 
+  /** 从同一批有效观测生成在场、占用率、人数分布或过线指标，缺少分母时不推算。 */
   metrics(): TrafficMetrics {
     const zone = this.zone && this.valid > 0, door = !this.zone && this.valid > 0;
     let p95People: number | null = null, seconds = 0;
-    for (const [people,duration] of [...this.histogram].sort(([a],[b])=>a-b)) {
+    for (const [people, duration] of [...this.histogram].sort(
+      /** 由低到高累计各人数的观测秒数，求第 95 百分位。 */
+      ([a]: [number, number], [b]: [number, number]): number => a - b,
+    )) {
       seconds += duration;
       if (zone && seconds + 1e-7 >= this.valid * .95) { p95People = people; break; }
     }
@@ -130,38 +176,52 @@ class Total {
   }
 }
 
-/** 同期按桶对齐，单边缺失、重画区域和只覆盖部分时刻均不参与变化计算。 */
-export function trafficEvidence(source: DatabaseSync, root: string, shop: string, current: B1Window,
-  previous: B1Window): TrafficEvidence | undefined {
-  const from = Date.parse(current.start)/1000, to = floor(Date.parse(current.end)/1000);
-  const before = Date.parse(previous.start)/1000, beforeEnd = floor(Date.parse(previous.end)/1000);
-  const series: TrafficSeries[] = [];
-  const status = scanTraffic(source,root,shop,before,to,(scope, records) => {
-    const zone = !!scope.area;
-    const now = new Total(zone), prior = new Total(zone);
-    const matchedNow = new Total(zone), matchedPrior = new Total(zone);
-    const baseline = new Map<number,Bucket>(), hours = new Map<number,Total>();
-    for (const row of records) {
-      if (row.start < beforeEnd) {
-        prior.add(row,true);
-        if (row.valid_seconds >= PERIOD-EPS) baseline.set(row.start-before,row);
-      } else if (row.start >= from) {
-        now.add(row,true);
-        const hour = (Math.floor(row.start/3600)+8)%24;
+/** 按开始时间汇总一个固定机位、标定、质量和区域的序列。可选对比期需已校验为等长且同星期同时刻。 */
+export function aggregateTraffic(records: Iterable<TrafficBucket>, zone: boolean, current: TrafficWindow,
+  previous?: TrafficWindow, includeHourly: boolean = true): Pick<TrafficSeries, "current" | "previous" | "hours" | "matched"> {
+  const now = new Total(zone), prior = new Total(zone);
+  const matchedNow = new Total(zone), matchedPrior = new Total(zone);
+  const baseline = new Map<number, TrafficBucket>(), hours = new Map<number, Total>();
+  for (const row of records) {
+    const complete = row.valid_seconds >= PERIOD - EPS && !("uncertain" in row && row.uncertain);
+    if (previous && row.start >= previous.start && row.start < previous.end) {
+      prior.add(row, true);
+      if (complete) baseline.set(row.start - previous.start, row);
+    } else if (row.start >= current.start && row.start < current.end) {
+      now.add(row, true);
+      if (includeHourly) {
+        const hour = Math.floor((row.start - dayStart(row.start)) / 3600);
         const part = hours.get(hour) ?? new Total(zone);
         part.add(row);
-        hours.set(hour,part);
-        const other = baseline.get(row.start-from);
-        if (other && row.valid_seconds >= PERIOD-EPS && (zone || (!other.uncertain && !row.uncertain))) {
-          matchedNow.add(row);
-          matchedPrior.add(other);
-        }
+        hours.set(hour, part);
+      }
+      const other = complete && baseline.get(row.start - current.start);
+      if (other) {
+        matchedNow.add(row);
+        matchedPrior.add(other);
       }
     }
-    series.push({...scope,current:now.metrics(),previous:prior.metrics(),
-      hours:[...hours].sort(([a],[b])=>a-b).map(([hour,total])=>({hour,metrics:total.metrics()})),
-      ...(matchedNow.valid ? {matched:{current:matchedNow.metrics(),previous:matchedPrior.metrics()}} : {})});
-  });
+  }
+  const hourly: TrafficSeries["hours"] = [];
+  for (let hour = 0; hour < 24; hour++) {
+    const part = hours.get(hour);
+    if (part) hourly.push({ hour, metrics: part.metrics() });
+  }
+  return { current: now.metrics(), previous: prior.metrics(), hours: hourly,
+    ...(matchedNow.valid ? { matched: { current: matchedNow.metrics(), previous: matchedPrior.metrics() } } : {}) };
+}
+
+/** 工作台仅使用当前门店有效标定的两期汇总，异常时丢弃已读取的部分序列。 */
+export function trafficEvidence(source: DatabaseSync, root: string, shop: string, current: B1Window,
+  previous: B1Window): TrafficEvidence | undefined {
+  const range = trafficWindow(current), prior = trafficWindow(previous);
+  const series: TrafficSeries[] = [];
+  const status = scanTraffic(source, root, shop, prior.start, range.end,
+    /** 逐区域或门线汇总工作台证据，保留展示名和标定归属。 */
+    (scope: TrafficScope, records: Iterable<TrafficBucket>): void => {
+      series.push({ ...scope, ...aggregateTraffic(records, scope.area !== null, range, prior) });
+    },
+  );
   if (status === "unconfigured") return undefined;
-  return {status,windowSeconds:to-from,series:status==="ready"?series:[]};
+  return { status, windowSeconds: range.end - range.start, series: status === "ready" ? series : [] };
 }

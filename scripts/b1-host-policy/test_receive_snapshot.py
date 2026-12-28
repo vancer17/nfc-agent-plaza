@@ -1,4 +1,4 @@
-"""仅在私有临时目录中验证接收协议和 DataBridge 已打开的连接。"""
+"""B1 快照接收协议的离线验证，使用临时 SQLite 库检查结构升级、事务回滚和已打开的读连接。"""
 
 from contextlib import closing
 import json
@@ -15,13 +15,16 @@ RECEIVER = Path(__file__).resolve().with_name("receive_snapshot.py")
 EXPORTER = RECEIVER.parents[2] / "src/server/b1/host-snapshot.ts"
 
 
-def build(path, label, group=False):
+def build(path: Path, label: str, group: bool = False, *, legacy_tasks: bool = False) -> None:
+    """从工作台导出定义生成测试库，旧版样本保留增加任务提交日期前的列。"""
     code = EXPORTER.read_text(encoding="utf-8")
     tables = code.split("const tables = {", 1)[1].split("} as const", 1)[0]
     with closing(sqlite3.connect(path)) as db, db:
         marker = 0x42314752 if group else 0x42315348
         db.execute(f"PRAGMA application_id={marker}")
         for name, columns in re.findall(r'\b(\w+): "([^"]+)"', tables):
+            if legacy_tasks and name == "task_activity":
+                columns = columns.removesuffix(", local_submit_date TEXT")
             if group and name != "metric_definitions":
                 key = "scope_key" if name == "store_profile" else "shop_id"
                 columns = f"{key} TEXT NOT NULL, {columns}"
@@ -78,6 +81,48 @@ class SnapshotTests(unittest.TestCase):
         self.db.commit()
         self.contents("new")
 
+    def test_task_submission_date_upgrade(self) -> None:
+        """单店和跨店旧库原位升级，重放保留已提交日期和未提交空值，随后拒绝降级。"""
+        for group in (False, True):
+            with self.subTest(group=group):
+                target = self.target.with_name(f"legacy-{group}.sqlite")
+                self.incoming = self.target.with_name(f"current-{group}.sqlite")
+                build(target, "old", group, legacy_tasks=True)
+                build(self.incoming, "new", group)
+                legacy = target.read_bytes()
+                with closing(sqlite3.connect(self.incoming)) as db, db:
+                    prefix = "shop_id," if group else ""
+                    shop = "'a'," if group else ""
+                    db.execute(f"INSERT INTO task_activity({prefix}tasks_submitted,local_submit_date) "
+                               f"VALUES ({shop}1,'2026-01-01'),({shop}0,NULL)")
+                args = dict(target=target, group=group, scope="all-stores" if group else None)
+                with closing(sqlite3.connect(target)) as reader:
+                    self.send(**args, ok=True)
+                    self.send(**args, ok=True)
+                    self.incoming.write_bytes(legacy)
+                    self.send(**args)
+                    rows = reader.execute("SELECT tasks_submitted,local_submit_date FROM task_activity ORDER BY 1")
+                    self.assertEqual(rows.fetchall(), [(0, None), (1, "2026-01-01")])
+
+    def test_task_upgrade_requires_exact_legacy_and_incoming_columns(self) -> None:
+        """拒绝异型、额外列、同时变更其他表，以及双方同有非标准旧列的升级。"""
+        target = self.target.with_name("legacy.sqlite")
+        build(target, "old", legacy_tasks=True)
+        for change in ["local_submit_date INTEGER", "local_submit_date TEXT DEFAULT 'unknown'",
+                       "local_submit_date TEXT NOT NULL", "local_submit_date TEXT; ALTER TABLE coverage ADD extra TEXT",
+                       "local_submit_date TEXT; ALTER TABLE task_activity ADD extra TEXT"]:
+            with self.subTest(change=change):
+                self.incoming.write_bytes(target.read_bytes())
+                with closing(sqlite3.connect(self.incoming)) as db:
+                    db.executescript("ALTER TABLE task_activity ADD " + change)
+                self.send(target=target)
+        with closing(sqlite3.connect(target)) as db, db:
+            db.execute("ALTER TABLE task_activity RENAME COLUMN point_label TO label")
+        self.incoming.write_bytes(target.read_bytes())
+        with closing(sqlite3.connect(self.incoming)) as db, db:
+            db.execute("ALTER TABLE task_activity ADD local_submit_date TEXT")
+        self.send(target=target)
+
     def test_replay_same_snapshot_then_reject_delayed_upload(self):
         first = self.incoming.read_bytes()
         with closing(sqlite3.connect(self.incoming)) as db, db:
@@ -89,14 +134,17 @@ class SnapshotTests(unittest.TestCase):
         self.send()
         self.contents("latest")
 
-    def test_failed_insert_rolls_back_profile(self):
+    def test_failed_insert_rolls_back_profile(self) -> None:
+        """用目标库的写入约束触发复制失败，验证门店资料及新增列同时回滚。"""
         with self.db:
+            self.db.execute("ALTER TABLE task_activity DROP COLUMN local_submit_date")
             self.db.execute("DROP TABLE entry_activity")
             self.db.execute("CREATE TABLE entry_activity (local_date TEXT, local_hour INTEGER, "
                             "point_label TEXT CHECK(point_label='old'), entry_visits INTEGER)")
             self.db.execute("INSERT INTO entry_activity(point_label) VALUES ('old')")
         self.send()
         self.contents("old")
+        self.assertNotIn("local_submit_date", [row[1] for row in self.db.execute("PRAGMA table_xinfo(task_activity)")])
 
     def test_no_creation_or_other_store(self):
         missing = self.target.with_name("missing.sqlite")

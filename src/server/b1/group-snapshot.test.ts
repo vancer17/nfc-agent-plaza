@@ -1,4 +1,5 @@
 // @vitest-environment node
+/** 跨店授权与导出回归。使用独立的业务库和只读分析文件核对归属、覆盖与可见内容。 */
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -120,3 +121,42 @@ it("本机导出命令采用工作台的经营者范围，自动生成跨店标�
   expect(() => exportSnapshot("--list", "--username", "unknown")).toThrow("未找到指定的正式账号");
   expect(() => exportSnapshot("--shop","one","--out",one,"--username","store-b")).toThrow("门店不在当前经营范围内");
 });
+
+it("跨店分析文件保留门店经营维度，不携带单店定位、住址或相册资料",
+  /** 用登记地址和经营者补充位置建立单店对照，再核对实际交付给跨店 Host 的文件。 */
+  (): void => {
+    db.prepare("UPDATE shops SET config=json_set(config,'$.merchant.address',?) WHERE id='one'").run("登记地址样本");
+    db.prepare("INSERT INTO b1_inputs VALUES ('one','location','profile',?)")
+      .run(JSON.stringify({ label: "私有入口样本", latitude: 31, longitude: 121 }));
+    const single = join(dir, "single.sqlite");
+    refreshShopSnapshot(source, single, "one");
+    using own = new DatabaseSync(single, { readOnly: true });
+    expect(own.prepare("SELECT registered_address,merchant_confirmed_location FROM store_profile").get())
+      .toEqual({ registered_address: "登记地址样本", merchant_confirmed_location: "私有入口样本" });
+    expect(own.prepare("SELECT COUNT(*) AS n FROM photo_inventory").get()?.n).toBe(1);
+    refreshGroupSnapshot(source, file, shops, scopeKey);
+    using group = new DatabaseSync(file, { readOnly: true });
+    expect(group.prepare(`SELECT shop_name,registered_address,merchant_confirmed_location,
+      confirmed_latitude,confirmed_longitude FROM store_profile WHERE shop_id='one'`).get())
+      .toEqual({ shop_name: "one", registered_address: null, merchant_confirmed_location: null,
+        confirmed_latitude: null, confirmed_longitude: null });
+    expect(group.prepare("SELECT COUNT(*) AS n FROM photo_inventory").get()?.n).toBe(0);
+    expect(group.prepare("SELECT COUNT(*) AS n FROM entry_activity").get()?.n).toBe(2);
+  },
+);
+
+it("同一跨店数据源重新导出时升级主库任务提交日期，保持各店记录归属",
+  /** 从缺少提交日期的旧表刷新，核对连接内同名临时表不会遮蔽主库升级。 */
+  (): void => {
+    refreshGroupSnapshot(source, file, shops, scopeKey);
+    using snapshot = new DatabaseSync(file);
+    snapshot.exec("ALTER TABLE task_activity DROP COLUMN local_submit_date");
+    db.exec(`CREATE TABLE a1_task_starts(visit TEXT, shop TEXT, started TEXT, origin TEXT);
+      CREATE TABLE store_feedback(visit TEXT, shop TEXT, payload TEXT);
+      INSERT INTO a1_task_starts VALUES ('private-one','one','2026-12-07T15:59:00Z','point');
+      INSERT INTO store_feedback VALUES ('private-one','one','{"submitted":"2026-12-07T16:00:00Z"}')`);
+    refreshGroupSnapshot(source, file, shops, scopeKey);
+    expect(snapshot.prepare("SELECT shop_id,local_start_date,local_submit_date FROM task_activity").all())
+      .toEqual([{ shop_id: "one", local_start_date: "2026-12-07", local_submit_date: "2026-12-08" }]);
+  },
+);

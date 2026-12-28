@@ -13,6 +13,7 @@ import { collectB1Claims } from "./claims";
 import { refreshShopSnapshot } from "./host-snapshot";
 import { groupScopeKey, refreshGroupSnapshot } from "./group-snapshot";
 import { readB1Evidence } from "./evidence";
+import { compareTraffic, entranceFlow, trafficSummary } from "./store-traffic";
 
 vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
 
@@ -206,3 +207,78 @@ it("仅有未确认过线或不足五分钟时，保留原始依据但不生成�
   expect(evidence[0].observation).toContain("部分进出方向无法确认");
   expect(evidence[0].observation).not.toContain("方向未确认 4 人次");
 });
+
+it("监控采集和经营快照均区分实际空场、零有效时长与异常观测",
+  /** 在真实监控库写入空场与无效行，再核对工作台、已导出快照和经营工具中的有效分母。 */
+  (): void => {
+    insert(current, 0);
+    insert(current + 300, 0, 0, 300);
+    insert(current + 600, 99, 200, 101);
+    insert(current + 900, 99);
+    db.exec("UPDATE zone_occupancy_5m SET occupied_seconds=NULL WHERE rowid=last_insert_rowid()");
+    insert(current + 1200, 1);
+    db.exec("UPDATE zone_occupancy_5m SET person_seconds=1 WHERE rowid=last_insert_rowid()");
+    flow(current, 9);
+    db.exec("UPDATE entrance_flow_5m SET entries=-1");
+    const evidence = readB1Evidence(shop, "week", now).traffic;
+    expect(evidence?.series[0].current).toMatchObject({ meanPeople: 0, validSeconds: 300, unknownSeconds: 300 });
+    const target = join(dir, "empty.sqlite");
+    refreshShopSnapshot(join(dir, "shops.sqlite"), target, id);
+    using snapshot = new DatabaseSync(target);
+    expect(snapshot.prepare("SELECT COUNT(*) AS n FROM zone_occupancy_5m").get()?.n).toBe(2);
+    const shops = new Map([[id, "当期门店"]]), window = diagnosisWindows("week", now).current;
+    expect(JSON.parse(trafficSummary(snapshot, shops, window, true))).toMatchObject({
+      status: "partial", data: [{ 平均在场人数: 0, 有人时段占比: 0, 观测分钟: 5, 按小时: [{ 平均在场人数: 0 }] }],
+    });
+    expect(JSON.parse(entranceFlow(snapshot, shops, window))).toMatchObject({ status: "unavailable", data: [] });
+    snapshot.exec("UPDATE zone_occupancy_5m SET person_seconds=NULL WHERE valid_seconds>0");
+    expect(JSON.parse(trafficSummary(snapshot, shops, window, true))).toMatchObject({ status: "unavailable", data: [] });
+  },
+);
+
+it("部分查询超出监控快照时标记缺测，空窗不会向前借用区间",
+  /** 用快照导出边界前后两条记录验证裁剪和覆盖说明，另核对不含任何完整五分钟的窗口。 */
+  (): void => {
+    const boundary = Date.parse(diagnosisWindows("lastWeek", now).previous.start) / 1000;
+    insert(boundary - 300, 99);
+    insert(boundary, 4);
+    const target = join(dir, "edge.sqlite");
+    refreshShopSnapshot(join(dir, "shops.sqlite"), target, id);
+    using snapshot = new DatabaseSync(target, { readOnly: true });
+    const shops = new Map([[id, "当期门店"]]);
+    const window = { start: "2026-11-22T23:55:00+08:00", end: "2026-11-23T00:05:00+08:00", label: "边界" };
+    expect(JSON.parse(trafficSummary(snapshot, shops, window, false))).toMatchObject({
+      status: "partial", data: [{ 平均在场人数: 4, 观测分钟: 5, 按小时: [] }],
+      limitations: expect.arrayContaining([expect.stringContaining("超出监控快照范围")]),
+      coverage: { 门店: [{ 查询时段: expect.stringContaining("00:05:00") }] },
+    });
+    const short = { ...window, start: "2026-11-23T00:00:00.001+08:00" };
+    expect(JSON.parse(trafficSummary(snapshot, shops, short, false))).toMatchObject({
+      status: "unavailable", data: [], coverage: { 门店: [{ 查询时段: null }] },
+    });
+  },
+);
+
+it("跨店比较保留各店覆盖，缺测门店不能从同名机位借用记录",
+  /** 导出两家门店的真实快照，只有第一家配置监控，核对可比行、缺店说明与对外字段。 */
+  (): void => {
+    const other = createShop(owner, { name: "缺测门店", category: "restaurant" }).merchant.id;
+    const shops = new Map([[id, "当期门店"], [other, "缺测门店"]]), ids = [...shops.keys()];
+    insert(current, 3);
+    insert(prior, 1);
+    const target = join(dir, "missing.sqlite");
+    refreshGroupSnapshot(join(dir, "shops.sqlite"), target, ids, groupScopeKey(owner, ids));
+    using snapshot = new DatabaseSync(target, { readOnly: true });
+    const windows = diagnosisWindows("week", now);
+    const receipt = compareTraffic(snapshot, shops, windows.current, windows.previous);
+    expect(JSON.parse(receipt)).toMatchObject({
+      status: "partial", data: [{ 门店: "当期门店", 共同观测分钟: 5, 变化人数: 2 }],
+      coverage: { 门店: [
+        { 门店: "当期门店", 状态: "ready", 查询时段: expect.stringContaining("12/07"), 对比时段: expect.stringContaining("11/30") },
+        { 门店: "缺测门店", 状态: "unavailable" },
+      ] },
+    });
+    expect(receipt).not.toMatch(/camera_id|private_|lobby|revision|zone_id/);
+    for (const shopId of ids) expect(receipt).not.toContain(shopId);
+  },
+);

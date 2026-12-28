@@ -12,6 +12,7 @@ import { prepareReviewEvidence, removeReviewEvidence } from "./reviews";
 import { inspectFieldPhoto, removeFieldPhoto } from "./field-photo";
 import { fieldNote, mapForThread, getMapLocationContext, mapEvidenceForHistory, seedMapEvidence, nativeMapResults, openMapAccess, resumedWorkspaceRestriction } from "./field-investigation";
 import { mapRequestSchema } from "./map-investigation";
+import { storeToolServer } from "./store-access";
 import { asksAboutShopLocation } from "./shop-map-intent";
 import { pinToWgs84 } from "@/domain/shop-map";
 import { z } from "zod";
@@ -111,11 +112,12 @@ export async function deleteNativeHistory(id:string,upstream:string,active:strin
 function onlyAttachedMaterials(message:string) {
   return /(?:^|[。？！；，、\s])(?:请\s*)?(?:只|仅)(?:限|能)?\s*(?:根据|依据|基于|使用|用|看|分析|核对|考虑|参考)[^。！？；\n]{0,42}(?:附件|上传的|选(?:中|择)的|这份|这两份|这几份|这张表|这些文件)/u.test(message);
 }
-function groupIntro(input:Input, thread:HostThread, group:NonNullable<RunHooks["group"]>) {
+/** 依据受理的门店集合和会话时点生成跨店问题，仅说明本轮可用的只读经营工具。 */
+function groupIntro(input:Input, thread:HostThread, group:NonNullable<RunHooks["group"]>): string {
   const {current,previous} = diagnosisWindows(input.period || "week",new Date(thread.asOf));
   return [
     "所有门店经营诊断，范围共 "+group.ids.length+" 家。默认按北京时间比较 "+formatDiagnosisWindow(current)+" 和 "+formatDiagnosisWindow(previous)+"。经营者指定周期时按指定周期。",
-    "请直接根据经营者的问题自主选择必要工具。经营数据、区域客流和入口情况优先使用 b1_store 工具；门店资料和历史笔记可使用 b1_maps 工具。只有现有业务工具无法覆盖的专题分析，才使用通用数据查询。",
+    "本轮仅可使用 "+storeToolServer+" 只读经营工具。按经营者的问题选择依据，缺少数据时说明限制，不把缺测记为零。",
     "回答面向门店负责人：先用经营语言直接回答核心问题，再按门店说明必要依据和可执行建议。不要展示表名、字段名、SQL、内部编号、技术口径或计算过程。不同门店分别说明，不能把跨店数据混成一家。只有关键事实缺失且会阻止判断时，才向经营者提问。",
     "请在对话里直接回答，不生成附件。", "经营者的问题：", input.message,
   ].join("\n");
@@ -258,6 +260,7 @@ async function readbackNativeAnswer(thread:HostThread, partial:string, signal:Ab
   return !seen || full.startsWith(seen) ? complete.text : undefined;
 }
 
+/** 按已授权的经营者、门店范围和本轮输入派发或续答原生会话，返回可取消的诊断事件流。 */
 export async function chatWithHost(raw: unknown, owner: string, shop: ShopConfig, requestSignal: AbortSignal, file?: File, hooks?:RunHooks): Promise<Response> {
   const parsed = chatSchema.safeParse(raw);
   if (!parsed.success) throw new ShopError(422,"请填写 1 至 4000 字的问题并检查时间范围。");
@@ -396,7 +399,7 @@ export async function chatWithHost(raw: unknown, owner: string, shop: ShopConfig
       (!input.sessionId && asksAboutShopLocation(input.message, shop.merchant.name)) ||
       hasNewLocationForQuestion(input, pending, thread, owner, scope.shop) ? {} : undefined
     );
-    let mapHeaders=group || noteOnly || materialOnly ? undefined : openMapAccess(thread,Boolean(pending),input.message,input.location);
+    let toolHeaders=noteOnly || materialOnly ? undefined : openMapAccess(thread,Boolean(pending),input.message,input.location);
     if (pending && input.location && !input.skip) notes.push("经营者为当前会话确认的位置：" + JSON.stringify(input.location));
     if (mapRequest) {
       hooks?.event({type:"progress",kind:"stage",text:"正在核对门店位置与地图资料"});
@@ -427,7 +430,7 @@ export async function chatWithHost(raw: unknown, owner: string, shop: ShopConfig
     }
     if (materialOnly) {
       const selectedIds=[...new Set([...(inheritedIds??[]),...fileIds])];
-      mapHeaders=openMapAccess(thread,Boolean(pending),input.message,input.location,selectedIds);
+      toolHeaders=openMapAccess(thread,Boolean(pending),input.message,input.location,selectedIds);
     }
     if (fileIds.length) exchange.workspaceFileIds=fileIds;
     if (input.supplement) {
@@ -459,7 +462,7 @@ export async function chatWithHost(raw: unknown, owner: string, shop: ShopConfig
       const promptHash=createHash("sha256").update(text).digest("hex");
       hooks?.event({type:"progress",kind:"stage",text:"资料已就绪，正在启动经营分析"});
       checkpoint(undefined,promptHash);
-      const response = await hostRequest("/console/chat",{session_id:thread.upstream,datasource_id:datasource,text},undefined,undefined,mapHeaders);
+      const response = await hostRequest("/console/chat",{session_id:thread.upstream,datasource_id:datasource,text},undefined,undefined,toolHeaders);
       const native=chatResult.parse(await response.json()).chat.id;
       checkpoint(native,promptHash);
       markActive(thread,native,historyExchange(exchange));

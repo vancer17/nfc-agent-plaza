@@ -1,4 +1,4 @@
-/** 将原生地图工具绑定到正在执行的门店会话，依据沿用工作台逐轮历史。 */
+/** 组装经营诊断会话的工具请求头，单店地图和资料独立授权，地图依据沿用工作台逐轮历史。 */
 import { createHash, randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { B1MapRequest, B1MapResult, B1MapPlace, MapReference } from "@/domain/b1/map-investigation";
@@ -6,7 +6,8 @@ import type { FieldEvidence } from "@/domain/b1/history";
 import type { B1LocationInput } from "@/domain/b1/diagnosis";
 import { withShopDb, requireOwnedShop } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
-import type { HostThread } from "./host-chat-store";
+import { transaction, type HostThread } from "./host-chat-store";
+import { openStoreAccess, storeToolHeader, storeToolServer } from "./store-access";
 import { mapEvidenceForHistory } from "@/domain/b1/map-investigation";
 export { mapEvidenceForHistory } from "@/domain/b1/map-investigation";
 import { resolveShopLocation } from "@/domain/b1/shop-location";
@@ -33,22 +34,32 @@ function schema(db: DatabaseSync) {
 }
 const hash = (value:string) => createHash("sha256").update(value).digest("hex");
 
-/** 续答仍属同一原生运行。新一轮撤销上一轮的工具凭证，模型和浏览器均不接触凭证。 */
-export function openMapAccess(thread:HostThread, resume:boolean, message:string, location?:Location, allowedFileIds?:readonly string[]) {
-  const token=randomBytes(32).toString("hex");
-  withShopDb(db=>{
-    schema(db);
-    db.prepare(`INSERT INTO b1_map_access(session,token_hash,lease,location,user_text,workspace_allowlist) VALUES(?,?,?,?,?,?)
-      ON CONFLICT(session) DO UPDATE SET token_hash=CASE WHEN ? THEN token_hash ELSE excluded.token_hash END,
-      lease=excluded.lease,location=COALESCE(excluded.location,location),user_text=excluded.user_text,seed=NULL,results='[]',
-      workspace_allowlist=CASE WHEN ? THEN COALESCE(excluded.workspace_allowlist,workspace_allowlist) ELSE excluded.workspace_allowlist END`)
-      .run(thread.id,hash(token),thread.lease,location ? JSON.stringify(location) : null,message,
-        allowedFileIds===undefined?null:JSON.stringify([...new Set(allowedFileIds)]),Number(resume),Number(resume));
-  });
-  return {"X-QwenPaw-Data-Mcp-Headers":JSON.stringify({
-    [mapToolServer]:{"X-B1-Map-Access":token},
-    b1_store:{"X-B1-Store-Access":token},
-  })};
+/** 按会话租约组装 Host 工具头。跨店仅签发只读经营凭证，单店另用用户原话、位置和资料清单限定地图服务。 */
+export function openMapAccess(
+  thread: HostThread, resume: boolean, message: string, location?: Location, allowedFileIds?: readonly string[],
+): Record<string, string> {
+  const servers: Record<string, Record<string, string>> = {};
+  withShopDb(
+    /** 在同一业务库连接内更新本轮授权，避免两类工具看到不同的资料限制。 */
+    (db: DatabaseSync): void => transaction(db,
+      /** 先查会话所属范围，再为可用服务分别签发凭证，追问沿用上游已保存的凭证。 */
+      (): void => {
+        const store = openStoreAccess(db, thread, resume, allowedFileIds !== undefined);
+        if (store.token) servers[storeToolServer] = { [storeToolHeader]: store.token };
+        if (store.group) return;
+        schema(db);
+        const token = randomBytes(32).toString("hex");
+        db.prepare(`INSERT INTO b1_map_access(session,token_hash,lease,location,user_text,workspace_allowlist) VALUES(?,?,?,?,?,?)
+          ON CONFLICT(session) DO UPDATE SET token_hash=CASE WHEN ? THEN token_hash ELSE excluded.token_hash END,
+          lease=excluded.lease,location=COALESCE(excluded.location,location),user_text=excluded.user_text,seed=NULL,results='[]',
+          workspace_allowlist=CASE WHEN ? THEN COALESCE(excluded.workspace_allowlist,workspace_allowlist) ELSE excluded.workspace_allowlist END`)
+          .run(thread.id, hash(token), thread.lease, location ? JSON.stringify(location) : null, message,
+            allowedFileIds === undefined ? null : JSON.stringify([...new Set(allowedFileIds)]), Number(resume), Number(resume));
+        servers[mapToolServer] = { "X-B1-Map-Access": token };
+      },
+    ),
+  );
+  return {"X-QwenPaw-Data-Mcp-Headers": JSON.stringify(servers)};
 }
 
 /** 追问仍属原运行。使用当前工作台租约核对归属后，读取它在上一段执行时承诺的资料范围。 */
