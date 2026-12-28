@@ -1,26 +1,19 @@
 /** B2 进程级后台执行器。领取、生成和提交相互分离，关闭页面不会中止后台起草。 */
 import "server-only";
-import { getB2ServerConfig } from "./config";
 import { B2GenerationError } from "./generate";
 import { claimB2Draft, releaseB2Draft } from "./queue";
-import { B2_POLL_MS, runB2Reply } from "./run";
+import { B2_POLL_MS, b2FailureFrames, runB2Reply } from "./run";
 
 /** 每次推进一条待起草记录。所有模型访问均在 SQLite 事务外，取消后的结果由租约拒绝。 */
 export async function advanceB2Draft(): Promise<boolean> {
   const claim = claimB2Draft();
   if (!claim) return false;
-  const { owner, task, runId } = claim;
+  const { owner, task } = claim;
   try {
-    const config = getB2ServerConfig();
-    if (!config.apiKey) {
-      releaseB2Draft(claim, "回复生成服务尚未配置，可直接编辑回复或稍后重试。", false);
-      return true;
-    }
-    await runB2Reply(owner, task, { config });
+    await runB2Reply(owner, task, { queueWaitMs: claim.queueWaitMs });
   } catch (error) {
     const modelError = error instanceof B2GenerationError;
-    const transient = modelError && (error.code === "model_timeout" || error.code === "model_unavailable");
-    if (!modelError) console.warn("[B2] 后台起草已失效或无法完成", runId, error instanceof Error ? error.name : "unknown");
+    const transient = modelError && (error.code === "model_timeout" || error.code === "model_transient");
     releaseB2Draft(claim, modelError ? error.message : "起草未完成，请手动重试。", transient);
   }
   return true;
@@ -35,10 +28,10 @@ export function startB2Worker(): void {
   let lastError = 0;
   /** 每次调度都捕获仓储异常，避免瞬态故障终止之后的扫描。 */
   function poll(): void {
-    void advanceB2Draft().catch(/** 日志仅记录故障类型，持续失败时限频。 */ (error: unknown): void => {
+    void advanceB2Draft().catch(/** 领取或释放失败时只记故障位置，持续失败时限频。 */ (error: unknown): void => {
       if (Date.now() - lastError < 60_000) return;
       lastError = Date.now();
-      console.error("[B2] 回复队列异常", error instanceof Error ? error.name : "unknown");
+      console.error("[B2] 回复队列异常", b2FailureFrames(error));
     });
   }
   host.b2WorkerTimer = setInterval(poll, B2_POLL_MS);

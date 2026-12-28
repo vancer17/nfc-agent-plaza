@@ -2,6 +2,7 @@
 /**
  * B2 浏览器回归与服务集成共用的回环供应商，只模拟 Chat Completions 边界。
  * 每个服务独立选择工具回执，起草、工具执行、审校和入库仍走正式路径。
+ * 回环没有计费和 Token 实测值，响应省略 usage。
  */
 import { createServer } from "node:http";
 import { once } from "node:events";
@@ -63,7 +64,6 @@ export async function startB2Provider(reply = browserReply) {
           choices: [{ index: 0, message: { role: "assistant", content: null, tool_calls: [
             { id: crypto.randomUUID(), type: "function", function: { name: call.name, arguments: JSON.stringify(call.input) } },
           ] }, finish_reason: "tool_calls" }],
-          usage: { prompt_tokens: 20, completion_tokens: 20, total_tokens: 40 },
         }));
       } catch {
         res.statusCode = 400;

@@ -16,6 +16,7 @@ import { recordVisit } from "@/server/shops/activity";
 import { b2Post, openB2Shop, registerB2Merchant, setupB2Baseline, type B2Merchant } from "@/test/b2-baseline";
 import type { ToolCall as Call } from "../../../e2e/b2-provider.mjs";
 import { getB2BatchProgress } from "./batch";
+import { B2GenerationError } from "./generate";
 import { B2_RUN_LEASE_MS, createB2Task, getB2Task, getB2Workspace, importB2Reviews, patchB2Task, saveB2Preferences } from "./repository";
 import { advanceB2Draft } from "./worker";
 
@@ -180,12 +181,43 @@ it("店内手输按需取资料，平台只取同店同平台样例，其他顾�
   },
 );
 
+it("候选夹带旧分析或补问时停止生成，已采用的快照与旧稿保持不变",
+  /** 真实提交旧版协议，确认 SDK 拒绝该候选后没有后续审校或候选写回。 */
+  async (): Promise<void> => {
+    const requests: string[] = [];
+    const { owner, cookie } = await scriptedMerchant([
+      { name: "submitReply", input: { draft: "未经审校的新稿。", analysis: null, questions: [] } },
+    ], requests);
+    const task = feedbackTask(owner, openB2Shop(owner), "窗边有阳光，挺舒服的。");
+    const { id, shopId } = task;
+    const saved = patchB2Task(owner, id, { action: "save_draft", revision: task.revision, draft: "谢谢你喜欢窗边的阳光。" });
+    const adopted = await review(b2Post(cookie, "review", {
+      shopId, action: "adopt", scope: "single", items: [{ id, revision: saved.revision, draftVersion: saved.draftVersion }],
+    }));
+    expect(adopted.status).toBe(200);
+    const before = getB2Task(owner, id);
+    const response = await send(b2Post(cookie, "tasks/" + id + "/messages", {
+      action: "revise", revision: before.revision, shortcut: "shorten",
+    }), { params: Promise.resolve({ id }) });
+    const failure = new B2GenerationError("invalid_reply");
+    expect(response.status).toBe(502);
+    expect(await response.json()).toMatchObject({ error: failure.message });
+    expect(requests).toHaveLength(1);
+    const failed = getB2Task(owner, id);
+    expect(failed).toMatchObject({
+      draft: saved.draft, draftVersion: saved.draftVersion, decision: before.decision, run: null, runError: failure.message,
+    });
+    expect(JSON.stringify(failed)).not.toContain("未经审校的新稿。");
+  },
+);
+
 it.each([
-  ["审校拒稿", reviewed(null)],
-  ["审校遗漏核实判定", { name: "submitReviewedDraft", input: { canDeliver: true, draft: "漏标的新稿。" } }],
+  ["审校拒稿", reviewed(null), "review_rejected"],
+  ["审校遗漏核实判定", { name: "submitReviewedDraft", input: { canDeliver: true, draft: "漏标的新稿。" } }, "invalid_reply"],
+  ["拒稿仍附正文", { name: "submitReviewedDraft", input: { canDeliver: false, needsHuman: true, draft: "矛盾的新稿。" } }, "invalid_reply"],
 ] as const)("单条平台改写只允许本店经营者操作，%s保留旧稿，重试仅写入审校稿",
   /** 平台编号和店内资料在所有外发请求中均不可见。 */
-  async (_reason: string, deniedReview: Call): Promise<void> => {
+  async (_reason: string, deniedReview: Call, code: B2GenerationError["code"]): Promise<void> => {
     const final = "找座位让你等了，真不好意思。";
     const script = [candidate, deniedReview, candidate, reviewed(final)];
     const requests: string[] = [];
@@ -213,9 +245,11 @@ it.each([
     expect(requests).toHaveLength(0);
 
     const denied = await send(b2Post(cookie, path, input), context);
+    const failure = new B2GenerationError(code);
     expect(denied.status).toBe(502);
+    expect(await denied.json()).toMatchObject({ error: failure.message });
     const failed = getB2Task(owner, id);
-    expect(failed).toMatchObject({ draft: saved.draft, draftVersion: saved.draftVersion, run: null });
+    expect(failed).toMatchObject({ draft: saved.draft, draftVersion: saved.draftVersion, run: null, runError: failure.message });
     if (!failed.request || !("messageId" in failed.request)) throw new Error("失败时应保留本轮商家消息引用");
     const { messageId, id: requestId } = failed.request;
     expect(failed.messages).toContainEqual(expect.objectContaining({ id: messageId, role: "user", source: "merchant", content: input.message }));
@@ -229,7 +263,9 @@ it.each([
     const delivered = getB2Task(owner, id);
     expect(delivered).toMatchObject({
       draft: final, draftVersion: saved.draftVersion + 1, runError: null, decision: null, manuallyRepliedAt: null,
+      replyNote: "", questions: [], analysis: null,
     });
+    expect(b2CanBatch(delivered)).toBe(true);
     expect(delivered.request).toBeNull();
     const merchant = delivered.messages.filter(/** 重试与双击不应重复写入原话。 */ (item: B2Message): boolean => item.role === "user");
     expect(merchant).toMatchObject([{ id: messageId, content: input.message }]);
@@ -244,6 +280,38 @@ it.each([
       for (const key of [id, shopId, task.review.id, messageId, requestId]) expect(body).not.toContain(key);
       expect(body).not.toMatch(/店内专属暗号青瓷|private-platform-ref|private-shop-ref|i\.meituan\.com/);
     }
+  },
+);
+
+it("只保存审校说明，同文交付保留草稿版本，模型判定无需核实也不能解除原评风险",
+  /** 对照候选和审校的正文及说明，再从真实批量审核入口验证核实限制。 */
+  async (): Promise<void> => {
+    const draft = "打包盒破了，给你添麻烦了。";
+    const note = "退款是顾客的诉求，无法据此确认商家已经同意。";
+    const { owner, cookie } = await scriptedMerchant([
+      { name: "submitReply", input: { draft: "马上为你退款。", message: "候选说明不应展示。" } },
+      { name: "submitReviewedDraft", input: { canDeliver: true, needsHuman: false, draft, message: note } },
+    ]);
+    const task = feedbackTask(owner, openB2Shop(owner), "打包盒破了，我要退款。");
+    const { id, shopId } = task;
+    const saved = patchB2Task(owner, id, { action: "save_draft", revision: task.revision, draft });
+    const message = "帮我核对这条回复，为什么不能写已经同意退款？";
+    const response = await send(b2Post(cookie, "tasks/" + id + "/messages", {
+      action: "revise", revision: saved.revision, message,
+    }), { params: Promise.resolve({ id }) });
+    expect(response.status).toBe(200);
+    const delivered = getB2Task(owner, id);
+    expect(delivered).toMatchObject({
+      draft, draftVersion: saved.draftVersion, replyNote: note, analysis: null, questions: [],
+      messages: [{ role: "user", content: message }, { role: "assistant", content: note }],
+    });
+    expect(delivered.revision).toBeGreaterThan(saved.revision);
+    expect(b2CanBatch(delivered)).toBe(false);
+    const blocked = await review(b2Post(cookie, "review", {
+      shopId, action: "adopt", scope: "batch", items: [{ id, revision: delivered.revision, draftVersion: delivered.draftVersion }],
+    }));
+    expect(blocked.status).toBe(409);
+    expect(getB2Task(owner, id).decision).toBeNull();
   },
 );
 
@@ -288,6 +356,29 @@ it("详情起草、输入改写、快捷改写和重试分别保留商家的实�
       .toMatchObject([{ content: message, source: "merchant" }]);
   },
 );
+
+it("后台缺少密钥时保留一次失败记录，不访问模型也不排队重试",
+  /** 真实入队并推进一次，核对运行日志和任务终态。 */
+  async (): Promise<void> => {
+    const requests: string[] = [];
+    const { owner } = await scriptedMerchant([], requests);
+    vi.stubEnv("B2_LLM_API_KEY", "");
+    const shop = openB2Shop(owner);
+    recordVisit(shop.cards[0].cardId, randomUUID(), { score: 2, text: "等了很久。", itemId: null, tagIds: [] });
+    const warn = vi.spyOn(console, "warn");
+    try {
+      expect(await advanceB2Draft()).toBe(true);
+      expect(requests).toHaveLength(0);
+      expect(warn).toHaveBeenCalledOnce();
+      expect(JSON.parse(z.string().parse(warn.mock.calls[0][1]))).toMatchObject({
+        entry: "auto", attempt: 1, queueWaitMs: expect.any(Number), outcome: "model_not_configured", calls: [],
+      });
+      const [task] = getB2Workspace(owner, shop.merchant.id).tasks;
+      expect(task).toMatchObject({ automation: null, run: null, draft: "", runError: expect.any(String) });
+    } finally {
+      warn.mockRestore();
+    }
+  });
 
 it("后台模型请求资料时租约到期，旧执行者不能发出续答或审校请求",
   /** 仅推进业务时钟，回环 HTTP 与 SDK 使用真实异步流程，重领后才能重新交稿。 */
@@ -349,7 +440,10 @@ it("到店反馈重复提交只自动起草一次，同店工具回填后审校�
     expect(calls[2].input.storeContexts).toMatchObject([{ profile: { name: shop.merchant.name } }]);
     expect(requests.join("")).not.toContain("未授权北店");
     const task = createB2Task(owner, { shopId, mode: "feedback", feedbackId: visit });
-    expect(task).toMatchObject({ draft: final, analysis: { needsHuman: true }, automation: null, messages: [] });
+    expect(task).toMatchObject({ draft: final, questions: [], replyNote: "", automation: null, messages: [] });
+    expect(task.analysis).toEqual({
+      needsHuman: true, summary: "", topics: [], usedSources: [], missingFacts: [], suggestedActions: [],
+    });
     expect(b2CanBatch(task)).toBe(false);
     const { id, revision, draftVersion } = task;
     const blocked = await review(b2Post(cookie, "review", {
@@ -403,3 +497,57 @@ it("同店满页批次经后台逐条交付，拒稿项可重试，旧批次结�
   },
   15000,
 );
+
+it("运行日志分别保留起草、续答及审校用量，隐去原评、说明和伪造工具名",
+  /** 只在本例注入计量协议样本，区分未报告、确认为零和真实缓存命中三种情况。 */
+  async (): Promise<void> => {
+    const secret = "非公开材料标记";
+    const script: Call[] = [
+      { name: "getStoreReplyContext", input: { fields: ["items"], terms: [secret] } },
+      candidate, reviewed("谢谢您喜欢。" + secret), { name: secret, input: {} },
+    ];
+    const { owner, cookie } = await scriptedMerchant(script);
+    const shop = openB2Shop(owner);
+    const task = feedbackTask(owner, shop, secret + "原评");
+    const info = vi.spyOn(console, "info");
+    const warn = vi.spyOn(console, "warn");
+    const sendRequest = globalThis.fetch;
+    const reports = [undefined, 0, 12];
+    /** 复用真实回环请求，仅为两个回执补齐受控的供应商计量字段。 */
+    const withUsage: typeof fetch = async (
+      input: Parameters<typeof fetch>[0], init?: RequestInit,
+    ): Promise<Response> => {
+      const response = await sendRequest(input, init);
+      const cached = reports.shift();
+      if (cached === undefined) return response;
+      const body = z.looseObject({}).parse(await response.json());
+      return Response.json({ ...body, usage: {
+        prompt_tokens: 31, completion_tokens: 6, total_tokens: 37, prompt_tokens_details: { cached_tokens: cached },
+      } });
+    };
+    vi.stubGlobal("fetch", withUsage);
+    try {
+      const path = "tasks/" + task.id + "/messages";
+      const command = { action: "revise", revision: task.revision, message: secret + "补充要求" };
+      const context = { params: Promise.resolve({ id: task.id }) };
+      expect((await send(b2Post(cookie, path, command), context)).status).toBe(200);
+      expect(info).toHaveBeenCalledOnce();
+      const record = JSON.parse(z.string().parse(info.mock.calls[0][1]));
+      expect(record).toMatchObject({
+        entry: "detail", outcome: "delivered", requestId: expect.any(String), runId: expect.any(String),
+        calls: [
+          { phase: "draft", tools: ["getStoreReplyContext"], input: null, output: null, cached: null },
+          { phase: "draft", tools: ["submitReply"], input: 31, output: 6, cached: 0 },
+          { phase: "review", tools: ["submitReviewedDraft"], input: 31, output: 6, cached: 12 },
+        ],
+      });
+      const next = { ...command, revision: getB2Task(owner, task.id).revision };
+      expect((await send(b2Post(cookie, path, next), context)).status).toBe(502);
+      expect(warn).toHaveBeenCalledOnce();
+      const failure = JSON.parse(z.string().parse(warn.mock.calls[0][1]));
+      expect(failure).toMatchObject({ outcome: "invalid_reply", calls: [{ phase: "draft", tools: ["invalid"] }] });
+      expect(JSON.stringify([info.mock.calls, warn.mock.calls])).not.toContain(secret);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });

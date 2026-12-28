@@ -5,12 +5,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { b2CanBatch, b2ReviewFlag, b2Status, type B2GenerationResult } from "@/domain/b2/schema";
+import { b2CanBatch, b2ReviewFlag, b2Status } from "@/domain/b2/schema";
 import type { ShopConfig } from "@/domain/shops";
 import { recordVisit } from "@/server/shops/activity";
 import { createShop, saveShop } from "@/server/shops/store";
 import { reviewReady } from "../../../test/fixtures/review";
 import type { B2GenerationInput } from "./context";
+import { b2DeliverySchema, type B2Delivery } from "./delivery";
 import { B2GenerationError, generateB2Reply } from "./generate";
 import { applyB2Batch, getB2BatchProgress } from "./batch";
 import { claimB2Draft, releaseB2Draft } from "./queue";
@@ -25,9 +26,9 @@ vi.mock("./generate", /** 保留真实错误类型，便于区分临时失败与
 }));
 
 let directory: string;
-const answer: B2GenerationResult = { draft: "让您等了这么久，实在抱歉。", questions: [], analysis: null, message: "" };
+const answer = b2DeliverySchema.parse({ canDeliver: true, needsHuman: false, draft: "让您等了这么久，实在抱歉。" });
 
-beforeEach(/** 每例使用独立数据库和可控时钟。 */ () => {
+beforeEach(/** 每例使用独立数据库和可控时钟。 */ (): void => {
   directory = mkdtempSync(join(tmpdir(), "b2-queue-"));
   vi.stubEnv("SHOP_DATA_DIR", directory);
   vi.stubEnv("B2_LLM_API_KEY", "fixture");
@@ -35,7 +36,7 @@ beforeEach(/** 每例使用独立数据库和可控时钟。 */ () => {
   vi.mocked(generateB2Reply).mockReset().mockResolvedValue(answer);
 });
 
-afterEach(/** 回收本例的配置和临时库。 */ () => {
+afterEach(/** 回收本例的配置和临时库。 */ (): void => {
   vi.useRealTimers();
   vi.unstubAllEnvs();
   rmSync(directory, { recursive: true, force: true });
@@ -150,7 +151,7 @@ it("关闭自动起草主动中止模型请求，迟到的失败不退避或追�
     submit(store);
     vi.mocked(generateB2Reply).mockImplementationOnce(
       /** 通过标准取消信号模拟仍在等待供应商响应的请求。 */
-      async ({ signal }: B2GenerationInput): Promise<B2GenerationResult> => {
+      async ({ signal }: B2GenerationInput): Promise<B2Delivery> => {
         if (!signal) throw new Error("生成器需要取消信号");
         await new Promise<void>(
           /** 接到中止事件后才允许这一轮生成返回。 */
@@ -216,38 +217,62 @@ it("不同执行器共享并发上限，同店串行，超时重领后拒绝旧�
   expect(getB2Task("owner", revised.id)).toEqual(revised);
 });
 
-it("临时故障只退避两次，达到次数上限转为可手动重试", async () => {
-  const store = shop();
-  submit(store);
-  vi.mocked(generateB2Reply).mockRejectedValue(new B2GenerationError("model_timeout"));
-  for (const delay of [5000, 10000]) {
+it.each(["model_timeout", "model_transient"] as const)("遇到 %s 只退避两次，达到次数上限转为可手动重试",
+  /** 逐毫秒核对两个退避边界和三次上限。 */
+  async (code: B2GenerationError["code"]): Promise<void> => {
+    const store = shop();
+    submit(store);
+    vi.mocked(generateB2Reply).mockRejectedValue(new B2GenerationError(code));
+    for (const delay of [5000, 10000]) {
+      expect(await advanceB2Draft()).toBe(true);
+      vi.advanceTimersByTime(delay - 1);
+      expect(await advanceB2Draft()).toBe(false);
+      vi.advanceTimersByTime(1);
+    }
     expect(await advanceB2Draft()).toBe(true);
-    vi.advanceTimersByTime(delay - 1);
+    vi.advanceTimersByTime(300000);
     expect(await advanceB2Draft()).toBe(false);
-    vi.advanceTimersByTime(1);
-  }
-  expect(await advanceB2Draft()).toBe(true);
-  vi.advanceTimersByTime(300000);
-  expect(await advanceB2Draft()).toBe(false);
-  expect(generateB2Reply).toHaveBeenCalledTimes(3);
-  expect(b2Status(getB2Workspace("owner", store.merchant.id).tasks[0])).toBe("failed");
-});
+    expect(generateB2Reply).toHaveBeenCalledTimes(3);
+    expect(b2Status(getB2Workspace("owner", store.merchant.id).tasks[0])).toBe("failed");
+  });
 
-it("缺少密钥和审校拒绝都不会重试，不补造正文", async () => {
+it("拒绝凭据、资料异常、非法提交和审校拒稿均不自动重试", /** 只有首轮允许领取，失败不能补造正文。 */ async (): Promise<void> => {
   const store = shop();
-  vi.stubEnv("B2_LLM_API_KEY", "");
-  vi.stubEnv("ALIBABA_API_KEY", "");
-  submit(store);
-  expect(await advanceB2Draft()).toBe(true);
-  expect(generateB2Reply).not.toHaveBeenCalled();
-  vi.stubEnv("B2_LLM_API_KEY", "fixture");
-  vi.mocked(generateB2Reply).mockRejectedValue(new B2GenerationError("invalid_reply"));
-  submit(store);
-  expect(await advanceB2Draft()).toBe(true);
-  vi.advanceTimersByTime(300000);
-  expect(await advanceB2Draft()).toBe(false);
+  const errors = ["model_auth", "model_unavailable", "instructions_unavailable", "material_unavailable", "invalid_reply", "review_rejected"] as const;
+  for (const code of errors) {
+    vi.mocked(generateB2Reply).mockRejectedValueOnce(new B2GenerationError(code));
+    submit(store);
+    expect(await advanceB2Draft()).toBe(true);
+    vi.advanceTimersByTime(300000);
+    expect(await advanceB2Draft()).toBe(false);
+  }
+  expect(generateB2Reply).toHaveBeenCalledTimes(errors.length);
   for (const task of getB2Workspace("owner", store.merchant.id).tasks) {
     expect(task.draft).toBe("");
     expect(b2Status(task)).toBe("failed");
   }
 });
+
+it("后台未知异常只记录一次故障位置，保留失败状态且不重试",
+  /** 故障消息即使有多行也不能出现在运行日志或商家可见的失败回执中。 */
+  async (): Promise<void> => {
+    const store = shop();
+    submit(store);
+    const warn = vi.spyOn(console, "warn");
+    const hidden = "私有门店资料";
+    vi.mocked(generateB2Reply).mockRejectedValueOnce(new Error("读取错误\n    at " + hidden));
+    try {
+      expect(await advanceB2Draft()).toBe(true);
+      expect(warn).toHaveBeenCalledOnce();
+      expect(warn.mock.calls[0][1]).toContain('"outcome":"internal_error"');
+      expect(warn.mock.calls[0][1]).toContain("worker.test.ts");
+      expect(warn.mock.calls[0][1]).not.toContain(hidden);
+      const [task] = getB2Workspace("owner", store.merchant.id).tasks;
+      expect(b2Status(task)).toBe("failed");
+      expect(task.runError).not.toContain(hidden);
+      vi.advanceTimersByTime(300000);
+      expect(await advanceB2Draft()).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
+  });

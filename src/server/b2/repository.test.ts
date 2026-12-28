@@ -5,9 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { B2_PAGE_SIZE, b2Status, type B2GenerationResult, type B2Message, type B2ReviewInput, type B2Task } from "@/domain/b2/schema";
+import { ZodError } from "zod";
+import { B2_PAGE_SIZE, b2CanBatch, b2Status, type B2Analysis, type B2Message, type B2ReviewInput, type B2Task } from "@/domain/b2/schema";
 import type { ShopConfig } from "@/domain/shops";
 import { applyB2Batch, getB2BatchProgress } from "./batch";
+import { b2DeliverySchema, type B2Delivery } from "./delivery";
 import { claimB2Draft } from "./queue";
 import { readActivity, recordVisit } from "@/server/shops/activity";
 import { createShop, saveShop, withShopDb } from "@/server/shops/store";
@@ -41,18 +43,27 @@ function feedbackTask() {
   return { store, feedbackId, task };
 }
 
-function result(draft = "谢谢您认可菜品，也很抱歉让您等了这么久。"): B2GenerationResult {
-  return {
-    message: "已分别回应口味与等待体验，未加入未经确认的整改措施。",
-    draft,
-    analysis: {
-      summary: "评价包含口味认可和等待投诉。",
-      topics: [{ name: "等待", sentiment: "negative", evidence: "等了四十分钟" }],
-      usedSources: ["当前顾客原文"], missingFacts: ["尚未核实等待原因"],
-      suggestedActions: ["核对当时出餐情况"], needsHuman: false,
-    },
-    questions: [],
+/** 用正式交付契约构造通过审校的回复，普通新稿不附带说明。 */
+function result(draft: string = "谢谢您认可菜品，也很抱歉让您等了这么久。", needsHuman: boolean = false): B2Delivery {
+  return b2DeliverySchema.parse({ canDeliver: true, needsHuman, draft });
+}
+
+/** 旧分析与补问仅存在于历史任务 JSON，不经新稿交付协议写入。 */
+function legacyAnalysis(task: B2Task, questions: string[]): B2Task {
+  const analysis: B2Analysis = {
+    summary: "评价包含口味认可和等待投诉。",
+    topics: [{ name: "等待", sentiment: "negative", evidence: "等了四十分钟" }],
+    usedSources: ["当前顾客原文"], missingFacts: ["尚未核实等待原因"],
+    suggestedActions: ["核对当时出餐情况"], needsHuman: false,
   };
+  withShopDb(/** 在真实任务上恢复旧版完整分析。 */ (db: DatabaseSync): void => {
+    db.prepare("UPDATE b2_reply_tasks SET payload=json_set(payload,'$.analysis',json(?),'$.questions',json(?)) WHERE id=?")
+      .run(JSON.stringify(analysis), JSON.stringify(questions), task.id);
+  });
+  const stored = getB2Task("owner", task.id);
+  expect(stored.analysis).toEqual(analysis);
+  expect(stored.questions).toEqual(questions);
+  return stored;
 }
 
 /** 通过正式手动入口领取本次任务，读取生成资料与交付使用同一个运行编号。 */
@@ -150,6 +161,59 @@ it("其他经营者不能读取、修改、确认或生成同一任务，不能�
   expect(() => getB2Preferences("other", store.merchant.id)).toThrow(/找不到/);
 });
 
+it("写回前复验交付契约，缺失核实判定、拒稿、空正文和旧分析均不能改动任务",
+  /** 模拟校验后的对象在传递途中被改动，未通过最终检查时旧稿与运行保持原样。 */
+  (): void => {
+    const current = legacyAnalysis(generated(feedbackTask().task), []);
+    expect(b2CanBatch(current)).toBe(true);
+    const running = startDraft(current);
+    if (!running.run) throw new Error("缺少本次改写的运行凭证。");
+    const runId = running.run.id;
+    const missing = result("尚未确认的候选稿。");
+    Reflect.deleteProperty(missing, "needsHuman");
+    const rejected = result();
+    Reflect.set(rejected, "canDeliver", false);
+    Reflect.set(rejected, "draft", null);
+    const blank = result();
+    blank.draft = "  ";
+    for (const invalid of [missing, rejected, blank, { ...result(), analysis: current.analysis }, { ...result(), questions: [] }]) {
+      expect(/** 只允许审校明确通过的严格结构。 */ (): B2Task =>
+        finishB2Run("owner", running.id, runId, invalid)).toThrow(ZodError);
+      expect(getB2Task("owner", running.id)).toEqual(running);
+    }
+  });
+
+it("正文相同的审校稿仍更新核实标记与任务版本，显式通过后解除旧补问，保留本地风险判断",
+  /** 使用同一正文连续交付，检查旧分析、说明、批量资格和版本互不混淆。 */
+  (): void => {
+    const legacy = legacyAnalysis(generated(feedbackTask().task), ["等候原因是什么？"]);
+    expect(b2CanBatch(legacy)).toBe(false);
+    const first = startDraft(legacy);
+    if (!first.run) throw new Error("缺少首次运行。");
+    const message = "请向当班同事核对等候时长。";
+    const flagged = finishB2Run("owner", first.id, first.run.id,
+      b2DeliverySchema.parse({ canDeliver: true, draft: first.draft, needsHuman: true, message }));
+    expect(flagged.analysis).toEqual({ summary: "", topics: [], usedSources: [], missingFacts: [], suggestedActions: [], needsHuman: true });
+    expect(flagged).toMatchObject({
+      draft: legacy.draft, draftVersion: legacy.draftVersion, revision: first.revision + 1, questions: [], replyNote: message,
+      messages: [{ role: "assistant", kind: "message", content: message }],
+    });
+    expect(flagged).not.toHaveProperty("needsHuman");
+    expect(b2CanBatch(flagged)).toBe(false);
+    const second = startDraft(flagged);
+    if (!second.run) throw new Error("缺少重新审校的运行。");
+    const ready = finishB2Run("owner", second.id, second.run.id, result(second.draft));
+    expect(ready).toMatchObject({
+      draftVersion: legacy.draftVersion, revision: second.revision + 1, questions: [], analysis: null, replyNote: "", messages: flagged.messages,
+    });
+    expect(b2CanBatch(ready)).toBe(true);
+    const next = startDraft(ready);
+    if (!next.run) throw new Error("缺少新一轮运行。");
+    const commitment = finishB2Run("owner", next.id, next.run.id, result("我们保证不会再让您久等。"));
+    expect(commitment.analysis).toBeNull();
+    expect(b2CanBatch(commitment)).toBe(false);
+  });
+
 it("首轮草稿无需确认即可复制和登记人工回复，两者均不会自动解决问题", () => {
   let { task } = feedbackTask();
   task = generated(task);
@@ -225,7 +289,7 @@ it("模型失败保留已有草稿与本轮补充，新指令取代旧请求后�
   running = beginB2Run("owner", task.id, { action: "revise", revision: task.revision, message: "短一点，直接回应等待。" });
   expect(running.request?.id).not.toBe(task.request?.id);
   const revised = "结账让你等了这么久，不好意思，耽误你时间了。";
-  task = finishB2Run("owner", task.id, running.run!.id, { draft: revised, message: "", analysis: null, questions: [] });
+  task = finishB2Run("owner", task.id, running.run!.id, result(revised));
   expect(task.draft).toBe(revised);
   expect(task.approvedVersion).toBeNull();
   expect(task.analysis).toBeNull();
@@ -313,7 +377,7 @@ it("接近讨论上限时优先保留商家输入，错误和说明不超限",
       const current = beginB2Run("owner", entry.id, { action: "revise", revision: entry.revision, message: "最后一句原话" });
       if (!current.run) throw new Error("未取得本次运行。");
       const saved = entry.id === task.id
-        ? finishB2Run("owner", entry.id, current.run.id, result())
+        ? finishB2Run("owner", entry.id, current.run.id, b2DeliverySchema.parse({ ...result(), message: "可向当班同事确认等候原因。" }))
         : failB2Run("owner", entry.id, current.run.id, "本次未生成。");
       expect(saved.messages).toHaveLength(160);
       expect(saved.messages.at(-1)).toMatchObject({ source: "merchant", content: "最后一句原话" });
@@ -446,9 +510,7 @@ it("仅修改旧政策或旧处置授权不撤销运行或队列，省略旧字�
 it("旧字段更新不改变已采用快照、核实要求和旧确认样例，实际处理变更才撤销在途稿",
   /** 用旧版补问模拟尚需核实的已确认稿，检查同店下一次起草实际能读取的历史。 */ (): void => {
     const { store, task } = feedbackTask();
-    const started = startDraft(task);
-    if (!started.run) throw new Error("缺少起草运行。");
-    const draft = finishB2Run("owner", task.id, started.run.id, { ...result(), questions: ["顾客何时离店？"] });
+    const draft = legacyAnalysis(generated(task), ["顾客何时离店？"]);
     const [accepted] = reviewB2Tasks("owner", decision([legacyConfirmed(draft)], "adopt"));
     saveB2Preferences("owner", { shopId: task.shopId, version: 0, voice: "", examples: [], policy: "旧规则" });
     const updated = patchB2Task("owner", task.id, {
@@ -549,6 +611,10 @@ it("改写、资料和偏好更新保留真实回复快照，口吻样本不会�
   saveB2Preferences("owner", { shopId: task.shopId, version: 0, voice: "随和自然", policy: "", contact: "", examples: [] });
   task = getB2Task("owner", task.id);
   expect(task).toMatchObject({ ...recorded, repliedDraft: delivered, draft: "后来编辑，尚未使用的新稿。" });
+  const revised = startDraft(task);
+  if (!revised.run) throw new Error("缺少改写运行。");
+  const rewritten = finishB2Run("owner", task.id, revised.run.id, result("很抱歉中午让您久等了。", true));
+  expect(rewritten).toMatchObject({ ...recorded, repliedDraft: delivered, draft: "很抱歉中午让您久等了。", analysis: { needsHuman: true } });
   const anotherId = randomUUID();
   recordVisit(initial.store.cards[0].cardId, anotherId, { score: 1, text: "结账等得有点久。", itemId: null, tagIds: [] });
   const another = createB2Task("owner", { shopId: task.shopId, mode: "feedback", feedbackId: anotherId });
@@ -751,7 +817,7 @@ it("人工核实、可审核、失败、生成和待起草按优先级排列，�
   vi.setSystemTime(Date.now() + B2_RUN_LEASE_MS);
   const manual = anotherTask(store, "应核实的问题");
   const run = startDraft(manual);
-  finishB2Run("owner", manual.id, run.run!.id, { ...result(), questions: ["具体日期是否属实？"] });
+  finishB2Run("owner", manual.id, run.run!.id, result("谢谢您反馈到店体验。", true));
   const normal = generated(anotherTask(store, "已经收到。"));
   const failed = startDraft(anotherTask(store, "起草失败。"));
   failB2Run("owner", failed.id, failed.run!.id, "生成失败。");
@@ -768,18 +834,13 @@ it("人工核实、可审核、失败、生成和待起草按优先级排列，�
 it("修改事实或偏好不能消除模型核实标记，只有成功改写后重新判断",
   /** 旧版补问和显式核实标记都应保护未重写的草稿。 */ (): void => {
     const { task, store } = feedbackTask();
-    const candidate = result();
-    const analysis = candidate.analysis;
-    if (!analysis) throw new Error("需要带分析的起草样本。");
     const started = startDraft(task);
-    const flagged = finishB2Run("owner", task.id, started.run!.id, { ...candidate, analysis: { ...analysis, needsHuman: true } });
+    const flagged = finishB2Run("owner", task.id, started.run!.id, result("抱歉让您等了这么久。", true));
     const changed = patchB2Task("owner", flagged.id, {
       action: "save_facts", revision: flagged.revision, facts: { ...flagged.facts, verifiedFacts: "顾客已离店。" },
     });
     expect(changed.analysis).toMatchObject({ summary: "", needsHuman: true });
-    const other = anotherTask(store);
-    const secondRun = startDraft(other);
-    finishB2Run("owner", other.id, secondRun.run!.id, { ...candidate, questions: ["本次处理结果是什么？"] });
+    const other = legacyAnalysis(generated(anotherTask(store)), ["本次处理结果是什么？"]);
     saveB2Preferences("owner", { shopId: task.shopId, voice: "自然", examples: [], version: 0 });
     for (const id of [task.id, other.id]) {
       const after = getB2Task("owner", id);

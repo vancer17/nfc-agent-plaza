@@ -35,6 +35,8 @@ export interface B2Claim {
   owner: string;
   task: B2Task;
   runId: string;
+  /** 自本次允许领取、重试或重领起算，不把退避间隔计为排队。 */
+  queueWaitMs: number;
 }
 
 /** 后台不接管详情改写。显式勾选的批次独立于自动范围，仍需复核批次与风险。 */
@@ -77,6 +79,10 @@ export function claimB2Draft(): B2Claim | null {
       }
       const auto = task.automation;
       if (!auto) return null;
+      if (task.run) {
+        // 只有已到期而仍持有旧运行的记录计为失租，包括耗尽最后一次尝试的情况。
+        console.warn("[B2] 后台租约到期", { runId: task.run.id, requestId: auto.batchId ?? id, attempt: auto.attempts });
+      }
       if (!eligible(db, owner, task)) stopRun(task);
       else if (auto.attempts >= maxAttempts) {
         recordB2Failure(task, "起草中断，请重新起草。");
@@ -87,7 +93,7 @@ export function claimB2Draft(): B2Claim | null {
       }
       touch(task);
       saveTask(db, owner, task);
-      return task.run ? { owner, task, runId: task.run.id } : null;
+      return task.run ? { owner, task, runId: task.run.id, queueWaitMs: now - auto.nextAt } : null;
     });
   });
 }

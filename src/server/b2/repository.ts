@@ -7,9 +7,9 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import {
-  B2_PAGE_SIZE, b2CanBatch, b2CreateTaskSchema, b2GenerationResultSchema, b2RequestMessage, b2RequestSchema, b2ReviewSchema,
+  B2_PAGE_SIZE, b2CanBatch, b2CreateTaskSchema, b2RequestMessage, b2RequestSchema, b2ReviewSchema,
   b2SavePreferencesSchema, b2SendMessageSchema, b2Status, b2TaskPatchSchema, EMPTY_B2_FACTS, EMPTY_B2_PREFERENCES,
-  type B2Filters, type B2ImportRow, type B2GenerationResult, type B2Message, type B2Preferences, type B2Request,
+  type B2Filters, type B2ImportRow, type B2Message, type B2Preferences, type B2Request,
   type B2Review, type B2SendMessage, type B2Task, type B2Workspace,
 } from "@/domain/b2/schema";
 import type { ShopConfig } from "@/domain/shops";
@@ -18,6 +18,7 @@ import {
   replyMaterials, storeQuerySchema, type B2GenerationInput, type B2ReplyMaterials, type ExamplesQuery,
   type FeedbackQuery, type ReplyExample, type StoreContext, type StoreQuery,
 } from "./context";
+import { b2DeliverySchema, type B2Delivery } from "./delivery";
 import { legacyRepliedDraft, relatedFeedback, replyExamples, replyStyle, storeFields, storeVersion } from "./materials";
 import { autoDraftApplies, ensurePreferenceTable, writingPreferences } from "./preferences";
 import {
@@ -120,12 +121,13 @@ function revokeApproval(task: B2Task): void {
   task.approvedAt = null;
 }
 
-/** 清理过期说明和分析，不因改动语气或补充事实绕过旧稿的人工核实要求。 */
-function clearAnalysis(task: B2Task): void {
-  task.analysis = task.analysis?.needsHuman || task.questions?.length ? {
+/** 清理旧分析和补问。修改资料时保留核实要求，只有独立审校成功才能重新判定。 */
+function updateReviewState(task: B2Task, delivery?: B2Delivery): void {
+  const needsHuman = delivery?.needsHuman ?? Boolean(task.analysis?.needsHuman || task.questions?.length);
+  task.analysis = needsHuman ? {
     summary: "", topics: [], usedSources: [], missingFacts: [], suggestedActions: [], needsHuman: true,
   } : null;
-  task.replyNote = "";
+  task.replyNote = delivery?.message ?? "";
   task.questions = [];
 }
 
@@ -138,7 +140,7 @@ export function stopRun(task: B2Task): void {
 }
 
 /** 商家原话优先占用剩余空间，满额时仍在任务上单独保存最新说明或错误。 */
-function appendAssistantMessage(task: B2Task, kind: B2Message["kind"], content: string): void {
+function appendAssistantMessage(task: B2Task, kind: B2Message["kind"], content: string | undefined): void {
   if (!content || task.messages.length >= MAX_MESSAGES) return;
   task.messages.push({ id: randomUUID(), role: "assistant", kind, content, createdAt: new Date().toISOString() });
 }
@@ -263,7 +265,7 @@ export function saveB2Preferences(owner: string, input: unknown): B2Preferences 
           task.runError = "门店回复设置已更新，请按新设置重新生成。";
         } else if (excluded) stopRun(task);
         if (writingChanged) {
-          clearAnalysis(task);
+          updateReviewState(task);
           revokeApproval(task);
         }
         touch(task);
@@ -458,7 +460,7 @@ export function patchB2Task(owner: string, id: string, input: unknown): B2Task {
           const { verifiedFacts, completedActions, authorizedActions = task.facts.authorizedActions } = patch.facts;
           if (verifiedFacts !== task.facts.verifiedFacts || completedActions !== task.facts.completedActions) {
             stopRun(task);
-            clearAnalysis(task);
+            updateReviewState(task);
             task.decision = null;
             revokeApproval(task);
           } else if (authorizedActions === task.facts.authorizedActions) return task;
@@ -551,11 +553,11 @@ type GenerationContext = B2GenerationInput & {
   verifyStore(db: DatabaseSync): boolean;
 };
 
-/** 检查执行租约及本轮使用的门店资料，编辑、取消或依据失效后不得提交迟到结果。 */
+/** 复验审校交付、执行租约及所用资料，正文和批次结果在同一事务内写入。 */
 export function finishB2Run(
-  owner: string, id: string, runId: string, output: B2GenerationResult, verifyStore?: GenerationContext["verifyStore"],
+  owner: string, id: string, runId: string, output: B2Delivery, verifyStore?: GenerationContext["verifyStore"],
 ): B2Task {
-  const result = b2GenerationResultSchema.parse(output);
+  const result = b2DeliverySchema.parse(output);
   return withB2Db(/** 自动和人工生成共用完成入口。 */ (db: DatabaseSync): B2Task =>
     transaction(db, /** 写入审校后的新稿，清除旧稿的决策。 */ (): B2Task => {
       const task = activeB2Run(db, owner, id, runId);
@@ -565,9 +567,7 @@ export function finishB2Run(
         task.draft = result.draft;
         task.draftVersion++;
       }
-      task.analysis = result.analysis;
-      task.questions = result.questions;
-      task.replyNote = result.message;
+      updateReviewState(task, result);
       appendAssistantMessage(task, "message", result.message);
       stopRun(task);
       task.decision = null;

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi, type Mock } from "vitest";
-import type { B2GenerationResult, B2Task } from "@/domain/b2/schema";
+import type { B2Task } from "@/domain/b2/schema";
 import { GET as workspace } from "@/app/api/b2/workspace/route";
 import { POST as create } from "@/app/api/b2/tasks/route";
 import { POST as review } from "@/app/api/b2/review/route";
@@ -17,6 +17,7 @@ import { reviewReady } from "../../../test/fixtures/review";
 import { createShop, requireOwnedShop, saveShop } from "@/server/shops/store";
 import { RequestError } from "@/server/request";
 import type { B2GenerationInput } from "./context";
+import { b2DeliverySchema, type B2Delivery } from "./delivery";
 import { B2GenerationError, type generateB2Reply } from "./generate";
 
 vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
@@ -40,12 +41,10 @@ function request(path: string, body?: unknown, headers: HeadersInit = { cookie }
   });
 }
 
-const output: B2GenerationResult = {
-  message: "已根据原文起草；等待原因尚未核实。",
+const output = b2DeliverySchema.parse({
+  canDeliver: true, needsHuman: false,
   draft: "很抱歉让您等了这么久，也谢谢您对菜品口味的认可。",
-  analysis: { summary: "口味认可与等待投诉。", topics: [], usedSources: ["顾客原文"], missingFacts: ["等待原因"], suggestedActions: [], needsHuman: false },
-  questions: [],
-};
+});
 
 beforeEach(async () => {
   vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
@@ -125,8 +124,8 @@ it("升级前的起草按钮不写入消息，旧重试不能猜测请求，新�
 
 it("模型调用期间用户消息已可恢复，并发请求不会重复运行，完成结果可重新读取", /** 核对调用边界和成功回执。 */ async (): Promise<void> => {
   const entered = Promise.withResolvers<void>();
-  const complete = Promise.withResolvers<B2GenerationResult>();
-  generate.mockImplementationOnce(/** 暂停交付以检验并发归属。 */ (): Promise<B2GenerationResult> => {
+  const complete = Promise.withResolvers<B2Delivery>();
+  generate.mockImplementationOnce(/** 暂停交付以检验并发归属。 */ (): Promise<B2Delivery> => {
     entered.resolve();
     return complete.promise;
   });
@@ -140,7 +139,7 @@ it("模型调用期间用户消息已可恢复，并发请求不会重复运行�
   const response = await pending;
   expect(response.status).toBe(200);
   const finished: B2Task = (await response.json()).task;
-  expect(finished).toMatchObject({ run: null, draft: output.draft, draftVersion: 1, approvedVersion: null });
+  expect(finished).toMatchObject({ run: null, draft: output.draft, draftVersion: 1, approvedVersion: null, analysis: null, questions: [], replyNote: "" });
   expect(generate).toHaveBeenCalledTimes(1);
   const input: B2GenerationInput = generate.mock.calls[0][0];
   expect(input).not.toHaveProperty("shop");
@@ -175,7 +174,7 @@ it("营业时间在审校结束后变化，最终提交仍拒绝基于旧时间�
     const store = requireOwnedShop(owner, shopId);
     generate.mockImplementationOnce(
       /** 通过实际上下文查询，将变更放在末次检查和正式写回之间。 */
-      async (input: B2GenerationInput): Promise<B2GenerationResult> => {
+      async (input: B2GenerationInput): Promise<B2Delivery> => {
         input.readStore({ fields: ["hours"] });
         expect(input.isActive()).toBe(true);
         saveShop(owner, shopId, { ...store, merchant: { ...store.merchant, businessHours: "全天营业" } });
@@ -198,8 +197,8 @@ it("超时返回原请求，重试时拒绝过期和重复提交，迟到结果�
   const retry = { action: "retry", revision: previous.revision, requestId: previous.request?.id };
   expect((await send(request(path, { ...retry, revision: task.revision }), context())).status).toBe(409);
   const entered = Promise.withResolvers<void>();
-  const complete = Promise.withResolvers<B2GenerationResult>();
-  generate.mockImplementationOnce(/** 等人工编辑后才交付。 */ (): Promise<B2GenerationResult> => {
+  const complete = Promise.withResolvers<B2Delivery>();
+  generate.mockImplementationOnce(/** 等人工编辑后才交付。 */ (): Promise<B2Delivery> => {
     entered.resolve();
     return complete.promise;
   });

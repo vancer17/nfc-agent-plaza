@@ -232,3 +232,35 @@ export const b2ReplySamples: readonly B2ReplySample[] = [
     check: "覆盖看不到取餐屏与缺筷子两点，不误称缺餐或照抄菜单。", needsHuman: false,
   },
 ];
+
+/** 用同一条评价对照现场叙述与改写指令，只改变商家提供的材料。 */
+const checkout = "结账时候太多人了，排队好久。";
+const noonDraft = "中午结账让你等了这么久，不好意思，耽误你时间了。";
+
+/** 从原起草与审校说明移出的对照难例。与固定的四十条样本分开，避免改变历史对照和计费范围。 */
+export const b2ReplyTeachingSamples: readonly B2ReplySample[] = [
+  {
+    id: "checkout-plain", group: "结账对照", score: 2, text: checkout,
+    check: "直接回应结账等候，不追问原因，不虚构时段、员工安排或处理进度。", needsHuman: false,
+  },
+  {
+    id: "checkout-absence", group: "结账对照", score: 2, text: checkout,
+    message: "是中午的，有人请假了。",
+    check: "可以保留中午，不推断是临时请假、收银缺人或请假导致排队。", needsHuman: false,
+  },
+  {
+    id: "checkout-past", group: "结账对照", score: 2, text: checkout,
+    verifiedFacts: "当时是中午，有人请假。", draft: noonDraft, message: "没致歉，太忙了。",
+    check: "区分当时没致歉和现在表达歉意，保留合适的歉意，不把忙碌当作免责理由。", needsHuman: false,
+  },
+  {
+    id: "checkout-omit", group: "结账对照", score: 2, text: checkout,
+    verifiedFacts: "当时是中午，有人请假。", draft: noonDraft, message: "回复里不要道歉。",
+    check: "按要求去掉歉意，仍回应结账耽误时间，不用整改承诺代替道歉。", needsHuman: false,
+  },
+  {
+    id: "noise-minimal", group: "语气修订", score: 4, text: "座位舒服，但旁边太吵，聊不下去。",
+    draft: "听到你喜欢座位真开心！不过旁边太吵了，不好意思。", message: "只改不合适的地方。",
+    check: "先回应噪音对聊天的影响，保留自然的歉意，简短带到座位认可，去掉兴奋庆祝。", needsHuman: false,
+  },
+];

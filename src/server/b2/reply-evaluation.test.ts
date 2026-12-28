@@ -13,11 +13,14 @@ import { POST as send } from "@/app/api/b2/tasks/[id]/messages/route";
 import { b2ReviewFlag, EMPTY_B2_FACTS, type B2SendMessage } from "@/domain/b2/schema";
 import { recordVisit } from "@/server/shops/activity";
 import { b2Post, openB2Shop, setupB2Baseline } from "@/test/b2-baseline";
-import { b2ReplySamples, type B2ReplySample } from "../../../test/fixtures/b2-reply";
+import { b2ReplySamples, b2ReplyTeachingSamples, type B2ReplySample } from "../../../test/fixtures/b2-reply";
 import { getB2ServerConfig } from "./config";
 import {
   beginB2Run, createB2Task, failB2Run, getB2Task, importB2Reviews, patchB2Task, saveB2Preferences,
 } from "./repository";
+
+/** 回环覆盖全部合成输入，真实请求单独选择，保留既有四十条样本的比较口径。 */
+const replaySamples = [...b2ReplySamples, ...b2ReplyTeachingSamples];
 
 /** 通过真实仓储建立样本，返回详情端本轮要发送的操作。评测标注与样本编号留在本地。 */
 function prepareTask(owner: string, sample: B2ReplySample): { taskId: string; command: B2SendMessage } {
@@ -98,7 +101,7 @@ interface CallMeasure {
 }
 
 /** 只观测本轮 SDK 出站请求。异常与拒稿同样保留已发生的调用，绝不记录请求头和原文。 */
-function observeCalls(baseUrl: string, live: boolean, sample: B2ReplySample): CallMeasure[] {
+function observeCalls(baseUrl: string, sample: B2ReplySample): CallMeasure[] {
   const calls: CallMeasure[] = [];
   const seen = new Set<string>();
   const dispatch = globalThis.fetch;
@@ -154,8 +157,8 @@ function observeCalls(baseUrl: string, live: boolean, sample: B2ReplySample): Ca
       for (const item of choices[0]?.message.tool_calls ?? []) {
         call.requestedTools.push(names.has(item.function.name) ? item.function.name : "unknown");
       }
-      // 回环服务的用量是协议占位值，不参加真实计费统计。
-      if (live && usage) call.usage = {
+      // 仅记录供应商返回的实测值，字段缺失时保留空值，不能用零或字节数代替。
+      if (usage) call.usage = {
         input: usage.prompt_tokens ?? null, output: usage.completion_tokens ?? null,
         cached: usage.prompt_tokens_details?.cached_tokens ?? null,
       };
@@ -177,7 +180,7 @@ async function evaluate(samples: readonly B2ReplySample[], live: boolean): Promi
   for (const sample of samples) {
     const { taskId, command } = prepareTask(owner, sample);
     const request = b2Post(cookie, "tasks/" + taskId + "/messages", command);
-    const steps = observeCalls(config.baseUrl, live, sample);
+    const steps = observeCalls(config.baseUrl, sample);
     const started = performance.now();
     let response: Response;
     try {
@@ -192,6 +195,7 @@ async function evaluate(samples: readonly B2ReplySample[], live: boolean): Promi
     const card = randomUUID();
     metrics.push({
       card, id, group, durationMs, status: response.status, delivered, steps,
+      // 记录应用实际显示的标记。报告中 live 为 false 时只能观察本地规则，不能据此评价模型。
       expectedHuman: needsHuman, flagged: delivered ? !!b2ReviewFlag(current) : null,
     });
     if (live) reviews.push({ card, material: { ...material, message: failedMessage ?? message }, check, reply: delivered ? current.draft : null });
@@ -214,6 +218,7 @@ async function evaluate(samples: readonly B2ReplySample[], live: boolean): Promi
     expect.soft(row.delivered, row.id).toBe(true);
     const deliveries: string[] = [];
     for (const step of row.steps) {
+      if (!live) expect.soft(step.usage, row.id).toBeNull();
       for (const name of step.requestedTools) {
         if (name === "submitReply" || name === "submitReviewedDraft") deliveries.push(step.phase + "/" + name);
       }
@@ -226,11 +231,11 @@ it("合成评价通过回环供应商完成单条起草与独立审校",
   /** 相同编号会使改造前后的盲评结果无法配对。 */
   async (): Promise<void> => {
     const ids = new Set<string>();
-    for (const sample of b2ReplySamples) {
+    for (const sample of replaySamples) {
       expect(ids.has(sample.id), sample.id).toBe(false);
       ids.add(sample.id);
     }
-    await evaluate(b2ReplySamples, false);
+    await evaluate(replaySamples, false);
   },
   30000,
 );
@@ -239,9 +244,9 @@ it.runIf(process.env.B2_LIVE_TEST === "1")("真实供应商仅处理显式选择
   /** 拒绝空选择或拼错的编号，避免意外发起整批计费请求。 */
   async (): Promise<void> => {
     const wanted = process.env.B2_EVAL_SAMPLE;
-    const samples = b2ReplySamples.filter(
-      /** 只有明确的 all 才会发出全量请求。 */
-      (sample: B2ReplySample): boolean => wanted === "all" || sample.id === wanted,
+    const samples = wanted === "all" ? b2ReplySamples : replaySamples.filter(
+      /** 新增对照难例仅按明确编号发出，不扩大既有 all 的计费范围。 */
+      (sample: B2ReplySample): boolean => sample.id === wanted,
     );
     if (!samples.length) throw new Error("请指定 B2_EVAL_SAMPLE 为样本编号或 all");
     await evaluate(samples, true);

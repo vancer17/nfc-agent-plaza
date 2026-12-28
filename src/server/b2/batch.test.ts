@@ -11,6 +11,7 @@ import { b2BatchState, type B2BatchItem, type B2Task } from "@/domain/b2/schema"
 import { recordVisit } from "@/server/shops/activity";
 import { createShop, saveShop } from "@/server/shops/store";
 import { applyB2Batch, getB2BatchProgress } from "./batch";
+import { b2DeliverySchema } from "./delivery";
 import { claimB2Draft, releaseB2Draft } from "./queue";
 import {
   B2_RUN_LEASE_MS, beginB2Run, createB2Task, failB2Run, finishB2Run, getB2GenerationContext, getB2Task, getB2Workspace,
@@ -21,7 +22,7 @@ vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
 
 const token = "b".repeat(64);
 const owner = createHash("sha256").update(token).digest("hex");
-const result = { message: "", draft: "谢谢您分享这次体验。", questions: [], analysis: null };
+const result = b2DeliverySchema.parse({ canDeliver: true, needsHuman: false, draft: "谢谢您分享这次体验。" });
 let directory: string, shopId: string, cardId: string;
 
 beforeEach(() => {
@@ -91,6 +92,37 @@ it("批量起草覆盖所有星级及无评分平台评价，开关变化不取�
   }
   expect(claimB2Draft()).toBeNull();
 });
+
+it("批次已生成的待核实稿计入就绪，仍需逐条人工审核",
+  /** 审校通过时，正文、核实要求与批次终态一起写入。 */
+  (): void => {
+    const { batchId } = start([feedback()]);
+    const claim = claimB2Draft();
+    if (!claim) throw new Error("缺少批次运行。");
+    const flagged = finishB2Run(owner, claim.task.id, claim.runId, b2DeliverySchema.parse({ ...result, needsHuman: true }));
+    expect(getB2BatchProgress(owner, { shopId, batchId })).toMatchObject({ total: 1, running: 0, ready: 1, failed: 0 });
+    expect(getB2Task(owner, flagged.id)).toMatchObject({ draft: result.draft, analysis: { needsHuman: true }, questions: [] });
+    expect(b2BatchState(flagged.review, flagged)).toBe("blocked");
+    const command = { shopId, action: "adopt", scope: "batch", items: [snapshot(flagged).task] };
+    expect(/** 服务端按已存标记复核资格。 */ (): B2Task[] => reviewB2Tasks(owner, command)).toThrow(/单独核实/);
+    expect(reviewB2Tasks(owner, { ...command, scope: "single" })[0].decision?.kind).toBe("adopt");
+  });
+
+it("批次终态写入失败时，正文、核实标记和租约必须一起回滚",
+  /** 在隔离库里只拦截终态更新，验证真实事务不会留下部分交付。 */
+  (): void => {
+    const { batchId } = start([feedback()]);
+    const claim = claimB2Draft();
+    if (!claim) throw new Error("缺少批次运行。");
+    withB2Db(/** 在更新任务行之后模拟批次表无法写入。 */ (db: DatabaseSync): void => {
+      db.exec(`CREATE TRIGGER reject_ready BEFORE UPDATE OF outcome ON b2_draft_batch_items
+        WHEN NEW.outcome='ready' BEGIN SELECT RAISE(ABORT,'批次不可写'); END`);
+    });
+    const reviewed = b2DeliverySchema.parse({ ...result, needsHuman: true });
+    expect(/** 批次失败必须传回调用方。 */ (): B2Task => finishB2Run(owner, claim.task.id, claim.runId, reviewed)).toThrow(/批次不可写/);
+    expect(getB2Task(owner, claim.task.id)).toEqual(claim.task);
+    expect(getB2BatchProgress(owner, { shopId, batchId })).toMatchObject({ total: 1, running: 1, ready: 0 });
+  });
 
 it("无稿、已有草稿可一起标记无需回复并撤销，未授权或需核实的评价不产生任何任务", () => {
   saveB2Preferences(owner, { shopId, voice: "", examples: [], version: 0, autoDraft: false });
@@ -165,7 +197,7 @@ it("跨批次取消只停止仍在本批的条目，保留已生成和人工接�
   expect(claimB2Draft()?.task.automation?.batchId).toBe(other.batchId);
 });
 
-it("重领与退避保留批次，只有失败且未被编辑的版本可以直接重试", () => {
+it("重领与退避保留批次，只有失败且未被编辑的版本可以直接重试", /** 以测试时钟区分到期待领时间与退避时间。 */ (): void => {
   const { batchId } = start([feedback(), feedback()]);
   const first = claimB2Draft()!;
   vi.advanceTimersByTime(B2_RUN_LEASE_MS + 1);
@@ -173,17 +205,23 @@ it("重领与退避保留批次，只有失败且未被编辑的版本可以直�
   releaseB2Draft(second, "无法生成", false);
   const held = claimB2Draft()!;
   expect(held.task.id).toBe(first.task.id);
+  expect(held.queueWaitMs).toBe(1);
   expect(held.task.automation?.batchId).toBe(batchId);
-  expect(() => finishB2Run(owner, first.task.id, first.runId, result)).toThrow(/未覆盖/);
+  expect(/** 首次运行已失去写入权。 */ (): B2Task => finishB2Run(owner, first.task.id, first.runId, result)).toThrow(/未覆盖/);
   releaseB2Draft(held, "服务繁忙", true);
   expect(getB2BatchProgress(owner, { shopId, batchId })).toMatchObject({ queued: 1, failed: 1 });
-  vi.advanceTimersByTime(10000);
-  releaseB2Draft(claimB2Draft()!, "无法生成", true);
+  const retryAt = getB2Task(owner, held.task.id).automation?.nextAt;
+  if (retryAt === undefined) throw new Error("未保留本批退避时间。");
+  vi.setSystemTime(retryAt + 50);
+  const resumed = claimB2Draft();
+  if (!resumed) throw new Error("退避结束后未领取到原批次任务。");
+  expect(resumed.queueWaitMs).toBe(50);
+  releaseB2Draft(resumed, "无法生成", true);
   const failed = getB2BatchProgress(owner, { shopId, batchId });
   expect(failed.retryItems).toHaveLength(2);
   const saved = failed.retryItems![0].task!;
   patchB2Task(owner, saved.id, { action: "save_draft", revision: saved.revision, draft: "已手写。" });
-  expect(() => start(failed.retryItems!)).toThrow(/已有更新/);
+  expect(/** 旧批次快照不能重跑已编辑的任务。 */ (): void => { start(failed.retryItems!); }).toThrow(/已有更新/);
   const remaining = getB2BatchProgress(owner, { shopId, batchId });
   expect(remaining.retryItems).toHaveLength(1);
   const retry = start(remaining.retryItems!);

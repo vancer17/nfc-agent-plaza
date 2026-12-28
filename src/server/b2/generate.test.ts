@@ -1,11 +1,15 @@
 // @vitest-environment node
-/** B2 生成契约测试。使用真实 SDK 工具循环，替换模型和仓储查询，验证出站资料、调用范围及故障语义。 */
-import type { LanguageModelV3CallOptions, LanguageModelV3GenerateResult, LanguageModelV3Message } from "@ai-sdk/provider";
+/** B2 生成契约测试。使用真实 SDK 工具循环，替换模型和仓储查询，验证出站资料、独立审校与交付边界。 */
+import {
+  APICallError, type LanguageModelV3CallOptions, type LanguageModelV3FunctionTool,
+  type LanguageModelV3GenerateResult, type LanguageModelV3Message,
+} from "@ai-sdk/provider";
 import { MockLanguageModelV3 } from "ai/test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { B2Analysis, B2GenerationResult, B2Message, B2Task } from "@/domain/b2/schema";
+import type { B2Message, B2Task } from "@/domain/b2/schema";
 import { RequestError } from "@/server/request";
-import { B2GenerationError, generateB2Reply } from "./generate";
+import { b2DeliverySchema, type B2Delivery } from "./delivery";
+import { B2GenerationError, generateB2Reply, type B2ModelCall } from "./generate";
 import { replyMaterials, type B2GenerationInput, type B2ReplyMaterials, type ReplyExample } from "./context";
 import type { B2ServerConfig } from "./config";
 
@@ -23,28 +27,27 @@ const task: B2Task = {
   messages: [],
   request: { id: crypto.randomUUID(), action: "draft" },
 };
-const answer: B2GenerationResult & { analysis: B2Analysis } = {
-  message: "",
-  draft: "等了这么久，还需要反复催菜，抱歉让您有这样的体验。",
-  analysis: { summary: "顾客反馈等待和催菜问题。", topics: [{ name: "出餐等待", sentiment: "negative", evidence: "等了四十分钟" }], usedSources: ["当前评价（顾客陈述）"], missingFacts: ["延误原因尚未核实"], suggestedActions: ["建议核对当时的出餐情况"], needsHuman: false },
-  questions: [],
-};
+/** 候选和审校稿刻意不同，避免误用未审内容也能通过交付测试。 */
+const candidate = { draft: "让您久等了，不好意思。" };
+const answer = b2DeliverySchema.parse({
+  canDeliver: true, needsHuman: false, draft: "等了这么久，还需要反复催菜，抱歉让您有这样的体验。",
+});
 
 /** 构造与真实供应商相同的 V3 结果，让 SDK 执行工具回填和结构化解析。 */
-function response(content: LanguageModelV3GenerateResult["content"], toolCalls = false): LanguageModelV3GenerateResult {
+function response(content: LanguageModelV3GenerateResult["content"], toolCalls: boolean = false): LanguageModelV3GenerateResult {
   return { content, finishReason: { unified: toolCalls ? "tool-calls" : "stop", raw: undefined }, warnings: [],
-    usage: { inputTokens: { total: 20, noCache: 20, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 20, text: 20, reasoning: 0 } } };
+    usage: { inputTokens: { total: 20, noCache: 20, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 12, text: 12, reasoning: 0 } } };
 }
 /** 构造起草模型交付，错误输入也交给 SDK 按真实工具契约处理。 */
-function finalResponse(value: unknown = answer): LanguageModelV3GenerateResult {
-  return response([{ type: "tool-call", toolCallId: "submit-1", toolName: "submitReply", input: JSON.stringify(value) }], true);
+function finalResponse(value: object = candidate): LanguageModelV3GenerateResult {
+  return toolResponse("submitReply", value);
 }
-/** 构造独立审校的普通稿或拒稿回执，两种结果都明确给出核实判定。 */
-function reviewedResponse(draft: string | null = answer.draft): LanguageModelV3GenerateResult {
-  return toolResponse("submitReviewedDraft", { canDeliver: draft !== null, needsHuman: false, draft });
+/** 构造独立审校回执，允许用例向真实 SDK 提交非法参数。 */
+function reviewedResponse(value: object = answer): LanguageModelV3GenerateResult {
+  return toolResponse("submitReviewedDraft", value);
 }
 /** 构造工具调用回执，由 SDK 按当前工具契约校验参数。 */
-function toolResponse(name: string, input: object = {}): LanguageModelV3GenerateResult {
+function toolResponse(name: string, input: object): LanguageModelV3GenerateResult {
   return response([{ type: "tool-call", toolCallId: crypto.randomUUID(), toolName: name, input: JSON.stringify(input) }], true);
 }
 /** 创建带本轮原话的任务，模拟仓储已经绑定同一条商家消息。 */
@@ -93,11 +96,11 @@ function toolNames(call: LanguageModelV3CallOptions): string[] {
   return (call.tools ?? []).map(/** 提取供应商目录中的工具名。 */ (entry: OfferedTool): string => entry.name).sort();
 }
 
-/** 只检查门店查询参数的 Schema，工具描述调整不应影响权限断言。 */
-function storeSchema(call: LanguageModelV3CallOptions): string {
-  const store = call.tools?.find(/** 选中门店查询工具。 */ (entry: OfferedTool): boolean => entry.name === "getStoreReplyContext");
-  if (store?.type !== "function") throw new Error("缺少门店资料工具");
-  return JSON.stringify(store.inputSchema);
+/** 读取 SDK 实际发送的工具参数契约，避免把提示文案当作能力限制。 */
+function toolSchema(call: LanguageModelV3CallOptions, name: string): LanguageModelV3FunctionTool["inputSchema"] {
+  const tool = call.tools?.find(/** 按注册名称匹配本步工具。 */ (entry: OfferedTool): boolean => entry.name === name);
+  if (tool?.type !== "function") throw new Error("未注册指定工具 " + name);
+  return tool.inputSchema;
 }
 
 beforeEach(() => {
@@ -116,9 +119,7 @@ describe("B2 原生模型与工具调用", /** 隔离验证两阶段交付、资
       const feedbackQuery = { terms: ["等"], limit: 2 };
       const model = new MockLanguageModelV3({ doGenerate: [
         toolResponse("getStoreReplyContext", storeQuery), toolResponse("getReplyExamples", examplesQuery),
-        toolResponse("findRelatedFeedback", feedbackQuery), finalResponse({
-          ...answer, analysis: { ...answer.analysis, usedSources: ["当前评价（顾客陈述）", "未实际查询的订单"] },
-        }), reviewedResponse(),
+        toolResponse("findRelatedFeedback", feedbackQuery), finalResponse(), reviewedResponse(),
       ] });
       provider.mockReturnValue(model);
       const current = revision("请尽量简短。");
@@ -127,16 +128,25 @@ describe("B2 原生模型与工具调用", /** 隔离验证两阶段交付、资
       current.handlingNote = "商家登记的进展";
       const request = input(current);
       request.findRelatedFeedback = vi.fn<NonNullable<B2GenerationInput["findRelatedFeedback"]>>().mockReturnValue(["其他顾客的等待记录"]);
-      const result = await generateB2Reply(request, config);
-      expect(result.draft).toBe(answer.draft);
-      expect(result.analysis?.usedSources).toEqual(["当前评价（顾客陈述）"]);
+      const trace: B2ModelCall[] = [];
+      const result = await generateB2Reply(request, config, trace);
+      expect(result).toEqual(answer);
+      // 只记录阶段、工具名与用量。供应商未报告缓存统计时，不用 SDK 补出的零代替。
+      const measured = { input: 20, output: 12, cached: null };
+      expect(trace).toEqual([
+        { ...measured, phase: "draft", tools: ["getStoreReplyContext"] },
+        { ...measured, phase: "draft", tools: ["getReplyExamples"] },
+        { ...measured, phase: "draft", tools: ["findRelatedFeedback"] },
+        { ...measured, phase: "draft", tools: ["submitReply"] },
+        { ...measured, phase: "review", tools: ["submitReviewedDraft"] },
+      ]);
       expect(request.readStore).toHaveBeenCalledExactlyOnceWith(storeQuery);
       expect(request.readExamples).toHaveBeenCalledExactlyOnceWith(examplesQuery);
       expect(request.findRelatedFeedback).toHaveBeenCalledExactlyOnceWith(feedbackQuery);
       const calls = model.doGenerateCalls;
       expect(calls).toHaveLength(5);
       expect(toolNames(calls[0])).toEqual(["findRelatedFeedback", "getReplyExamples", "getStoreReplyContext", "submitReply"]);
-      expect(storeSchema(calls[0])).toContain('"contact"');
+      expect(JSON.stringify(toolSchema(calls[0], "getStoreReplyContext"))).toContain('"contact"');
       expect(calls[0].providerOptions?.alibaba).toMatchObject({ parallelToolCalls: false });
       const system = calls[0].prompt.filter(/** 仅检查模型指令。 */ (message: LanguageModelV3Message): boolean => message.role === "system");
       expect(JSON.stringify(system)).not.toContain(current.review.text);
@@ -174,51 +184,113 @@ describe("B2 原生模型与工具调用", /** 隔离验证两阶段交付、资
       }
     });
 
-  it("只交付问题而没有正文时报告错误，不用占位回复替换已有稿", /** 交付失败保留输入原稿。 */ async (): Promise<void> => {
-    provider.mockReturnValue(new MockLanguageModelV3({ doGenerate: finalResponse({
-      message: "是否已经核实等待原因？", draft: null, questions: ["是否已经核实等待原因？"],
-    }) }));
-    const request = input({ ...task, draft: "商家正在编辑的正文" });
-    await expect(generateB2Reply(request, config)).rejects.toMatchObject({ status: 502, code: "invalid_reply" });
-    expect(request.materials.originalDraft).toBe("商家正在编辑的正文");
-  });
-
-  it.each([["无分析", { draft: answer.draft }], ["判定无需核实", answer]] as const)("起草%s但独立审校发现争议时保留核实标记",
-    /** 起草未附分析或主动判定无需核实，都不能覆盖审校要求。 */
-    async (_kind: string, candidate: { draft: string }): Promise<void> => {
-      provider.mockReturnValue(new MockLanguageModelV3({ doGenerate: [
-        finalResponse(candidate),
-        toolResponse("submitReviewedDraft", { canDeliver: true, needsHuman: true, draft: answer.draft }),
-      ] }));
-      const result = await generateB2Reply(input(), config);
-      expect(result.analysis?.needsHuman).toBe(true);
-      expect(result.draft).toBe(answer.draft);
+  it.each([
+    ["缺少正文", { message: "是否已核实？" }],
+    ["正文为空", { draft: " \n " }],
+    ["正文超长", { draft: "等".repeat(4001) }],
+    ["正文为 null", { draft: null }],
+    ["说明不是字符串", { ...candidate, message: 123 }],
+    ["携带旧分析", { ...candidate, analysis: null }],
+    ["携带旧补问", { ...candidate, questions: ["要不要补充原因？"] }],
+    ["提前决定交付", { ...candidate, canDeliver: true }],
+    ["提前判定风险", { ...candidate, needsHuman: false }],
+    ["包含未知字段", { ...candidate, send: true }],
+  ] as const)("候选%s时不启动审校",
+    /** 用后续合法回执确保非法提交不能被 SDK 忽略后自动续答。 */
+    async (_case: string, body: object): Promise<void> => {
+      const model = new MockLanguageModelV3({ doGenerate: [finalResponse(body), finalResponse(), reviewedResponse()] });
+      provider.mockReturnValue(model);
+      const request = input({ ...task, draft: "商家正在编辑的正文" });
+      await expect(generateB2Reply(request, config)).rejects.toMatchObject({ status: 502, code: "invalid_reply" });
+      expect(request.materials.originalDraft).toBe("商家正在编辑的正文");
+      expect(model.doGenerateCalls).toHaveLength(1);
     });
 
   it.each([
-    ["漏填", {}], ["空值", { needsHuman: null }], ["文本", { needsHuman: "false" }], ["数字", { needsHuman: 0 }],
-  ] as const)("审校核实判定为%s时不交付候选稿",
-    /** 即便候选附带完整分析、审校提供有效正文，也不能替代独立核实判定。 */
-    async (_kind: string, fields: object): Promise<void> => {
-      provider.mockReturnValue(new MockLanguageModelV3({ doGenerate: [
-        finalResponse(),
-        toolResponse("submitReviewedDraft", { canDeliver: true, draft: answer.draft, ...fields }),
-      ] }));
+    ["缺少核实判定", { canDeliver: true, draft: answer.draft }],
+    ["核实判定为空", { ...answer, needsHuman: null }],
+    ["核实判定为文本", { ...answer, needsHuman: "false" }],
+    ["核实判定为数字", { ...answer, needsHuman: 0 }],
+    ["缺少交付判定", { needsHuman: false, draft: answer.draft }],
+    ["交付判定为文本", { ...answer, canDeliver: "true" }],
+    ["缺少正文", { canDeliver: true, needsHuman: false }],
+    ["允许交付却无正文", { ...answer, draft: null }],
+    ["正文为空", { ...answer, draft: "  " }],
+    ["正文超长", { ...answer, draft: "等".repeat(4001) }],
+    ["说明不是字符串", { ...answer, message: false }],
+    ["拒稿却提交正文", { ...answer, canDeliver: false }],
+    ["拒稿未判定风险", { canDeliver: false, draft: null }],
+    ["携带旧分析", { ...answer, analysis: null }],
+    ["携带旧补问", { ...answer, questions: [] }],
+    ["包含未知字段", { ...answer, publish: true }],
+  ] as const)("审校%s时按非法输出处理",
+    /** 矛盾组合或缺失判定既不能交付，也不能解释为合法拒稿。 */
+    async (_case: string, body: object): Promise<void> => {
+      const model = new MockLanguageModelV3({ doGenerate: [finalResponse(), reviewedResponse(body)] });
+      provider.mockReturnValue(model);
       const request = input({ ...task, draft: "商家原稿" });
       await expect(generateB2Reply(request, config)).rejects.toMatchObject({ status: 502, code: "invalid_reply" });
       expect(request.materials.originalDraft).toBe("商家原稿");
+      expect(model.doGenerateCalls).toHaveLength(2);
     });
 
-  it("一次审校同时提交缺判定与合法正文时拒绝整次交付",
-    /** 无效工具调用不会出现在成功回执中，仍须计入审校提交总数。 */
-    async (): Promise<void> => {
-      const mixed = response([
-        { type: "tool-call", toolCallId: "invalid", toolName: "submitReviewedDraft",
-          input: JSON.stringify({ canDeliver: true, draft: answer.draft }) },
-        ...reviewedResponse().content,
-      ], true);
-      provider.mockReturnValue(new MockLanguageModelV3({ doGenerate: [finalResponse(), mixed] }));
+  it.each([
+    ["起草截断", "length", false], ["审校截断", "length", true],
+    ["起草被过滤", "content-filter", false], ["审校被过滤", "content-filter", true],
+  ] as const)("%s时即使提交参数完整也不能继续",
+    /** 供应商标记的非正常终止优先于表面合法的工具入参。 */
+    async (_case: string, reason: "length" | "content-filter", reviewing: boolean): Promise<void> => {
+      const interrupted = reviewing ? reviewedResponse() : finalResponse();
+      interrupted.finishReason = { unified: reason, raw: undefined };
+      const model = new MockLanguageModelV3({ doGenerate: reviewing ? [finalResponse(), interrupted] : [interrupted, reviewedResponse()] });
+      provider.mockReturnValue(model);
       await expect(generateB2Reply(input(), config)).rejects.toMatchObject({ code: "invalid_reply" });
+      expect(model.doGenerateCalls).toHaveLength(reviewing ? 2 : 1);
+    });
+
+  it.each([
+    ["重复候选", [finalResponse(), finalResponse()], false],
+    ["重复审校", [reviewedResponse(), reviewedResponse()], true],
+    ["拒绝和交付并存", [reviewedResponse({ canDeliver: false, needsHuman: true, draft: null }), reviewedResponse()], true],
+    ["审校一次缺判定、一次合法", [reviewedResponse({ canDeliver: true, draft: answer.draft }), reviewedResponse()], true],
+  ] as const)("%s时整轮拒绝",
+    /** SDK 会过滤无效工具结果，提交次数仍应按原始调用计算。 */
+    async (_case: string, pair: readonly LanguageModelV3GenerateResult[], reviewing: boolean): Promise<void> => {
+      const mixed = response([...pair[0].content, ...pair[1].content], true);
+      const model = new MockLanguageModelV3({ doGenerate: reviewing ? [finalResponse(), mixed] : [mixed, reviewedResponse()] });
+      provider.mockReturnValue(model);
+      await expect(generateB2Reply(input(), config)).rejects.toMatchObject({ code: "invalid_reply" });
+      expect(model.doGenerateCalls).toHaveLength(reviewing ? 2 : 1);
+    });
+
+  it.each([
+    ["起草自行批准交付", [reviewedResponse()]],
+    ["审校重新查询门店资料", [finalResponse(), toolResponse("getStoreReplyContext", { fields: ["hours"] })]],
+  ] as const)("%s时拒绝跨阶段调用",
+    /** 伪造另一阶段的工具名时既不读取资料，也不能让模型转入下一步。 */
+    async (_case: string, script: readonly LanguageModelV3GenerateResult[]): Promise<void> => {
+      const request = input();
+      const model = new MockLanguageModelV3({ doGenerate: [...script, reviewedResponse()] });
+      provider.mockReturnValue(model);
+      await expect(generateB2Reply(request, config)).rejects.toMatchObject({ code: "invalid_reply" });
+      expect(request.readStore).not.toHaveBeenCalled();
+      expect(model.doGenerateCalls).toHaveLength(script.length);
+    });
+
+  it.each(["submitReply", "submitReviewedDraft"])("拒绝供应商代执行 %s",
+    /** 提交工具只接受参数。即使供应商附带的结果与合法正文一致，也不应把回执当作本地提交。 */
+    async (toolName: string): Promise<void> => {
+      const reviewing = toolName === "submitReviewedDraft";
+      const value = reviewing ? { ...answer } : candidate;
+      const toolCallId = crypto.randomUUID();
+      const delegated = response([
+        { type: "tool-call", toolName, toolCallId, input: JSON.stringify(value), providerExecuted: true },
+        { type: "tool-result", toolName, toolCallId, result: value },
+      ], true);
+      const model = new MockLanguageModelV3({ doGenerate: reviewing ? [finalResponse(), delegated] : [delegated, reviewedResponse()] });
+      provider.mockReturnValue(model);
+      await expect(generateB2Reply(input(), config)).rejects.toMatchObject({ code: "invalid_reply" });
+      expect(model.doGenerateCalls).toHaveLength(reviewing ? 2 : 1);
     });
 
   it("旧预演和星级异常的反馈不能进入起草资料",
@@ -246,7 +318,7 @@ describe("B2 原生模型与工具调用", /** 隔离验证两阶段交付、资
       expect(calls).toHaveLength(3);
       for (const call of calls.slice(0, 2)) {
         expect(toolNames(call)).toEqual(["getReplyExamples", "getStoreReplyContext", "submitReply"]);
-        expect(storeSchema(call)).not.toContain('"contact"');
+        expect(JSON.stringify(toolSchema(call, "getStoreReplyContext"))).not.toContain('"contact"');
       }
       for (const call of calls) {
         expect(userData(call)).toMatchObject({ review: { sourceLabel: "美团", score: null } });
@@ -343,23 +415,26 @@ describe("B2 原生模型与工具调用", /** 隔离验证两阶段交付、资
       expect(model.doGenerateCalls).toHaveLength(1);
     });
 
-  it("审校明确无需核实时，缺省说明和分析不阻挡首次回复",
-    /** 一次候选和一次审校即可交付完整正文。 */ async (): Promise<void> => {
-      const model = new MockLanguageModelV3({ doGenerate: [finalResponse({ draft: answer.draft }), reviewedResponse()] });
+  it("两步只开放各自的交付字段，审校省略说明时不沿用候选说明",
+    /** 从 SDK 发送的参数契约核对字段、必填项和拒绝额外字段的约束。 */
+    async (): Promise<void> => {
+      const model = new MockLanguageModelV3({ doGenerate: [
+        finalResponse({ ...candidate, message: "未审校的说明" }), reviewedResponse(),
+      ] });
       provider.mockReturnValue(model);
       const result = await generateB2Reply(input(), config);
-      expect(result).toEqual({ draft: answer.draft, message: "", analysis: null, questions: [] });
+      expect(result).toEqual(answer);
+      expect(result.message).toBeUndefined();
       expect(model.doGenerateCalls).toHaveLength(2);
+      const draftSchema = toolSchema(model.doGenerateCalls[0], "submitReply");
+      const reviewSchema = toolSchema(model.doGenerateCalls[1], "submitReviewedDraft");
+      expect(Object.keys(draftSchema.properties ?? {}).sort()).toEqual(["draft", "message"]);
+      expect(draftSchema.required).toEqual(["draft"]);
+      expect(draftSchema.additionalProperties).toBe(false);
+      expect(Object.keys(reviewSchema.properties ?? {}).sort()).toEqual(["canDeliver", "draft", "message", "needsHuman"]);
+      expect(reviewSchema.required?.toSorted()).toEqual(["canDeliver", "draft", "needsHuman"]);
+      expect(reviewSchema.additionalProperties).toBe(false);
     });
-
-  it("完整回复附带的补问不会把交付变成待补资料", async () => {
-    provider.mockReturnValue(new MockLanguageModelV3({ doGenerate: [
-      finalResponse({ draft: answer.draft, questions: ["要不要补充具体原因？"] }), reviewedResponse(),
-    ] }));
-    const result = await generateB2Reply(input(), config);
-    expect(result.draft).toBe(answer.draft);
-    expect(result.questions).toEqual([]);
-  });
 
   it("未查询到匹配项目时最后一步只允许提交结构化回答", /** 正常空结果不阻断交付，达到本轮调用上限时收窄目录。 */ async (): Promise<void> => {
     const request = input();
@@ -392,26 +467,30 @@ describe("B2 原生模型与工具调用", /** 隔离验证两阶段交付、资
       expect(request.readExamples).not.toHaveBeenCalled();
     });
 
-  it("实际交付审校稿，审校上下文不把建议与旧助手消息当作事实",
-    /** 两阶段使用同一条商家要求，候选分析不传给审校。 */
+  it("审校独立核实候选、原稿和商家要求，只交付审校后的正文及说明",
+    /** 起草过程与旧助手消息都不能作为审校依据，核实标记由独立判定提供。 */
     async (): Promise<void> => {
-      const candidate = { ...answer, draft: "我们已经让后厨复盘了。", analysis: { ...answer.analysis, suggestedActions: ["内部建议样本，不是动作授权"] } };
-      const model = new MockLanguageModelV3({ doGenerate: [finalResponse(candidate), reviewedResponse()] });
+      const proposed = { draft: "我们已经让后厨复盘了。", message: "候选说明" };
+      const reviewed = { ...answer, needsHuman: true, message: "原评中的情况还需核实。" };
+      const draft = response([
+        { type: "reasoning", text: "起草阶段私有分析" }, ...finalResponse(proposed).content,
+      ], true);
+      const model = new MockLanguageModelV3({ doGenerate: [draft, reviewedResponse(reviewed)] });
       provider.mockReturnValue(model);
-      const current = revision("当时没致歉，太忙了");
+      const current = revision("当时没致歉，太忙了。还缺什么依据？");
       current.draft = "让你等了这么久，实在抱歉。";
       current.messages.unshift({ id: "old", role: "assistant", kind: "message", content: "历史助手虚构的处理记录", createdAt: task.createdAt });
-      const result = await generateB2Reply(input(current), config);
-      expect(result.draft).toBe(answer.draft);
+      const request = input(current);
+      expect(await generateB2Reply(request, config)).toEqual(reviewed);
       expect(model.doGenerateCalls).toHaveLength(2);
-      for (const call of model.doGenerateCalls) {
-        const data = userData(call);
-        expect(data).toMatchObject({ ...preferences, originalDraft: current.draft,
-          merchantConversation: { currentInput: "当时没致歉，太忙了", history: [] } });
-        expect(JSON.stringify(data)).not.toMatch(/内部建议样本|历史助手虚构/);
-      }
-      expect(userData(model.doGenerateCalls[1])).toMatchObject({ candidateDraft: candidate.draft });
-      expect(model.doGenerateCalls[1].toolChoice).toEqual({ type: "tool", toolName: "submitReviewedDraft" });
+      const [writer, reviewer] = model.doGenerateCalls;
+      expect(userData(writer)).toEqual(request.materials);
+      expect(userData(reviewer)).toEqual({ ...request.materials, candidateDraft: proposed.draft, candidateMessage: proposed.message });
+      expect(JSON.stringify(model.doGenerateCalls)).not.toContain("历史助手虚构");
+      expect(JSON.stringify(reviewer.prompt)).not.toContain("起草阶段私有分析");
+      for (const message of reviewer.prompt) expect(["system", "user"]).toContain(message.role);
+      expect(toolNames(reviewer)).toEqual(["submitReviewedDraft"]);
+      expect(reviewer.toolChoice).toEqual({ type: "tool", toolName: "submitReviewedDraft" });
     });
 
   it("按请求引用截取本轮前的历史，真实输入与旧按钮同文也仅保留一次",
@@ -470,7 +549,7 @@ describe("B2 原生模型与工具调用", /** 隔离验证两阶段交付、资
       current.draft = text;
       current.facts.verifiedFacts = text;
       current.facts.completedActions = text;
-      await expect(/** 通过正常投影路径尝试起草。 */ async (): Promise<B2GenerationResult> =>
+      await expect(/** 通过正常投影路径尝试起草。 */ async (): Promise<B2Delivery> =>
         generateB2Reply(input(current), config)).rejects.toMatchObject({ status: 422 });
       expect(provider).not.toHaveBeenCalled();
     });
@@ -484,10 +563,12 @@ describe("B2 原生模型与工具调用", /** 隔离验证两阶段交付、资
       expect(/** 投影时拒绝已损坏的引用。 */ (): B2ReplyMaterials => replyMaterials(current, preferences)).toThrow(expect.objectContaining({ status: 409 }));
     });
 
-  it("审校不允许交付时返回安全错误，保留已有正文", /** 验证拒稿不以候选稿补位。 */ async (): Promise<void> => {
-    provider.mockReturnValue(new MockLanguageModelV3({ doGenerate: [finalResponse(), reviewedResponse(null)] }));
+  it("明确拒稿时单独报告审校结果，保留已有正文", /** 合法拒稿不以候选稿补位。 */ async (): Promise<void> => {
+    provider.mockReturnValue(new MockLanguageModelV3({ doGenerate: [
+      finalResponse(), reviewedResponse({ canDeliver: false, needsHuman: true, draft: null }),
+    ] }));
     const request = input({ ...task, draft: "商家原稿" });
-    await expect(generateB2Reply(request, config)).rejects.toMatchObject({ status: 502, code: "invalid_reply" });
+    await expect(generateB2Reply(request, config)).rejects.toMatchObject({ code: "review_rejected" });
     expect(request.materials.originalDraft).toBe("商家原稿");
   });
 
@@ -495,32 +576,67 @@ describe("B2 原生模型与工具调用", /** 隔离验证两阶段交付、资
     const current = structuredClone(task);
     current.review.shopId = "shop-b";
     expect(/** 阻止跨店投影。 */ (): B2ReplyMaterials => replyMaterials(current, preferences)).toThrow(expect.objectContaining({ status: 403 }));
-    await expect(generateB2Reply(input(), { ...config, apiKey: null })).rejects.toMatchObject({ status: 503, code: "model_unavailable" });
+    await expect(generateB2Reply(input(), { ...config, apiKey: null })).rejects.toMatchObject({ status: 503, code: "model_not_configured" });
     expect(provider).not.toHaveBeenCalled();
   });
 
-  it("供应商失败只返回安全错误，不泄露原文且不交付默认回复", async () => {
-    provider.mockReturnValue(new MockLanguageModelV3({ doGenerate: async () => { throw new Error("顾客私人订单与供应商机密"); } }));
-    try {
-      await generateB2Reply(input(), config);
-      throw new Error("应当失败");
-    } catch (error) {
-      expect(error).toBeInstanceOf(B2GenerationError);
-      expect(error).toMatchObject({ code: "model_unavailable", status: 503 });
-      expect((error as Error).message).not.toContain("私人订单");
-      expect(error).not.toHaveProperty("draft");
-    }
-  });
+  it.each([
+    [401, "model_auth"], [429, "model_transient"], [null, "model_unavailable"],
+  ] as const)("供应商失败（状态 %s）返回 %s，SDK 不隐式重试",
+    /** 异常从真实 SDK 传出，生成器不能把原始响应或请求中的私人资料交给调用方。 */
+    async (statusCode: number | null, code: B2GenerationError["code"]): Promise<void> => {
+      const model = new MockLanguageModelV3({
+        /** 区分结构化供应商状态和没有重试依据的未知故障。 */
+        doGenerate: async (): Promise<never> => {
+          const message = "顾客私人订单与供应商机密";
+          if (statusCode === null) throw new Error(message);
+          throw new APICallError({ message, url: config.baseUrl, statusCode, requestBodyValues: { text: task.review.text } });
+        },
+      });
+      provider.mockReturnValue(model);
+      const trace: B2ModelCall[] = [];
+      try {
+        await generateB2Reply(input(), config, trace);
+        throw new Error("供应商未交付正文却返回成功");
+      } catch (error) {
+        expect(error).toBeInstanceOf(B2GenerationError);
+        expect(error).toMatchObject({ code });
+        expect(String(error)).not.toContain("私人订单");
+        expect(error).not.toHaveProperty("draft");
+      }
+      expect(model.doGenerateCalls).toHaveLength(1);
+      expect(trace).toEqual([{ phase: "draft", tools: [], input: null, output: null, cached: null }]);
+    });
 
-  it("不可解析的结构化输出不替换草稿", async () => {
-    provider.mockReturnValue(new MockLanguageModelV3({ doGenerate: finalResponse({ message: "缺少必要字段" }) }));
-    await expect(generateB2Reply(input(), config)).rejects.toMatchObject({ status: 502, code: "invalid_reply" });
-  });
+  it("起草和审校共用总时限，超时后到达的审校稿不能交付",
+    /** 两次调用单独都未超时，只有复用整轮截止时刻才能拒绝迟到结果。 */
+    async (): Promise<void> => {
+      vi.useFakeTimers();
+      try {
+        let step = 0;
+        const model = new MockLanguageModelV3({
+          /** 在模型执行期间推进虚拟时钟，模拟服务端忽略取消仍返回稿件。 */
+          doGenerate: async (): Promise<LanguageModelV3GenerateResult> => {
+            vi.advanceTimersByTime(config.timeoutMs / 2 + 1);
+            return ++step === 1 ? finalResponse() : reviewedResponse();
+          },
+        });
+        provider.mockReturnValue(model);
+        await expect(generateB2Reply(input(), config)).rejects.toMatchObject({ code: "model_timeout" });
+        expect(model.doGenerateCalls).toHaveLength(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
 
-  it("模型只返回普通正文时不会将其冒充结构化交付", async () => {
-    provider.mockReturnValue(new MockLanguageModelV3({ doGenerate: response([{ type: "text", text: answer.draft! }]) }));
-    await expect(generateB2Reply(input(), config)).rejects.toMatchObject({ status: 502, code: "invalid_reply" });
-  });
+  it.each(["起草", "审校"])("%s仅返回普通正文时不能代替结构化提交",
+    /** 两个阶段必须各自完成工具交付，纯文本回复不具备合法判定。 */
+    async (stage: string): Promise<void> => {
+      const plain = response([{ type: "text", text: answer.draft }]);
+      const model = new MockLanguageModelV3({ doGenerate: stage === "起草" ? [plain] : [finalResponse(), plain] });
+      provider.mockReturnValue(model);
+      await expect(generateB2Reply(input(), config)).rejects.toMatchObject({ code: "invalid_reply" });
+    });
 
   it("已取消的请求不再调用模型", async () => {
     const request = input();

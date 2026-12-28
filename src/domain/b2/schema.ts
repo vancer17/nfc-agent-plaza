@@ -79,28 +79,15 @@ export interface B2Review extends Partial<Pick<B2ImportRow, "platform" | "platfo
   sourceLabel: string; text: string; score: number | null; contentKind?: FeedbackKind;
   submitted: string | null; pointLabel: string; itemName: string | null;
 }
-/** 内部分析只保存简明结果和依据，正式回复独立编辑。 */
-export const b2AnalysisSchema = z.object({
-  summary: z.string().trim().max(1200),
-  topics: z.array(z.object({
-    name: z.string().trim().min(1).max(80),
-    sentiment: z.enum(["positive", "negative", "mixed", "neutral"]),
-    evidence: z.string().trim().max(1000),
-  }).strict()).max(12),
-  usedSources: z.array(z.string().trim().max(300)).max(16),
-  missingFacts: z.array(z.string().trim().max(500)).max(8),
-  suggestedActions: z.array(z.string().trim().max(500)).max(8),
-  needsHuman: z.boolean(),
-}).strict();
-export type B2Analysis = z.infer<typeof b2AnalysisSchema>;
-/** 正常起草和改写必须交付完整正文；说明和分析可省略，附带问题不阻塞使用。 */
-export const b2GenerationResultSchema = z.object({
-  message: z.string().trim().max(4000).default(""),
-  draft: z.string().trim().min(1).max(4000),
-  analysis: b2AnalysisSchema.nullable().default(null),
-  questions: z.array(z.string().trim().min(1).max(600)).max(1).default([]),
-}).strict();
-export type B2GenerationResult = z.infer<typeof b2GenerationResultSchema>;
+/** 存量任务保留完整分析。新稿仅在需要人工核实时沿用此结构，其余分析内容留空。 */
+export interface B2Analysis {
+  summary: string;
+  topics: { name: string; sentiment: "positive" | "negative" | "mixed" | "neutral"; evidence: string }[];
+  usedSources: string[];
+  missingFacts: string[];
+  suggestedActions: string[];
+  needsHuman: boolean;
+}
 /** 新商家输入明确标注来源，和旧页面写入的按钮文案区分。 */
 export interface B2Message {
   id: string; role: "user" | "assistant"; kind: "message" | "error"; content: string; createdAt: string;
@@ -141,7 +128,9 @@ export interface B2Task {
   automation?: { attempts: number; nextAt: number; batchId?: string } | null;
   /** 本轮确有必要的短说明；旧版助手审计自述不会自动映射到此字段。 */
   replyNote?: string;
-  analysis: B2Analysis | null; questions: string[]; messages: B2Message[]; revision: number;
+  /** 旧补问与核实标记仍限制批量操作，成功交付的新稿不再写入补问。 */
+  analysis: B2Analysis | null; questions: string[];
+  messages: B2Message[]; revision: number;
   /** 自动任务与旧任务没有详情请求，成功、取消或被编辑取代后清除。 */
   request?: B2Request | null;
   run: B2Run | null; runError: string | null; createdAt: string; updatedAt: string;
