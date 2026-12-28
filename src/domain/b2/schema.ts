@@ -146,6 +146,12 @@ export interface B2Task {
   request?: B2Request | null;
   run: B2Run | null; runError: string | null; createdAt: string; updatedAt: string;
 }
+/** 列表、详情与复制共用登记时的正文。旧任务由仓储补齐快照，缺失时不能用新稿代替。 */
+export function b2ArchivedDraft(task: B2Task): string {
+  if (task.manuallyRepliedAt) return task.repliedDraft ?? "";
+  return task.decision?.draft ?? task.draft;
+}
+
 /** 详情与生成器共用原话读取口径，仅对无来源历史过滤已知的完整按钮模板。 */
 export function b2MerchantMessages(task: B2Task): B2Message[] {
   return task.messages.filter(/** 新输入允许与任何旧文案相同。 */ (message: B2Message): boolean =>

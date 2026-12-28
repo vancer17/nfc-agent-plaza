@@ -10,7 +10,8 @@ import type { ShopConfig } from "@/domain/shops";
 import { recordVisit } from "@/server/shops/activity";
 import { createShop, saveShop } from "@/server/shops/store";
 import { reviewReady } from "../../../test/fixtures/review";
-import { B2GenerationError, generateB2Reply, type B2GenerationInput } from "./generate";
+import type { B2GenerationInput } from "./context";
+import { B2GenerationError, generateB2Reply } from "./generate";
 import { applyB2Batch, getB2BatchProgress } from "./batch";
 import { claimB2Draft, releaseB2Draft } from "./queue";
 import {
@@ -101,6 +102,7 @@ it("自动起草在到期时立即失去读写权，迟到的释放不能消耗�
     expect(context.isActive()).toBe(true);
     vi.advanceTimersByTime(1);
     expect(context.isActive()).toBe(false);
+    expect(/** 过期后无法继续读取历史。 */ (): void => { context.readExamples({ limit: 1 }); }).toThrow(/更新/);
     expect(/** 不能凭旧快照重取生成资料。 */ (): B2GenerationInput => getB2GenerationContext(owner, task)).toThrow(/更新/);
     expect(/** 在重领前也不能写回。 */ (): void => { finishB2Run(owner, task.id, runId, answer); }).toThrow(/未覆盖/);
     releaseB2Draft(first, "超时后到达的临时失败", true);

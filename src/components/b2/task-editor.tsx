@@ -7,7 +7,7 @@ import { copyText } from "@/lib/clipboard";
 import { ReplyLaunch } from "./reply-launch";
 import { EditorDrawer } from "@/components/merchant-shell/editor-drawer";
 import {
-  b2MerchantMessages, b2RequestMessage, b2RequestSchema, b2ReviewFlag, b2ShortcutSchema,
+  b2ArchivedDraft, b2MerchantMessages, b2RequestMessage, b2RequestSchema, b2ReviewFlag, b2ShortcutSchema,
   type B2HandlingStatus, type B2Message, type B2ReviewInput, type B2SendMessage, type B2Shortcut, type B2Task,
 } from "@/domain/b2/schema";
 import { B2ApiError, b2Request, b2Time } from "./api";
@@ -64,7 +64,7 @@ function TaskEditorSession({ task: incoming, onTask, autoGenerate = false, onDis
   const busyRef = useRef(""), copyingRef = useRef(false), autoStarted = useRef(false);
   const messageRequest = useRef<AbortController | null>(null);
   const archived = Boolean(task.manuallyRepliedAt || task.decision);
-  const snapshot = task.manuallyRepliedAt ? task.repliedDraft ?? task.draft : task.decision?.draft ?? task.draft;
+  const snapshot = b2ArchivedDraft(task);
   const flag = archived ? "" : b2ReviewFlag({ ...task, draft });
   const draftDirty = draft.trim() !== task.draft;
   const generating = busy === "send" || Boolean(task.run || task.automation);
@@ -309,7 +309,7 @@ function TaskEditorSession({ task: incoming, onTask, autoGenerate = false, onDis
         <small>{saving ? "正在保存…" : pause ? "修改已暂存" : archived ? b2Time(task.manuallyRepliedAt ?? task.decision?.at ?? null) :
           draftDirty ? "修改已暂存" : draft ? "已自动保存" : ""}</small>
       </div>
-      {archived && !conflict ? <p className={styles.snapshot}>{snapshot}</p> :
+      {archived && !conflict ? <p className={styles.snapshot}>{snapshot || "未保留当时的回复正文。"}</p> :
         <textarea aria-label={conflict ? "你的编辑" : "回复草稿"} value={draft} maxLength={4000} rows={4} disabled={editingBlocked}
           readOnly={archived} onChange={/** 手改稿优先于自动起草。 */ (event): void => editDraft(event.target.value)}
           placeholder={generating ? "正在起草，可直接手写回复" : "填写回复，或使用 AI 起草"} />}

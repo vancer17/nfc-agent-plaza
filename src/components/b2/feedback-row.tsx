@@ -4,7 +4,7 @@
 import { Copy, LoaderCircle, Star } from "lucide-react";
 import { useId, useState, type ReactElement } from "react";
 import {
-  b2BatchState, b2ContentFlag, b2ReviewFlag, b2Status,
+  b2ArchivedDraft, b2BatchState, b2ContentFlag, b2ReviewFlag, b2Status,
   type B2Review, type B2ReviewInput, type B2Task,
 } from "@/domain/b2/schema";
 import { copyText } from "@/lib/clipboard";
@@ -77,7 +77,7 @@ export function FeedbackRow(props: RowProps): ReactElement {
   const title = `第 ${index + 1} 条反馈`;
   const generating = status === "running" || status === "queued";
   const failed = status === "failed";
-  const draft = history ? (task?.repliedDraft || task?.decision?.draft || task?.draft) : task?.draft;
+  const draft = history && task ? b2ArchivedDraft(task) : task?.draft;
   const labels = {
     pending: "待起草", ready: "待审核", queued: "等待起草", running: draft ? "正在改写" : "正在起草",
     failed: draft ? "改写失败，请单独重试" : "起草失败",

@@ -4,11 +4,11 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { b2TaskRisk, type B2Task } from "@/domain/b2/schema";
 import { syncBatchOutcome } from "./batch-progress";
-import { autoDraftApplies } from "./preferences";
+import { autoDraftApplies, autoDraftScope } from "./preferences";
 import { transaction, withShopDb } from "@/server/shops/database";
 import {
   B2_RUN_LEASE_MS, activeB2Run, ensureB2Tables, findB2Task, findOrCreateB2Task, matchesB2Batch,
-  preferencesFromDb, recordB2Failure, saveTask, stopRun, storedTask, touch,
+  recordB2Failure, saveTask, stopRun, storedTask, touch,
 } from "./repository";
 
 /** 多实例共享上限，单店至多一条同时执行。每次领取包含一次起草与独立审校。 */
@@ -20,7 +20,7 @@ export function enqueueB2Draft(db: DatabaseSync, shopId: string, feedbackId: str
   const owner = db.prepare("SELECT owner FROM shops WHERE id=?").get(shopId)?.owner;
   if (typeof owner !== "string") return;
   ensureB2Tables(db);
-  const settings = preferencesFromDb(db, owner, shopId);
+  const settings = autoDraftScope(db, owner, shopId);
   if (!settings.autoDraft) return;
   const row = db.prepare("SELECT payload FROM store_feedback WHERE shop=? AND visit=?").get(shopId, feedbackId);
   if (!row || !autoDraftApplies(settings, JSON.parse(String(row.payload)))) return;
@@ -43,7 +43,7 @@ function eligible(db: DatabaseSync, owner: string, task: B2Task): boolean {
   if (!matchesB2Batch(db, task)) return false;
   if (task.automation?.batchId) return task.review.sourceKind !== "rehearsal" && !b2TaskRisk(task);
   return task.review.sourceKind === "internal_feedback" && !task.draftVersion &&
-    autoDraftApplies(preferencesFromDb(db, owner, task.shopId), task.review);
+    autoDraftApplies(autoDraftScope(db, owner, task.shopId), task.review);
 }
 
 /** 通过仅包含待调度任务的索引查找，用写事务复核全局和单店并发及过期租约。 */

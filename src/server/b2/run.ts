@@ -15,7 +15,7 @@ export const B2_POLL_MS = 1500;
 export async function runB2Reply(
   owner: string, task: B2Task, { config, signal }: { config?: B2ServerConfig; signal?: AbortSignal },
 ): Promise<B2Task> {
-  const context = getB2GenerationContext(owner, task);
+  const { verifyStore, ...context } = getB2GenerationContext(owner, task);
   const controller = new AbortController();
   const guard = setInterval(
     /** 请求等待期间也检查人工接管、设置更新、取消和到期。 */
@@ -35,7 +35,7 @@ export async function runB2Reply(
     const result = await generateB2Reply({
       ...context, signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
     }, config);
-    return finishB2Run(owner, task.id, context.runId, result);
+    return finishB2Run(owner, task.id, context.runId, result, verifyStore);
   } finally {
     clearInterval(guard);
   }

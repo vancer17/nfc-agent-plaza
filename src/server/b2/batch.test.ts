@@ -57,7 +57,7 @@ function start(items: B2BatchItem[]) {
   return { batchId: response.batchId, tasks: response.tasks, progress: response.progress };
 }
 
-it("批量起草覆盖所有星级及无评分平台评价，开关变化不取消手动队列，不自动采用", () => {
+it("批量起草覆盖所有星级及无评分平台评价，开关变化不取消手动队列，不自动采用", /** 核验批次的资料许可及交付。 */ (): void => {
   saveB2Preferences(owner, { shopId, voice: "", examples: [], version: 0, autoDraft: false });
   const items = [1, 2, 3, 4, 5].map(n => feedback(n));
   const imported = importB2Reviews(owner, shopId, [{ platform: "xiaohongshu", text: "谢谢耐心解答。", score: null }]);
@@ -79,7 +79,7 @@ it("批量起草覆盖所有星级及无评分平台评价，开关变化不取�
     const claim = claimB2Draft()!;
     expect(claim.task.review.id).toBe(items[i].feedbackId);
     const context = getB2GenerationContext(owner, claim.task);
-    if (claim.task.review.score === null) expect(context.relatedFeedback).toHaveLength(0);
+    expect(context.findRelatedFeedback).toBeUndefined();
     finishB2Run(owner, claim.task.id, claim.runId, result);
   }
   expect(getB2BatchProgress(owner, { shopId, batchId })).toMatchObject({ ready: 6, queued: 0, running: 0 });
@@ -238,6 +238,7 @@ it.each(["原评内容", "批次终态"])("运行中%s发生变化时，只持�
       },
     );
     expect(context.isActive()).toBe(false);
+    expect(/** 预先取得的工具同样失效。 */ (): void => { context.readStore({ fields: ["profile"] }); }).toThrow(/更新/);
     expect(/** 新取上下文同样需要有效关联。 */ (): void => {
       getB2GenerationContext(owner, claim.task);
     }).toThrow(/更新/);

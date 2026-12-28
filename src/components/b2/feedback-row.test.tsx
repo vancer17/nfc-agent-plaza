@@ -116,6 +116,17 @@ it("历史采用行复制快照并仅登记对应草稿版本，已人工回复�
   expect(row.onOpen).toHaveBeenCalledTimes(1);
 });
 
+it("已人工回复但快照丢失时，历史行不会改用采用稿或后来的编辑稿",
+  /** 保留回复状态和详情入口，不能提供无依据的正文或复制操作。 */
+  (): void => {
+    const record = { ...adopted, manuallyRepliedAt: time, repliedDraftVersion: 1, repliedDraft: "", draft: "之后另写的稿。" };
+    render(<FeedbackRow {...props()} task={record} history />);
+    expect(screen.getByText("已人工回复")).toBeVisible();
+    expect(screen.getByRole("article")).not.toHaveTextContent(record.draft);
+    expect(screen.getByRole("article")).not.toHaveTextContent("谢谢您提的建议");
+    expect(screen.queryByRole("button", { name: "复制回复" })).toBeNull();
+  });
+
 it("剪贴板不可用时可手动复制，不登记复制成功", async () => {
   const row = props();
   const api = vi.fn();

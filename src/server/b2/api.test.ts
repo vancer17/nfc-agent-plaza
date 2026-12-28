@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi, type Mock } from "vitest";
 import type { B2GenerationResult, B2Task } from "@/domain/b2/schema";
 import { GET as workspace } from "@/app/api/b2/workspace/route";
 import { POST as create } from "@/app/api/b2/tasks/route";
@@ -14,13 +14,14 @@ import { PUT as preferences } from "@/app/api/b2/preferences/route";
 import { recordVisit } from "@/server/shops/activity";
 import { reviewReady } from "../../../test/fixtures/review";
 
-import { createShop, saveShop } from "@/server/shops/store";
+import { createShop, requireOwnedShop, saveShop } from "@/server/shops/store";
 import { RequestError } from "@/server/request";
-import { B2GenerationError } from "./generate";
+import type { B2GenerationInput } from "./context";
+import { B2GenerationError, type generateB2Reply } from "./generate";
 
 vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
 
-const generate = vi.hoisted(() => vi.fn());
+const generate = vi.hoisted(/** 保留真实生成器的输入和返回契约。 */ (): Mock<typeof generateB2Reply> => vi.fn<typeof generateB2Reply>());
 vi.mock("@/server/b2/generate", async original => ({
   ...(await original<typeof import("@/server/b2/generate")>()), generateB2Reply: generate,
 }));
@@ -122,26 +123,31 @@ it("升级前的起草按钮不写入消息，旧重试不能猜测请求，新�
     expect(generate).toHaveBeenCalledTimes(2);
   });
 
-it("模型调用期间用户消息已可恢复，并发请求不会重复运行；完成结果可重新读取", async () => {
-  let started!: () => void;
-  const entered = new Promise<void>(resolve => { started = resolve; });
-  let complete!: (result: B2GenerationResult) => void;
-  generate.mockImplementationOnce(() => { started(); return new Promise<B2GenerationResult>(resolve => { complete = resolve; }); });
+it("模型调用期间用户消息已可恢复，并发请求不会重复运行，完成结果可重新读取", /** 核对调用边界和成功回执。 */ async (): Promise<void> => {
+  const entered = Promise.withResolvers<void>();
+  const complete = Promise.withResolvers<B2GenerationResult>();
+  generate.mockImplementationOnce(/** 暂停交付以检验并发归属。 */ (): Promise<B2GenerationResult> => {
+    entered.resolve();
+    return complete.promise;
+  });
   const pending = send(request("/tasks/" + task.id + "/messages", { revision: task.revision, message: "帮我回复，不要套话。" }), context());
-  await entered;
+  await entered.promise;
   const running: B2Task = (await (await detail(request("/tasks/" + task.id), context())).json()).task;
   expect(running.run).not.toBeNull();
   expect(running.messages[0].content).toBe("帮我回复，不要套话。");
   expect((await send(request("/tasks/" + task.id + "/messages", { revision: running.revision, message: "重复请求" }), context())).status).toBe(409);
-  complete(output);
+  complete.resolve(output);
   const response = await pending;
   expect(response.status).toBe(200);
   const finished: B2Task = (await response.json()).task;
   expect(finished).toMatchObject({ run: null, draft: output.draft, draftVersion: 1, approvedVersion: null });
   expect(generate).toHaveBeenCalledTimes(1);
-  const input = generate.mock.calls[0][0];
-  expect(input.shop.merchant.id).toBe(shopId);
-  expect(input.task.messages).toHaveLength(1);
+  const input: B2GenerationInput = generate.mock.calls[0][0];
+  expect(input).not.toHaveProperty("shop");
+  expect(input).not.toHaveProperty("task");
+  expect(input).not.toHaveProperty("verifyStore");
+  expect(input.materials.merchantConversation).toMatchObject({ currentInput: "帮我回复，不要套话。", history: [] });
+  expect(/** 已交付不能继续查询。 */ (): void => { input.readStore({ fields: ["hours"] }); }).toThrow(/更新/);
   expect((await (await detail(request("/tasks/" + task.id), context())).json()).task.draft).toBe(output.draft);
   const copied = await patch(request("/tasks/" + task.id, { action: "copied", revision: finished.revision, draftVersion: finished.draftVersion }), context());
   expect(copied.status).toBe(200);
@@ -162,6 +168,26 @@ it("失败接口保留用户补充和已有草稿，原始供应商异常不会�
   expect(body.task.messages.at(-1)?.kind).toBe("error");
   expect(body.task.run).toBeNull();
 });
+
+it("营业时间在审校结束后变化，最终提交仍拒绝基于旧时间的回复",
+  /** 模拟生成器已完成最后一次检查，另一连接恰在写回前修改本轮使用的资料。 */
+  async (): Promise<void> => {
+    const store = requireOwnedShop(owner, shopId);
+    generate.mockImplementationOnce(
+      /** 通过实际上下文查询，将变更放在末次检查和正式写回之间。 */
+      async (input: B2GenerationInput): Promise<B2GenerationResult> => {
+        input.readStore({ fields: ["hours"] });
+        expect(input.isActive()).toBe(true);
+        saveShop(owner, shopId, { ...store, merchant: { ...store.merchant, businessHours: "全天营业" } });
+        return output;
+      },
+    );
+    const response = await send(request("/tasks/" + task.id + "/messages", { action: "draft", revision: task.revision }), context());
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      task: { draft: "", draftVersion: 0, run: null, request: { action: "draft" }, runError: expect.stringContaining("门店资料") },
+    });
+  });
 
 it("超时返回原请求，重试时拒绝过期和重复提交，迟到结果不覆盖人工编辑", /** 暂停模型调用以核验真实在途版本。 */ async (): Promise<void> => {
   const path = "/tasks/" + task.id + "/messages";

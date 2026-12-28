@@ -14,14 +14,18 @@ import {
 } from "@/domain/b2/schema";
 import type { ShopConfig } from "@/domain/shops";
 import { activeBatchProgress, ensureBatchTable, syncBatchOutcome } from "./batch-progress";
+import {
+  replyMaterials, storeQuerySchema, type B2GenerationInput, type B2ReplyMaterials, type ExamplesQuery,
+  type FeedbackQuery, type ReplyExample, type StoreContext, type StoreQuery,
+} from "./context";
+import { legacyRepliedDraft, relatedFeedback, replyExamples, replyStyle, storeFields, storeVersion } from "./materials";
 import { autoDraftApplies, ensurePreferenceTable, writingPreferences } from "./preferences";
 import {
-  asReview, b2FeedbackFrom, hasB2FeedbackTable, saveImportedReviews, workspaceFilter, type B2ImportResult,
+  asReview, b2FeedbackFrom, saveImportedReviews, workspaceFilter, type B2ImportResult,
 } from "./review-source";
 import { transaction, withShopDb } from "@/server/shops/database";
 import { ShopError } from "@/server/shops/http";
 import { listOwnedShops, requireOwnedShop } from "@/server/shops/store";
-import type { B2GenerationInput } from "./generate";
 
 /** 过期的人工运行可以重试，自动运行由调度器按尝试次数恢复。 */
 export const B2_RUN_LEASE_MS = 120_000;
@@ -83,7 +87,8 @@ export function storedTask(payload: string): B2Task {
     ...task, decision: task.decision ?? null, automation: task.automation ?? null,
     copiedDraftVersion: task.copiedDraftVersion === undefined ? (task.copiedAt ? task.draftVersion : null) : task.copiedDraftVersion,
     repliedDraftVersion: task.repliedDraftVersion === undefined ? (task.manuallyRepliedAt ? task.draftVersion : null) : task.repliedDraftVersion,
-    repliedDraft: task.repliedDraft === undefined ? (task.manuallyRepliedAt ? task.draft : "") : task.repliedDraft,
+    repliedDraft: task.repliedDraft === undefined && task.manuallyRepliedAt
+      ? legacyRepliedDraft(task.draft, task.draftVersion, task.repliedDraftVersion) : task.repliedDraft ?? "",
   };
 }
 
@@ -190,7 +195,7 @@ function recoverExpired(db: DatabaseSync, owner: string, task: B2Task): B2Task {
 }
 
 /** 默认开关仅作用于新反馈。旧版偏好缺少该字段时沿用领域默认值。 */
-export function preferencesFromDb(db: DatabaseSync, owner: string, shopId: string): B2Preferences {
+function preferencesFromDb(db: DatabaseSync, owner: string, shopId: string): B2Preferences {
   const row = db.prepare("SELECT payload,version FROM b2_reply_preferences WHERE shop=? AND owner=?").get(shopId, owner);
   const defaults = { ...EMPTY_B2_PREFERENCES, examples: [] };
   return row ? { ...defaults, ...JSON.parse(String(row.payload)) as B2Preferences, version: Number(row.version) } : defaults;
@@ -540,13 +545,22 @@ export function beginB2Run(owner: string, id: string, input: unknown): B2Task {
     }));
 }
 
-/** 只有仍持有同一租约的生成结果可以提交，编辑或取消后的迟到结果被拒绝。 */
-export function finishB2Run(owner: string, id: string, runId: string, output: B2GenerationResult): B2Task {
+/** 生成器只接收写作输入。门店依据在最终提交事务中单独复核。 */
+type GenerationContext = B2GenerationInput & {
+  /** 使用当前事务验证本轮实际返回的门店配置，未查配置时不访问配置表。 */
+  verifyStore(db: DatabaseSync): boolean;
+};
+
+/** 检查执行租约及本轮使用的门店资料，编辑、取消或依据失效后不得提交迟到结果。 */
+export function finishB2Run(
+  owner: string, id: string, runId: string, output: B2GenerationResult, verifyStore?: GenerationContext["verifyStore"],
+): B2Task {
   const result = b2GenerationResultSchema.parse(output);
   return withB2Db(/** 自动和人工生成共用完成入口。 */ (db: DatabaseSync): B2Task =>
     transaction(db, /** 写入审校后的新稿，清除旧稿的决策。 */ (): B2Task => {
       const task = activeB2Run(db, owner, id, runId);
       if (!task) throw new ShopError(409, "这次生成已停止或任务已有新编辑，未覆盖当前内容。");
+      if (verifyStore && !verifyStore(db)) throw new ShopError(409, "本轮使用的门店资料已有更新，未覆盖当前内容。");
       if (result.draft !== task.draft) {
         task.draft = result.draft;
         task.draftVersion++;
@@ -579,34 +593,80 @@ export function failB2Run(owner: string, id: string, runId: string, message: str
     }));
 }
 
-/** 只取同店近期内部反馈、实际登记回复的快照或旧版确认稿，不把采纳、复制或预演当成已回复样例。 */
-export function getB2GenerationContext(owner: string, task: B2Task): B2GenerationInput {
+/** 仅预取当前原评和语气。每项补充资料都按同一手动请求或队列租约重新校验后读取。 */
+export function getB2GenerationContext(owner: string, task: B2Task): GenerationContext {
   const { id, shopId } = task;
-  const runId = task.run?.id;
-  if (!runId) throw new ShopError(409, "请先启动本次回复生成。");
-  return withB2Db(/** 在授权门店的有限历史记录中读取模型所需上下文。 */ (db: DatabaseSync): B2GenerationInput => {
-    const current = activeB2Run(db, owner, id, runId, task);
-    if (!current) throw new ShopError(409, "回复任务已有更新，请重新核对。");
-    const shop = requireOwnedShop(owner, shopId);
-    const preferences = preferencesFromDb(db, owner, task.shopId);
-    const relatedFeedback = current.review.sourceKind === "internal_feedback" && hasB2FeedbackTable(db) ? db.prepare(`SELECT visit,payload FROM store_feedback
-      WHERE shop=? AND visit<>? AND json_extract(payload,'$.score') IN (1,2,3,4,5)
-      ORDER BY json_extract(payload,'$.submitted') DESC, rowid DESC LIMIT 30`)
-      .all(task.shopId, current.review.id).map(/** 按当前门店和底层访问号还原反馈。 */ (row): B2Review =>
-        asReview(task.shopId, String(row.visit), String(row.payload), "internal_feedback")) : [];
-    const acceptedReplies = db.prepare(`SELECT t.payload ${b2FeedbackFrom(db)} AND t.shop=? AND t.id<>? AND f.kind=?
-      AND (json_extract(t.payload,'$.manuallyRepliedAt') IS NOT NULL
-        OR (json_extract(t.payload,'$.approvedVersion')=json_extract(t.payload,'$.draftVersion')
-          AND json_extract(t.payload,'$.draftVersion')>0)) ORDER BY t.updated DESC LIMIT 8`)
-      .all(owner, task.shopId, current.id, current.review.sourceKind).map(/** 登记实际回复的任务只能使用当时的快照。 */ (row) => {
-        const accepted = storedTask(String(row.payload));
-        return { reviewText: accepted.review.text, reply: accepted.manuallyRepliedAt ? accepted.repliedDraft ?? "" : accepted.draft };
-      }).filter(/** 缺失历史正文时不回退到当前稿。 */ (item): boolean => !!item.reply.trim());
-    /** 模型步骤和在途轮询用独立短连接复核，不能沿用取上下文时的授权快照。 */
-    const isActive = (): boolean => withShopDb(
-      /** 比对原运行对应的门店、原评和批次，连接中不执行外部调用。 */
-      (connection: DatabaseSync): boolean => activeB2Run(connection, owner, id, runId, current) !== null,
+  if (!task.run) throw new ShopError(409, "请先启动本次回复生成。");
+  const runId = task.run.id;
+  const used: { query: StoreQuery; result: StoreContext }[] = [];
+  let checkedVersion: number | undefined;
+
+  /** 配置版本变化时仅重查使用过的字段和筛选结果。未使用的点位、照片等变更不撤权。 */
+  function verifyStore(db: DatabaseSync): boolean {
+    if (checkedVersion === undefined) return true;
+    const version = storeVersion(db, owner, shopId);
+    if (version === checkedVersion) return true;
+    for (const { query, result } of used) {
+      if (!isDeepStrictEqual(storeFields(db, owner, shopId, query), result)) return false;
+    }
+    checkedVersion = version;
+    return true;
+  }
+
+  /** 只读事务使归属、原评、租约和所查资料处于同一快照，事务外才执行模型调用。 */
+  function read<T>(select: (db: DatabaseSync, current: B2Task) => T): T {
+    return withShopDb(/** 每次读取单独开连接，不能沿用上次的授权。 */ (db: DatabaseSync): T => {
+      db.exec("BEGIN");
+      try {
+        const current = activeB2Run(db, owner, id, runId, task);
+        if (!current || !verifyStore(db)) throw new ShopError(409, "回复任务或资料已有更新，请重新核对。");
+        return select(db, current);
+      } finally {
+        db.exec("ROLLBACK");
+      }
+    });
+  }
+
+  const materials = read(/** 以库内的原评和请求为准，不信任调用方的任务副本。 */ (db: DatabaseSync, current: B2Task): B2ReplyMaterials =>
+    replyMaterials(current, replyStyle(db, owner, shopId)));
+  const internal = materials.review.sourceKind === "internal_feedback";
+  const schema = storeQuerySchema(internal);
+  const context: GenerationContext = {
+    materials, runId, verifyStore,
+    /** 模型出站和等待期间复核权限。数据库故障交给运行边界处理。 */
+    isActive(): boolean {
+      try {
+        return read(/** 此次只检查运行资格。 */ (): boolean => true);
+      } catch (error) {
+        if (error instanceof ShopError) return false;
+        throw error;
+      }
+    },
+    /** 复核本来源许可的字段。联系途径属于回复偏好，单查时无需读取门店配置。 */
+    readStore(input: StoreQuery): StoreContext {
+      return read(/** 只记录本次查询实际返回的资料。 */ (db: DatabaseSync): StoreContext => {
+        const parsed = schema.safeParse(input);
+        if (!parsed.success) throw new ShopError(403, "本轮无法查询指定的门店资料。");
+        const query = parsed.data;
+        const usesConfig = query.fields.some(/** 仅公开资料来自门店配置。 */ (field: StoreQuery["fields"][number]): boolean => field !== "contact");
+        if (usesConfig) checkedVersion ??= storeVersion(db, owner, shopId);
+        const result = storeFields(db, owner, shopId, query);
+        if (usesConfig) used.push({ query, result: structuredClone(result) });
+        return result;
+      });
+    },
+    /** 口吻样例使用本次原评的来源和平台，不能由工具参数指定。 */
+    readExamples(query: ExamplesQuery): ReplyExample[] {
+      return read(/** 从已授权门店取有限样例。 */ (db: DatabaseSync, current: B2Task): ReplyExample[] =>
+        replyExamples(db, owner, current, query));
+    },
+  };
+  if (internal && materials.merchantConversation.currentInput) {
+    /** 仅针对本轮主动补充的店内反馈开放其他顾客的有限片段。 */
+    context.findRelatedFeedback = (query: FeedbackQuery): string[] => read(
+      /** 当前原评必须排除在检索结果外。 */ (db: DatabaseSync, current: B2Task): string[] =>
+        relatedFeedback(db, current, query),
     );
-    return { task: current, shop, preferences, relatedFeedback, acceptedReplies, runId, isActive };
-  });
+  }
+  return context;
 }
