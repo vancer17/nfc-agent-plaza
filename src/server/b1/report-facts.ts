@@ -3,7 +3,7 @@
  * 不使用摘要反推数值，不从原始附件或历史正文补齐缺失记录。
  */
 import { z } from "zod";
-import { formatDiagnosisWindow } from "@/domain/b1/evidence";
+import { formatDiagnosisTimestamp, formatDiagnosisWindow } from "@/domain/b1/evidence";
 import { ShopError } from "@/server/shops/http";
 import { supplementEntriesSchema } from "./chat-supplement";
 import { aggregateDatasetSchema, datasetResultSchema } from "./dataset-schema";
@@ -39,6 +39,9 @@ const receiptSchema = datasetResultSchema.extend({
 type Receipt = z.infer<typeof receiptSchema>;
 const record = z.record(z.string(), z.unknown());
 const records = z.array(record);
+const instant = z.iso.datetime({ offset: true });
+const interval = z.object({ 开始: instant, 结束: instant });
+const periodColumn = "统计时段（北京时间）";
 const scalar = z.union([z.string(), z.number(), z.boolean(), z.null()]);
 const metricValue = z.object({
   rows: z.int().positive(), value: z.number().nullable(), numerator: z.number().optional(), denominator: z.number().nonnegative().optional(),
@@ -166,9 +169,15 @@ function supplement(receipt: Receipt): ReportFacts {
   }
   const bars = units.size === 1 ? { labels: [1, 2], values: [3] } : undefined;
   const value = bars ? "数值（" + entries[0].单位 + "）" : "数值";
-  const headers = ["门店", "指标", "期次", value, "单位", "范围", "来源", "统计时段（北京时间）"];
+  const headers = ["门店", "指标", "期次", value, "单位", "范围", "来源", periodColumn];
   return { title, scope: receipt.summary, findings, tables: [{ title, headers, rows, bars }],
     limitations: receipt.limitations, hasDetails: true };
+}
+
+/** 只解析系统回执中带时区的区间，供填报明细和各来源统计范围使用。 */
+function reportWindow(value: unknown): string {
+  const { 开始, 结束 } = interval.parse(value);
+  return formatDiagnosisWindow({ start: 开始, end: 结束 });
 }
 
 /** 选择真实存在的业务行。不同指标分别存表，重叠填报不累加，入口的进出人次不作独立顾客数。 */
@@ -176,29 +185,43 @@ function business(operation: string, receipt: Receipt): ReportFacts {
   if (operation === "supplement") return supplement(receipt);
   const tables: ResultTable[] = [], findings: string[] = [];
   const scope = [receipt.summary];
+  // 未标时区的旧回执仅在按原件摘要补件时保留原列与范围，最后一份此类登记移除后可删除该兼容路径。
+  const zone = z.literal("北京时间").optional().parse(receipt.coverage.时区);
   let title: string;
   if (operation === "get_business_records") {
     title = "经营记录";
     const data = record.parse(receipt.data);
-    tables.push(storeTable("点位访问", data.点位访问, ["门店", "点位", "访问次数"], ["访问次数"]),
-      storeTable("顾客反馈", data.顾客反馈, ["门店", "类型", "数量"], ["数量"]),
-      storeTable("会员", data.会员, ["门店", "点位", "新会员卡", "选择每周"], ["新会员卡", "选择每周"]),
-      storeTable("评价任务", data.评价任务, ["门店", "点位", "已开始", "已提交评价"], ["已开始", "已提交评价"]),
-      storeTable("经营者填报", data.经营者填报, ["门店", "指标", "数值", "单位", "范围", "来源", "开始", "结束"]));
-    for (const key of ["点位访问", "按日汇总", "查询时段"]) {
+    const measures = records.parse(data.经营者填报);
+    // 未覆盖完整小时或自然日的来源不生成明细表，统计缺口仍由回执的限制说明保留。
+    for (const key of ["点位访问", "顾客反馈", "会员", "评价任务"]) {
+      if (data[key] === null) data[key] = [];
+    }
+    if (zone) for (const item of measures) item[periodColumn] = reportWindow(item);
+    const timeColumns = zone ? [periodColumn] : ["开始", "结束"];
+    const visits = storeTable("点位访问", data.点位访问, ["门店", "点位", "访问次数"], ["访问次数"]);
+    const feedback = storeTable("顾客反馈", data.顾客反馈, ["门店", "类型", "数量"], ["数量"]);
+    const members = storeTable("会员", data.会员, ["门店", "点位", "新会员卡", "选择每周"], ["新会员卡", "选择每周"]);
+    const tasks = storeTable("评价任务", data.评价任务, ["门店", "点位", "已开始", "已提交评价"], ["已开始", "已提交评价"]);
+    tables.push(visits, feedback, members, tasks,
+      storeTable("经营者填报", measures, ["门店", "指标", "数值", "单位", "范围", "来源", ...timeColumns]));
+    // 新摘要已标明查询时段。向内对齐的小时和日边界仅在确有对应统计行时展示。
+    const ranges = [];
+    if (!zone || visits.rows.length) ranges.push("点位访问");
+    if (!zone || feedback.rows.length || members.rows.length || tasks.rows.length) ranges.push("按日汇总");
+    if (!zone) ranges.push("查询时段");
+    for (const key of ranges) {
       if (!receipt.coverage[key]) continue;
-      const range = z.object({ 开始: z.string(), 结束: z.string() }).parse(receipt.coverage[key]);
-      scope.push(key + "　" + formatDiagnosisWindow({ start: range.开始, end: range.结束 }));
+      scope.push(key + "　" + reportWindow(receipt.coverage[key]));
     }
   } else if (operation === "get_traffic_summary") {
     title = "区域客流";
     const columns = ["平均在场人数", "有人时段占比", "观测分钟"];
     tables.push(storeTable(title, receipt.data, ["门店", "区域", ...columns], ["平均在场人数"], ["有人时段占比"]));
-    const hourly = [];
+    const hourly = [], hour = zone ? "时段（北京时间）" : "时段";
     for (const row of records.parse(receipt.data)) {
-      for (const item of records.parse(row.按小时)) hourly.push({ ...item, 门店: row.门店, 区域: row.区域 });
+      for (const item of records.parse(row.按小时)) hourly.push({ ...item, 门店: row.门店, 区域: row.区域, [hour]: item.时段 });
     }
-    tables.push(storeTable("分时客流", hourly, ["门店", "区域", "时段", ...columns], [], ["有人时段占比"]));
+    tables.push(storeTable("分时客流", hourly, ["门店", "区域", hour, ...columns], [], ["有人时段占比"]));
   } else if (operation === "compare_traffic_periods") {
     title = "同期客流";
     const series = ["对比期平均在场人数", "本期平均在场人数"], percentages = ["对比期有人时段占比", "本期有人时段占比"];
@@ -208,7 +231,12 @@ function business(operation: string, receipt: Receipt): ReportFacts {
     tables.push(storeTable(title, receipt.data, ["门店", "入口", "进入人次", "离开人次", "观测分钟", "可靠", "提示"], ["进入人次", "离开人次"]));
   } else if (operation === "get_store_overview") {
     title = "门店概况";
-    tables.push(storeTable(title, record.parse(receipt.data).门店, ["门店", "业态", "营业时间", "快照生成时间"]));
+    const shops = records.parse(record.parse(receipt.data).门店);
+    const refreshed = zone ? "快照生成时间（北京时间）" : "快照生成时间";
+    if (zone) {
+      for (const shop of shops) shop[refreshed] = formatDiagnosisTimestamp(Date.parse(instant.parse(shop.快照生成时间)));
+    }
+    tables.push(storeTable(title, shops, ["门店", "业态", "营业时间", refreshed]));
   } else if (operation === "reviews") {
     title = "评价样本";
     const { matches } = z.object({ matches: z.object({ rows: records }) }).parse(receipt.data);
@@ -232,7 +260,8 @@ function business(operation: string, receipt: Receipt): ReportFacts {
   if (operation === "get_entrance_flow" || operation === "compare_traffic_periods") {
     for (const row of records.parse(receipt.coverage.门店)) {
       const shop = z.object({ 门店: z.string(), 查询时段: z.string().nullable(), 对比时段: z.string().nullable().optional() }).parse(row);
-      scope.push(shop.门店 + "　" + (shop.对比时段 ? shop.对比时段 + " → " : "") + (shop.查询时段 ?? "无覆盖"));
+      scope.push(shop.门店 + (zone ? "（北京时间）" : "") + "　" +
+        (shop.对比时段 ? shop.对比时段 + " → " : "") + (shop.查询时段 ?? "无覆盖"));
     }
   }
   return { title, scope: scope.join("　"), findings, tables: populated, limitations: receipt.limitations, hasDetails: true };

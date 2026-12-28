@@ -70,6 +70,28 @@ afterEach(
   },
 );
 
+it("目录区分同名指标的口径，覆盖上周同期的整周估算不能拆成同期金额",
+  /** 从真实补录导出不同范围和单位，检查恰好相邻、仅部分重叠及完整落入的判定。 */
+  (): void => {
+    seedSupplement(id, "lastWeek", asOf, {
+      scope: "外送", estimated: true, saveToShop: true, metrics: [{ label: "营业额", unit: "万元", current: 0 }],
+    });
+    refreshShopSnapshot(join(dir, "shops.sqlite"), file, id, owner);
+    const item = { 指标: "营业额", 范围: "全店", 单位: "元", 本期: "完整落入", 对比期: "无重叠" };
+    const prior = { 指标: "营业额", 范围: "外送", 单位: "万元", 来源: "商家估算" };
+    expect(JSON.parse(storeOverview(token))).toMatchObject({ data: { 可用数据: [{ 填报区间: [
+      { ...item, 来源: "按记录填报" }, { ...item, 来源: "商家估算" }, { ...prior, 本期: "无重叠", 对比期: "部分重叠" },
+    ] }] } });
+    const start = "2026-11-30T00:00:00+08:00";
+    expect(JSON.parse(businessRecords(token, { start, end: "2026-12-01T11:04:00+08:00" }))).toMatchObject({
+      data: { 经营者填报: [] }, coverage: { 门店: [{ 经营者填报: "仅部分重叠" }] },
+    });
+    expect(JSON.parse(businessRecords(token, { start, end: "2026-12-07T00:00:00+08:00" }))).toMatchObject({
+      data: { 经营者填报: [{ ...prior, 数值: 0 }] },
+    });
+  },
+);
+
 it("整周查询排除下周一零点以后的所有小时和按日汇总",
   /** 核对周日记录和四个不同粒度来源的排他结束边界。 */
   (): void => {
@@ -92,8 +114,11 @@ it.each([
       start: "2026-12-07T" + from + ":00+08:00", end: "2026-12-07T" + to + ":00+08:00",
     }));
     expect(records).toMatchObject({
-      data: { 点位访问: [{ 访问次数: 2 }], 顾客反馈: [], 会员: [], 评价任务: [], 经营者填报: [] },
-      coverage: { 点位访问: { 开始: "2026-12-07T00:00:00.000Z", 结束: "2026-12-07T01:00:00.000Z" }, 按日汇总: null },
+      data: { 点位访问: [{ 访问次数: 2 }], 顾客反馈: null, 会员: null, 评价任务: null, 经营者填报: [] },
+      coverage: {
+        点位访问: { 开始: "2026-12-07T08:00:00.000+08:00", 结束: "2026-12-07T09:00:00.000+08:00" },
+        按日汇总: null, 门店: [{ 经营者填报: "仅部分重叠" }],
+      },
     });
   },
 );
@@ -102,7 +127,7 @@ it("仅覆盖部分小时的请求明确缺测",
   /** 半小时缺少足够细的统计粒度，不能回传整个小时的数字。 */
   (): void => {
     const records: unknown = JSON.parse(businessRecords(token, { start: "2026-12-07T00:00Z", end: "2026-12-07T00:30Z" }));
-    expect(records).toMatchObject({ status: "unavailable", data: { 点位访问: [] }, coverage: { 点位访问: null } });
+    expect(records).toMatchObject({ status: "unavailable", data: { 点位访问: null }, coverage: { 点位访问: null } });
     expect(JSON.stringify(records)).toContain("小时");
   },
 );
@@ -114,8 +139,8 @@ it("会话截止时只统计已完整覆盖的小时和日期，保留重叠填�
     expect(records).toMatchObject({ status: "partial", data: {
       点位访问: [{ 访问次数: 6 }], 顾客反馈: [{ 数量: 6 }], 会员: [{ 新会员卡: 6 }], 评价任务: [{ 已开始: 6 }],
       经营者填报: [
-        { 数值: 300, 单位: "元", 来源: "商家估算", 开始: "2026-12-06T16:00:00.000Z", 结束: "2026-12-07T12:00:00.000Z" },
-        { 数值: 500, 单位: "元", 来源: "按记录填报", 开始: "2026-12-06T16:00:00.000Z", 结束: asOf },
+        { 数值: 300, 单位: "元", 来源: "商家估算", 开始: "2026-12-07T00:00:00.000+08:00", 结束: "2026-12-07T20:00:00.000+08:00" },
+        { 数值: 500, 单位: "元", 来源: "按记录填报", 开始: "2026-12-07T00:00:00.000+08:00", 结束: "2026-12-08T11:04:00.000+08:00" },
       ],
     } });
   },

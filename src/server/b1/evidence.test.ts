@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { diagnosisWindows, formatDiagnosisWindow } from "@/domain/b1/evidence";
+import { businessTimestamp, businessWindow, diagnosisWindows, formatDiagnosisWindow } from "@/domain/b1/evidence";
 import { memberRules } from "@/domain/a3/member";
 import { memberAtPoint } from "@/server/a3/members";
 import { createShop, saveShop, withShopDb } from "@/server/shops/store";
@@ -24,6 +24,22 @@ afterEach(() => {
 
 const anchor = new Date("2026-12-08T04:00:00.000Z");
 const start = "2026-12-06T16:00:00.000Z";
+
+it("工具参考区间使用北京时间，跨周零点与尚未结束的当天仍对应原始查询时刻",
+  /** 原始端点供快照查询，投影端点可直接用于精确复查，带偏移量的时刻不会重复加八小时。 */
+  (): void => {
+    const asOf = new Date("2026-12-28T12:09:46.123Z");
+    const { current } = diagnosisWindows("week", asOf);
+    const range = businessWindow(current);
+    expect(range).toEqual({ 开始: "2026-12-28T00:00:00.000+08:00", 结束: "2026-12-28T20:09:46.123+08:00" });
+    expect(current).toMatchObject({ start: "2026-12-27T16:00:00.000Z", end: asOf.toISOString() });
+    expect(Date.parse(range.开始)).toBe(Date.parse(current.start));
+    expect(Date.parse(range.结束)).toBe(asOf.getTime());
+    expect(businessTimestamp(range.结束)).toBe(range.结束);
+    expect(formatDiagnosisWindow({ start: range.开始, end: range.结束 }))
+      .toBe("2026/12/28 00:00:00 起，至 2026/12/28 20:09:46.123 之前");
+  },
+);
 
 it("上海周一开始，进行中的本周与前周同星期同时刻比较，上周只与整周比较", () => {
   expect(diagnosisWindows("week", anchor)).toMatchObject({

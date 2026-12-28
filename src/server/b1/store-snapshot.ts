@@ -75,6 +75,7 @@ export function result(
   data: unknown,
   limitations: string[],
   coverage?: object,
+  truncated?: boolean,
 ): string {
-  return JSON.stringify({ status, summary, data, limitations, coverage });
+  return JSON.stringify({ status, summary, data, limitations, coverage, truncated });
 }

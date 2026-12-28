@@ -30,7 +30,9 @@ const binary = process.env.B1_CODEX_BINARY;
 const owner = "worker-fixture";
 const asOf = "2025-01-08T03:04:00.000Z";
 
-it.skipIf(!binary).each(["回执丢失", "仅选文件", "接收方不符", "追问", "主动停止", "停止后迟到", "租约失效", "服务退出"])("真实工作进程、沙箱和业务路由 · %s",
+it.skipIf(!binary).each([
+  "回执丢失", "仅选文件", "接收方不符", "追问", "追问后主动关流", "追问前断流", "主动停止", "停止后迟到", "租约失效", "服务退出",
+])("真实工作进程、沙箱和业务路由 · %s",
   /** 对照数据库中的填报、工具授权和持久化事件，验证重传、等待与运行中停止都能收尾。 */
   async (scenario: string): Promise<void> => {
     if (!binary) throw new Error("需提供隔离进程的程序路径");
@@ -40,7 +42,9 @@ it.skipIf(!binary).each(["回执丢失", "仅选文件", "接收方不符", "追
     const requests: string[] = [], reports: string[] = [], failures: unknown[] = [], tasks: Promise<void>[] = [];
     let started: string | undefined, retried = false, access = "", ticket = "", runId = "", shop = "", calls = 0;
     const dispatched = Promise.withResolvers<void>(), disconnected = Promise.withResolvers<void>();
-    const answer = "本期营业额为 1736 元。";
+    const available = Promise.withResolvers<void>();
+    let attempt: number | undefined, waitingConfirmed = false;
+    const answer = "本期营业额为 1736 元。需要继续核对上期吗？";
     const draftId = randomUUID();
     let orders = "";
 
@@ -88,10 +92,17 @@ it.skipIf(!binary).each(["回执丢失", "仅选文件", "接收方不符", "追
             );
           }
           dispatched.resolve();
-        } else if (scenario === "追问") {
+        } else if (scenario === "追问" || scenario === "追问后主动关流" || scenario === "追问前断流") {
+          const stream = scenario === "追问前断流" ? "dropBeforeCall" : scenario === "追问后主动关流" ? "holdAfterCall" : "complete";
+          if (scenario === "追问后主动关流") {
+            response.once("close",
+              /** 仅在同一次尝试已提交等待且上游仍未写完时，记录工作进程主动关闭连接。 */
+              (): void => { if (waitingConfirmed && !response.writableFinished) disconnected.resolve(); },
+            );
+          }
           respond(response, true, clarificationTool, {
-            title: "需要核对比较范围", questions: [{ question: "哪天开始？", choices: [], multiSelect: false }],
-          });
+            title: "需要核对营业额口径", questions: [{ question: "填报时扣除了退款吗？", choices: [], multiSelect: false }],
+          }, undefined, "c", stream);
         } else if (scenario === "停止后迟到" && requests.length === 2) {
           // 工具已经返回，第二次模型请求仍在途。先提交停止，再让上游发回完整正文。
           expect(stopChatRun(owner, shop, runId).status).toBe("stopping");
@@ -109,10 +120,13 @@ it.skipIf(!binary).each(["回执丢失", "仅选文件", "接收方不符", "追
       if (path === "/api/internal/b1/execution") {
         if (headers.has(storeToolHeader)) throw new Error("运行调度不应收到工具凭证");
         const command = executionRequest.parse(JSON.parse(body));
+        // 再次领取证明执行槽已自行结束上轮，避免测试发出的 SIGTERM 掩盖迟到请求。
+        if (command.op === "claim" && attempt !== undefined) available.resolve();
         reply = await execute(request);
         if (command.op === "report") {
           ticket = command.ticket;
           reports.push(command.event.kind);
+          if (command.event.kind === "started" && reply.ok && command.runId === runId) attempt = command.attempt;
           if (scenario === "回执丢失" && command.event.kind === "started" && reply.ok) {
             if (!started) {
               started = body;
@@ -128,8 +142,18 @@ it.skipIf(!binary).each(["回执丢失", "仅选文件", "接收方不符", "追
         if (!access || headers.has("authorization") || body.includes(token) || (ticket && body.includes(ticket))) {
           throw new Error("经营凭证隔离失败");
         }
-        if (body.includes('"tools/call"')) calls++;
+        const called = body.includes('"tools/call"');
+        if (called) calls++;
         reply = await tools(request);
+        if (scenario === "追问后主动关流" && called && reply.ok) {
+          waitingConfirmed = withShopDb(
+            /** 在返回工具回执前读取已提交的状态，排除其他轮次或旧租约的等待事件。 */
+            (db: DatabaseSync): boolean => {
+              const current = readRun(db, runId);
+              return current.attempt === attempt && current.status === "waiting";
+            },
+          );
+        }
       } else throw new Error("发现非预期的出站请求");
       response.writeHead(reply.status, Object.fromEntries(reply.headers));
       response.end(Buffer.from(await reply.arrayBuffer()));
@@ -152,7 +176,8 @@ it.skipIf(!binary).each(["回执丢失", "仅选文件", "接收方不符", "追
       vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
       shop = createShop(owner, { name: "云杉茶馆", category: "restaurant" }).merchant.id;
       seedSupplement(shop, "week", asOf, {
-        scope: "全店", estimated: false, saveToShop: true, metrics: [{ label: "营业额", unit: "元", current: 1736 }],
+        scope: "全店", estimated: false, saveToShop: true,
+        metrics: [{ label: scenario === "仅选文件" ? "店内私有指标甲" : "营业额", unit: "元", current: 1736 }],
       });
       const requestId = randomUUID();
       await once(server.listen(0, "127.0.0.1"), "listening");
@@ -202,7 +227,10 @@ it.skipIf(!binary).each(["回执丢失", "仅选文件", "接收方不符", "追
           worker.kill("SIGTERM");
         }
         events = await runEvents(owner, shop, runId, 0, AbortSignal.timeout(12000)).text();
-        if (scenario === "主动停止" || scenario === "租约失效" || scenario === "服务退出") {
+        if (scenario === "追问后主动关流") {
+          const closed = Promise.all([disconnected.promise, available.promise]);
+          expect(await Promise.race([closed, delay(4000, "超时", { ref: false })])).not.toBe("超时");
+        } else if (scenario === "主动停止" || scenario === "租约失效" || scenario === "服务退出") {
           const closed = await Promise.race([disconnected.promise, delay(4000, "超时", { ref: false })]);
           expect(closed).toBeUndefined();
         }
@@ -236,6 +264,7 @@ it.skipIf(!binary).each(["回执丢失", "仅选文件", "接收方不符", "追
         expect(events).toContain('"type":"source"');
         expect(events).toContain('"type":"delta","text":"' + answer + '"');
         expect(events).toContain('"type":"done","text":"' + answer + '"');
+        expect(events).not.toContain('"type":"clarification"');
         const totals = withShopDb(
           /** 读取当前运行的累计用量，排除把逐次累计值再次相加的错误。 */
           (db: DatabaseSync): unknown => db.prepare("SELECT input_tokens,output_tokens FROM b1_runs WHERE id=?").get(runId),
@@ -247,7 +276,8 @@ it.skipIf(!binary).each(["回执丢失", "仅选文件", "接收方不符", "追
         expect(calls).toBe(3);
         for (const body of requests) {
           expect(body).toContain("门店.png");
-          expect(body).not.toMatch(/input_image|data:image|未授权图像内容|模拟私人字段甲|inspect_field_photo|get_business_records/);
+          expect(body).not.toMatch(/input_image|data:image|未授权图像内容|模拟私人字段甲|inspect_field_photo/);
+          expect(body).not.toMatch(/店内私有指标甲|get_store_overview|get_business_records/);
         }
         expect(requests[2]).toContain("联系备注");
         expect(requests[2]).not.toContain("89654");
@@ -259,13 +289,22 @@ it.skipIf(!binary).each(["回执丢失", "仅选文件", "接收方不符", "追
         expect(stored?.status).toBe("failed");
         expect(reports).toEqual(["failed"]);
         expect(events).toContain("processor_changed");
-      } else if (scenario === "追问") {
+      } else if (scenario === "追问" || scenario === "追问后主动关流") {
         expect(requests).toHaveLength(1);
         expect(calls).toBe(1);
         expect(stored?.status).toBe("waiting");
-        expect(events).toContain("哪天开始？");
+        expect(events).toContain("填报时扣除了退款吗？");
+        expect(events.match(/"type":"clarification"/g)).toHaveLength(1);
+        expect(events).not.toMatch(/"type":"(error|answer|done)"/);
         expect(reports).not.toContain("done");
         expect(reports).not.toContain("failed");
+      } else if (scenario === "追问前断流") {
+        expect(requests).toHaveLength(1);
+        expect(calls).toBe(0);
+        expect(stored?.status).toBe("failed");
+        expect(reports).toEqual(["started", "failed"]);
+        expect(events).toContain('"code":"runtime"');
+        expect(events).not.toMatch(/"type":"(clarification|answer|done)"/);
       } else if (scenario === "主动停止") {
         expect(requests).toHaveLength(1);
         expect(calls).toBe(0);

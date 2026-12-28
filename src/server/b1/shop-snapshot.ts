@@ -35,6 +35,9 @@ export function createSnapshotTables(target: DatabaseSync, grouped: boolean): vo
     const prefix = !grouped ? "" : table === "store_profile" ? "scope_key TEXT NOT NULL, " : "shop_id TEXT NOT NULL, ";
     target.exec(`CREATE TABLE IF NOT EXISTS main.${table} (${prefix}${fields})`);
   }
+  // 概况按授权门店和截止时间读取最近填报，翻页不对全店历史重复排序。
+  target.exec(`CREATE INDEX IF NOT EXISTS main.measure_periods ON merchant_measures(
+    ${grouped ? "shop_id," : ""}ends_at_utc DESC, starts_at_utc DESC)`);
 }
 
 /** 按本店标定导出完整区间的观测，来源不可用时回滚部分结果并标明缺测。 */
@@ -182,5 +185,4 @@ export function fillShopSnapshot(source: DatabaseSync, target: DatabaseSync, roo
       measures.run(row.window, row.period, row.start, row.end, row.scope, row.label, row.amount, row.unit, row.quality);
     }
   }
-  coverage.run("merchant_measures", Number(names.has("b1_inputs") || names.has("b1_chat_measures")));
 }

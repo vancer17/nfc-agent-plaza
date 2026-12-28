@@ -2,6 +2,7 @@
 import "server-only";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { businessTimestamp } from "@/domain/b1/evidence";
 import { mapEvidenceForHistory, type B1MapResult, type MapReference } from "@/domain/b1/map-investigation";
 import { ShopError } from "@/server/shops/http";
 import { requireOwnedShop, withShopDb } from "@/server/shops/store";
@@ -83,6 +84,7 @@ async function investigate(
 /** 商户保留完整点位和路线，模型仅取有界样本及整批计数，商业详情不进入历史记录。 */
 function mapResult(result: B1MapResult): FieldResult {
   const { notes, route, places, ...facts } = result;
+  const observedAt = businessTimestamp(result.observedAt);
   const limitations = [...notes];
   const sample = places.slice(0, 12);
   if (sample.length < places.length) limitations.push("仅列出前 12 个点位，数量口径见整批计数。");
@@ -93,10 +95,10 @@ function mapResult(result: B1MapResult): FieldResult {
   return {
     status, truncated,
     coverage: { totalPlaces: result.counts?.unique ?? null, returnedPlaces: sample.length,
-      source: result.source, observedAt: result.observedAt },
+      source: result.source, observedAt },
     evidence: mapEvidenceForHistory(result),
     summary: result.label + " · " + label + (result.source ? " · " + result.source : ""),
-    data: { ...facts, places: sample, route: route && {
+    data: { ...facts, observedAt, places: sample, route: route && {
       origin: route.origin, destination: route.destination, source: route.source,
       distanceMeters: route.distanceMeters, durationSeconds: route.durationSeconds,
     } },

@@ -40,6 +40,17 @@ export const diagnosisWeekMs = 7 * 86400_000;
 /** 诊断和快照采用的北京时间相对 UTC 的毫秒偏移。 */
 export const beijingOffsetMs = 8 * 3600_000;
 
+/** 将系统已确认的时刻或 Unix 毫秒投影为工具可复用的北京时间，保留原时刻的毫秒精度。 */
+export function businessTimestamp(value: string | number): string {
+  const time = typeof value === "number" ? value : Date.parse(value);
+  return new Date(time + beijingOffsetMs).toISOString().slice(0, -1) + "+08:00";
+}
+
+/** 从查询端点生成经营工具与模型上下文共用的北京时间区间，仍然含起点、不含终点。 */
+export function businessWindow(range: Pick<B1Window, "start" | "end">): { 开始: string; 结束: string } {
+  return { 开始: businessTimestamp(range.start), 结束: businessTimestamp(range.end) };
+}
+
 /** 本周截至诊断时刻与上周等长区间比较；上周整周与此前整周比较。 */
 export function diagnosisWindows(period: B1Period, asOf: Date): { current: B1Window; previous: B1Window } {
   const local = new Date(asOf.getTime() + beijingOffsetMs);
@@ -65,21 +76,22 @@ const diagnosisDayFormat = new Intl.DateTimeFormat("zh-CN", {
   timeZone:"Asia/Shanghai",year:"numeric",month:"long",day:"numeric",
 });
 
+/** 将 Unix 毫秒转换为经营者可核对的北京时间，供区间标签与报告共用。 */
+export function formatDiagnosisTimestamp(time: number): string {
+  const date = new Date(time);
+  const fraction = date.getUTCMilliseconds();
+  return diagnosisTimeFormat.format(date) + (fraction ? "." + String(fraction).padStart(3, "0") : "");
+}
+
 /** 将查询用的左闭右开区间转换为经营者实际填写的北京时间和完整营业日期。 */
 export function formatDiagnosisWindow(window:Pick<B1Window,"start"|"end">):string {
   const start=Date.parse(window.start),end=Date.parse(window.end);
-  /** 将毫秒时间转换为经营者可核对的本地截止时刻。 */
-  function timestamp(time:number):string {
-    const date=new Date(time);
-    const fraction=date.getUTCMilliseconds();
-    return diagnosisTimeFormat.format(date)+(fraction?"."+String(fraction).padStart(3,"0"):"");
-  }
-  if(start===end)return "空区间（"+timestamp(start)+"，尚未累计）";
+  if(start===end)return "空区间（"+formatDiagnosisTimestamp(start)+"，尚未累计）";
   if(end<start || !Number.isFinite(start) || !Number.isFinite(end))return "时间范围无效";
   const day=86_400_000;
   if((start+beijingOffsetMs)%day===0 && (end+beijingOffsetMs)%day===0){
     const first=diagnosisDayFormat.format(start),last=diagnosisDayFormat.format(end-1);
     return first===last?first+"（全天）":first+"至"+last+"（含首尾两天）";
   }
-  return timestamp(start)+" 起，至 "+timestamp(end)+" 之前";
+  return formatDiagnosisTimestamp(start)+" 起，至 "+formatDiagnosisTimestamp(end)+" 之前";
 }

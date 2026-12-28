@@ -176,7 +176,7 @@ export function trafficSummary(db: DatabaseSync, shops: ReadonlyMap<string, stri
     }
     data.push({ 门店: shop, 区域: label, ...zoneMetrics(current), 状态: trafficQuality(current) === "ok" ? "ready" : "partial", 按小时: hourly });
   }
-  const summary = data.length ? "观察到 " + data.length + " 个区域在" + formatDiagnosisWindow(window) + "的在场情况。"
+  const summary = data.length ? "观察到 " + data.length + " 个区域在北京时间" + formatDiagnosisWindow(window) + "的在场情况。"
     : "该时段没有可用的店内区域客流记录。";
   return result(status, summary, data, [...limitations, trafficNote], coverage);
 }

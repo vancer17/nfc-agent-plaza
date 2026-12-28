@@ -3,12 +3,12 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { diagnosisWindows, type B1Window } from "@/domain/b1/evidence";
+import { businessTimestamp, diagnosisWindows, type B1Window } from "@/domain/b1/evidence";
 import { executionLimits } from "@/domain/b1/execution";
 import { workspaceMimes } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
 import { withShopDb } from "@/server/shops/store";
-import { askSchema, contextSchema, createClarification } from "./chat-input";
+import { askSchema, contextSchema, createClarification, hasSelectedTable } from "./chat-input";
 import { digest, finish, publish, writeChat, type Run } from "./chat-store";
 import { aggregateDatasetSchema, comparePeriodsSchema, describeDatasetSchema } from "./dataset";
 import { datasetDefaults, datasetResultSchema } from "./dataset-schema";
@@ -52,12 +52,7 @@ export function toolScope(token: string): ToolScope {
       const run = authorizedRun(db, token, true);
       const input = contextSchema.parse(JSON.parse(run.input));
       const store = input.evidenceScope === "store", single = !isGroupScope(run.scope);
-      let tables = single && store;
-      if (!store) {
-        for (const file of runFiles(db, run.owner, run.scope, run.session, run.turn_id)) {
-          tables ||= file.mime === workspaceMimes[".csv"] || file.mime === workspaceMimes[".xlsx"];
-        }
-      }
+      const tables = single && (store || hasSelectedTable(runFiles(db, run.owner, run.scope, run.session, run.turn_id)));
       return { store, single, tables, skip: input.skip, proposals: store && single && !input.skip && !input.attachmentsOnly };
     },
   );
@@ -80,7 +75,9 @@ export type RunTool = { name: string } & (
 );
 
 const container = z.union([z.array(z.unknown()), z.record(z.string(), z.unknown())]);
-const storeResult = datasetResultSchema.extend({ data: container, coverage: container.optional(), truncated: z.boolean().default(false) });
+const storeResult = datasetResultSchema.extend({
+  data: container, coverage: datasetResultSchema.shape.coverage.optional(), truncated: z.boolean().default(false),
+});
 
 /** 固定工具和不可变参数决定同轮复用键。将默认窗口与可省参数显式化，避免重复计算。 */
 function parameters(run: Run, tool: RunTool): object {
@@ -137,7 +134,7 @@ async function compute(token: string, run: Run, tool: RunTool, signal: AbortSign
     await prepareSnapshot(run, signal);
     signal.throwIfAborted();
     const result = storeResult.parse(JSON.parse(tool.execute()));
-    const coverage = result.coverage ?? { asOf: run.as_of };
+    const coverage = { ...result.coverage, 时区: "北京时间", asOf: businessTimestamp(run.as_of) };
     /** 原有经营快照回执补齐当前轮次的可核验结果编号。 */
     return (db: DatabaseSync, current: Run): string =>
       saveResult(db, current, tool.operation, name, args, { files: [], result: { ...result, coverage } });

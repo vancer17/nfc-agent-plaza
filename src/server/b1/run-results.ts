@@ -3,13 +3,14 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import type { ChatSource, FieldEvidence } from "@/domain/b1/chat";
+import { businessTimestamp } from "@/domain/b1/evidence";
 import { executionLimits } from "@/domain/b1/execution";
 import { ShopError } from "@/server/shops/http";
 import { digest, exchange, publish, type Run } from "./chat-store";
 import { datasetRef, fileRef, readFileMeta, type FileRef, type Material } from "./run-materials";
 
-/** 缓存与归档共用口径版本。字段目录取消默认样本后，不得命中仍包含整行样本的旧回执。 */
-export const analysisRevision = 2;
+/** 缓存与归档共用口径版本。新版提供实际填报区间与北京时间，避免命中旧的门店可用性回执。 */
+export const analysisRevision = 3;
 /** 模型只能引用本轮工具返回过的实读文件或有效计算结果。 */
 export const citeSchema = z.strictObject({
   ids: z.array(z.uuid()).min(1).max(executionLimits.tools).describe("支撑本次回答的 resultId 或已读取正文的文件版本 id。"),
@@ -136,7 +137,8 @@ export function saveResult(
       .run(page.datasetId, run.id, file.fileId, file.version, page.sheet);
   }
   const sourceRefs = files.length || !persistent ? files : evidence ? [{ evidenceId: resultId }] :
-    operation === "supplement" ? [{ supplement: run.turn_id }] : [{ snapshot: digest(run.id + "-" + run.attempt), asOf: run.as_of }];
+    operation === "supplement" ? [{ supplement: run.turn_id }] :
+      [{ snapshot: digest(run.id + "-" + run.attempt), asOf: businessTimestamp(run.as_of) }];
   const text = JSON.stringify({ ...result, sourceRefs, resultId });
   if (resultId) {
     // 商业地点的评分、人均与营业时间只允许当轮查阅。持久化结果与历史共用同一份受限投影。

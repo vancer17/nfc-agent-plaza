@@ -186,7 +186,7 @@ it("全窗按有效秒数加权，改名后仍只比较双方均完整的五分�
     insertTraffic(db, null, "2026-12-08T03:00:00.000Z", 99, false);
     insertTraffic(db, null, "2026-12-01T03:00:00.000Z", 99, false);
     expect(JSON.parse(storeOverview(token))).toMatchObject({ data: {
-      统计截止时间: asOf, 可用数据: [{ 监控记录范围: { 结束: "2026-12-06T17:05:00.000Z" } }],
+      统计截止时间: "2026-12-08T11:04:00.000+08:00", 可用数据: [{ 监控记录范围: { 结束: "2026-12-07T01:05:00.000+08:00" } }],
     } });
     db.prepare("UPDATE zone_occupancy_5m SET camera_name='旧称',zone_label='旧区域名' WHERE start_utc<?").run(current.start);
     expect(trafficRows(trafficSummary(token, {}))).toMatchObject([{
@@ -288,14 +288,25 @@ it("跨店工具按门店分别返回，门店重名后各项经营结果仍可�
       expect.objectContaining({ 门店: "二号店", 区域: "二号店 · 入口机位 · 内区左", 平均在场人数: 4 }),
     ]));
     db.exec("UPDATE store_profile SET shop_name='分店'");
+    const saved = db.prepare("INSERT INTO merchant_measures VALUES (?,?,?,?,?,?,?,?,?,?)");
+    saved.run(ids[0], "week", "current", windows.current.start, asOf, "全店", "营业额", 0, "元", "按记录填报");
+    saved.run(ids[1], "week", "current", windows.current.start, "2026-12-08T03:04:00.001Z", "全店", "未来专用", 99, "元", "商家估算");
     const names = [{ 门店: "分店" }, { 门店: "分店（同名 2）" }];
-    expect(JSON.parse(storeOverview(access))).toMatchObject({ data: { 门店: names, 可用数据: names } });
+    const overview = storeOverview(access);
+    expect(overview).not.toContain("未来专用");
+    expect(JSON.parse(overview)).toMatchObject({ data: { 门店: names, 可用数据: [
+      { ...names[0], 数据项: expect.arrayContaining([{ 名称: "经营者填报数据", 可用: true }]), 填报区间: [{ 指标: "营业额", 本期: "完整落入" }] },
+      { ...names[1], 数据项: expect.arrayContaining([{ 名称: "经营者填报数据", 可用: false }]), 填报区间: [] },
+    ] } });
     expect(JSON.parse(trafficSummary(access, {}))).toMatchObject({ data: names, coverage: { 门店: names } });
     const tasks = [];
     for (const [i, id] of ids.entries()) {
       tasks.push({ ...names[i], 已开始: id === first ? 2 : 4, 已提交评价: id === first ? 2 : 0 });
     }
-    expect(JSON.parse(businessRecords(access, {}))).toMatchObject({ data: { 评价任务: tasks }, coverage: { 门店: names } });
+    expect(JSON.parse(businessRecords(access, {}))).toMatchObject({
+      data: { 评价任务: tasks, 经营者填报: [{ ...names[0], 数值: 0 }] },
+      coverage: { 门店: [{ ...names[0], 经营者填报: "有完整落入的填报" }, { ...names[1], 经营者填报: "截止前未见有效填报" }] },
+    });
     /** 复用未过期的凭证核对快照自身的绑定和门店集合。 */
     const read = (): string => storeOverview(access);
     db.exec("UPDATE store_profile SET scope_key='another'");

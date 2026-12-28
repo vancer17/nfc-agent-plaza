@@ -3,7 +3,7 @@
  * 原始表头、维度值、状态文本和外部输入均不参与 SQL 生成。
  */
 import { z } from "zod";
-import { beijingOffsetMs, formatDiagnosisWindow, type B1Window } from "../../domain/b1/evidence.ts";
+import { beijingOffsetMs, businessTimestamp, formatDiagnosisWindow, type B1Window } from "../../domain/b1/evidence.ts";
 import type { SheetCell } from "../../domain/b1/workbook.ts";
 import {
   aggregateDatasetSchema, comparePeriodsSchema, describeDatasetSchema, datasetDefaults, DatasetError, datasetLimits, datasetLines,
@@ -333,9 +333,9 @@ async function calculate(headers: string[], rows: SheetCell[][], query: Query, c
   return result;
 }
 
-/** 返回实际纳入的 UTC 边界，空窗口显式标记为不可用。 */
+/** 将实际纳入的区间投影到北京时间，空窗口显式标记为不可用。 */
 function display(range: WindowBounds): Pick<B1Window, "start" | "end"> | null {
-  return range.start === range.end ? null : { start: new Date(range.start).toISOString(), end: new Date(range.end).toISOString() };
+  return range.start === range.end ? null : { start: businessTimestamp(range.start), end: businessTimestamp(range.end) };
 }
 
 /** 解码获准的一页，字段描述与实际计算都使用完整行集，禁止将样本当作查询源。 */

@@ -1,7 +1,7 @@
 /** B1 补录在受理事务中生成本轮依据。仅明确勾选的数值进入经营资料，模型无权替商户写入。 */
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { diagnosisWindows, type B1Period } from "@/domain/b1/evidence";
+import { businessWindow, diagnosisWindows, type B1Period } from "@/domain/b1/evidence";
 import { supplementDefinition, type Supplement } from "@/domain/b1/supplement";
 import { ShopError } from "@/server/shops/http";
 
@@ -17,6 +17,8 @@ export const supplementEntriesSchema = z.array(z.object({
   ]),
 })).min(1);
 type Measure = z.infer<typeof supplementEntriesSchema>[number];
+/** 已实际补录的期次与受理时对应的时段，缺少某期时不推断该期数值。 */
+type FilledPeriods = Partial<Record<Measure["期次"], ReturnType<typeof businessWindow>>>;
 
 const stored = z.object({
   resultId: z.uuid(), summary: z.string(), data: z.object({ 经营者填报: supplementEntriesSchema }),
@@ -25,15 +27,20 @@ const stored = z.object({
 /** 临时线程复用本轮结果编号。相同的范围、填报质量和统计窗口只提供一次，保留空缺与零的区别。 */
 export function supplementPrompt(db: DatabaseSync, runId: string): {
   resultId: string; 范围: string; 来源: string; 保存状态: string;
+  填报区间: FilledPeriods;
   填报: Pick<Measure, "期次" | "指标" | "数值" | "单位">[];
 } | undefined {
   const row = db.prepare("SELECT receipt FROM b1_run_results WHERE run=? AND operation='supplement'").get(runId);
   if (!row) return;
   const { resultId, summary, data } = stored.parse(JSON.parse(String(row.receipt)));
   const [{ 范围, 来源 }] = data.经营者填报;
+  const 填报区间: FilledPeriods = {};
   const 填报 = [];
-  for (const { 期次, 指标, 数值, 单位 } of data.经营者填报) 填报.push({ 期次, 指标, 数值, 单位 });
-  return { resultId, 范围, 来源, 保存状态: summary, 填报 };
+  for (const { 期次, 指标, 数值, 单位, 开始, 结束 } of data.经营者填报) {
+    填报区间[期次] ??= businessWindow({ start: 开始, end: 结束 });
+    填报.push({ 期次, 指标, 数值, 单位 });
+  }
+  return { resultId, 范围, 来源, 保存状态: summary, 填报区间, 填报 };
 }
 
 /** 本轮请求编号防重放。同一口径只更新明确填写的那一期，发生单位冲突时整个受理事务回滚。 */
@@ -63,7 +70,10 @@ export function merchantSupplement(
       const { start, end } = windows[side];
       if (start >= end) throw new ShopError(422, "该期尚无可填报的时间范围。");
       write?.run(shop, key, detail.scope, label, side, start, end, amount, unit, quality);
-      entries.push({ 期次: side === "current" ? "本期" : "上期", 门店: "本店", 范围: detail.scope, 指标: label, 数值: amount, 单位: unit, 来源: quality, 开始: start, 结束: end });
+      entries.push({
+        期次: side === "current" ? "本期" : "上期", 门店: "本店", 范围: detail.scope, 指标: label, 数值: amount,
+        单位: unit, 来源: quality, ...businessWindow(windows[side]),
+      });
     }
   }
   return entries;

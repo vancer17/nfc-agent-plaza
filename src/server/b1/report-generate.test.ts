@@ -20,10 +20,10 @@ const title = "预约与经营周报";
 const windows = diagnosisWindows("lastWeek", new Date("2026-12-08T11:00:00Z"));
 
 /** 生成与登记结构相同的经营回执，原始量不通过报表工具参数传递。 */
-function source(operation: string, data: object): ReportSource {
+function source(operation: string, data: object, coverage: object = {}): ReportSource {
   const id = randomUUID();
   const receipt = JSON.stringify({ resultId: id, data, status: "ready", summary: "本轮统计。",
-    coverage: {}, limitations: [], truncated: false, sourceRefs: [{ snapshot: "仅供内部核验" }] });
+    coverage, limitations: [], truncated: false, sourceRefs: [{ snapshot: "仅供内部核验" }] });
   return { id, operation, receipt, parameters: "{}" };
 }
 
@@ -99,6 +99,75 @@ it("经营记录按真实行集分表，隔离 HTML、公式和内部标识，�
     expect(book.getWorksheet("评价任务")?.getCell("D2").value).toBeNull();
     const repaired = await generateReport(input, [record], signal);
     expect(report.workbook.equals(repaired.workbook ?? Buffer.alloc(0))).toBe(true);
+  },
+);
+
+it("经营报告和工作簿按北京时间区分完整自然日与当天截止时刻，保留形似时间的用户原文",
+  /** 快照时刻、完整日与未满日的原始区间分别投影，时间精度和左闭右开口径均可复核。 */
+  async (): Promise<void> => {
+    const raw = "2026-12-27T16:00:00.000Z";
+    const current = { 开始: "2026-12-28T00:00:00.000+08:00", 结束: "2026-12-28T20:09:46.125+08:00" };
+    const day = { 开始: "2026-12-27T00:00:00.000+08:00", 结束: current.开始 };
+    const item = { 门店: "本店", 指标: "营业额", 单位: "元", 范围: raw, 来源: "按记录填报" };
+    const store = source("get_store_overview", {
+      门店: [{ 门店: "本店", 快照生成时间: raw }], 统计截止时间: current.结束,
+    }, { 时区: "北京时间" });
+    const record = source("get_business_records", {
+      点位访问: [], 会员: [], 顾客反馈: [{ 门店: "本店", 类型: "建议", 数量: 2 }], 评价任务: [],
+      经营者填报: [{ ...item, ...day, 数值: 20 }, { ...item, ...current, 数值: 0 }],
+    }, { 时区: "北京时间", 按日汇总: day, 点位访问: { 开始: day.开始, 结束: "2026-12-28T20:00:00.000+08:00" },
+      查询时段: { 开始: day.开始, 结束: current.结束 } });
+    const input = { title, sections: [{ resultId: store.id }, { resultId: record.id }] };
+    const report = await generateReport(input, [store, record], signal);
+    const html = report.html.toString();
+    expect(html).toContain("快照生成时间（北京时间）");
+    expect(html).toContain("按日汇总　2026年12月27日（全天）");
+    expect(html).not.toContain("点位访问");
+    expect(html).toContain("2026/12/28 00:00:00 起，至 2026/12/28 20:09:46.125 之前");
+    expect(html).not.toContain("2026年12月28日（全天）");
+    if (!report.workbook) throw new Error("缺少明细工作簿");
+    const book = new ExcelJS.Workbook();
+    await book.xlsx.load(new Uint8Array(report.workbook).buffer);
+    expect(book.getWorksheet("门店概况")?.getCell("D2").value).toBe("2026/12/28 00:00:00");
+    const sheet = book.getWorksheet("经营者填报");
+    expect(sheet?.getCell("G1").value).toBe("统计时段（北京时间）");
+    expect(sheet?.getCell("G2").value).toBe("2026年12月27日（全天）");
+    expect(sheet?.getCell("G3").value).toBe("2026/12/28 00:00:00 起，至 2026/12/28 20:09:46.125 之前");
+    expect(sheet?.getCell("E2").value).toBe(raw);
+    expect(sheet?.getCell("C3").value).toBe(0);
+  },
+);
+
+it("不足完整小时和自然日时仅导出实际填报，未统计的来源不生成空表或零值",
+  /** 用半小时内的一笔真实零值核对报告表格，其他来源无法统计不影响经营者填报。 */
+  async (): Promise<void> => {
+    const range = { 开始: "2026-12-28T00:00:00.000+08:00", 结束: "2026-12-28T00:30:00.000+08:00" };
+    const record = source("get_business_records", {
+      点位访问: null, 会员: null, 顾客反馈: null, 评价任务: null,
+      经营者填报: [{ ...range, 门店: "本店", 指标: "营业额", 单位: "元", 范围: "全店", 来源: "按记录填报", 数值: 0 }],
+    }, { 时区: "北京时间", 查询时段: range, 点位访问: null, 按日汇总: null });
+    const report = await generateReport({ title, sections: [{ resultId: record.id }] }, [record], signal);
+    expect(report.html.toString()).not.toMatch(/点位访问|顾客反馈|会员|评价任务/);
+    if (!report.workbook) throw new Error("缺少填报明细");
+    const book = new ExcelJS.Workbook();
+    await book.xlsx.load(new Uint8Array(report.workbook).buffer);
+    expect(book.worksheets).toMatchObject([{ name: "报告摘要" }, { name: "经营者填报" }]);
+    expect(book.getWorksheet("经营者填报")?.getCell("C2").value).toBe(0);
+  },
+);
+
+it("历史报告缺件按原回执保留起止两列及 UTC 原值",
+  /** 已登记报告校验原件字节，旧版范围和列结构不能按新报告展示重新排版。 */
+  async (): Promise<void> => {
+    const range = { 开始: "2026-12-27T16:00:00.000Z", 结束: "2026-12-28T12:09:46.000Z" };
+    const record = source("get_business_records", {
+      点位访问: [], 会员: [], 顾客反馈: [], 评价任务: [],
+      经营者填报: [{ 门店: "本店", 指标: "营业额", 单位: "元", 范围: "全店", 来源: "按记录填报", 数值: 5, ...range }],
+    }, { 查询时段: range });
+    const report = await generateReport({ title, sections: [{ resultId: record.id }] }, [record], signal);
+    expect(report.html.toString()).toContain("查询时段　2026/12/28 00:00:00 起，至 2026/12/28 20:09:46 之前");
+    expect(report.html.toString()).toContain("<th>开始</th><th>结束</th>");
+    expect(report.html.toString()).toContain("<td>" + range.开始 + "</td><td>" + range.结束 + "</td>");
   },
 );
 

@@ -3,6 +3,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { z } from "zod";
 import { createShop, getShop, saveShop, withShopDb } from "@/server/shops/store";
 import { fieldOwner, fieldShop, fieldUpload, finishField, lastEvidence, startField } from "@/test/run-field";
 import { groupPageScope } from "./group-scope";
@@ -64,7 +65,10 @@ it("仅按请求调查门店，详情和步行比较必须核对本轮真实供�
     await expect(invoke(job.access, { kind: "area", input: { address: "模型猜测的地址" } })).rejects.toMatchObject({ status: 422 });
     expect(calls).toHaveLength(0);
     const receipt = await invoke(job.access, { kind: "area", input: { keyword: "车站" } });
-    expect(JSON.parse(receipt)).toMatchObject({ status: "ready", data: {
+    const observedAt = z.iso.datetime({ offset: true }).parse(JSON.parse(receipt).data.observedAt);
+    expect(observedAt).toMatch(/\+08:00$/);
+    expect(lastEvidence(job)).toMatchObject({ observedAt: new Date(observedAt).toISOString() });
+    expect(JSON.parse(receipt)).toMatchObject({ status: "ready", coverage: { observedAt }, data: {
       crs: "gcj02", center: { name: "正式南门" }, places: [{ references: [ref] }],
     } });
     expect(receipt).not.toContain("fixture");

@@ -4,10 +4,11 @@
  */
 import type { ServerResponse } from "node:http";
 
-/** 写入一次模型事件流，先输出一条过程说明和工具请求，下一次才给出明确的最终回答。 */
+/** 写入一次合成模型事件流。可在工具参数到齐前断流，或在工具请求完整后等待调用方主动关流。 */
 export function respond(
   response: ServerResponse, first: boolean, toolName: string = "get_records",
   args: Record<string, unknown> = {}, answer: string = "本期预约17笔。", callId: string = "c",
+  stream: "complete" | "dropBeforeCall" | "holdAfterCall" = "complete",
 ): void {
   response.writeHead(200, { "Content-Type": "text/event-stream" });
   /** 每个事件都按真实 Responses 的命名事件与 JSON 数据行编码。 */
@@ -25,7 +26,15 @@ export function respond(
   if (first) {
     const tool = { type: "function_call", id: "f-" + callId, name: toolName, call_id: callId, arguments: JSON.stringify(args) };
     send("response.output_item.added", { output_index: 1, item: { ...tool, arguments: "" } });
+    if (stream === "dropBeforeCall") {
+      response.write(": incomplete\n\n",
+        /** 等待已生成的帧写出后断开传输，避免把未提交追问误判为正常暂停。 */
+        (): void => { response.destroy(); },
+      );
+      return;
+    }
     send("response.output_item.done", { output_index: 1, item: tool });
+    if (stream === "holdAfterCall") return;
     output.push(tool);
   }
   const usage = { input_tokens: 10, output_tokens: 5, total_tokens: 15 };

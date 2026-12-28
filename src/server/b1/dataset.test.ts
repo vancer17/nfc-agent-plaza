@@ -67,7 +67,11 @@ it("只计算指定页，按汇总分子分母计算取消率，原始增量与�
           change: 2.5, numeratorChange: 4, denominatorChange: 20 },
         groups: [{ group: { c2: "线上" }, numeratorChange: 4 }, { group: { c2: "门店" }, numeratorChange: 0 }],
       },
-      coverage: { outside: 1, included: 4, granularity: "date" },
+      coverage: {
+        outside: 1, included: 4, granularity: "date",
+        previous: { start: "2026-11-23T00:00:00.000+08:00", end: "2026-11-30T00:00:00.000+08:00" },
+        current: { start: "2026-11-30T00:00:00.000+08:00", end: "2026-12-07T00:00:00.000+08:00" },
+      },
     });
     expect(result.details?.[0]).toBe("总计　6/80（7.5%）→ 10/100（10%），变化 +2.5 个百分点");
     expect(result.summary).toContain("对比期2026年11月23日至2026年11月29日");
@@ -121,8 +125,11 @@ it("日粒度拒绝按小时折算，时刻按北京时间左闭右开纳入，�
       status: "unavailable", coverage: { current: null, included: 0 }, data: { total: null },
     });
     const times = await csv("时刻,金额（元）\n2026-12-01T00:00:00Z,0\n2026-12-01 08:45,3\n2026-12-01T09:00:00+08:00,99");
+    const sample = await queryDataset("describe_dataset", { datasetId, sampleFields: ["c1"] }, times, windows, signal);
+    expect(sample.data.sample).toEqual([{ c1: "2026-12-01T00:00:00Z" }, { c1: "2026-12-01 08:45" }, { c1: "2026-12-01T09:00:00+08:00" }]);
     expect(await queryDataset("aggregate_dataset", args, times, windows, signal)).toMatchObject({
-      status: "ready", metric: "金额（元）均值", coverage: { outside: 1, included: 2 }, data: { total: { rows: 2, value: 1.5 } },
+      status: "ready", metric: "金额（元）均值", data: { total: { rows: 2, value: 1.5 } },
+      coverage: { outside: 1, included: 2, current: { start: "2026-12-01T08:00:00.000+08:00", end: "2026-12-01T09:00:00.000+08:00" } },
     });
   }, 20000,
 );

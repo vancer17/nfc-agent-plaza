@@ -2,14 +2,16 @@
  * B1 只读经营工具。会话提供授权门店与统计截止，模型只能在范围内选择查询时间。
  * 对外时间均为左闭右开，客流和经营记录分别按自身来源的粒度核算。
  */
+import { createHmac } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { diagnosisWeekMs, diagnosisWindows, formatDiagnosisWindow, type B1Window } from "@/domain/b1/evidence";
+import { businessTimestamp, businessWindow, diagnosisWeekMs, diagnosisWindows, formatDiagnosisTimestamp, type B1Window } from "@/domain/b1/evidence";
+import { executionLimits } from "@/domain/b1/execution";
 import { trafficPeriod } from "@/domain/traffic-display";
 import { ShopError } from "@/server/shops/http";
 import type { StoreContext } from "./run-snapshot";
 import { result, shopQuery, withStoreSnapshot } from "./store-snapshot";
-import { readBusinessRecords } from "./store-records";
+import { measureIntervals, readBusinessRecords } from "./store-records";
 import * as traffic from "./store-traffic";
 
 
@@ -85,28 +87,45 @@ const labels = new Map<string, string>([
   ["member_activity", "会员入会"],
   /** 主动启动的评价任务。 */
   ["task_activity", "评价任务"],
-  /** 经营者补录的指标。 */
-  ["merchant_measures", "经营者填报数据"],
 ]);
 
-/** 返回本轮可查门店与分店数据来源。跨店只提供经营信息，不读取地址和定位资料。 */
-export function storeOverview(token: string): string {
+export const overviewSchema = z.strictObject({
+  cursor: z.string().min(1).max(96).optional().describe("概况有下一页时，原样传回本次查询返回的下一页凭据。"),
+});
+
+/** 当前尝试的独立工具密钥绑定唯一只读快照、统计截止和授权门店。位置不携带门店键或填报字段。 */
+function pageCursor(token: string, shop: number, offset: number): string {
+  const position = shop + "." + offset;
+  return position + "." + createHmac("sha256", token).update(position).digest("base64url");
+}
+
+/** 返回本轮可查门店与实际填报区间。跨店不读定位资料，按门店和店内记录位置续读。 */
+export function storeOverview(token: string, { cursor }: z.infer<typeof overviewSchema> = {}): string {
   return withStoreSnapshot(token,
     /** 从已核对归属的快照读取概况，分别标注会话截止与快照生成时刻。 */
     (db: DatabaseSync, shops: ReadonlyMap<string, string>, context: StoreContext): string => {
       const windows = diagnosisWindows(context.period, new Date(context.asOf));
+      const [firstShop, skip] = cursor ? cursor.split(".").map(Number) : [0, 0];
+      if (cursor !== undefined && cursor !== pageCursor(token, firstShop, skip)) {
+        throw new ShopError(422, "概况续页凭据无效，请使用本轮返回的下一页凭据。");
+      }
       const profiles = [], available = [];
+      // 单页限制查询条数，按 UTF-8 实际开销给摘要、区间、凭据与回执元信息预留空间。
+      let remaining = executionLimits.receiptBytes - 2048, rows = 40;
+      let next: string | undefined, monitored = false, index = -1;
       const address = context.groupKey === undefined ? ",registered_address" : "";
       const profile = db.prepare("SELECT category,business_hours,refreshed_at_utc" + address + " FROM store_profile WHERE shop_id=?");
       const latestStart = new Date(Date.parse(context.asOf) - trafficPeriod * 1000).toISOString();
-      let hasTraffic = false;
       for (const [id, name] of shops) {
+        index++;
+        if (index < firstShop) continue;
+        const offset = index === firstShop ? skip : 0;
         const info = profile.get(id);
         if (!info) throw new ShopError(409, "门店范围已变化，请刷新后重试。");
-        profiles.push({
-          门店: name, 业态: info.category, 营业时间: info.business_hours, 快照生成时间: info.refreshed_at_utc,
+        const details = {
+          门店: name, 业态: info.category, 营业时间: info.business_hours, 快照生成时间: businessTimestamp(String(info.refreshed_at_utc)),
           ...(context.groupKey === undefined ? { 地址: info.registered_address } : {}),
-        });
+        };
         const sources = [];
         for (const row of shopQuery(db, "coverage", id, "source_name,available", "1")) {
           const label = labels.get(String(row.source_name));
@@ -120,15 +139,45 @@ export function storeOverview(token: string): string {
             if (row.last && (!last || String(row.last) > last)) last = String(row.last);
           }
         }
-        const range = first && last ? { 开始: first, 结束: new Date(Date.parse(last) + trafficPeriod * 1000).toISOString() } : null;
-        hasTraffic ||= range !== null;
-        available.push({ 门店: name, 数据项: sources, 监控记录范围: range });
+        const range = first && last ? {
+          开始: businessTimestamp(first), 结束: businessTimestamp(Date.parse(last) + trafficPeriod * 1000),
+        } : null;
+        const saved = { 名称: "经营者填报数据", 可用: false };
+        sources.push(saved);
+        const store = { 门店: name, 数据项: sources, 监控记录范围: range };
+        remaining -= Buffer.byteLength(JSON.stringify([details, store])) + 32;
+        if (remaining <= 0 || !rows) {
+          next = pageCursor(token, index, offset);
+          break;
+        }
+        const intervals = [];
+        for (const interval of measureIntervals(db, id, context.asOf, windows, offset, rows + 1)) {
+          remaining -= Buffer.byteLength(JSON.stringify(interval)) + 1;
+          if (remaining < 0 || !rows) {
+            next = pageCursor(token, index, offset + intervals.length);
+            break;
+          }
+          intervals.push(interval);
+          rows--;
+        }
+        if (next && !intervals.length) break;
+        saved.可用 = intervals.length > 0;
+        monitored ||= range !== null;
+        profiles.push(details);
+        available.push({ ...store, 填报区间: intervals });
+        if (next) break;
       }
-      return result("ready", "可查看 " + shops.size + " 家门店的经营信息，当前门店为" +
-        [...shops.values()].join("、") + "。统计时段为" + formatDiagnosisWindow(windows.current) + "。", {
-        门店: profiles, 统计截止时间: context.asOf, 可用数据: available,
-        经营时段: { 本期: formatDiagnosisWindow(windows.current), 对比期: formatDiagnosisWindow(windows.previous) },
-      }, [hasTraffic ? "监控记录起止不代表连续采集，各店以实际观测为准。" : "当前没有可用的监控汇总记录。"]);
+      if (!profiles.length) throw new ShopError(413, "单项门店概况过长，无法返回。");
+      const limitations = ["填报区间按结束时间倒序列示，重叠或口径不同的记录不能直接合并。"];
+      limitations.push(monitored ? "监控记录起止不代表连续采集。" : "本页门店在统计截止前没有可用的监控汇总记录。");
+      const truncated = Boolean(cursor || next);
+      if (truncated) limitations.push(next ? "本页只展示部分目录，后面还有记录。" : "这是最后一页，前页的目录未重复列出。");
+      const cutoff = businessTimestamp(context.asOf);
+      const scope = shops.size === 1 ? profiles[0].门店 : "获准查看 " + shops.size + " 家门店，本页列出 " + profiles.length + " 家";
+      return result(truncated ? "partial" : "ready", scope + "。统计截止（北京时间）" + formatDiagnosisTimestamp(Date.parse(context.asOf)) + "。", {
+        门店: profiles, 统计截止时间: cutoff, 可用数据: available, 下一页: next,
+        工具默认区间: { 本期: businessWindow(windows.current), 对比期: businessWindow(windows.previous) },
+      }, limitations, undefined, truncated);
     },
   );
 }
@@ -167,6 +216,6 @@ export function businessRecords(token: string, input: z.infer<typeof timeRangeSc
   return withStoreSnapshot(token,
     /** 在当前读事务内按规范化时段筛选经营来源。 */
     (db: DatabaseSync, shops: ReadonlyMap<string, string>, context: StoreContext): string =>
-      readBusinessRecords(db, shops, resolveRange(input, context)),
+      readBusinessRecords(db, shops, resolveRange(input, context), context.asOf),
   );
 }

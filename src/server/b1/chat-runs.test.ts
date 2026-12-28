@@ -19,7 +19,7 @@ import { POST, GET } from "@/app/api/merchant/shops/[id]/diagnosis/chat/runs/rou
 import { DELETE } from "@/app/api/merchant/shops/[id]/diagnosis/chat/runs/[runId]/route";
 import { GET as eventsGET } from "@/app/api/merchant/shops/[id]/diagnosis/chat/runs/[runId]/events/route";
 import { clientRunSchema, clarificationSchema, type Clarification, type ClientRun } from "@/domain/b1/chat";
-import { clarificationTool, jobSchema, storeToolHeader, type Job, type RunReport } from "@/domain/b1/execution";
+import { clarificationTool, executionLimits, jobSchema, storeToolHeader, type Job, type RunReport } from "@/domain/b1/execution";
 import { createShop, withShopDb } from "@/server/shops/store";
 import * as shopHttp from "@/server/shops/http";
 import { shareWorkspaceItem, getWorkspaceItem, insertWorkspaceNote, workspaceSchema, saveWorkspaceUpload } from "./workspace-store";
@@ -242,6 +242,114 @@ it("先停止立即撤权并拒绝迟到答案，跨源、跨门店和越界事�
   },
 );
 
+it("默认两期为空时，概况仍能发现完整历史周，明确限定当天的取数不会回退",
+  /** 从实际保存的全周营业额，经隔离快照和 MCP 目录取得区间，只有显式按区间查数才能取得金额。 */
+  async (): Promise<void> => {
+    const asOf = "2026-12-28T12:09:46.000Z", cutoff = "2026-12-28T20:09:46.000+08:00";
+    seedSupplement(shop, "lastWeek", "2026-12-21T12:09:46.000Z", {
+      scope: "全店", estimated: false, saveToShop: true, metrics: [{ label: "营业额", unit: "元", current: 1736, previous: 2000 }],
+    });
+    await accept({ message: "分析一下门店营业额，看看有哪些改善机会。", asOf });
+    const job = await claim();
+    await report(job, 1, started);
+    const today = { 开始: "2026-12-28T00:00:00.000+08:00", 结束: cutoff };
+    const prior = { 开始: "2026-12-21T00:00:00.000+08:00", 结束: "2026-12-21T20:09:46.000+08:00" };
+    const current = await tool(job.access, "get_business_records");
+    const previous = await tool(job.access, "get_business_records", { start: prior.开始, end: prior.结束 });
+    for (const reply of [current, previous]) expect(JSON.parse(reply)).toMatchObject({ data: { 经营者填报: [] } });
+    const overview: unknown = JSON.parse(await tool(job.access, "get_store_overview"));
+    const item = { 范围: "全店", 指标: "营业额", 单位: "元", 来源: "按记录填报", 本期: "无重叠", 对比期: "无重叠" };
+    const week = "2026-12-14T00:00:00.000+08:00";
+    const intervals = [
+      { ...item, 统计时段: "2026年12月14日至2026年12月20日（含首尾两天）", 开始: week, 结束: prior.开始 },
+      { ...item, 统计时段: "2026年12月7日至2026年12月13日（含首尾两天）", 开始: "2026-12-07T00:00:00.000+08:00", 结束: week },
+    ];
+    expect(overview).toMatchObject({
+      data: { 统计截止时间: cutoff },
+      coverage: { asOf: cutoff, 时区: "北京时间" }, sourceRefs: [{ asOf: cutoff }], truncated: false,
+    });
+    const interval = z.looseObject({ 开始: z.string(), 结束: z.string() });
+    const store = z.object({ 填报区间: z.array(interval) });
+    const { data } = z.object({ data: z.object({ 可用数据: z.array(store) }) }).parse(overview);
+    const actual = data.可用数据[0].填报区间;
+    expect(actual).toEqual(intervals);
+    expect(job.instructions).not.toMatch(/2026|本期|对比期/);
+    expect(job.prompt).not.toMatch(/1736|填报区间/);
+    expect(JSON.parse(job.prompt)).toMatchObject({ 时区: "北京时间", 统计截止: cutoff, 工具默认区间: { 本期: today, 对比期: prior } });
+    expect(JSON.parse(current)).toMatchObject({ coverage: { 查询时段: today } });
+    expect(JSON.parse(previous)).toMatchObject({ coverage: { 查询时段: prior } });
+    for (const [i, range] of actual.entries()) {
+      const reply = await tool(job.access, "get_business_records", { start: range.开始, end: range.结束 });
+      expect(JSON.parse(reply)).toMatchObject({ data: { 经营者填报: [{
+        指标: "营业额", 数值: i === 0 ? 1736 : 2000, 开始: range.开始, 结束: range.结束,
+      }] } });
+    }
+    await report(job, 2, done);
+    await accept({ message: "只看 12 月 28 日当天的营业额。", asOf });
+    const next = await claim();
+    await report(next, 1, started);
+    const exact = await tool(next.access, "get_business_records", { start: "2026-12-27T16:00:00Z", end: asOf });
+    expect(JSON.parse(exact)).toMatchObject({
+      status: "unavailable", data: { 经营者填报: [], 顾客反馈: null, 会员: null, 评价任务: null },
+      coverage: { 查询时段: today, 按日汇总: null, 门店: [{ 经营者填报: "仅其他时段有填报" }] },
+      limitations: expect.arrayContaining([expect.stringContaining("无法判断有无反馈")]),
+    });
+    await report(next, 2, done);
+  },
+);
+
+it("概况跨页读取同一快照，不能跨轮继续使用上一轮的凭据",
+  /** 同时刻的多条填报逐笔核对，不丢失并列项，第一份回执之后真实保存的记录不进入后续页面。 */
+  async (): Promise<void> => {
+    const asOf = "2026-12-28T12:09:46.000Z";
+    const metrics = [];
+    for (let i = 0; i < 40; i++) metrics.push({ label: "渠道".repeat(45) + i, unit: "笔", current: i, previous: i });
+    const saved = { scope: "门店".repeat(60), estimated: true, saveToShop: true };
+    seedSupplement(shop, "week", asOf, { ...saved, metrics });
+    await accept({ message: "核对保存的各渠道资料", asOf });
+    const job = await claim();
+    await report(job, 1, started);
+    const page = z.object({
+      truncated: z.boolean(), status: z.string(),
+      data: z.object({ 下一页: z.string().optional(), 可用数据: z.array(z.object({
+        填报区间: z.array(z.object({ 指标: z.string(), 本期: z.string(), 对比期: z.string(), 来源: z.literal("商家估算") })),
+      })) }),
+    });
+    const seen = new Set<string>();
+    let cursor: string | undefined, original: string | undefined;
+    do {
+      const text = await tool(job.access, "get_store_overview", { cursor });
+      expect(Buffer.byteLength(text)).toBeLessThanOrEqual(executionLimits.receiptBytes);
+      const { data, truncated, status } = page.parse(JSON.parse(text));
+      expect(truncated).toBe(true);
+      expect(status).toBe("partial");
+      for (const interval of data.可用数据[0].填报区间) {
+        const identity = [interval.指标, interval.本期, interval.对比期].join("/");
+        expect(seen.has(identity)).toBe(false);
+        seen.add(identity);
+      }
+      cursor = data.下一页;
+      if (!original) {
+        original = cursor;
+        expect(original).toBeTruthy();
+        seedSupplement(shop, "week", asOf, { ...saved, metrics: [{ label: "后来保存", unit: "笔", current: 99 }] });
+        expect(await tool(job.access, "get_store_overview", { cursor: cursor + "x" })).toContain("续页凭据无效");
+      }
+    } while (cursor);
+    expect(seen.size).toBe(80);
+    for (const { label } of metrics) {
+      expect(seen.has(label + "/完整落入/无重叠")).toBe(true);
+      expect(seen.has(label + "/无重叠/完整落入")).toBe(true);
+    }
+    await report(job, 2, done);
+    await accept({ message: "重新核对", asOf });
+    const next = await claim();
+    await report(next, 1, started);
+    expect(await tool(next.access, "get_store_overview", { cursor: original })).toContain("续页凭据无效");
+    await report(next, 2, done);
+  },
+);
+
 it("跨店只读经营查询固定本轮快照，门店增减后目录、调用、订阅和提交全部失效",
   /** 两店同一指标不同值，另一个经营者的同名指标不能混入。 */
   async (): Promise<void> => {
@@ -267,9 +375,9 @@ it("跨店只读经营查询固定本轮快照，门店增减后目录、调用�
     }
     const run = clientRunSchema.parse(await (await submitGroup(req(path, "POST", question))).json());
     const job = await claim();
-    expect(job.instructions).toContain(asOf);
+    expect(job.instructions).not.toContain(asOf);
     expect(job.instructions).not.toContain(question.message);
-    expect(JSON.parse(job.prompt)).toMatchObject({ 问题: question.message, 已跳过: false });
+    expect(JSON.parse(job.prompt)).toMatchObject({ 问题: question.message, 已跳过: false, 统计截止: "2026-05-20T12:00:00.000+08:00" });
     await report(job, 1, started);
     const records = await tool(job.access, "get_business_records");
     for (const value of ["一店样本", "二店样本", "321", "234"]) expect(records).toContain(value);
@@ -456,6 +564,8 @@ it("仅附件通过真实 MCP 核对第二页取消率，复用同轮结果并�
       period: "lastWeek", asOf: "2026-12-08T04:00:00.000Z" });
     const job = await claim();
     expect(await tool(job.access)).not.toMatch(/get_store_overview|investigate_store_area|inspect_field_photo|propose_operating_note/);
+    expect(JSON.parse(job.prompt)).toMatchObject({ 工具默认区间: { 适用: "compare_periods" } });
+    expect(job.prompt).not.toMatch(/统计截止|可用数据|填报区间/);
     await report(job, 1, started);
     const search = await tool(job.access, "search_workspace", { query: "预约" });
     expect(search).toContain("预约.xlsx");
@@ -670,6 +780,13 @@ it("补录与受理原子提交，按请求去重，旧请求重放不覆盖后�
     }
     const first = await accept(input);
     const job = await claim();
+    expect(JSON.parse(job.prompt).本轮补录).toMatchObject({
+      填报区间: {
+        上期: { 开始: "2026-11-30T00:00:00.000+08:00", 结束: "2026-12-01T12:00:00.000+08:00" },
+        本期: { 开始: "2026-12-07T00:00:00.000+08:00", 结束: "2026-12-08T12:00:00.000+08:00" },
+      },
+      填报: [{ 期次: "上期", 数值: 3 }, { 期次: "本期", 数值: 0 }],
+    });
     await report(job, 1, started);
     await report(job, 2, { kind: "failed", reason: "runtime" });
     expect(historyDetail(owner, shop, first.sessionId).turns[0].supplement).toEqual(input.supplement);
@@ -721,6 +838,8 @@ it("同轮保留待确认笔记和独立经营报告，未保存补录不进入�
       const pending = await tool(job.access, "propose_operating_note", proposal);
       expect(JSON.parse(pending)).toEqual({ proposalId: expect.any(String), status: "pending" });
       expect(await tool(job.access, "propose_operating_note", proposal)).toBe(pending);
+      const overview: unknown = JSON.parse(await tool(job.access, "get_store_overview"));
+      expect(overview).toMatchObject({ data: { 可用数据: [{ 填报区间: [] }] } });
       expect(await tool(job.access, "get_business_records")).not.toMatch(/27193|51234/);
       const receipt = await tool(job.access, "generate_report", { title, sections: [{ resultId }] });
       expect(receipt).toContain(String(current));

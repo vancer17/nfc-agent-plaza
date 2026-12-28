@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { getServerRuntimeConfig } from "@/config/runtime";
 import { clarificationSchema, type ChatEvent, type ClientRun } from "@/domain/b1/chat";
+import { businessTimestamp } from "@/domain/b1/evidence";
 import { executionLimits } from "@/domain/b1/execution";
 import type { HistoryExchange } from "@/domain/b1/history";
 import { withShopDb } from "@/server/shops/store";
@@ -94,7 +95,7 @@ export function acceptChatRun(
         saveResult(db, run, "supplement", "本轮经营补录", { saveToShop: input.supplement.saveToShop }, {
           files: [], result: {
             status: "ready", summary: input.supplement.saveToShop ? "已保存至本店经营资料。" : "仅供本轮分析，未保存至门店。",
-            data: { 经营者填报: entries }, coverage: { 截止: run.as_of }, truncated: false,
+            data: { 经营者填报: entries }, coverage: { 时区: "北京时间", 截止: businessTimestamp(run.as_of) }, truncated: false,
             limitations: input.supplement.estimated ? ["数值由经营者估算。"] : [],
           },
         });
