@@ -21,13 +21,14 @@ import { clarificationTool, executionRequest, storeToolHeader } from "@/domain/b
 import { createShop, withShopDb } from "@/server/shops/store";
 import { respond } from "@/test/b1-responses";
 import { acceptChatRun, findRun, runEvents, stopChatRun } from "./chat-runs";
+import { exchange, readRun } from "./chat-store";
 import { seedSupplement } from "@/test/b1-supplement";
 
 const binary = process.env.B1_CODEX_BINARY;
 const owner = "worker-fixture";
 const asOf = "2025-01-08T03:04:00.000Z";
 
-it.skipIf(!binary).each(["回执丢失", "追问", "主动停止", "租约失效", "服务退出"])("真实工作进程、沙箱和业务路由 · %s",
+it.skipIf(!binary).each(["回执丢失", "追问", "主动停止", "停止后迟到", "租约失效", "服务退出"])("真实工作进程、沙箱和业务路由 · %s",
   /** 对照数据库中的填报、工具授权和持久化事件，验证重传、等待与运行中停止都能收尾。 */
   async (scenario: string): Promise<void> => {
     if (!binary) throw new Error("需提供隔离进程的程序路径");
@@ -69,6 +70,10 @@ it.skipIf(!binary).each(["回执丢失", "追问", "主动停止", "租约失效
           respond(response, true, clarificationTool, {
             title: "需要核对比较范围", questions: [{ question: "哪天开始？", choices: [], multiSelect: false }],
           });
+        } else if (scenario === "停止后迟到" && requests.length === 2) {
+          // 工具已经返回，第二次模型请求仍在途。先提交停止，再让上游发回完整正文。
+          expect(stopChatRun(owner, shop, runId).status).toBe("stopping");
+          respond(response, false, "get_business_records", {}, answer);
         } else respond(response, requests.length === 1, "get_business_records", {}, answer);
         return;
       }
@@ -213,6 +218,19 @@ it.skipIf(!binary).each(["回执丢失", "追问", "主动停止", "租约失效
         expect(stored?.status).toBe("stopped");
         expect(reports.at(-1)).toBe("stopped");
         expect(events).toContain("user_stopped");
+      } else if (scenario === "停止后迟到") {
+        expect(requests).toHaveLength(2);
+        expect(calls).toBe(1);
+        expect(stored?.status).toBe("stopped");
+        expect(events).toContain('"type":"source"');
+        expect(events).toContain("user_stopped");
+        expect(events).not.toContain(answer);
+        expect(events).not.toMatch(/"type":"(delta|answer|done)"/);
+        const saved = withShopDb(
+          /** 历史恢复也不能取出停止之后才到达的正文。 */
+          (db: DatabaseSync): string => exchange(readRun(db, runId)).answer,
+        );
+        expect(saved).toBe("");
       } else {
         expect(requests).toHaveLength(1);
         expect(calls).toBe(0);

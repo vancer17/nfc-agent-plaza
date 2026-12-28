@@ -60,21 +60,25 @@ function replay(events: object[], trace: string[]): { input: PassThrough; result
   return { input, result };
 }
 
-it("缺少阶段的草稿不发送增量，成功终态才交付最终纯文本",
-  /** 同一回合注入两段未确认的回答和一条内部推理，仅接受回合摘要中的正文。 */
-  async (): Promise<void> => {
+it.each([null, undefined])("工具续答阶段为 %s 时，只在成功终态交付完整答复",
+  /** 重放无阶段的工具续答。中间草稿、内部推理和工具回执不得作为正文转发。 */
+  async (phase: null | undefined): Promise<void> => {
     const trace: string[] = [], scope = { threadId: "t", turnId: "r" };
+    const draft = { type: "agentMessage", id: "a", phase: null, text: "还在核对" };
+    const answer = { type: "agentMessage", id: "c", phase, text: "本期预约17笔。" };
     const { result } = replay([
-      { method: "item/started", params: { ...scope, item: { type: "agentMessage", id: "a", phase: null } } },
-      { method: "item/agentMessage/delta", params: { ...scope, itemId: "a", delta: "草稿" } },
+      { method: "item/started", params: { ...scope, item: { type: draft.type, id: draft.id, phase: draft.phase } } },
+      { method: "item/agentMessage/delta", params: { ...scope, itemId: draft.id, delta: draft.text } },
       { method: "item/reasoning/textDelta", params: { ...scope, itemId: "b", delta: "内部推理" } },
-      { method: "item/agentMessage/delta", params: { ...scope, itemId: "c", delta: "最终正文" } },
+      { id: 10, method: "item/tool/call", params: { ...scope, tool: "get_records", namespace: null, callId: "q", arguments: {} } },
+      { method: "item/started", params: { ...scope, item: { type: answer.type, id: answer.id, phase } } },
+      { method: "item/agentMessage/delta", params: { ...scope, itemId: answer.id, delta: answer.text } },
       { method: "turn/completed", params: { threadId: "t", turn: {
-        id: "r", status: "completed", items: [{ type: "agentMessage", id: "c", phase: null, text: "最终正文" }],
+        id: "r", status: "completed", items: [draft, { type: "dynamicToolCall", id: "q" }, answer],
       } } },
     ], trace);
-    await expect(result).resolves.toBe("最终正文");
-    expect(trace).toEqual(["登记", "放行"]);
+    await expect(result).resolves.toBe(answer.text);
+    expect(trace).toEqual(["登记", "放行", "q get_records {}"]);
   },
 );
 
@@ -95,11 +99,16 @@ it.each([
   },
 );
 
-it.each(["failed", "interrupted"])("原生终态为 %s 时不把部分正文认作成功",
-  /** 即便摘要包含完整文本，也必须先验证原生状态。 */
-  async (status: string): Promise<void> => {
-    const { result } = replay([{ method: "turn/completed", params: { threadId: "t", turn: {
-      id: "r", status, items: [{ type: "agentMessage", id: "a", text: "不能归档" }],
+it.each([
+  ["failed", "t", "r"],
+  ["interrupted", "t", "r"],
+  ["completed", "other", "r"],
+  ["completed", "t", "other"],
+])("拒绝未成功或不属于当前线程与回合的终态 · %s / %s / %s",
+  /** 即便摘要包含完整文本，也必须先核对原生状态和归属。 */
+  async (status: string, threadId: string, id: string): Promise<void> => {
+    const { result } = replay([{ method: "turn/completed", params: { threadId, turn: {
+      id, status, items: [{ type: "agentMessage", id: "a", text: "不能归档" }],
     } } }], []);
     await expect(result).rejects.toThrow("未成功完成");
   },
