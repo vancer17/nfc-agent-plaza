@@ -176,6 +176,16 @@ npx playwright test --config=e2e/customer-storefront.config.ts
 npm run build
 ```
 
+### B1 单店模型联调
+
+这组测试随 `npm test` 默认在临时 SQLite 库上验证经营工具的授权、统计时段和撤权。下列可选测试会按模型用量计费。请在隔离的 Linux 测试环境准备 Node 24、原生 Codex 0.180.0 可执行文件、支持用户命名空间的 Bubblewrap、`systemd-socket-activate` 和 `/usr/lib/systemd/systemd-socket-proxyd`。通过测试环境安全注入 `ALIBABA_API_KEY`，确认当前配置的 `A1_LLM_BASE_URL` 指向可信的百炼 HTTPS 兼容端点。
+
+```bash
+B1_CODEX_LIVE_TEST=1 B1_LLM_MODEL=qwen3.5-plus npm test -- src/server/b1/app-server-live.test.ts
+```
+
+命令仅为本次测试指定候选模型。省略 `B1_LLM_MODEL` 可验证当前配置的 B1 模型。每条样本创建独立的虚构门店、租约和临时线程，通过 stdio 运行 `codex app-server`。测试使用实验接口 `isolatedDynamicTools`，从真实 MCP 路由发现并转发经营记录和入口查询。沙箱仅能经本次 Unix 套接字访问受限的 Responses 请求转发服务。测试检查实际工具目录、参数、回执、流式正文与取消状态，并输出用量、耗时及工具结果字节数。取消可能没有用量回执。
+
 ## 实现入口
 
 - `src/domain/shops.ts` 定义门店、事实、照片和整份配置的校验规则。
