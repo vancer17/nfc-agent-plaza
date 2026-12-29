@@ -32,11 +32,11 @@ beforeEach(
     withShopDb(
       /** 用原始 UTC 时刻生成多天跨午夜的资料，包含会话截止之后的同日访问。 */
       (db: DatabaseSync): void => {
-        db.exec(`CREATE TABLE store_visits(id TEXT PRIMARY KEY, shop TEXT, opened TEXT, point TEXT);
+        db.exec(`CREATE TABLE store_visits(id TEXT PRIMARY KEY, shop TEXT, opened TEXT, point TEXT, card TEXT);
           CREATE TABLE store_feedback(visit TEXT, shop TEXT, payload TEXT);
           CREATE TABLE a1_task_starts(visit TEXT, shop TEXT, started TEXT, origin TEXT);
-          CREATE TABLE a3_members(shop_id TEXT, joined_at TEXT, first_point_label TEXT, first_answers TEXT)`);
-        const visit = db.prepare("INSERT INTO store_visits VALUES (?,?,?,'门口')");
+          CREATE TABLE a3_members(shop_id TEXT, joined_at TEXT, first_point_label TEXT, first_answers TEXT, first_card TEXT)`);
+        const visit = db.prepare("INSERT INTO store_visits VALUES (?,?,?,'门口','card-a')");
         for (const [time, count] of [
           ["2026-12-06T03:00:00Z", 1], ["2026-12-07T00:00:00Z", 2],
           ["2026-12-07T03:00:00Z", 4], ["2026-12-08T03:30:00Z", 8],
@@ -46,7 +46,7 @@ beforeEach(
             visit.run(key, id, time);
             db.prepare("INSERT INTO store_feedback VALUES (?,?,?)").run(key, id, JSON.stringify({ submitted: time, score: 5 }));
             db.prepare("INSERT INTO a1_task_starts VALUES (?,?,?,'point')").run(key, id, time);
-            db.prepare("INSERT INTO a3_members VALUES (?,?,'门口','{}')").run(id, time);
+            db.prepare("INSERT INTO a3_members VALUES (?,?,'门口','{}','card-a')").run(id, time);
           }
         }
       },
@@ -235,5 +235,53 @@ it("快照查询异常时，工具返回通用失败信息，日志只保留定�
     expect(report).toHaveBeenCalledOnce();
     const log = JSON.stringify(report.mock.calls);
     expect(log.includes(token) || log.includes(file) || log.includes("entry_activity")).toBe(false);
+  },
+);
+
+it("相邻自然日比较同一卡改名后的趋势，同名的另一张卡保持独立",
+  /** 在真实经营表中改名并增加新卡，再经匿名快照检查全店和逐点变化及跨来源的一致性。 */
+  (): void => {
+    withShopDb(
+      /** 两天的原卡名称不同，新增卡仅在本期出现。 */
+      (db: DatabaseSync): void => {
+        db.exec("UPDATE store_visits SET point='旧称' WHERE opened<'2026-12-06T16:00:00Z'");
+        db.prepare("INSERT INTO store_visits VALUES ('new',?,'2026-12-07T01:00:00Z','门口','card-b')").run(id);
+      },
+    );
+    refreshShopSnapshot(join(dir, "shops.sqlite"), file, id, owner);
+    const args = { previousStart: "2026-12-06T00:00:00+08:00", previousEnd: "2026-12-07T00:00:00+08:00",
+      start: "2026-12-07T00:00:00+08:00", end: "2026-12-08T00:00:00+08:00" };
+    const receipt = businessRecords(token, args);
+    expect(receipt).not.toMatch(/card-a|card-b|旧称/);
+    expect(JSON.parse(receipt)).toMatchObject({ status: "partial", data: { 同期变化: expect.arrayContaining([
+      expect.objectContaining({ 指标: "点位访问", 分组: "全店", 上期: 1, 本期: 7, 变化: 6, 变化率百分数: 600 }),
+      expect.objectContaining({ 指标: "点位访问", 分组: "点位 · 门口", 上期: 1, 本期: 6, 变化: 5 }),
+      expect.objectContaining({ 指标: "点位访问", 分组: "点位 · 门口（同名 2）", 上期: null, 本期: 1, 变化: null }),
+      expect.objectContaining({ 指标: "新会员卡", 分组: "点位 · 门口", 上期: 1, 本期: 6, 变化: 5 }),
+      expect.objectContaining({ 指标: "已提交评价", 分组: "点位 · 门口", 上期: 1, 本期: 6, 变化: 5 }),
+    ]) } });
+    for (const previousEnd of [undefined, args.end, "2026-12-06T22:00:00+08:00"]) {
+      expect(
+        /** 缺端点、重叠和时长不一致均应在访问统计来源前拒绝。 */
+        (): string => businessRecords(token, { ...args, previousEnd }),
+      ).toThrow();
+    }
+  },
+);
+
+it("两期填报须同口径且整笔覆盖指定窗口，零元参与比较，重复记录不合并",
+  /** 使用实际已保存的两期补录，核对默认本期与手动指定上期的变化。 */
+  (): void => {
+    seedSupplement(id, "week", asOf, { scope: "堂食", estimated: false, saveToShop: true,
+      metrics: [{ metric: "revenue", previous: 100, current: 0 }] });
+    refreshShopSnapshot(join(dir, "shops.sqlite"), file, id, owner);
+    const args = { previousStart: "2026-11-30T00:00:00+08:00", previousEnd: "2026-12-01T03:04:00Z" };
+    const item = { 指标: "成交额", 单位: "元", 上期: 100 };
+    expect(JSON.parse(businessRecords(token, args)).data.同期变化).toContainEqual(
+      expect.objectContaining({ ...item, 本期: 0, 变化: -100, 变化率百分数: -100 }));
+    using db = new DatabaseSync(file);
+    db.exec("INSERT INTO merchant_measures SELECT * FROM merchant_measures WHERE period='current' AND measure='成交额'");
+    expect(JSON.parse(businessRecords(token, args)).data.同期变化).toContainEqual(
+      expect.objectContaining({ ...item, 本期: null, 变化: null }));
   },
 );

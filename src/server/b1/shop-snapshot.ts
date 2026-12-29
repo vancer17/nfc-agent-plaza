@@ -1,11 +1,19 @@
 /** B1 单轮经营快照。只导出当前工具查询的匿名汇总、公开门店资料与经营者明确保存的补录。 */
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { scanTraffic, trafficSnapshotWindow, type TrafficBucket, type TrafficScope } from "./traffic";
 import type { B1MeasureInput } from "../../domain/b1/diagnosis";
 
 const APPLICATION_ID = 0x42315348;
+
+/** 为已经按内部标识区分的门店或观测分配本次回执内唯一的展示名，不用于统计关联。 */
+export function displayLabel(name: string, used: Set<string>): string {
+  let label = name;
+  for (let i = 2; used.has(label); i++) label = name + "（同名 " + i + "）";
+  used.add(label);
+  return label;
+}
 
 /** 单店表结构。跨店导出为各项汇总追加门店键，工具只允许访问这里声明的来源。 */
 export const tables = {
@@ -119,6 +127,13 @@ export function fillShopSnapshot(source: DatabaseSync, target: DatabaseSync, roo
   for (const row of source.prepare("SELECT name FROM sqlite_schema WHERE type='table'").iterate()) names.add(String(row.name));
   const coverage = target.prepare("INSERT INTO coverage VALUES (?,?)");
 
+  // 先按卡号分组，再用当前登记名覆盖历史别名。同名的不同卡在本店所有来源中使用各自固定的展示名。
+  const points = new Map<string, string>(), used = new Set<string>();
+  for (const row of source.prepare(`SELECT json_extract(c.value,'$.cardId') card,
+    json_extract(c.value,'$.pointLabel') label FROM shops s,json_each(s.config,'$.cards') c WHERE s.id=?`).iterate(shopId)) {
+    if (row.card && row.label) points.set(String(row.card), displayLabel(String(row.label), used));
+  }
+
   /** 只执行预定义的聚合语句，按查询列名流式复制结果，避免一次加载全部历史。 */
   function aggregate(table: keyof typeof tables, required: string[], sql: string): void {
     const available = required.every(
@@ -129,15 +144,30 @@ export function fillShopSnapshot(source: DatabaseSync, target: DatabaseSync, roo
     if (!available) return;
     const read = source.prepare(sql);
     const columns: string[] = [];
-    for (const column of read.columns()) columns.push(column.name);
+    for (const column of read.columns()) {
+      if (column.name === "historical_label" || column.name === "latest") continue;
+      columns.push(column.name === "card_key" ? "point_label" : column.name);
+    }
     const placeholders = Array<string>(columns.length).fill("?").join(",");
     const write = target.prepare(`INSERT INTO ${table} (${columns.join(",")}) VALUES (${placeholders})`);
-    for (const row of read.iterate(shopId)) write.run(...Object.values(row));
+    for (const row of read.iterate(shopId)) {
+      if ("historical_label" in row) {
+        const card = String(row.card_key);
+        // 已移除的卡仍按卡号聚合，优先使用最近的访问名。导出时剔除卡号与历史别名。
+        if (!points.has(card)) points.set(card, displayLabel(String(row.historical_label), used));
+        row.point_label = points.get(card) ?? null;
+      }
+      write.run(...columns.map(
+        /** 明确只复制快照声明的列，卡号和用于选取别名的原始时间不写入快照。 */
+        (name: string): SQLOutputValue => row[name],
+      ));
+    }
   }
 
   aggregate("entry_activity", ["store_visits"], `
     SELECT date(opened,'+8 hours') local_date, CAST(strftime('%H',opened,'+8 hours') AS INTEGER) local_hour,
-      point point_label, COUNT(*) entry_visits FROM store_visits WHERE shop=? GROUP BY 1,2,3`);
+      card card_key, COUNT(*) entry_visits, point historical_label, MAX(opened) latest
+      FROM store_visits WHERE shop=? GROUP BY 1,2,3 ORDER BY 1 DESC,2 DESC,3`);
   aggregate("feedback_activity", ["store_feedback", "store_visits"], `
     SELECT date(json_extract(f.payload,'$.submitted'),'+8 hours') local_date,
       CASE COALESCE(json_extract(f.payload,'$.contentKind'),
@@ -146,12 +176,12 @@ export function fillShopSnapshot(source: DatabaseSync, target: DatabaseSync, roo
       COUNT(*) submissions FROM store_feedback f JOIN store_visits v ON f.visit=v.id AND f.shop=v.shop
       WHERE f.shop=? GROUP BY 1,2`);
   aggregate("member_activity", ["a3_members"], `
-    SELECT date(joined_at,'+8 hours') local_date, first_point_label point_label, COUNT(*) new_member_cards,
+    SELECT date(joined_at,'+8 hours') local_date, first_card card_key, first_point_label historical_label, MAX(joined_at) latest, COUNT(*) new_member_cards,
       SUM(CASE WHEN json_extract(first_answers,'$.frequency.id')='weekly' THEN 1 ELSE 0 END) reported_weekly_cards
-      FROM a3_members WHERE shop_id=? GROUP BY 1,2`);
+      FROM a3_members WHERE shop_id=? GROUP BY 1,2 ORDER BY 1 DESC,2`);
   aggregate("task_activity", ["a1_task_starts", "store_visits", "store_feedback"], `
-    SELECT date(t.started,'+8 hours') local_start_date, v.point point_label, COUNT(*) tasks_started,
-      COUNT(f.visit) tasks_submitted, date(json_extract(f.payload,'$.submitted'),'+8 hours') local_submit_date
+    SELECT date(t.started,'+8 hours') local_start_date, v.card card_key, COUNT(*) tasks_started,
+      COUNT(f.visit) tasks_submitted, date(json_extract(f.payload,'$.submitted'),'+8 hours') local_submit_date, v.point historical_label, MAX(t.started) latest
       FROM a1_task_starts t JOIN store_visits v ON v.id=t.visit AND v.shop=t.shop
       LEFT JOIN store_feedback f ON f.visit=t.visit AND f.shop=t.shop WHERE t.shop=? GROUP BY 1,2,5`);
 

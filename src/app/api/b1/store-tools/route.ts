@@ -17,7 +17,7 @@ import { citeSchema } from "@/server/b1/run-results";
 import { methodSchema, runTool, toolScope, type RunTool } from "@/server/b1/run-tools";
 import { ShopError } from "@/server/shops/http";
 import {
-  businessRecords, compareTraffic, compareRangeSchema, entranceFlow, overviewSchema, storeOverview,
+  businessRecords, compareTraffic, compareRangeSchema, entranceFlow, overviewSchema, recordsRangeSchema, storeOverview,
   timeRangeSchema, trafficRangeSchema, trafficSummary,
 } from "@/server/b1/store-tools";
 
@@ -91,7 +91,7 @@ export async function POST(request: Request): Promise<Response> {
     }));
 
     server.registerTool("compare_traffic_periods", {
-      description: "比较两个等长且不重叠的时段，默认使用会话本期与对比期。仅比较同一机位和区域在相同星期、相同时刻都完整有效的观测，无法配对时不计算变化。",
+      description: "比较两个等长且不重叠的时段，默认使用会话本期与对比期。target 选 entrance 比较入口进出人次，默认比较区域。仅计同机位同标定在相同星期、相同时刻均完整有效的观测，入口排除方向不明的区间，无法配对时不计算变化。",
       inputSchema: compareRangeSchema, annotations: { readOnlyHint: true },
     },
     /** 根据默认窗口或四个完整时间端点核对同期观测。 */
@@ -113,11 +113,11 @@ export async function POST(request: Request): Promise<Response> {
     }));
 
     server.registerTool("get_business_records", {
-      description: "查询指定区间的经营记录，省略起止时只查默认本期。填报须整笔落入区间，重叠值不可累加。点位访问按完整小时计次，无法与入口人次逐人关联。反馈、入会和评价任务按完整北京时间自然日统计。null 表示区间不足以统计，空数组表示未查到完整记录，均不代表零。",
-      inputSchema: timeRangeSchema, annotations: { readOnlyHint: true },
+      description: "查询指定区间的经营记录，省略起止时查默认本期。可同时传 previousStart 和 previousEnd 比较同口径的两期，支持相邻自然日。填报须整笔落入区间，重叠值不可累加。点位访问按完整小时计次，无法与入口人次逐人关联。反馈、入会和评价任务按完整北京时间自然日统计。null 表示区间不足以统计，空数组表示未查到完整记录，均不代表零。",
+      inputSchema: recordsRangeSchema, annotations: { readOnlyHint: true },
     },
-    /** 在单个统计窗口中核对各经营来源的实际粒度。 */
-    (input: z.infer<typeof timeRangeSchema>, extra: ToolMetadata): Promise<CallToolResult> => reply(extra, {
+    /** 在同一快照核对各经营来源的粒度及可选的对比期。 */
+    (input: z.infer<typeof recordsRangeSchema>, extra: ToolMetadata): Promise<CallToolResult> => reply(extra, {
       kind: "store", operation: "get_business_records", name: "经营记录", input,
       /** 使用当前令牌与经过约束的查询条件。 */
       execute: (): string => businessRecords(token, input),
@@ -162,7 +162,7 @@ export async function POST(request: Request): Promise<Response> {
     (input: z.infer<typeof describeDatasetSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
       reply(extra, { kind: "describe_dataset", name: "工作表字段", input }));
     server.registerTool("aggregate_dataset", {
-      description: "对完整工作表或指定时间窗做计数、求和、均值和比率，可分组或按键去重。比率为百分数，总计使用全部有效记录。",
+      description: "对完整工作表或指定时间窗做计数、求和、均值和比率，可分组或按键去重。比率为百分数，合计在截断展示前计算，knownSubtotal 只表示已知小计。",
       inputSchema: aggregateDatasetSchema, annotations: { readOnlyHint: true },
     },
     /** 只接收字段编号和结构化指标。 */

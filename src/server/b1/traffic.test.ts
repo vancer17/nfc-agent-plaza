@@ -289,7 +289,7 @@ it("跨店比较保留各店覆盖，缺测门店不能从同名机位借用记�
     expect(JSON.parse(receipt)).toMatchObject({
       status: "partial", data: [{ 门店: "当期门店", 共同观测分钟: 5, 变化人数: 2 }],
       coverage: { 门店: [
-        { 门店: "当期门店", 状态: "ready", 查询时段: expect.stringContaining("12/07"), 对比时段: expect.stringContaining("11/30") },
+        { 门店: "当期门店", 状态: "partial", 查询时段: expect.stringContaining("12/07"), 对比时段: expect.stringContaining("11/30") },
         { 门店: "缺测门店", 状态: "unavailable" },
       ] },
     });
