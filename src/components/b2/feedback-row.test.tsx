@@ -10,6 +10,7 @@ const task: B2Task = {
   review: { id: "visit", shopId: "shop", shopName: "测试门店", sourceKind: "internal_feedback",
     sourceLabel: "店内反馈", text: "希望告知预计等候时间。", score: 5, submitted: time, pointLabel: "前台", itemName: null },
   facts: EMPTY_B2_FACTS, draft: "谢谢您提的建议。\n抱歉让您久等了。", draftVersion: 2, revision: 5,
+  reviewedDraft: { revision: 5, draftVersion: 2, fields: [] },
   approvedVersion: null, approvedAt: null, copiedAt: null, manuallyRepliedAt: null, handlingStatus: "pending",
   handlingNote: "", analysis: null, questions: [], messages: [], run: null, runError: null, createdAt: time, updatedAt: time,
 };
@@ -48,6 +49,33 @@ it("普通稿默认无复选框，采用和跳过都不打断列表，只有编�
   expect(row.onToggle).toHaveBeenCalledTimes(1);
 });
 
+it("缺审校记录的旧稿可行内处理，批量模式禁选并说明原因",
+  /** 同一稿件从行内切入批量时，即使残留旧勾选也不会显示为可操作项。 */
+  (): void => {
+    const row = props();
+    const legacy = { ...task, reviewedDraft: undefined };
+    const view = render(<FeedbackRow {...row} task={legacy} />);
+    expect(screen.getByText("当前稿未审校，请逐条处理")).toBeVisible();
+    expect(screen.queryByText("去核实")).toBeNull();
+    click("采用");
+    click("无需回复");
+    click("编辑");
+    expect(row.onDecision.mock.calls).toEqual([["adopt"], ["skip"]]);
+    expect(row.onOpen).toHaveBeenCalledTimes(1);
+    expect(row.onDraft).not.toHaveBeenCalled();
+    view.rerender(<FeedbackRow {...row} task={legacy} batchMode selected />);
+    const checkbox = screen.getByRole("checkbox");
+    expect(checkbox).toBeDisabled();
+    expect(checkbox).not.toBeChecked();
+    expect(checkbox).toHaveAccessibleDescription("当前稿未审校，请逐条处理");
+    // 旧写入者保留了原有审校字段，只要任务版本或正文版本已变，就不能恢复批量权限。
+    for (const stale of [{ ...task, revision: 6 }, { ...task, draftVersion: 3 }]) {
+      view.rerender(<FeedbackRow {...row} task={stale} batchMode />);
+      expect(screen.getByRole("checkbox")).toBeDisabled();
+    }
+  },
+);
+
 it("没有任务时可以手写或请求起草，改写失败则保留旧稿并逐条核对", () => {
   const row = props();
   const view = render(<FeedbackRow {...row} />);
@@ -55,7 +83,7 @@ it("没有任务时可以手写或请求起草，改写失败则保留旧稿并�
   expect(row.onOpen).toHaveBeenCalledTimes(1);
   expect(row.onDraft).not.toHaveBeenCalled();
   click("起草回复");
-  view.rerender(<FeedbackRow {...row} task={{ ...task, draft: "", draftVersion: 0, runError: "失败" }} />);
+  view.rerender(<FeedbackRow {...row} task={{ ...task, draft: "", draftVersion: 0, reviewedDraft: null, runError: "失败" }} />);
   click("重新起草");
   expect(row.onDraft).toHaveBeenCalledTimes(2);
   const failed = { ...task, runError: "失败" };
@@ -83,6 +111,16 @@ it("无稿和已起草的敏感评价都要求先核实，批量模式解释禁�
   expect(screen.getByRole("checkbox")).toHaveAccessibleDescription("需核实款项");
 });
 
+it("原评与回复之间的字不能拼成风险词",
+  /** 评价以“吃”结尾，回复以“出”开头，普通稿仍允许批量勾选。 */
+  (): void => {
+    const review = { ...task.review, text: "很好吃" };
+    const reply = { ...task, review, draft: "出餐速度我们还会继续改进。" };
+    render(<FeedbackRow {...props()} review={review} task={reply} batchMode />);
+    expect(screen.getByRole("checkbox")).toBeEnabled();
+  },
+);
+
 it("历史采用行复制快照并仅登记对应草稿版本，已人工回复行不能移回待处理", async () => {
   const row = props();
   const writeText = vi.fn().mockResolvedValue(undefined);
@@ -105,6 +143,17 @@ it("历史采用行复制快照并仅登记对应草稿版本，已人工回复�
   click("查看详情");
   expect(row.onOpen).toHaveBeenCalledTimes(1);
 });
+
+it("已人工回复但快照丢失时，历史行不会改用采用稿或后来的编辑稿",
+  /** 保留回复状态和详情入口，不能提供无依据的正文或复制操作。 */
+  (): void => {
+    const record = { ...adopted, manuallyRepliedAt: time, repliedDraftVersion: 1, repliedDraft: "", draft: "之后另写的稿。" };
+    render(<FeedbackRow {...props()} task={record} history />);
+    expect(screen.getByText("已人工回复")).toBeVisible();
+    expect(screen.getByRole("article")).not.toHaveTextContent(record.draft);
+    expect(screen.getByRole("article")).not.toHaveTextContent("谢谢您提的建议");
+    expect(screen.queryByRole("button", { name: "复制回复" })).toBeNull();
+  });
 
 it("剪贴板不可用时可手动复制，不登记复制成功", async () => {
   const row = props();

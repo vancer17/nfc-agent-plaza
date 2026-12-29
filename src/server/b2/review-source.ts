@@ -1,17 +1,16 @@
 /** 真实店内反馈与商家导入的原评分开保存，工作台统一分页。 */
 import "server-only";
 import { createHash, randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { feedbackKind } from "@/domain/a1/feedback-kind";
 import { REVIEW_PLATFORM_PRESETS } from "@/config/review-platforms";
 import { originalReviewLink } from "@/lib/platform-review-link";
 import {
-  b2ImportRowSchema, type B2Filters, type B2ImportRow, type B2Review,
+  b2ComplaintSignal, b2ContentRisk, b2ImportRowSchema, type B2Filters, type B2ImportRow, type B2Review,
 } from "@/domain/b2/schema";
 import { ShopError } from "@/server/shops/http";
 import type { StoreFeedback } from "@/server/shops/activity";
 import type { ShopConfig } from "@/domain/shops";
-import { needsAttention } from "./preferences";
 
 /** 新注册的门店可能从未发生顾客到店访问。 */
 export function hasB2FeedbackTable(db: DatabaseSync): boolean {
@@ -31,7 +30,7 @@ export function b2FeedbackFrom(db: DatabaseSync): string {
   ) f JOIN shops s ON s.id=f.shop
   LEFT JOIN b2_reply_tasks t ON t.owner=s.owner AND t.shop=f.shop AND t.source_key='feedback:'||f.visit
   WHERE s.owner=? AND (f.importer IS NULL OR f.importer=s.owner)
-    AND (t.id IS NULL OR (json_extract(t.payload,'$.mode')='feedback'
+    AND (t.id IS NULL OR (json_extract(t.payload,'$.mode')='feedback' AND json_extract(t.payload,'$.id')=t.id
       AND json_extract(t.payload,'$.shopId')=f.shop AND json_extract(t.payload,'$.review.shopId')=f.shop
       AND json_extract(t.payload,'$.review.id')=f.visit AND json_extract(t.payload,'$.review.sourceKind')=f.kind
       AND json_extract(t.payload,'$.review.score') IS json_extract(f.payload,'$.score')
@@ -43,8 +42,17 @@ export function b2FeedbackFrom(db: DatabaseSync): string {
         AND json_extract(t.payload,'$.review.originalUrl') IS json_extract(f.payload,'$.originalUrl')))))`;
 }
 
-/** 在同一个 SQL 谓词中处理工作台两页的共同条件，计数与详情使用相同的门店权限。 */
-export function workspaceFilter(db: DatabaseSync, filters: B2Filters): { clause: string; values: (number | string)[] } {
+/** 为本次工作台查询注册领域判断，计数、重点筛选和分页排序使用同一核实条件。 */
+export function workspaceFilter(
+  db: DatabaseSync, filters: B2Filters,
+): { clause: string; values: (number | string)[]; risk: string } {
+  db.function("b2_risk", { deterministic: true },
+    /** 仅读取原评、草稿和持久化核实依据，未建任务时也能检查原评。 */
+    (text: SQLOutputValue, draft: SQLOutputValue, needsHuman: SQLOutputValue): number =>
+      Number(!!b2ContentRisk(String(text), String(draft ?? ""), !!needsHuman)),
+  );
+  const risk = `b2_risk(json_extract(f.payload,'$.text'), json_extract(t.payload,'$.draft'),
+    json_extract(t.payload,'$.analysis.needsHuman')=1 OR json_array_length(t.payload,'$.questions')>0)`;
   const values: (number | string)[] = [];
   let clause = "";
   if (filters.importId) {
@@ -61,18 +69,23 @@ export function workspaceFilter(db: DatabaseSync, filters: B2Filters): { clause:
   else if (scores) {
     // 统一旧版单选和多选。保留数值星级，用 none 区分无评分，分页前合并匹配。
     clause += " AND COALESCE(json_extract(f.payload,'$.score'),'none') IN (SELECT value FROM json_each(?))";
-    values.push(JSON.stringify(scores.split(",").map(score => score === "none" ? score : Number(score))));
+    values.push(JSON.stringify(scores.split(",").map(
+      /** 只转换有效星级数值，保留无评分的查询标识。 */
+      (score: string): number | "none" => score === "none" ? score : Number(score),
+    )));
   }
   if (filters.days) {
     clause += " AND julianday(f.received) >= julianday(?)";
     values.push(new Date(Date.now() - Number(filters.days) * 86_400_000).toISOString());
   }
   if (filters.priority) {
-    db.function("b2_attention", { deterministic: true }, (text, draft) => Number(needsAttention(String(text), String(draft ?? ""))));
-    clause += ` AND (json_extract(f.payload,'$.score') <= 2 OR b2_attention(json_extract(f.payload,'$.text'), json_extract(t.payload,'$.draft'))
-      OR json_extract(t.payload,'$.analysis.needsHuman')=1 OR json_array_length(t.payload,'$.questions')>0)`;
+    db.function("b2_complaint", { deterministic: true },
+      /** 投诉提示不依赖门店是否开启自动起草。 */
+      (text: SQLOutputValue): number => Number(b2ComplaintSignal(String(text))),
+    );
+    clause += ` AND (json_extract(f.payload,'$.score') <= 2 OR b2_complaint(json_extract(f.payload,'$.text')) OR ${risk})`;
   }
-  return { clause, values };
+  return { clause, values, risk };
 }
 
 /** 店内反馈编号来自底层访问号，旧记录没有快照编号时也能关联。 */
