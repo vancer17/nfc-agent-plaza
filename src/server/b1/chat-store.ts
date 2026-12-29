@@ -41,6 +41,10 @@ export function chatSchema(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS b1_run_context_files(
       run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, file TEXT NOT NULL, version INTEGER NOT NULL,
       PRIMARY KEY(run,file,version));
+    -- 只为可继续的一轮保留来源版本。没有记录的旧会话不能从展示历史推断授权。
+    CREATE TABLE IF NOT EXISTS b1_session_context(
+      session TEXT PRIMARY KEY REFERENCES b1_sessions(id) ON DELETE CASCADE,
+      run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, files TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS b1_run_receipts(
       run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, attempt INTEGER NOT NULL, event_key INTEGER NOT NULL,
       digest TEXT NOT NULL, PRIMARY KEY(run,attempt,event_key));
@@ -241,6 +245,19 @@ export function finish(db: DatabaseSync, run: Run, outcome: Outcome): void {
   db.prepare("UPDATE b1_sessions SET status=?,updated_at=?,pending=NULL WHERE id=?").run(
     outcome.status === "done" ? "done" : "interrupted", now.toISOString(), run.session,
   );
+  // 无法从正文剥离一次性材料或地图明细。失败、中断和不可续轮次同样替换上一轮，避免跳回更早的回答。
+  db.prepare("DELETE FROM b1_session_context WHERE session=?").run(run.session);
+  if (outcome.status === "done") {
+    db.prepare(`INSERT INTO b1_session_context(session,run,files)
+      SELECT session,id,(SELECT json_group_array(json_object('id',file,'version',version))
+        FROM b1_run_context_files WHERE run=r.id)
+      FROM b1_runs r WHERE id=? AND json_extract(input,'$.images') IS NULL
+        AND json_extract(input,'$.location') IS NULL AND json_extract(input,'$.replyTo') IS NULL
+        AND json_extract(input,'$.captureText') IS NULL
+        AND NOT EXISTS(SELECT 1 FROM b1_run_results WHERE run=r.id AND operation='supplement'
+          AND json_extract(parameters,'$.saveToShop') IS NOT 1)
+        AND NOT EXISTS(SELECT 1 FROM b1_run_computations WHERE run=r.id AND operation IN ('area','place','walk'))`).run(run.id);
+  }
   db.prepare("DELETE FROM b1_run_context_files WHERE run=?").run(run.id);
   db.prepare("DELETE FROM b1_active_sources WHERE run=?").run(run.id);
   db.prepare("DELETE FROM b1_run_tools WHERE run=?").run(run.id);

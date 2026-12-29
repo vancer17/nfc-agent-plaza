@@ -10,7 +10,7 @@ import { reserveGenerationIn } from "./private-inputs";
 import { executionInput } from "./chat-input";
 import { digest, expireRun, finish, publish, readRun, writeChat, type Run } from "./chat-store";
 import { currentImages, ProcessorChanged, recordPacket, requireDelivery } from "./run-images";
-import { checkContextFiles } from "./run-materials";
+import { checkContextFiles, previousContext } from "./run-materials";
 import { cleanupSnapshots } from "./run-snapshot";
 import { pendingModel, recordProgress, resourceHint, runLimits, settleModel, startResources } from "./run-resources";
 
@@ -60,7 +60,7 @@ export function claimJob(): Job | null {
         return null;
       }
       let context;
-      try { context = executionInput(db, run); }
+      try { context = executionInput(db, run, previousContext(db, run)); }
       catch (error) {
         if (!(error instanceof ShopError)) throw error;
         finish(db, run, { status: "failed", code: "source_unavailable", text: error.message });

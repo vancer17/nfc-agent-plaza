@@ -187,7 +187,104 @@ it("重复受理、断开恢复及重送回执只生成一次，终态提交立�
     expect(readdirSync(join(dir, "b1-runs"))).toEqual([]);
     const next = await accept({ ...question, sessionId: run.sessionId });
     expect(next.runId).not.toBe(run.runId);
-    expect(JSON.parse((await claim()).prompt).上次提问).toBe(question.message);
+    expect(JSON.parse((await claim()).prompt)).toMatchObject({ 上次提问: question.message, 上次回答: done.text });
+  },
+);
+
+it("紧邻回答中的建议和自然提问可以接话，忽略反问换题不进入等待状态",
+  /** 按真实执行协议提交普通正文，确认只派发上一轮问答，历史展示不截断。 */
+  async (): Promise<void> => {
+    const { sessionId } = await accept({ message: "给两条建议" });
+    const first = await claim();
+    await report(first, 1, started);
+    const answer = "第一条调整菜单。\n第二条增加晚市排班。";
+    await report(first, 2, { kind: "done", text: answer });
+    await accept({ sessionId, message: "第二条怎么做？" });
+    const second = await claim();
+    expect(JSON.parse(second.prompt)).toMatchObject({ 上次提问: "给两条建议", 上次回答: answer, 问题: "第二条怎么做？" });
+    await report(second, 1, started);
+    const followup = "可以先错峰。\n" + "具体方案。".repeat(2400) + "现在晚市有几位店员？";
+    await report(second, 2, { kind: "done", text: followup });
+    expect(historyDetail(owner, shop, sessionId).turns.at(-1)?.answer).toBe(followup);
+    await accept({ sessionId, message: "先看会员" });
+    const third = await claim();
+    expect(JSON.parse(third.prompt)).toMatchObject({
+      上次提问: "第二条怎么做？", 上次回答: "可以先错峰。", 上次回答有省略: true, 问题: "先看会员",
+    });
+    expect(third.prompt).not.toContain("调整菜单");
+  },
+);
+
+it.each(["模型接收方", "旧记录", "地点标注"])("%s 变化或受限时跳过整轮背景",
+  /** 原文、回答和派发凭据均不能由同一业务会话号自动恢复。 */
+  async (scenario: string): Promise<void> => {
+    const location = scenario === "地点标注" ? { label: "临时位置", latitude: 23, longitude: 116 } : undefined;
+    const { sessionId } = await accept({ message: "上轮私有提问", location });
+    const first = await claim();
+    await report(first, 1, started);
+    await report(first, 2, done);
+    if (scenario === "模型接收方") {
+      vi.stubEnv("B1_RESPONSES_URL", "https://fixture.test/second");
+      processorId = z.string().parse(diagnosisCapabilities().processor?.id);
+    } else if (scenario === "旧记录") {
+      withShopDb(
+        /** 模拟同库升级，旧问答尚未记录可续依据。 */
+        (db: DatabaseSync): void => { db.prepare("DELETE FROM b1_session_context WHERE session=?").run(sessionId); },
+      );
+    }
+    await accept({ sessionId, message: "继续" });
+    expect((await claim()).prompt).not.toMatch(/上次提问|上次回答|临时位置|上轮私有提问/);
+  },
+);
+
+it.each(["领取前", "外发前"])("来源在第三轮%s更正时，第二轮没调工具也不得重发派生回答",
+  /** 第一轮通过检索打开旧版，第二轮仅解释旧答，第三轮仍须核实原件版本。 */
+  async (when: string): Promise<void> => {
+    const note = { noteId: randomUUID(), title: "营业说明", revision: 1, markdown: "旧版营业时间" };
+    const file = seedNote(note);
+    const { sessionId } = await accept({ message: "看营业时间" });
+    const first = await claim();
+    await report(first, 1, started);
+    expect(await tool(first.access, "open_workspace_file", { id: file.id })).toContain("旧版营业时间");
+    await report(first, 2, { kind: "done", text: "这份说明有晚市安排。" });
+    await accept({ sessionId, message: "展开说说" });
+    const second = await claim();
+    expect(second.prompt).toContain("这份说明有晚市安排");
+    await report(second, 1, started);
+    await report(second, 2, { kind: "done", text: "旧资料衍生结论。" });
+    await accept({ sessionId, message: "再说说" });
+    const revision = { ...note, revision: 2, markdown: "调整营业时间" };
+    if (when === "领取前") seedNote(revision);
+    const third = await claim();
+    if (when === "领取前") {
+      expect(third.prompt).not.toMatch(/旧资料衍生结论|展开说说/);
+      await report(third, 1, started);
+      await report(third, 2, done);
+      expect(historyDetail(owner, shop, sessionId).status).toBe("done");
+    } else {
+      expect(third.prompt).toContain("旧资料衍生结论");
+      await report(third, 1, started);
+      seedNote(revision);
+      await report(third, 2, { kind: "sending", sequence: 1, bodyBytes: 100, imageBytes: 0, images: [] });
+      expect(historyDetail(owner, shop, sessionId).turns.at(-1)?.errorCode).toBe("source_unavailable");
+    }
+  },
+);
+
+it.each(["store", "selectedFiles"])("仅附件轮次改变文件清单或切换到 %s 时不继承上轮问题与回答",
+  /** 同一份材料仍在会话中，范围变化时不从可见历史恢复上一轮结论。 */
+  async (evidenceScope: string): Promise<void> => {
+    const draftId = randomUUID();
+    const ids = [];
+    for (const title of ["上月", "本月"]) {
+      ids.push((await saveWorkspaceUpload(owner, shop, { draftId }, new File(["记录"], title + ".txt"), "session", randomUUID())).id);
+    }
+    const { sessionId } = await accept({ draftId, message: "上轮限定内容", workspaceFileIds: ids, evidenceScope: "selectedFiles" });
+    const first = await claim();
+    await report(first, 1, started);
+    await report(first, 2, done);
+    await accept({ sessionId, message: "本轮", workspaceFileIds: evidenceScope === "store" ? ids : [ids[0]], evidenceScope });
+    expect((await claim()).prompt).not.toMatch(/上次提问|上次回答|上轮限定内容/);
   },
 );
 
@@ -756,6 +853,10 @@ it("仅附件通过真实 MCP 核对第二页取消率，复用同轮结果并�
     await accept({ sessionId: run.sessionId, message: "再看这份资料", workspaceFileIds: [file.id], evidenceScope: "selectedFiles" });
     const fresh = await claim();
     expect(fresh.prompt).not.toContain(resultId);
+    expect(fresh.prompt).not.toContain(datasetId);
+    expect(JSON.parse(fresh.prompt)).toMatchObject({ 上次回答: answer, 上次核对的工作表: [
+      { id: file.id, version: 1, title: "预约.xlsx", sheet: "预约明细" },
+    ] });
     await report(fresh, 1, started);
     expect(await tool(fresh.access, "describe_dataset", { datasetId })).toContain("本轮已打开");
     expect(await tool(fresh.access, "cite_sources", { ids: [resultId] })).toContain("只能引用");
@@ -763,9 +864,7 @@ it("仅附件通过真实 MCP 核对第二页取消率，复用同轮结果并�
     await report(fresh, 2, { kind: "failed", reason: "runtime" });
     await accept({ sessionId: run.sessionId, message: "刚才那张表是哪一张？", evidenceScope: "store" });
     const followup = await claim();
-    expect(JSON.parse(followup.prompt).上次核对的工作表).toEqual([
-      { id: file.id, version: 1, title: "预约.xlsx", sheet: "预约明细" },
-    ]);
+    expect(followup.prompt).not.toMatch(/上次提问|上次回答|上次核对的工作表/);
     expect(followup.prompt).not.toContain(datasetId);
     await report(followup, 1, started);
     await report(followup, 2, done);
@@ -1007,7 +1106,7 @@ it("同轮保留待确认笔记和独立经营报告，未保存补录不进入�
       sessionId = run.sessionId;
       expect(run.supplement).toEqual(supplement);
       const job = await claim();
-      if (links.length) expect(job.prompt).not.toContain("27193");
+      if (links.length) expect(job.prompt).not.toMatch(/27193|99999|上次提问|上次回答/);
       await report(job, 1, started);
       const { resultId } = z.object({ resultId: z.uuid() }).parse(JSON.parse(job.prompt).本轮补录);
       const tools = await tool(job.access);
@@ -1308,6 +1407,7 @@ it.each([undefined, "selectedFiles"])("本问全部图片只覆盖所选清单�
     expect(next.imageFileIds).toBeUndefined();
     const retry = await claim();
     expect(retry.images).toBeUndefined();
+    expect(retry.prompt).not.toMatch(/上次提问|上次回答/);
     expect(historyDetail(owner, shop, sessionId).turns[1].sources).toMatchObject([{ fileId: red, imageStatus: "preview" }]);
     await report(retry, 1, started);
     await report(retry, 2, done);

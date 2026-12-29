@@ -4,12 +4,13 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { executionLimits } from "@/domain/b1/execution";
 import { diagnosisWindows } from "@/domain/b1/evidence";
 import { workspaceKinds, workspaceMimes, type WorkspaceItem } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
 import { shopDataRoot, withShopDb } from "@/server/shops/store";
-import { contextSchema } from "./chat-input";
-import { finish, type Run } from "./chat-store";
+import { contextSchema, type PreviousContext } from "./chat-input";
+import { bindContextFile, finish, type Run } from "./chat-store";
 import { parseDatasets, queryDataset, type DatasetKind, type DatasetResult } from "./dataset";
 import { extractDocument } from "./document-text";
 import { isGroupScope } from "./group-scope";
@@ -57,6 +58,61 @@ export function readFileMeta(db: DatabaseSync, run: Run, id: string): WorkspaceI
     AND sourceNoteId=? AND version>? AND (scope='shop' OR sessionId=?)`)
     .get(run.owner, run.scope, item.sourceNoteId, item.version, run.session)) throw denied;
   return item;
+}
+
+/** 以一份工具回执的预算保留完整段落。超长单段不截断，避免丢失限定条件。 */
+function answerContext(answer: string): Pick<PreviousContext, "上次回答" | "上次回答有省略"> {
+  let size = 0, end = 0;
+  for (const paragraph of answer.split(/(?<=\n)/)) {
+    size += Buffer.byteLength(paragraph);
+    if (size > executionLimits.receiptBytes) break;
+    end += paragraph.length;
+  }
+  return { 上次回答: answer.slice(0, end).trim() || undefined, 上次回答有省略: end < answer.length || undefined };
+}
+
+/** 只在当前领取事务复用紧邻的可见问答。整轮来源复核通过后才绑定到新轮，供后续外发及下次续聊递归核验。 */
+export function previousContext(db: DatabaseSync, run: Run): PreviousContext {
+  const input = contextSchema.parse(JSON.parse(run.input));
+  if (input.replyTo) return {};
+  // 派发前失租重领时，丢弃上次领取引入的依赖，保留本次明确选择的原件。
+  if (run.attempt) db.prepare(`DELETE FROM b1_run_context_files WHERE run=? AND file NOT IN
+    (SELECT value FROM json_each(?,'$.files'))`).run(run.id, run.input);
+  const last = db.prepare(`SELECT r.id,r.input,json_extract(r.visible,'$.answer') answer,c.files
+    FROM b1_runs r JOIN b1_session_context c ON c.session=r.session AND c.run=r.id
+    WHERE r.owner=? AND r.scope=? AND r.session=? AND r.status='done'
+      AND r.seq=(SELECT max(seq) FROM b1_runs WHERE session=? AND id<>?)`)
+    .get(run.owner, run.scope, run.session, run.session, run.id);
+  if (!last || typeof last.answer !== "string") return {};
+  const prior = contextSchema.parse(JSON.parse(String(last.input)));
+  if (prior.processorId !== input.processorId || prior.evidenceScope !== input.evidenceScope ||
+      (input.evidenceScope === "selectedFiles" && JSON.stringify(prior.files) !== JSON.stringify(input.files))) return {};
+
+  const versions = new Map<string, WorkspaceItem>();
+  try {
+    for (const row of db.prepare(`SELECT json_extract(value,'$.id') file,json_extract(value,'$.version') version
+      FROM json_each(?)`).iterate(last.files)) {
+      const item = readFileMeta(db, run, String(row.file));
+      if (item.version !== row.version) return {};
+      versions.set(item.id, item);
+    }
+  } catch (error) {
+    if (error instanceof ShopError) return {};
+    throw error;
+  }
+  for (const file of versions.values()) bindContextFile(db, run, file.id, file.version);
+  const sheets = [];
+  if (versions.size) {
+    const rows = db.prepare(`SELECT DISTINCT json_extract(receipt,'$.sourceRefs[0].fileId') file,
+      json_extract(receipt,'$.sourceRefs[0].sheet') sheet FROM b1_run_results WHERE run=?
+      AND operation IN ('describe_dataset','aggregate_dataset','compare_periods')
+      AND json_extract(receipt,'$.status')!='unavailable' ORDER BY rowid DESC LIMIT 3`).all(last.id);
+    for (const row of rows) {
+      const item = versions.get(String(row.file));
+      if (item?.kind === "upload") sheets.push({ id: item.id, title: item.title, version: item.version, sheet: String(row.sheet) });
+    }
+  }
+  return { 上次提问: prior.message, ...answerContext(last.answer), 上次核对的工作表: sheets.length ? sheets : undefined };
 }
 
 /** 续包包含之前的工具回执。复核所有选入、检索或实读的版本，失效后在同一事务内撤权并终止。 */
