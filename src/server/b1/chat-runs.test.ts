@@ -999,9 +999,14 @@ it("同轮保留待确认笔记和独立经营报告，未保存补录不进入�
   },
 );
 
-it.each(["stopped", "failed", "waiting"])("报告交付后进入 %s 仍能回看和下载，摘要不补作回答",
-  /** 分别验证手动停止、没有最终正文和继续追问时，刷新及断线重连沿用原报告编号。 */
-  async (state: string): Promise<void> => {
+it.each([
+  ["stopped", "user_stopped"],
+  ["failed", "runtime"],
+  ["failed", "lease_lost"],
+  ["waiting", undefined],
+] as const)("报告交付后进入 %s（%s）仍能回看和下载，摘要不补作回答",
+  /** 手动停止、终答缺失、追问或执行者失租时，刷新及断线重连均沿用原报告编号。 */
+  async (state: string, errorCode: string | undefined): Promise<void> => {
     const { sessionId, runId } = await accept({ message: "给一份门店概况并分析改进方向。" });
     const job = await claim();
     await report(job, 1, started);
@@ -1014,9 +1019,15 @@ it.each(["stopped", "failed", "waiting"])("报告交付后进入 %s 仍能回看
       await report(job, 2, { kind: "delta", text: partial });
       expect((await DELETE(req("/", "DELETE"), params(runId))).status).toBe(200);
       await report(job, 3, done);
-    } else if (state === "failed") {
+    } else if (errorCode === "runtime") {
       await report(job, 2, { kind: "done", text: " " }, 422);
       await report(job, 2, { kind: "failed", reason: "runtime" });
+    } else if (errorCode === "lease_lost") {
+      // 模拟报告已登记，但执行者在提交终态前退出。新执行者不能重新派发或重做报告。
+      lose(job);
+      expect(claimJob()).toBeNull();
+      await report(job, 2, done, 403);
+      expect(await tool(job.access)).toBe("已撤权");
     } else {
       expect(await tool(job.access, clarificationTool, ask)).toContain("等待经营者");
     }
@@ -1031,7 +1042,7 @@ it.each(["stopped", "failed", "waiting"])("报告交付后进入 %s 仍能回看
       expect(stream).toContain('"type":"clarification"');
     } else {
       expect(turn.answer).toBe(state === "stopped" ? partial : "");
-      expect(turn.errorCode).toBe(state === "stopped" ? "user_stopped" : "runtime");
+      expect(turn.errorCode).toBe(errorCode);
       expect(stream).toContain('"type":"error"');
     }
     const url = "/?sessionId=" + sessionId + "&turnId=" + turnId + "&format=html";
