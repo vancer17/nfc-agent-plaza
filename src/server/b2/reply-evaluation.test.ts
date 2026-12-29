@@ -9,7 +9,7 @@ import { POST as send } from "@/app/api/b2/tasks/[id]/messages/route";
 import { b2CanBatch, b2ContentRisk, b2TaskRisk, type B2Task } from "@/domain/b2/schema";
 import { RequestError } from "@/server/request";
 import { b2Post, setupB2Baseline, type B2Merchant } from "@/test/b2-baseline";
-import { observeCalls, type CallMeasure } from "@/test/b2-evaluation-calls";
+import { observeCalls, outbound, type CallMeasure } from "@/test/b2-evaluation-calls";
 import { blindMaterial, prepareTask } from "@/test/b2-evaluation-cases";
 import { evaluationPlan, openJournal, replaySamples, trials, type EvaluationPlan, type SavedCase, type Trial } from "@/test/b2-evaluation-run";
 import type { ToolCall } from "../../../e2e/b2-provider.mjs";
@@ -170,6 +170,61 @@ it("营业时间对照只经工具返回给起草和审校，评阅人可核对�
       for (const prompt of [followUp, review]) {
         const payload: { messages: { content: unknown }[] } = JSON.parse(prompt);
         expect(JSON.stringify(payload.messages).replaceAll('\\"', '"')).toContain('"hours":' + JSON.stringify(sample.businessHours));
+      }
+    }
+  });
+
+it("语境对照按实际来源建单，首轮不预填门店资料，审校只继承已查依据",
+  /** 回环分别模拟查询与直接提交。清空问路题的地址只用于检查空值传输，不加入盲评题库。 */
+  async (): Promise<void> => {
+    const script: ToolCall[] = [], requests: string[] = [];
+    const merchant = await setupB2Baseline(
+      /** 记录合成请求以区分原评、工具回执和候选稿中的相同店名。 */
+      (body: string): ToolCall | null => {
+        requests.push(body);
+        return script.shift() ?? null;
+      },
+    );
+    const samples = b2ReplyPairs.filter(
+      /** 只为配置了门店标记的合成题强制选择工具。 */
+      (sample: B2ReplySample): boolean => !!sample.store,
+    );
+    const asked = samples.find(/** 复用问路场景，唯一变量是地址是否填写。 */ (sample: B2ReplySample): boolean =>
+      sample.id === "location-asked");
+    if (!asked?.store) throw new Error("缺少问路对照题。");
+    samples.push({ ...asked, id: "location-empty", store: { ...asked.store, address: "" } });
+    const cases = trials({ live: false, rounds: 1, samples, save: false });
+    for (const [index, sample] of samples.entries()) {
+      const { store, contentKind, platform } = sample;
+      if (!store) throw new Error("语境题缺少门店配置。");
+      const read = sample.id !== "quote-plain";
+      if (read) script.push({ name: "getStoreReplyContext", input: { fields: ["profile"] } });
+      script.push(
+        { name: "submitReply", input: { draft: "欢迎再来" + store.name + "！" } },
+        { name: "submitReviewedDraft", input: { draft: "欢迎再来！", canDeliver: true, needsHuman: false } },
+      );
+      const row = await assess(merchant, getB2ServerConfig(), sample, cases[index], false);
+      expect(row.halt).toBeNull();
+      expect(row.blind).toMatchObject({ material: { store, contentKind, platform }, reply: "欢迎再来！" });
+      const calls = requests.splice(0);
+      expect(calls).toHaveLength(read ? 3 : 2);
+      const opening = outbound(calls[0]).input;
+      const checked = outbound(calls[read ? 2 : 1]).input;
+      for (const input of [opening, checked]) {
+        expect(input.review).toMatchObject({ text: sample.text, sourceKind: platform ? "platform_review" : "internal_feedback" });
+        if (platform) expect(input.review).not.toHaveProperty("contentKind");
+        else expect(input.review).toMatchObject({ contentKind: contentKind ?? "original" });
+      }
+      expect(row.steps[0].storeFields).toEqual([]);
+      if (read) {
+        expect(outbound(calls[1]).receipts).toMatchObject([{ profile: store }]);
+        expect(checked.storeContexts).toMatchObject([{ profile: store }]);
+        const visible = store.address ? ["name", "address", "description"] : ["name", "description"];
+        for (const step of [row.steps[1], row.steps[2]]) expect(new Set(step.storeFields)).toEqual(new Set(visible));
+      } else {
+        expect(checked.candidateDraft).toContain(store.name);
+        expect(checked).not.toHaveProperty("storeContexts");
+        expect(row.steps[1].storeFields).toEqual([]);
       }
     }
   });

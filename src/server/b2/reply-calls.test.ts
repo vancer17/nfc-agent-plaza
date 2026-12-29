@@ -9,10 +9,10 @@ import { b2CandidateSchema } from "./delivery";
 
 const base = "https://b2.example.invalid/v1";
 const endpoint = base + "/chat/completions";
-const sample: B2ReplySample = {
+const sample = {
   id: "synthetic", group: "观测", text: "菜品合口味。", score: 5, check: "内部评测\n标注", needsHuman: false,
   history: [{ text: "旧评价", reply: "历史回复专属标记" }],
-};
+} satisfies B2ReplySample;
 const candidate = { draft: "谢谢喜欢！", message: "合成说明" };
 const review = { canDeliver: false, needsHuman: true, draft: null };
 
@@ -125,16 +125,19 @@ it("重复阶段与矛盾审校不提供回溯正文，无法解析的上游响�
     expect(observed.steps[3].usage).toBeNull();
   });
 
-it("预留前拦截其他端点和标注泄露，额度耗尽不发请求",
+it("预留前拦截其他端点、评测标注和预填的门店资料，额度耗尽不发请求",
   /** 拦截的尝试不增加已发生的费用。 */
   async (): Promise<void> => {
     const dispatch = vi.fn<typeof fetch>();
     vi.stubGlobal("fetch", dispatch);
     const reserve = vi.fn(/** 模拟预留失败。 */ (): never => { throw new Error("额度耗尽"); });
-    const observed = observeCalls(base, sample, reserve);
+    const store = { name: "合成店名", address: "合成地址", description: "合成简介" };
+    const observed = observeCalls(base, { ...sample, store }, reserve);
     await expect(fetch(endpoint + "?other=1", { method: "POST" })).rejects.toThrow();
     await expect(fetch(request(false, false, JSON.stringify(sample)))).rejects.toThrow("评测标注");
-    await expect(fetch(request())).rejects.toThrow("额度耗尽");
+    const review = { text: sample.text };
+    await expect(fetch(request(false, false, JSON.stringify({ review, store })))).rejects.toThrow("首轮输入");
+    await expect(fetch(request(false, false, JSON.stringify({ review })))).rejects.toThrow("额度耗尽");
     expect(reserve).toHaveBeenCalledOnce();
     expect(dispatch).not.toHaveBeenCalled();
     expect(observed.steps).toEqual([]);

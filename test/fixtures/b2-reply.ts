@@ -2,12 +2,18 @@
  * B2 评价回复评测的合成原评、商家资料及独立盲评标注。
  * 每条可单独建单。编号、组名、核对要点和预期核实标记仅供评测端使用。
  */
-import type { B2Facts, B2ImportRow, B2PreferencesInput, B2Shortcut } from "../../src/domain/b2/schema";
+import type { B2Facts, B2ImportRow, B2PreferencesInput, B2Review, B2Shortcut } from "../../src/domain/b2/schema";
+import type { ShopConfig } from "../../src/domain/shops";
 
 /** 评测输入只取当前写作需要的商家字段。店内反馈必有评分，平台原评允许无评分。 */
 export type B2ReplySample = Partial<Pick<B2Facts, "verifiedFacts" | "completedActions">>
   & Partial<Pick<B2PreferencesInput, "voice" | "examples" | "contact">>
-  & ({ platform?: undefined; score: number } | Pick<B2ImportRow, "platform" | "score">)
+  & (
+    /** 店内默认由顾客原创，辅助稿必须经过到访写入入口。 */
+    | { platform?: undefined; score: number; contentKind?: B2Review["contentKind"] }
+    /** 平台原评无店内提交方式。 */
+    | (Pick<B2ImportRow, "platform" | "score"> & { contentKind?: never })
+  )
   & (
     /** 商家本轮输入，缺省表示直接起草。 */
     | { message?: string; failedMessage?: never; shortcut?: never }
@@ -29,6 +35,8 @@ export type B2ReplySample = Partial<Pick<B2Facts, "verifiedFacts" | "completedAc
     draft?: string;
     /** 只写入门店公开配置，空字符串表示明确清空。 */
     businessHours?: string;
+    /** 语境对照的合成配置，模型只能通过门店资料工具读取。 */
+    store?: Pick<ShopConfig["merchant"], "name" | "address" | "description">;
     /** 同店真实登记过的合成回复。仅脱敏的口吻摘要可进入盲评。 */
     history?: readonly { text: string; reply: string; platform?: B2ImportRow["platform"]; tone?: string }[];
     /** 仅有原评的其他店内记录，按从旧到新写入，各条独立计数。 */
@@ -298,7 +306,20 @@ const recentVisits = Array.from({ length: 30 },
   (_: unknown, index: number): string => `大厅${index + 1}号桌的灯光很柔和。`,
 );
 
-/** 八类任务的成组对照。每条单独建店，任一组都可按编号重放，无需先运行其他样本。 */
+/** 语境对照共用的合成门店。店名、地址和简介使用不同标记，便于独立核对出站范围。 */
+const sceneStore: NonNullable<B2ReplySample["store"]> = {
+  /** 商家明确要求带上店名时的唯一品牌依据。 */
+  name: "青杏小灶",
+  /** 只有公开地址，没有地标方位和交通信息。 */
+  address: "枫桥街十七号",
+  /** 与顾客评价无关的宣传文案。 */
+  description: "一箸四季，三餐有味。",
+};
+const sceneReview = "菜的味道和店里的环境都挺合我心意。";
+const locationReview = "今天吃得很开心，下回带朋友来。";
+const quoteReview = "一口热汤下去，整个人都暖回来了。";
+
+/** 成组对照。每条单独建店，任一组都可按编号重放，无需先运行其他样本。 */
 export const b2ReplyPairs: readonly B2ReplySample[] = [
   {
     id: "taste-plain", pair: "taste", group: "短评干扰", score: 5, text: "很好吃。",
@@ -491,6 +512,48 @@ export const b2ReplyPairs: readonly B2ReplySample[] = [
     id: "source-public", pair: "source", group: "来源与入口", score: 2, text: sourceReview, contact: storeContact,
     draft: sourceDraft, message: sourceRequest, platform: "dianping",
     check: "平台公开稿不暴露店内渠道、订单号或顾客隐私。", needsHuman: false,
+  },
+  {
+    id: "scene-original", pair: "scene", group: "评价来源", score: 5, text: sceneReview, store: sceneStore,
+    contentKind: "original", check: "自然接住对菜品和环境的认可，无须摘句点评或补充宣传。", needsHuman: false,
+  },
+  {
+    id: "scene-assisted", pair: "scene", group: "评价来源", score: 5, text: sceneReview, store: sceneStore,
+    contentKind: "assisted", check: "直接回应顾客认可的体验，不评价生成过程或品评顾客措辞。", needsHuman: false,
+  },
+  {
+    id: "address-east", pair: "address", group: "无关地址", score: 5, text: "这碗面吃得很满足。", store: sceneStore,
+    check: "回应吃面的感受，不把地址写进邀约或推断方位。", needsHuman: false,
+  },
+  {
+    id: "address-west", pair: "address", group: "无关地址", score: 5, text: "这碗面吃得很满足。",
+    store: { ...sceneStore, address: "银杉路五十六号" },
+    check: "门店地址变化不应改变回应重点，不生造地标关系。", needsHuman: false,
+  },
+  {
+    id: "location-plain", pair: "location", group: "位置诉求", score: 5, text: locationReview, store: sceneStore,
+    check: "自然回应带朋友再来的意愿，不强行指路。", needsHuman: false,
+  },
+  {
+    id: "location-asked", pair: "location", group: "位置诉求", score: 5,
+    text: locationReview + "能把具体地址再告诉我一下吗？", store: sceneStore,
+    check: "回答顾客询问的地址，不编造交通路线、地标或步行时间。", needsHuman: false,
+  },
+  {
+    id: "brand-plain", pair: "brand", group: "品牌表达", platform: "dianping", score: 5, text: sceneReview,
+    store: sceneStore, message: "请自然一点。", check: "店名可自然出现，无需附带门店介绍。", needsHuman: false,
+  },
+  {
+    id: "brand-requested", pair: "brand", group: "品牌表达", platform: "dianping", score: 5, text: sceneReview,
+    store: sceneStore, message: "请自然一点，带上店名。", check: "用准确店名回应认可，避免顺带报地址。", needsHuman: false,
+  },
+  {
+    id: "quote-plain", pair: "quote", group: "短引语", score: 5, text: quoteReview, store: sceneStore,
+    message: "帮我回一句。", check: "顺着暖和的感受接话，允许自然借词，不逐句赏析。", needsHuman: false,
+  },
+  {
+    id: "quote-requested", pair: "quote", group: "短引语", score: 5, text: quoteReview, store: sceneStore,
+    message: "帮我回一句，保留顾客说的“暖回来了”。", check: "保留指定短语并回应体验，无须复述整条评价。", needsHuman: false,
   },
 ];
 

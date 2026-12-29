@@ -6,14 +6,15 @@
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { StatementSync } from "node:sqlite";
+import { expect, it, vi } from "vitest";
 import { z } from "zod";
 import { POST as send } from "@/app/api/b2/tasks/[id]/messages/route";
 import { b2BatchState, b2CanBatch, b2ContentRisk, b2TaskRisk, type B2Review, type B2Task } from "@/domain/b2/schema";
 import { ShopError } from "@/server/shops/http";
 import { b2Post, openB2Shop, setupB2Baseline } from "@/test/b2-baseline";
 import { outbound } from "@/test/b2-evaluation-calls";
-import { createTask, visit } from "@/test/b2-evaluation-cases";
+import { createTask, prepareTask, visit } from "@/test/b2-evaluation-cases";
 import type { ToolCall } from "../../../e2e/b2-provider.mjs";
 import { b2ReplySamples, type B2ReplySample } from "../../../test/fixtures/b2-reply";
 import { applyB2Batch } from "./batch";
@@ -206,6 +207,110 @@ interface PermissionObservation {
 
 /** 仅从 SDK 的公开字段枚举判断可选范围，忽略工具介绍中的字段名。 */
 const storeFields = z.object({ properties: z.object({ fields: z.object({ items: z.object({ enum: z.array(z.string()) }) }) }) });
+
+// 标记只存在于各自的工具资料中，授权查询返回的当前任务不含这些内容。
+const hours = "周一 08:45–11:30", example = "欢迎再来喝杯桂花茶。", related = "出餐时有木槿花。";
+for (const [tool, marker] of [
+  [{ name: "getStoreReplyContext", input: { fields: ["hours"] } }, hours],
+  [{ name: "getReplyExamples", input: { limit: 1 } }, example],
+  [{ name: "findRelatedFeedback", input: { terms: ["出餐"], limit: 1 } }, related],
+] as const) {
+  it.each(["读取前", "读取后"] as const)(tool.name + " %s撤权，停止本轮且不发送回执",
+    /** 撤权发生在工具已获调度、仓储即将取数或刚刚取完的时点，不依赖授权轮询次数。 */
+    async (when: "读取前" | "读取后"): Promise<void> => {
+      const calls: string[] = [];
+      const { owner } = await setupB2Baseline(
+        /** 仅通过真实 SDK 触发本次查询，意外续答同样留痕。 */
+        (body: string): ToolCall => {
+          calls.push(body);
+          return tool;
+        },
+      );
+      const { taskId, command } = prepareTask(owner, {
+        id: "read-permission", group: "撤权", text: "出餐很快。", score: 5, draft: "多谢您！",
+        message: "参考之前的回复，其他人也提到过出餐吗？", check: "停止后保留手稿", needsHuman: false,
+        businessHours: hours, examples: [example], related: [related],
+      });
+      const task = beginB2Run(owner, taskId, command);
+      const context = getB2GenerationContext(owner, task);
+      if (!context.findRelatedFeedback) throw new Error("未取得本轮检索权限");
+      let stopped: B2Task | undefined;
+      let receipt: unknown;
+      /** 保留真实仓储和参数，只在指定边界由另一连接提交商家的停止操作。 */
+      function interrupt<Q, R>(read: (query: Q) => R): (query: Q) => R {
+        return /** 读前停止时必须由取数事务自己拒绝，读后停止时仍将正常回执交回 SDK。 */ (query: Q): R => {
+          const cancel = { action: "cancel_run", revision: task.revision };
+          if (when === "读取前") stopped = patchB2Task(owner, taskId, cancel);
+          const result = read(query);
+          receipt = result;
+          if (when === "读取后") stopped = patchB2Task(owner, taskId, cancel);
+          return result;
+        };
+      }
+      const single = vi.spyOn(StatementSync.prototype, "get");
+      const many = vi.spyOn(StatementSync.prototype, "all");
+      try {
+        await expect(generateB2Reply({
+          ...context, readStore: interrupt(context.readStore), readExamples: interrupt(context.readExamples),
+          findRelatedFeedback: interrupt(context.findRelatedFeedback),
+        }, getB2ServerConfig())).rejects.toMatchObject({ code: "cancelled" });
+        const rows = JSON.stringify([single.mock.results, many.mock.results]);
+        expect(rows.includes(marker)).toBe(when === "读取后");
+      } finally {
+        many.mockRestore();
+        single.mockRestore();
+      }
+      if (when === "读取前") expect(receipt).toBeUndefined();
+      else expect(JSON.stringify(receipt)).toContain(marker);
+      expect(calls).toHaveLength(1);
+      for (const value of [hours, example, related]) expect(calls[0]).not.toContain(value);
+      expect(stopped).toMatchObject({ run: null, reviewedDraft: null, draft: task.draft, draftVersion: task.draftVersion });
+      expect(getB2Task(owner, taskId)).toEqual(stopped);
+    },
+  );
+}
+
+it.each([["首次起草前", 0], ["审校前", 1], ["写回前", 2]] as const)("%s撤权，迟到结果不能继续出站或写回",
+  /** 在已装配资料、供应商返回候选、审校通过三个边界分别停止，核对最后一次获准出站与原稿。 */
+  async (when: string, allowed: number): Promise<void> => {
+    let calls = 0;
+    const script: ToolCall[] = [
+      { name: "submitReply", input: { draft: "这是候选。" } },
+      { name: "submitReviewedDraft", input: { draft: "这是审校稿。", canDeliver: true, needsHuman: false } },
+    ];
+    const { owner } = await setupB2Baseline(
+      /** 商家停止时在途供应商仍返回合法候选。 */
+      (): ToolCall | null => {
+        calls++;
+        const next = script.shift();
+        if (when === "审校前" && next?.name === "submitReply") cancel();
+        return next ?? null;
+      },
+    );
+    const current = createTask(owner, openB2Shop(owner), "很好。", 5);
+    const { id, revision } = patchB2Task(owner, current.id, { action: "save_draft", revision: current.revision, draft: "手稿。" });
+    const task = beginB2Run(owner, id, { action: "revise", revision, message: "简短些。" });
+    const context = getB2GenerationContext(owner, task);
+    let stopped: B2Task | undefined;
+    /** 记录正式停止后应当保持不变的任务快照。 */
+    function cancel(): void {
+      stopped = patchB2Task(owner, id, { action: "cancel_run", revision: task.revision });
+    }
+    if (when === "首次起草前") cancel();
+    const pending = generateB2Reply(context, getB2ServerConfig());
+    if (when === "写回前") {
+      const result = await pending;
+      expect(result.draft).toBe("这是审校稿。");
+      cancel();
+      expect(/** 持有合法审校稿也必须重验运行凭证。 */ (): B2Task =>
+        finishB2Run(owner, id, context.runId, result, context.verifyStore),
+      ).toThrow(expect.objectContaining({ status: 409 }));
+    } else await expect(pending).rejects.toMatchObject({ code: "cancelled" });
+    expect(calls).toBe(allowed);
+    expect(stopped).toMatchObject({ run: null, reviewedDraft: null, draft: task.draft, draftVersion: task.draftVersion });
+    expect(getB2Task(owner, id)).toEqual(stopped);
+  },
+);
 
 it("同轮检索按次核对范围与截断，审校不接收其他顾客原话，交付只保留核对后的说明",
   /** 同一反馈可命中多个词或多次查询，候选故意将重叠命中误算为投诉人数。 */

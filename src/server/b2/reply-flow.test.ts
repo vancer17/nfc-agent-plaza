@@ -15,12 +15,14 @@ import {
 } from "@/domain/b2/schema";
 import type { ShopConfig } from "@/domain/shops";
 import { recordVisit } from "@/server/shops/activity";
+import { saveShop } from "@/server/shops/store";
 import { b2Post, openB2Shop, registerB2Merchant, setupB2Baseline, type B2Merchant } from "@/test/b2-baseline";
 import { outbound } from "@/test/b2-evaluation-calls";
 import { prepareTask } from "@/test/b2-evaluation-cases";
 import type { ToolCall as Call } from "../../../e2e/b2-provider.mjs";
 import { b2ReplyPairs, b2ReplySamples, type B2ReplySample } from "../../../test/fixtures/b2-reply";
 import { getB2BatchProgress } from "./batch";
+import type { B2ReplyMaterials } from "./context";
 import { B2GenerationError } from "./generate";
 import { B2_RUN_LEASE_MS, createB2Task, getB2Task, getB2Workspace, importB2Reviews, patchB2Task, saveB2Preferences } from "./repository";
 import { advanceB2Draft } from "./worker";
@@ -391,45 +393,117 @@ it("只保存审校说明，同文交付保留草稿版本，模型判定无需�
   },
 );
 
-it("详情起草、输入改写、快捷改写和重试分别保留商家的实际意图",
-  /** 前一次补充在后续快捷改写中只作为历史，按钮和重试都不增加商家发言。 */
+it("详情手删地址后按保存稿缩短和重试，另一窗口手改后迟到的审校不能覆盖新稿或恢复批量资格",
+  /** 同一条评价贯穿两阶段出站、版本变更和批量决定，按钮和重试都不增加商家发言。 */
   async (): Promise<void> => {
-    const script: Call[] = [];
-    const requests: string[] = [];
-    const { owner, cookie } = await scriptedMerchant(script, requests);
+    const address = "合成路十七号", manual = "您喜欢窗边的座位，我们也开心！";
+    const late = reviewed("谢谢喜欢，欢迎再来！");
+    const script: Call[] = [], requests: string[] = [];
+    const { owner, cookie } = await setupB2Baseline(
+      /** 审校请求抵达后，另一窗口按在途任务版本保存新稿，再让回环供应商返回合法的旧结果。 */
+      (body: string): Call | null => {
+        requests.push(body);
+        const reply = script.shift();
+        if (reply === late) {
+          const running = getB2Task(owner, id);
+          patchB2Task(owner, id, { action: "save_draft", revision: running.revision, draft: manual });
+        }
+        return reply ?? null;
+      },
+    );
     const shop = openB2Shop(owner);
-    const feedbackId = randomUUID();
-    recordVisit(shop.cards[0].cardId, feedbackId, { score: 5, text: "喜欢这里的窗边座位。", itemId: null, tagIds: [] });
-    const initial = createB2Task(owner, { shopId: shop.merchant.id, mode: "feedback", feedbackId });
-    const { id } = initial;
-    /** 每个操作都通过真实消息接口，核对两阶段的商家材料并回读权威任务。 */
-    async function apply(command: B2SendMessage, draft: string | null, expected: object): Promise<B2Task> {
-      script.push(candidate, reviewed(draft));
+    saveShop(owner, shop.merchant.id, { ...shop, merchant: { ...shop.merchant, address } });
+    const initial = feedbackTask(owner, shop, "喜欢这里的窗边座位。");
+    const { id, shopId } = initial;
+    /** 提交真实详情请求，核对两阶段实际看到的素材、候选及响应，再返回独立回读的任务。 */
+    async function apply(
+      command: B2SendMessage, reply: Call, expected: B2ReplyMaterials["merchantConversation"], status: number = 200,
+    ): Promise<B2Task> {
+      const before = getB2Task(owner, id);
+      script.push(candidate, reply);
+      const count = script.length;
       const response = await send(b2Post(cookie, "tasks/" + id + "/messages", command), { params: Promise.resolve({ id }) });
-      expect(response.status).toBe(draft === null ? 502 : 200);
+      expect(response.status).toBe(status);
+      expect(requests).toHaveLength(count);
+      if (expected.shortcut) expect(requests.join("")).not.toContain(address);
       const calls = requests.splice(0).map(outbound);
-      expect(calls).toHaveLength(2);
-      const [drafting, checking] = calls;
-      expect(drafting.input.merchantConversation).toEqual(expected);
-      expect(checking.input.merchantConversation).toEqual(expected);
+      const drafting = calls[0], checking = calls[count - 1];
+      for (const call of calls) {
+        expect(call.input.review).toMatchObject({ text: initial.review.text });
+        expect(call.input.originalDraft).toBe(before.draft || undefined);
+        expect(call.input.merchantConversation).toEqual(expected);
+      }
       expect(drafting.tools.has("findRelatedFeedback")).toBe("currentInput" in expected);
       expect([...checking.tools.keys()]).toEqual(["submitReviewedDraft"]);
-      return getB2Task(owner, id);
+      expect(checking.input.candidateDraft).toBe(candidate.input.draft);
+      if (count === 3) {
+        expect(calls[1].receipts).toMatchObject([{ profile: { address } }]);
+        expect(checking.input.storeContexts).toEqual(calls[1].receipts);
+      }
+      const task = getB2Task(owner, id);
+      expect(await response.json()).toMatchObject({ task });
+      expect(task.revision).toBe(before.revision + 2);
+      return task;
     }
-    const first = await apply({ action: "draft", revision: initial.revision }, "谢谢您喜欢这里。", { action: "draft", history: [] });
-    expect(first.messages).toEqual([]);
+
+    const first = await apply({ action: "draft", revision: initial.revision }, reviewed("谢谢您喜欢这里。"),
+      { action: "draft", history: [] });
+    expect(first).toMatchObject({
+      messages: [], draft: "谢谢您喜欢这里。", draftVersion: 1, reviewedDraft: { revision: first.revision, draftVersion: 1, fields: [] },
+    });
     const message = "请保留窗边座位。";
-    const saved = await apply({ action: "revise", revision: first.revision, message }, "谢谢您喜欢我们的窗边座位。",
+    const edited = "谢谢您喜欢我们的窗边座位，欢迎下次再来！";
+    const withAddress = edited + "我们在" + address + "。";
+    script.push({ name: "getStoreReplyContext", input: { fields: ["profile"] } });
+    const revised = await apply({ action: "revise", revision: first.revision, message }, reviewed(withAddress),
       { action: "revise", history: [], currentInput: message });
-    const shorten = { action: "revise", shortcut: "shorten", history: [message] };
-    const failed = await apply({ action: "revise", revision: saved.revision, shortcut: "shorten" }, null, shorten);
+    expect(revised).toMatchObject({
+      draft: withAddress, draftVersion: 2, reviewedDraft: { revision: revised.revision, draftVersion: 2, fields: ["profile"] },
+    });
+    const saved = patchB2Task(owner, id, { action: "save_draft", revision: revised.revision, draft: edited });
+    expect(saved).toMatchObject({ draft: edited, revision: revised.revision + 1, draftVersion: 3, reviewedDraft: null });
+
+    const shorten: B2ReplyMaterials["merchantConversation"] = { action: "revise", shortcut: "shorten", history: [message] };
+    const failed = await apply({ action: "revise", revision: saved.revision, shortcut: "shorten" }, reviewed(null), shorten, 502);
+    expect(failed).toMatchObject({
+      draft: edited, draftVersion: 3, reviewedDraft: null, request: { action: "revise", shortcut: "shorten" },
+      runError: new B2GenerationError("review_rejected").message,
+    });
     if (!failed.request) throw new Error("快捷改写失败时应保留可重试的操作");
-    const shorter = await apply({ action: "retry", revision: failed.revision, requestId: failed.request.id }, "谢谢喜欢窗边座位。", shorten);
-    const final = await apply({ action: "revise", revision: shorter.revision, shortcut: "rephrase" }, "窗边座位合你心意就好。",
-      { action: "revise", shortcut: "rephrase", history: [message] });
-    expect(final.request).toBeNull();
+    const draft = "谢谢喜欢窗边座位。";
+    const shorter = await apply({ action: "retry", revision: failed.revision, requestId: failed.request.id }, reviewed(draft), shorten);
+    expect(shorter).toMatchObject({
+      draft, draftVersion: 4, reviewedDraft: { revision: shorter.revision, draftVersion: 4, fields: [] }, request: null, runError: null,
+    });
+    const adopted = await review(b2Post(cookie, "review", {
+      shopId, scope: "batch", action: "adopt", items: [{ id, revision: shorter.revision, draftVersion: shorter.draftVersion }],
+    }));
+    expect(adopted.status).toBe(200);
+    const approved = getB2Task(owner, id);
+    expect(approved).toMatchObject({
+      revision: shorter.revision + 1, decision: { kind: "adopt", draft, draftVersion: 4 },
+      reviewedDraft: { revision: approved.revision, draftVersion: 4, fields: [] },
+    });
+
+    const rephrased = await apply({ action: "revise", revision: approved.revision, shortcut: "rephrase" },
+      reviewed("窗边座位合你心意就好。"), { action: "revise", shortcut: "rephrase", history: [message] });
+    expect(rephrased).toMatchObject({
+      draft: "窗边座位合你心意就好。", draftVersion: 5, decision: null, request: null,
+      reviewedDraft: { revision: rephrased.revision, draftVersion: 5, fields: [] },
+    });
+    const final = await apply({ action: "revise", revision: rephrased.revision, shortcut: "shorten" }, late, shorten, 409);
+    expect(final).toMatchObject({
+      draft: manual, draftVersion: 6, reviewedDraft: null, decision: null, request: null, run: null, runError: null,
+    });
     expect(final.messages.filter(/** 仅统计真实输入。 */ (entry: B2Message): boolean => entry.role === "user"))
       .toMatchObject([{ content: message, source: "merchant" }]);
+    for (const action of ["adopt", "skip"]) {
+      const blocked = await review(b2Post(cookie, "review", {
+        shopId, scope: "batch", action, items: [{ id, revision: final.revision, draftVersion: final.draftVersion }],
+      }));
+      expect(blocked.status).toBe(409);
+      expect(getB2Task(owner, id)).toEqual(final);
+    }
   },
 );
 

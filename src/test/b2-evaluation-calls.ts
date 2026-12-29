@@ -47,6 +47,8 @@ export interface CallMeasure {
   historyReplies: number;
   /** 合成配置的原值在本步输入中出现，不能据此判断回复是否理解了它。 */
   hasHours: boolean;
+  /** 语境题本步工具回执或审校依据中的合成门店字段，排除候选稿自带的内容。 */
+  storeFields?: string[];
   usage: { input: number | null; output: number | null; cached: number | null } | null;
 }
 
@@ -64,19 +66,24 @@ function parseJson(value: string): unknown {
   catch { return undefined; }
 }
 
-/** 仅供回环用例分离 SDK 的业务输入、工具参数目录和逐次回执，计量流程仍按原始消息计算字节。 */
-export function outbound(body: string): { input: Record<string, unknown>; tools: Map<string, unknown>; receipts: unknown[] } {
-  const { messages, tools: catalog } = requestSchema.parse(parseJson(body));
-  const tools = new Map<string, unknown>();
-  for (const tool of catalog) tools.set(tool.function.name, tool.function.parameters);
+/** 从 SDK 消息中分离业务材料与工具回执，避免把候选稿中的文字视为实际取得的依据。 */
+function businessMessages(messages: z.output<typeof requestSchema>["messages"]): { input: Record<string, unknown>; receipts: unknown[] } {
   const users: unknown[] = [], receipts: unknown[] = [];
   for (const message of messages) {
     if (message.role === "user") users.push(message.content);
     if (message.role === "tool") receipts.push(JSON.parse(z.string().parse(message.content)));
   }
-  if (users.length !== 1) throw new Error("回环请求应只含一条业务输入");
+  if (users.length !== 1) throw new Error("评测请求应只含一条业务输入");
   const [part] = textParts.length(1).parse(users[0]);
-  return { input: z.record(z.string(), z.unknown()).parse(parseJson(part.text)), tools, receipts };
+  return { input: z.record(z.string(), z.unknown()).parse(parseJson(part.text)), receipts };
+}
+
+/** 回环测试同时核查业务材料、工具回执和工具参数目录。 */
+export function outbound(body: string): { input: Record<string, unknown>; tools: Map<string, unknown>; receipts: unknown[] } {
+  const { messages, tools: catalog } = requestSchema.parse(parseJson(body));
+  const tools = new Map<string, unknown>();
+  for (const tool of catalog) tools.set(tool.function.name, tool.function.parameters);
+  return { ...businessMessages(messages), tools };
 }
 
 /** 评测文字可能位于纯文本、消息 JSON 或其中嵌套的工具 JSON，换行与引号须按对应层次核对。 */
@@ -167,6 +174,18 @@ export function observeCalls(baseUrl: string, sample: B2ReplySample, beforeCall:
     if (containsText(raw, sample.check)) throw new Error("评测标注进入模型输入");
     if (!observation.steps.length) checkInput(messages, sample);
     const serialized = JSON.stringify(messages);
+    const storeFields: string[] = [];
+    if (sample.store) {
+      const { input, receipts } = businessMessages(messages);
+      const evidence = JSON.stringify(reviewing ? input.storeContexts ?? [] : receipts);
+      for (const [field, value] of Object.entries(sample.store)) {
+        if (!value) continue;
+        if (!observation.steps.length && containsText(raw, value)) {
+          throw new Error("门店资料对照的首轮输入已含合成配置，无法验证按需查询");
+        }
+        if (containsText(evidence, value)) storeFields.push(field);
+      }
+    }
     if (sample.contact && containsText(raw, sample.contact)) {
       observation.blockedContact = true;
       throw new Error("评测发现未获本轮授权的合成渠道，已在发送前拦截");
@@ -190,6 +209,7 @@ export function observeCalls(baseUrl: string, sample: B2ReplySample, beforeCall:
       toolBytes: Buffer.byteLength(JSON.stringify(tools)), durationMs: 0,
       requestedTools: [], receivedTools, toolReceipts: receivedTools.length, historyReplies, usage: null,
       hasHours: !!sample.businessHours && containsText(serialized, sample.businessHours),
+      storeFields: sample.store ? storeFields : undefined,
     };
     observation.steps.push(step);
     const started = performance.now();
