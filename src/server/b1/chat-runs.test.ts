@@ -1083,6 +1083,17 @@ it("补录与受理原子提交，按请求去重，旧请求重放不覆盖后�
         expect(db.prepare("SELECT count(*) n FROM b1_sessions").get()?.n).toBe(2);
       },
     );
+    await deleteHistory(owner, shop, first.sessionId);
+    expect((await POST(req("/", "POST", input, first.requestId), ctx)).status).toBe(410);
+    expect((await POST(req("/", "POST", correction, first.requestId), ctx)).status).toBe(410);
+    withShopDb(
+      /** 删除后只留下拒绝重放的键，迟到的首问不得重建会话或覆写另一次更正。 */
+      (db: DatabaseSync): void => {
+        expect(db.prepare("SELECT * FROM b1_deleted_supplements").all()).toEqual([{ owner, shop, request_id: first.requestId }]);
+        expect(db.prepare("SELECT id FROM b1_runs").all()).toEqual([{ id: second.runId }]);
+        expect(db.prepare("SELECT amount FROM b1_chat_measures WHERE shop=? AND period='current'").get(shop)?.amount).toBe(7);
+      },
+    );
     const next = await claim();
     expect(next.runId).toBe(second.runId);
     await report(next, 1, started);

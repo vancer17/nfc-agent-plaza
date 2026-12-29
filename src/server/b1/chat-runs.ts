@@ -52,6 +52,8 @@ export function acceptChatRun(
         if (prior.digest !== hash) throw new ShopError(409, "该提交编号已用于其他问题。");
         return clientView(readRun(db, String(prior.id)));
       }
+      if (db.prepare("SELECT 1 FROM b1_deleted_supplements WHERE owner=? AND shop=? AND request_id=?")
+        .get(owner, scope, requestId)) throw new ShopError(410, "原会话已删除，已保存的补录不会重新写入。");
       const { workerToken, processor } = getServerRuntimeConfig().b1;
       if (!workerToken || !processor) throw new ShopError(503, "经营诊断执行服务或主模型接收方尚未配置。");
       if (input.processorId !== processor.id) throw new ShopError(409, "主模型接收方已变化，请刷新页面后核对。");

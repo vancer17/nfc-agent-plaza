@@ -243,6 +243,11 @@ export async function deleteHistory(owner: string, scope: string, id: string): P
         db.prepare("UPDATE b1_workbook_history SET title='',payload='' WHERE id=? AND owner=? AND shop=?")
           .run(id, owner, scope);
       } else {
+        // 受理时已经写入门店的补录不随会话回滚，包括提问随后取消或执行失败的情况。
+        db.prepare(`INSERT INTO b1_deleted_supplements(owner,shop,request_id)
+          SELECT owner,scope,request_id FROM b1_runs r WHERE session=? AND owner=? AND scope=?
+            AND EXISTS(SELECT 1 FROM b1_run_results WHERE run=r.id AND operation='supplement'
+              AND json_extract(parameters,'$.saveToShop')=1)`).run(id, owner, scope);
         db.prepare("DELETE FROM b1_sessions WHERE id=? AND owner=? AND scope=?").run(id, owner, scope);
         db.prepare("DELETE FROM b1_session_management WHERE session=?").run(id);
       }

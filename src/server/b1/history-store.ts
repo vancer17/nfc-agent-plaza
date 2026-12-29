@@ -1,13 +1,16 @@
 /** B1 业务会话与独立工作簿共用的历史管理、标题和同步写事务。 */
 import type { DatabaseSync } from "node:sqlite";
 
-/** 只创建仍在使用的单表历史和展示管理数据，业务会话及运行由聊天仓储建立。 */
+/** 保留单表历史、展示管理及随会话删除的补录去重键。业务会话及运行由聊天仓储建立。 */
 export function historySchema(db: DatabaseSync): void {
   db.exec(`CREATE TABLE IF NOT EXISTS b1_workbook_history (
       id TEXT PRIMARY KEY, owner TEXT NOT NULL, shop TEXT NOT NULL REFERENCES shops(id),
       period TEXT NOT NULL, as_of TEXT NOT NULL, updated_at TEXT NOT NULL, request_id TEXT,
       title TEXT NOT NULL, payload TEXT NOT NULL, UNIQUE(owner,shop,request_id));
     CREATE INDEX IF NOT EXISTS b1_workbook_owner ON b1_workbook_history(owner,shop,updated_at);
+    -- 保存至门店的补录独立于会话生命周期，删除聊天后仅保留拒绝旧提交所需的标识。
+    CREATE TABLE IF NOT EXISTS b1_deleted_supplements (
+      owner TEXT NOT NULL, shop TEXT NOT NULL, request_id TEXT NOT NULL, PRIMARY KEY(owner,shop,request_id));
     CREATE TABLE IF NOT EXISTS b1_session_management (
       session TEXT PRIMARY KEY, display_title TEXT, title_state TEXT NOT NULL DEFAULT 'legacy', requested_ms INTEGER,
       pinned_at TEXT, archived_at TEXT, deleted_at TEXT);`);
