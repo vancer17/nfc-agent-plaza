@@ -1,11 +1,11 @@
 // @vitest-environment node
 /**
  * B1 原生线程契约。只在指定固定二进制时运行。独立挂载合成状态目录，
- * 仅以本机 Responses 事件流替代模型，直接观察恢复、压缩与图像重发的实际边界。
+ * 仅以本机 Responses 事件流替代模型，直接观察恢复、压缩、记忆读写与图像重发的实际边界。
  */
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,7 +20,8 @@ import { baseInstructions } from "./app-server-protocol";
 const binary = process.env.B1_CODEX_BINARY;
 const start = { model: "qwen3.5-plus", environments: [], ephemeral: false,
   baseInstructions, developerInstructions: "仅讨论合成门店资料。" };
-const thread = z.object({ thread: z.object({ id: z.string().min(1), ephemeral: z.literal(false) }) });
+const nativeThread = z.object({ id: z.string().min(1), ephemeral: z.boolean(), cwd: z.string() });
+const thread = z.object({ thread: nativeThread.extend({ ephemeral: z.literal(false) }) });
 const progress = z.object({ threadId: z.string(), turn: z.object({ id: z.string().min(1), status: z.string() }) });
 const envelope = z.object({
   id: z.number().optional(), method: z.string().optional(), params: z.unknown().optional(),
@@ -30,8 +31,8 @@ const envelope = z.object({
 /** 测试只顺序发出单条请求，结果由场景按所需字段校验，不实现重试或工具调度。 */
 type Request = (method: string, params: object) => Promise<unknown>;
 
-/** 用合成接收端截获实际输入。各用例私有的目录和套接字在所有进程关闭后删除。 */
-async function receiver(): Promise<{ root: string; inputs: string[] }> {
+/** 截获原生模型请求，可按实际可见的工具返回合成调用。各用例的目录和套接字在所有进程关闭后删除。 */
+async function receiver(reply?: (response: ServerResponse, tools: unknown[]) => void): Promise<{ root: string; inputs: string[] }> {
   const root = await mkdtemp(join(tmpdir(), "b1-thread-"));
   const inputs: string[] = [];
   const server = createServer(
@@ -40,9 +41,10 @@ async function receiver(): Promise<{ root: string; inputs: string[] }> {
       void text(req).then(
         /** 只保存合成消息，不在测试输出中打印整包。 */
         (body: string): void => {
-          const packet = z.object({ input: z.array(z.unknown()) }).parse(JSON.parse(body));
+          const packet = z.object({ input: z.array(z.unknown()), tools: z.array(z.unknown()).optional() }).parse(JSON.parse(body));
           inputs.push(JSON.stringify(packet.input));
-          respond(res, false, undefined, {}, "合成答复第" + inputs.length + "次");
+          if (reply) reply(res, packet.tools ?? []);
+          else respond(res, false, undefined, {}, "合成答复第" + inputs.length + "次");
         },
       ).catch(
         /** 解析或读取失败时断开本次请求，让原生回合以失败终止。 */
@@ -234,6 +236,163 @@ it.skipIf(!binary)("持久线程在续聊和压缩时重发历史图块，仅本
         expect(inputs).toHaveLength(6);
         expect(inputs[5]).toMatch(/色卡甲.*合成答复第1次.*家庭聚餐为主/);
         expect(inputs[5]).not.toMatch(/input_image|data:image|合成答复第[2-5]次|再次讨论/);
+      },
+    );
+  }, 30000,
+);
+
+/** 固定 v2 并关闭自动提炼。仅在独立合成目录测试已有摘要与显式工具，避免依赖后台空闲时间。 */
+async function memoryHome(root: string, scope: string, use: boolean): Promise<string> {
+  const home = join(root, scope);
+  await mkdir(home, { recursive: true });
+  await writeFile(join(home, "config.toml"), [
+    "[features]", "memories = true", "[memories]", 'version = "v2"', "generate_memories = false",
+    "dedicated_tools = true", "use_memories = " + use,
+  ].join("\n"));
+  return home;
+}
+
+it.skipIf(!binary)("同一原生空间可查到其他会话，但新会话只收到已有摘要，临时线程也会读取",
+  /** 摘要标记和旧用户消息互不相干，只验证读取，不用预置文件证明自动生成。 */
+  async (): Promise<void> => {
+    const { root, inputs } = await receiver();
+    const home = await memoryHome(root, "store", true);
+    const prior = "合成预算标记B170", marker = "合成偏好标记P826";
+    const source = await session(root, "store",
+      /** 首次只提交独有的原文，供下一进程核对搜索与注入是否独立。 */
+      async (send: Request): Promise<string> => {
+        const { id } = thread.parse(await send("thread/start", start)).thread;
+        await send("turn/start", turn(id, prior));
+        return id;
+      },
+    );
+    await mkdir(join(home, "memories_v2"), { recursive: true });
+    await writeFile(join(home, "memories_v2", "memory_summary.md"), marker);
+    await session(root, "store",
+      /** 即便禁止生成，已有摘要仍可能进入不同工作目录的新对话和临时对话。 */
+      async (send: Request): Promise<void> => {
+        expect(await send("thread/search", { searchTerm: prior })).toMatchObject({ data: [{ thread: { id: source } }] });
+        for (const ephemeral of [false, true]) {
+          const result = await send("thread/start", { ...start, ephemeral, cwd: "/tmp" });
+          const { thread: created } = z.object({ thread: nativeThread }).parse(result);
+          expect(created).toMatchObject({ ephemeral, cwd: "/tmp" });
+          const { id } = created;
+          expect(id).not.toBe(source);
+          expect(await send("thread/memory/read", { threadId: id })).toEqual({ summary: marker });
+          const before = inputs.length;
+          await send("turn/start", turn(id, "如何改善周中客流？"));
+          expect(inputs).toHaveLength(before + 1);
+          expect(inputs[before]).toContain(marker);
+          expect(inputs[before]).not.toContain(prior);
+        }
+      },
+    );
+    await memoryHome(root, "store", false);
+    await session(root, "store",
+      /** 关闭使用只对照全新对话的注入行为，原生历史依然存在。 */
+      async (send: Request): Promise<void> => {
+        const { id } = thread.parse(await send("thread/start", start)).thread;
+        expect(await send("thread/memory/read", { threadId: id })).toEqual({ summary: null });
+        const before = inputs.length;
+        await send("turn/start", turn(id, "如何改善周中客流？"));
+        expect(inputs).toHaveLength(before + 1);
+        expect(inputs[before]).not.toContain(marker);
+        expect(await send("thread/search", { searchTerm: prior })).toMatchObject({ data: [{ thread: { id: source } }] });
+      },
+    );
+  }, 30000,
+);
+
+it.skipIf(!binary)("关闭自动提炼仍可显式写记忆，重置后新检索为空但已读取的线程仍携带旧回执",
+  /** 只模拟模型的工具选择。写入、搜索、删除、重置和冷恢复全部由真实 App Server 执行。 */
+  async (): Promise<void> => {
+    const marker = "合成预订标记R639", query = "周三包桌";
+    let action: "add_ad_hoc_note" | "search" | undefined;
+    const { root, inputs } = await receiver(
+      /** 每次只发起一次指定调用，续包由原生工具填入实际结果。 */
+      (res: ServerResponse, tools: unknown[]): void => {
+        const name = action;
+        action = undefined;
+        if (!name) return respond(res, false);
+        const catalog = z.object({ name: z.literal("memories"), tools: z.array(z.object({ name: z.string() })) });
+        for (const tool of tools) {
+          const item = catalog.safeParse(tool);
+          if (!item.success) continue;
+          for (const entry of item.data.tools) {
+            if (entry.name !== name) continue;
+            const args = name === "search" ? { queries: [query] }
+              : { filename: "2026-01-01T00-00-00-booking.md", note: query + " " + marker };
+            return respond(res, true, { namespace: item.data.name, name }, args, undefined, name);
+          }
+        }
+        respond(res, false);
+      },
+    );
+    await memoryHome(root, "store", true);
+    await memoryHome(root, "private", true);
+    const source = await session(root, "store",
+      /** 禁止自动生成并未撤销显式记忆工具的写权限。 */
+      async (send: Request): Promise<string> => {
+        const { id } = thread.parse(await send("thread/start", start)).thread;
+        action = "add_ad_hoc_note";
+        await send("turn/start", turn(id, "请保存预订备注。"));
+        return id;
+      },
+    );
+    /** 按调用编号从新回执或恢复后的历史提取命中内容。工具失败或缺少回执不能算作空结果。 */
+    function matches(input: string): { content: string }[] {
+      const receipt = z.object({ type: z.literal("function_call_output"), call_id: z.literal("search"), output: z.string() });
+      const items = z.array(z.unknown()).parse(JSON.parse(input));
+      for (const item of items) {
+        const result = receipt.safeParse(item);
+        if (!result.success) continue;
+        const output = z.object({ matches: z.array(z.object({ content: z.string() })) });
+        return output.parse(JSON.parse(result.data.output)).matches;
+      }
+      throw new Error("未发现原生记忆检索回执");
+    }
+    /** 用不带标记的新问题检索，区分本次实际命中与历史内容。 */
+    async function search(send: Request, expected: boolean): Promise<string> {
+      const { id } = thread.parse(await send("thread/start", start)).thread;
+      const before = inputs.length;
+      action = "search";
+      await send("turn/start", turn(id, query + "有什么安排？"));
+      expect(inputs).toHaveLength(before + 2);
+      expect(inputs[before]).not.toContain(marker);
+      const found = matches(inputs[before + 1]);
+      if (expected) expect(found).toContainEqual({ content: expect.stringContaining(marker) });
+      else expect(found).toEqual([]);
+      return id;
+    }
+    await session(root, "private",
+      /** 独立目录即使启用相同的原生工具也不能搜索本店记忆。 */
+      async (send: Request): Promise<string> => search(send, false),
+    );
+    const reader = await session(root, "store",
+      /** 单删写入来源会话，已保存的独立记忆仍可被另一会话检索。 */
+      async (send: Request): Promise<string> => {
+        await send("thread/delete", { threadId: source });
+        await expect(send("thread/resume", { threadId: source })).rejects.toThrow(/-32600/);
+        return search(send, true);
+      },
+    );
+    await session(root, "store",
+      /** 重置整个合成空间的记忆并关闭进程。 */
+      async (send: Request): Promise<void> => { await send("memory/reset", {}); },
+    );
+    await session(root, "store",
+      /** 冷启动并保持显式工具可用，确认新线程查不到预订备注。 */
+      async (send: Request): Promise<string> => search(send, false),
+    );
+    await memoryHome(root, "store", false);
+    await session(root, "store",
+      /** 禁用后不再调用工具，单纯恢复历史即可把旧回执带到模型端。 */
+      async (send: Request): Promise<void> => {
+        await send("thread/resume", { threadId: reader, excludeTurns: true });
+        const before = inputs.length;
+        await send("turn/start", turn(reader, "接着说。"));
+        expect(inputs).toHaveLength(before + 1);
+        expect(matches(inputs[before])).toContainEqual({ content: expect.stringContaining(marker) });
       },
     );
   }, 30000,

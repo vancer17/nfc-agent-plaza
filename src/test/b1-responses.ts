@@ -1,12 +1,12 @@
 /**
  * B1 测试专用的本地 Responses 事件流。模拟多次模型请求，覆盖过程说明、
- * 一次动态工具请求和最终正文，不访问实际模型。
+ * 一次普通或带命名空间的工具请求和最终正文，不访问实际模型。
  */
 import type { ServerResponse } from "node:http";
 
 /** 写入一次合成模型事件流。可模拟工具断流，或传入工具前的观察正文以重放无阶段的跨包答复。 */
 export function respond(
-  response: ServerResponse, first: boolean, toolName: string = "get_records",
+  response: ServerResponse, first: boolean, toolName: string | { namespace: string; name: string } = "get_records",
   args: Record<string, unknown> = {}, answer: string = "本期预约17笔。", callId: string = "c",
   stream: "complete" | "dropBeforeCall" | "holdAfterCall" = "complete",
   unphasedObservation?: string,
@@ -26,7 +26,8 @@ export function respond(
   output.push({ ...item, status: "completed", content: [{ type: "output_text", text }] });
   send("response.output_item.done", { output_index: 0, item: output[0] });
   if (first) {
-    const tool = { type: "function_call", id: "f-" + callId, name: toolName, call_id: callId, arguments: JSON.stringify(args) };
+    const tool = { type: "function_call", id: "f-" + callId, call_id: callId, arguments: JSON.stringify(args),
+      ...(typeof toolName === "string" ? { name: toolName } : toolName) };
     send("response.output_item.added", { output_index: 1, item: { ...tool, arguments: "" } });
     if (stream === "dropBeforeCall") {
       response.write(": incomplete\n\n",
