@@ -6,15 +6,14 @@ import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import styles from "./chat.module.css";
 
-/** 只开放工作台锚点、商户页面和普通网页，不从模型正文加载图片或查找附件。 */
+/** 只开放商户页面和普通网页，不从模型正文加载图片或查找附件。 */
 const elements: Components = {
   /** 保留图片说明，不请求正文指定的外部资源。 */
   img({ alt }: { alt?: string }): ReactElement {
     return <span>{alt}</span>;
   },
-  /** 经营依据留在当前页，未知协议或内部文件路径只呈现文本。 */
+  /** 旧核对锚点、未知协议和内部文件路径只呈现文本。 */
   a({ href, children }: { href?: string; children?: ReactNode }): ReactElement {
-    if (href === "#b1-data" || href === "#b1-traffic") return <a href={href}>{children}</a>;
     if (href && (/^https?:\/\//i.test(href) || /^\/merchant(?:[/?#]|$)/.test(href))) {
       return <a href={href} target="_blank" rel="noreferrer">{children}</a>;
     }

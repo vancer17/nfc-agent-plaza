@@ -1,25 +1,23 @@
-/** 按所选门店范围恢复经营诊断和依据，资料空间限单店使用。 */
+/** 按所选门店范围恢复经营诊断，资料空间限单店使用。 */
 "use client";
 
 import {useCallback,useEffect,useMemo,useRef,useState,type ReactElement} from "react";
 import type { B1Processor } from "@/domain/b1/chat";
 import {Download,ExternalLink,FileSpreadsheet,FileText} from "lucide-react";
 import type {ShopMapPin} from "@/domain/shops";
-import type {B1Period,B1View} from "@/domain/b1/diagnosis";
+import type {B1Period} from "@/domain/b1/diagnosis";
 import {MerchantPageHeader} from "@/components/merchant-dashboard/page-header";
 import {ShopScopeSelect} from "@/components/merchant-dashboard/shop-scope-select";
 import {DiagnosisChat,type DiagnosisChatHandle} from "./chat";
 import {diagnosisEndpoint} from "./diagnosis-scope";
-import {GroupEvidence} from "./group-evidence";
 import {DetailPane,ReportPreviewContext,type ReportPreview} from "./detail-pane";
-import {EvidencePanel} from "./evidence-panel";
 import {SpaceContext,type FileRef,type SpaceRequest} from "./space-context";
 import {FileSpace} from "./file-space";
 import {WorkbookAnalysis} from "./workbook-analysis";
 import styles from "./diagnosis.module.css";
 
 interface ShopOption {id:string;name:string;address:string;mapPin?:ShopMapPin}
-type Panel={type:"library";request:SpaceRequest}|{type:"report";report:ReportPreview}|{type:"evidence";returnTo?:SpaceRequest;source?:"traffic"}|{type:"workbook"};
+type Panel={type:"library";request:SpaceRequest}|{type:"report";report:ReportPreview}|{type:"workbook"};
 const evidenceHashes=new Set(["#b1-traffic","#b1-data","#b1-location","#b1-staffing","#b1-cash"]);
 /** 请求类型决定资料面板标题，查看现场记录并不代表已引用。 */
 const panelTitle = {
@@ -28,37 +26,10 @@ const panelTitle = {
   /** 为问题选择附件。 */
   pick: "添加文件",
   /** 回看本轮现场记录。 */
-  sources: "本轮依据",
+  sources: "现场记录",
   /** 保存经营者原话。 */
   note: "经营笔记",
 } satisfies Record<SpaceRequest["mode"], string>;
-
-function clearEvidenceHash(){
-  if(evidenceHashes.has(window.location.hash))window.history.replaceState(window.history.state,"",window.location.pathname+window.location.search);
-}
-
-/** 记录已经打开的来源。直接替换锚点，保留当前面板的键盘焦点和会话参数。 */
-function syncEvidenceSource(source:string|undefined){
-  const url=new URL(window.location.href);
-  if(source==="traffic")url.hash="#b1-traffic";
-  else if(url.hash==="#b1-traffic")url.hash="#b1-data";
-  else return;
-  window.history.replaceState(window.history.state,"",url);
-}
-
-function StoreEvidence({endpoint,period,asOf,source}:{endpoint:string;period:B1Period;asOf:string;source?:"traffic"}){
-  const [view,setView]=useState<B1View|null>(null),[error,setError]=useState(""),[retry,setRetry]=useState(0);
-  useEffect(()=>{
-    const controller=new AbortController();
-    fetch(endpoint+"?"+new URLSearchParams({period,asOf}),{cache:"no-store",signal:controller.signal}).then(async res=>{
-      const body=await res.json();if(!res.ok)throw new Error(body.error||"暂时无法读取经营依据。");
-      if(!controller.signal.aborted)setView(body);
-    }).catch(e=>{if(!controller.signal.aborted)setError(e instanceof Error?e.message:"读取失败。");});
-    return ()=>controller.abort();
-  },[endpoint,period,asOf,retry]);
-  if(error)return <p role="alert">{error} <button onClick={()=>{setError("");setRetry(n=>n+1);}}>重试</button></p>;
-  return view?<EvidencePanel key={source} initialSource={source} onSourceChange={syncEvidenceSource} view={view} windowInfo={null}/>:<p role="status">正在读取经营依据…</p>;
-}
 
 type WorkspaceProps=({shop:ShopOption;allScopeKey?:never}|{shop?:never;allScopeKey:string}) & {
   shops:ShopOption[];period:B1Period;initialAsOf?:string;chatEnabled:boolean;workbookEnabled?:boolean;
@@ -83,27 +54,57 @@ export function B1Workspace({shop,allScopeKey,shops,period,initialAsOf,chatEnabl
   const openPanel=useCallback((next:Panel)=>{
     const el=document.activeElement;
     if(el instanceof HTMLElement && !el.closest("[data-b1-panel]"))trigger.current=el;
-    if(next.type!=="evidence")clearEvidenceHash();
     setPanel(next);
   },[]);
   const closePanel=useCallback(()=>{
     setPanel(null);
-    if(panel?.type==="evidence")clearEvidenceHash();
     const original=trigger.current;requestAnimationFrame(()=>{if(original?.isConnected)original.focus({preventScroll:true});});
-  },[panel?.type]);
-  useEffect(()=>{
-    function fromHash(event?:HashChangeEvent){
-      if(!evidenceHashes.has(window.location.hash)){
-        if(event?.oldURL && evidenceHashes.has(new URL(event.oldURL).hash)){
-          setPanel(current=>current?.type==="evidence"?null:current);
+  },[]);
+  useEffect(
+    /** 旧核对链接不再发起新的门店查询，保留原会话、时间窗与草稿。 */
+    (): (() => void) => {
+      /** 仅移除已经退役的锚点，保留轮次定位。 */
+      function clearOldLink(): void {
+        if (evidenceHashes.has(location.hash)) {
+          window.history.replaceState(window.history.state, "", location.pathname + location.search);
         }
-        return;
       }
-      // 旧报告、回答中的链接和直接访问都使用同一面板，保留当前对话。
-      openPanel({type:"evidence",source:window.location.hash==="#b1-traffic"?"traffic":undefined});
-    }
-    fromHash();window.addEventListener("hashchange",fromHash);return ()=>window.removeEventListener("hashchange",fromHash);
-  },[openPanel]);
+      clearOldLink();
+      window.addEventListener("hashchange", clearOldLink);
+      /** 其他工作台页面自行处理其锚点。 */
+      return (): void => window.removeEventListener("hashchange", clearOldLink);
+    }, [],
+  );
+  useEffect(
+    /** 手机软键盘通常只收缩可视视口。仅在本页的编辑框获得焦点时限制 B1 自己的高度。 */
+    (): (() => void) | undefined => {
+      const view = window.visualViewport;
+      const page = stage.current?.parentElement;
+      if (!view || !page) return;
+      /** 沿用工作台顶栏，浏览器放大时交给原生平移。 */
+      function fit(): void {
+        if (!view || !page) return;
+        const editing = page.contains(document.activeElement) && document.activeElement?.matches("textarea,input");
+        if (!editing || view.scale !== 1 || view.height >= window.innerHeight - 1) {
+          page.style.removeProperty("--b1-available");
+          return;
+        }
+        const top = page.getBoundingClientRect().top;
+        page.style.setProperty("--b1-available", Math.max(1, view.height + view.offsetTop - top) + "px");
+      }
+      view.addEventListener("resize", fit);
+      view.addEventListener("scroll", fit);
+      page.addEventListener("focusin", fit);
+      page.addEventListener("focusout", fit);
+      /** 离开 B1 后释放软键盘及视口事件。 */
+      return (): void => {
+        view.removeEventListener("resize", fit);
+        view.removeEventListener("scroll", fit);
+        page.removeEventListener("focusin", fit);
+        page.removeEventListener("focusout", fit);
+      };
+    }, [],
+  );
   const space=useMemo(()=>({
     open:(request:SpaceRequest)=>{
       const receive=receiver.current;
@@ -114,11 +115,13 @@ export function B1Workspace({shop,allScopeKey,shops,period,initialAsOf,chatEnabl
   const selectScope=useCallback((nextPeriod:B1Period,asOf:string)=>{
     setScope(current=>current.period===nextPeriod && current.asOf===asOf?current:{period:nextPeriod,asOf});
   },[]);
-  const changedThread=useCallback(()=>{setPanel(null);},[]);
+  const changedThread = useCallback(
+    /** 旧会话的资料面板不能跟随新会话。 */
+    (): void => setPanel(null), [],
+  );
   const openReport=useCallback((report:ReportPreview)=>openPanel({type:"report",report}),[openPanel]);
   const report=panel?.type==="report"?panel.report:null;
-  const title=panel?.type==="library"?panelTitle[panel.request.mode]:report?.title||(panel?.type==="workbook"?"分析报表":"经营依据");
-  const returnTo=panel?.type==="evidence"?panel.returnTo:undefined;
+  const title=panel?.type==="library"?panelTitle[panel.request.mode]:report?.title||"分析报表";
   return <div className={"b-workspace-page "+styles.page}>
     <MerchantPageHeader title="经营诊断">
       <ShopScopeSelect shops={shops} selected={shop?.id} action="/agents/operation-diagnosis"/>
@@ -127,18 +130,14 @@ export function B1Workspace({shop,allScopeKey,shops,period,initialAsOf,chatEnabl
       <div className={styles.chatArea}><SpaceContext.Provider value={shop?space:null}><ReportPreviewContext.Provider value={shop?openReport:null}>
         <DiagnosisChat key={shop?.id??allScopeKey} chatRef={chat} {...identity} processor={processor}
           enabled={chatEnabled} period={scope.period} asOf={scope.asOf} location={null} onSelectWindow={selectScope}
-          onActiveSessionChange={changedThread} onOpenWorkbook={shop&&workbookEnabled?()=>openPanel({type:"workbook"}):undefined}
-          onOpenEvidence={()=>{syncEvidenceSource(undefined);openPanel({type:"evidence"});}}/>
+          onActiveSessionChange={changedThread} onOpenWorkbook={shop && workbookEnabled ?
+            /** 只有单店已开通报表分析时才提供入口。 */
+            (): void => openPanel({ type: "workbook" }) : undefined}/>
       </ReportPreviewContext.Provider></SpaceContext.Provider></div>
-      {panel&&<DetailPane wide={wide} title={title} report={!!report} onClose={closePanel}
-        onBack={returnTo?()=>openPanel({type:"library",request:returnTo}):undefined}>
+      {panel&&<DetailPane wide={wide} title={title} report={!!report} onClose={closePanel}>
         {panel.type==="library"&&shop&&<FileSpace key={[panel.request.mode,panel.request.sessionId,panel.request.draftId,panel.request.turnId].join("/")}
           endpoint={endpoint} request={panel.request} onClose={closePanel}
-          onOpenEvidence={panel.request.mode==="browse"?()=>openPanel({type:"evidence",returnTo:panel.request}):undefined}
           attach={panel.request.mode==="browse"&&panel.request.onChoose?items=>{panel.request.onChoose?.(items);closePanel();}:undefined}/>}
-        {panel.type==="evidence"&&shop&&<StoreEvidence key={scope.period+scope.asOf} endpoint={endpoint} {...scope} source={panel.source}/>}
-        {panel.type==="evidence"&&!shop&&<GroupEvidence key={scope.period+scope.asOf+panel.source} shops={shops} {...scope}
-          source={panel.source} onSourceChange={syncEvidenceSource}/>}
         {panel.type==="workbook"&&shop&&workbookEnabled&&<WorkbookAnalysis shopId={shop.id} period={scope.period} asOf={scope.asOf} onSaved={detail=>{void chat.current?.openSession(detail);}}/>}
         {report&&<><div className={styles.downloads}>
           <a href={report.url+"&format=html"} target="_blank" rel="noreferrer"><ExternalLink size={15}/>新页面查看</a>

@@ -68,8 +68,9 @@ export function PhotoViewer({photos,id,onClose}:{photos:Photo[];id:string;onClos
   </dialog>;
 }
 /** 按受理回执中的文件编号读取附件。仅在提交尚未完成时有限重试。 */
-export function InputFiles({ shopId, location, ids = [], files = [], active = false, onResolved, onReselect }: {
+export function InputFiles({ shopId, location, ids = [], files = [], active = false, onResolved, resolveFailure, onReselect }: {
   shopId: string; location: SpaceLocation; ids?: string[]; files?: FileRef[]; active?: boolean;
+  resolveFailure?: boolean;
   onResolved?: (items: WorkspaceItem[]) => void;
   onReselect?: (files: FileRef[]) => void;
 }): ReactElement | null {
@@ -105,8 +106,8 @@ export function InputFiles({ shopId, location, ids = [], files = [], active = fa
   const ready=loaded?.key===url?loaded:undefined;
   useEffect(
     /** 追问沿用本条消息已经按当前身份核验的版本，避免再次拉取附件。 */
-    (): void => { if (ready && !ready.failed) onResolved?.(ready.items); },
-    [ready, onResolved],
+    (): void => { if (ready && (!ready.failed || resolveFailure)) onResolved?.(ready.items); },
+    [ready, onResolved, resolveFailure],
   );
   const optimistic=files.filter(file=>ids.includes(file.id)).map(file=>{
     const base=mediaEndpoint(shopId)+"?"+new URLSearchParams({...location,id:file.id});

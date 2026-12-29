@@ -2,7 +2,7 @@
 "use client";
 
 import { useCallback, useContext, useEffect, useImperativeHandle, useRef, useState, type ReactElement, type Ref } from "react";
-import { Database, FileSpreadsheet, FolderOpen } from "lucide-react";
+import { SquarePen, FileSpreadsheet, FolderOpen } from "lucide-react";
 import { clarificationSchema, reportSchema, sourceSchema } from "@/domain/b1/chat";
 import { noteProposalSchema } from "@/domain/b1/operating-note";
 import { supplementSchema } from "@/domain/b1/supplement";
@@ -225,7 +225,7 @@ export function DiagnosisChat(props:Props):ReactElement {
     const explicit=params.get("sessionId");
     retireExperimentalRuns(storage);
     const last=readLast(storage);
-    // 单独打开经营依据时按链接的时段查看，不自动套用上一次对话的日期。
+    // 旧链接按原窗口恢复，不自动套用上一次对话的日期。
     const directPanel=window.location.hash.startsWith("#b1-");
     const restoreRecent=!directPanel&&!params.has("period")&&!params.has("asOf");
     const candidate=explicit || (restoreRecent && last!=="new"?last:null);
@@ -247,10 +247,8 @@ export function DiagnosisChat(props:Props):ReactElement {
       const id=address.searchParams.get("sessionId"), current=selectedRef.current;
       const draft=address.searchParams.get("draft")||undefined;
       if(id ? id===current.id : !current.id&&draft===current.draft)return;
-      // 浏览器返回带经营依据的历史页时，异步恢复会话不能关闭刚打开的面板。
-      const withPanel=address.hash.startsWith("#b1-");
-      if(id)void select(id,false,withPanel);
-      else start(address.searchParams.get("period")==="lastWeek"?"lastWeek":"week",address.searchParams.get("asOf")||initial.asOf,false,draft,withPanel);
+      if(id)void select(id,false);
+      else start(address.searchParams.get("period")==="lastWeek"?"lastWeek":"week",address.searchParams.get("asOf")||initial.asOf,false,draft);
     };
     window.addEventListener("popstate",pop);
     return ()=>{ended=true;alive.current=false;detailRequest.current?.abort();window.removeEventListener("popstate",pop);};
@@ -372,24 +370,32 @@ export function DiagnosisChat(props:Props):ReactElement {
   const record=selected.detail;
   const currentItem=items.find(item=>item.id===selected.id)||record;
   const title=currentItem?.title;
+  /** 资料目录包含当前输入框的暂存件，打开目录不提交问题。 */
+  function openLibrary(): void {
+    space?.open({ mode: "browse", ...fileDraft.getLocation() });
+  }
+  const library = !initializing && shopId && space ? openLibrary : undefined;
+  const workbook = !initializing && shopId ? onOpenWorkbook : undefined;
   return <SessionNavigation allShops={!shopId} items={items} active={selected.id} loading={listing} error={listError}
+    onLibrary={library} onWorkbook={workbook}
     archived={archiveView} onArchiveView={switchArchive} onManage={manage}
     onSelect={id=>{if(id!==selected.id || error)void select(id);}} onNew={()=>newCurrent()} onRetry={()=>void refreshList()}>
     {/** 从会话导航接收开关和展开状态，渲染当前会话及其独立的资料草稿。 */
-    (toggle: () => void, visible: boolean): ReactElement => {
+    (toggle: () => void, visible: boolean, narrow: boolean): ReactElement => {
       const header=<header className={styles.header}>
-        <HistoryButton onClick={toggle} expanded={visible}/>
-        <div className={styles.chatTitle}><strong>{title || "经营分析助手"}</strong>
-          <span>{props.shopName}{currentItem?.archivedAt&&" · 已归档"}</span></div>
-        {!initializing&&!shopId&&props.onOpenEvidence&&<button type="button" className={styles.headerTool} aria-label="经营依据" title="经营依据" aria-haspopup="dialog" onClick={props.onOpenEvidence}>
-          <Database size={15}/><span>经营依据</span></button>}
-        {!initializing&&shopId&&onOpenWorkbook&&<button type="button" className={styles.headerTool} aria-label="分析报表" title="分析报表" aria-haspopup="dialog" onClick={onOpenWorkbook}>
-          <FileSpreadsheet size={15}/><span>分析报表</span></button>}
-        {!initializing&&shopId&&space&&<button type="button" className={styles.headerTool} aria-label="资料空间" title="资料空间" aria-haspopup="dialog" onClick={
-          /** 资料目录包含当前输入框的暂存件，查看并不代表提交。 */
-          (): void => space.open({ mode: "browse", ...fileDraft.getLocation() })
-        }>
-          <FolderOpen size={15}/><span>资料空间</span></button>}</header>;
+        {(!visible || narrow) && <HistoryButton onClick={toggle} expanded={visible} narrow={narrow}/>}
+        <div className={styles.chatTitle}><strong>{title || "新对话"}{currentItem?.archivedAt && " · 已归档"}</strong></div>
+        {!visible && !narrow && workbook && <button type="button" className={styles.headerTool}
+          aria-label="分析报表" title="分析报表" aria-haspopup="dialog" onClick={workbook}><FileSpreadsheet size={18}/></button>}
+        {(!visible || narrow) && library && <button type="button" className={styles.headerTool}
+          aria-label="资料空间" title="资料空间" aria-haspopup="dialog" onClick={library}>
+          <FolderOpen size={19}/>{!narrow && <span>资料空间</span>}</button>}
+        {!initializing && !unavailable && <button type="button" className={styles.headerTool}
+          aria-label={visible && !narrow ? "开始新对话" : "新建诊断"} title="新建诊断" onClick={
+            /** 在新窗口开始会话，原会话草稿保留。 */
+            (): void => newCurrent()
+          }><SquarePen size={20}/></button>}
+      </header>;
       if(initializing||unavailable)return <section className={styles.card} aria-label="经营诊断">{header}
         <div className={styles.statusNote}>{initializing||loading?<p role="status">正在加载…</p>:<><p role="alert">{error}</p>
           <button onClick={()=>newCurrent()}>新建诊断</button></>}</div></section>;

@@ -1,7 +1,6 @@
-/** 聊天与核查按需进入，未开通对话的门店也保留会话布局。 */
+/** 入口保留工作台导航，未开通对话的门店也保留会话布局。 */
 import {afterAll,afterEach,beforeAll,beforeEach,expect,it,vi} from "vitest";
-import {fireEvent,render,screen,waitFor,within} from "@testing-library/react";
-import {diagnosisWindows} from "@/domain/b1/evidence";
+import {fireEvent,render,screen,within} from "@testing-library/react";
 import type {HistoryDetail} from "@/domain/b1/history";
 import {B1Workspace} from "./workspace";
 
@@ -45,18 +44,14 @@ beforeEach(
     }
     if(url.pathname.endsWith("/workspace"))return Response.json({items:[]});
     requests.push(url);
-    const period=url.searchParams.get("period")==="lastWeek"?"lastWeek":"week";
-    const shopId=url.pathname.split("/").at(-2);
-    return Response.json({inputs:{cash:null,staffing:null,location:null},tables:{cash:[],staffing:[]},
-      evidence:{shopId,period,asOf,...diagnosisWindows(period,new Date(asOf)),facts:[],coverage:[],
-        traffic:shopId===other.id?undefined:{status:"ready",windowSeconds:1200,series:[]}}});
+    return Response.json({}, { status: 404 });
   });
 });
 afterEach(()=>vi.unstubAllGlobals());
 
-it("未开通模型时仍有会话列表、欢迎页和禁用输入栏，经营数据按需打开",async()=>{
+it("未开通模型时仍有会话列表、欢迎页和禁用输入栏，不再开放独立核对入口",async()=>{
   render(<B1Workspace {...props}/>);
-  const welcome=await screen.findByRole("heading",{name:"想了解门店的哪些经营情况？"});
+  const welcome=await screen.findByRole("heading",{name:"今天想聊聊店里的什么事？"});
   expect(screen.getByRole("navigation",{name:"本店会话"})).toBeVisible();
   expect(screen.getByRole("button",{name:"新建诊断"})).toBeEnabled();
   expect(screen.getByRole("textbox",{name:"想分析的经营问题"})).toBeDisabled();
@@ -64,26 +59,13 @@ it("未开通模型时仍有会话列表、欢迎页和禁用输入栏，经营�
   expect(screen.getByRole("combobox",{name:"门店范围"})).toHaveValue(shop.id);
   expect(screen.queryByText("数据来源")).toBeNull();
   expect(requests).toHaveLength(0);
-  fireEvent.click(screen.getByRole("button",{name:"查看经营依据"}));
-  const panel=await screen.findByRole("dialog",{name:"经营依据"});
-  await within(panel).findByText("数据来源");
-  expect(panel).toHaveTextContent("2026/12/09 13:22");
-  fireEvent.click(await within(panel).findByRole("button",{name:/门店客流/}));
-  expect(location.hash).toBe("#b1-traffic");
-  expect(within(panel).getByRole("heading",{name:"门店客流"})).toBeVisible();
-  expect(panel).toHaveTextContent("2026/12/09 13:20");
-  expect(panel).not.toHaveTextContent(".476");
-  expect(requests).toHaveLength(1);
-  expect(requests[0].searchParams.get("asOf")).toBe(asOf);
-  fireEvent.click(screen.getByLabelText("关闭资料面板"));
-  expect(location.hash).toBe("");
-  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByRole("button", { name: /经营依据/ })).toBeNull();
   expect(welcome).toBeVisible();
 });
 
 it("多店切换保留门店维度，不从前一家门店携带周期和草稿",async()=>{
   render(<B1Workspace {...props} chatEnabled shops={[shop,other]} period="lastWeek"/>);
-  await screen.findByRole("button",{name:"最近的经营情况怎么样？"});
+  await screen.findByRole("button",{name:"实收为什么少了？"});
   expect(screen.queryByText(/为什么生意不好|越来越少/)).toBeNull();
   fireEvent.change(screen.getByRole("combobox",{name:"门店范围"}),{target:{value:other.id}});
   expect(push).toHaveBeenCalledWith(page+"?shop=second");
@@ -91,42 +73,34 @@ it("多店切换保留门店维度，不从前一家门店携带周期和草稿"
   expect(push).toHaveBeenLastCalledWith(page+"?scope=all");
 });
 
-it.each([true,false])("资料空间内按需查看来源再返回，对话启用状态为 %s",async chatEnabled=>{
+it.each([true,false])("资料空间不再跳转到独立核对面板，对话启用状态为 %s",async chatEnabled=>{
   render(<B1Workspace {...props} chatEnabled={chatEnabled}/>);
-  await screen.findByRole("heading",{name:"想了解门店的哪些经营情况？"});
+  await screen.findByRole("heading",{name:"今天想聊聊店里的什么事？"});
   expect(screen.queryByRole("button",{name:"分析报表"})).toBeNull();
   expect(requests).toHaveLength(0);
   fireEvent.click(screen.getByRole("button",{name:"资料空间"}));
-  fireEvent.click(await screen.findByRole("button",{name:"经营依据"}));
-  await screen.findByText("数据来源");
-  fireEvent.click(screen.getByLabelText("返回资料空间"));
-  expect(screen.getByRole("dialog",{name:"资料空间"})).toBeVisible();
-});
-
-it("原有客流链接直达侧栏，保留旧日期和草稿，避免重复面板",async()=>{
-  history.replaceState({},"",page+"?shop=store&period=lastWeek&asOf="+asOf+"&draft=prior#b1-traffic");
-  render(<B1Workspace {...props} period="lastWeek"/>);
-  await screen.findByRole("heading",{name:"门店客流"});
-  expect(location.hash).toBe("#b1-traffic");
-  expect(screen.getByRole("dialog",{name:"经营依据"})).toBeVisible();
-  expect(requests).toHaveLength(1);
-  expect(requests[0].searchParams.get("period")).toBe("lastWeek");
-  expect(requests[0].searchParams.get("asOf")).toBe(asOf);
-  fireEvent.click(screen.getByRole("button",{name:"全部来源"}));
-  expect(screen.getByText("数据来源")).toBeVisible();
-  expect(location.hash).toBe("#b1-data");
-  expect(new URL(location.href).searchParams.get("draft")).toBe("prior");
-});
-
-it("启用对话时旧链接在侧栏定位门店客流，关闭后清除锚点并保留草稿",async()=>{
-  history.replaceState({},"",page+"?shop=store&draft=prior#b1-traffic");
-  render(<B1Workspace {...props} chatEnabled/>);
-  await screen.findByRole("heading",{name:"门店客流"});
-  expect(screen.getByRole("dialog",{name:"经营依据"})).toBeVisible();
+  expect(await screen.findByRole("dialog",{name:"资料空间"})).toBeVisible();
+  expect(screen.queryByRole("button", { name: "经营依据" })).toBeNull();
   fireEvent.click(screen.getByLabelText("关闭资料面板"));
-  expect(location.hash).toBe("");
-  expect(new URL(location.href).searchParams.get("draft")).toBe("prior");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(requests).toHaveLength(0);
 });
+
+it.each(["#b1-traffic", "#b1-data"])("旧链接 %s 清除失效锚点，保留原时段和草稿",
+  /** 处理旧地址时不另发起核对请求，也不改变当前选店。 */
+  async (anchor: string): Promise<void> => {
+    history.replaceState({}, "", page + "?shop=store&period=lastWeek&asOf=" + asOf + "&draft=prior" + anchor);
+    render(<B1Workspace {...props} period="lastWeek" chatEnabled/>);
+    await screen.findByRole("textbox", { name: "想分析的经营问题" });
+    expect(location.hash).toBe("");
+    const params = new URL(location.href).searchParams;
+    expect(params.get("period")).toBe("lastWeek");
+    expect(params.get("asOf")).toBe(asOf);
+    expect(params.get("draft")).toBe("prior");
+    expect(requests).toHaveLength(0);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  },
+);
 
 it.each([true,false])("分析报表可单独使用，对话启用状态为 %s",async chatEnabled=>{
   render(<B1Workspace {...props} chatEnabled={chatEnabled} workbookEnabled/>);
@@ -146,7 +120,7 @@ it.each([true,false])("即使模型关闭仍可恢复历史报表并新建诊断
   expect(screen.queryByText(/查看实际查询|SELECT|发起新的单表查询/)).toBeNull();
   expect(new URL(location.href).searchParams.get("period")).toBe("lastWeek");
   fireEvent.click(screen.getByRole("button",{name:"新建诊断"}));
-  await screen.findByRole("heading",{name:"想了解门店的哪些经营情况？"});
+  await screen.findByRole("heading",{name:"今天想聊聊店里的什么事？"});
   expect(new URL(location.href).searchParams.has("sessionId")).toBe(false);
   expect(new URL(location.href).searchParams.get("period")).toBe("week");
   expect(requests).toHaveLength(0);
@@ -159,7 +133,7 @@ it("跨店工作台隔离会话、草稿与授权集合，切换后可恢复未�
   expect(screen.getByRole("navigation",{name:"跨店会话"})).toBeVisible();
   expect(screen.getByRole("combobox",{name:"门店范围"})).toHaveValue("");
   expect(screen.getByRole("button",{name:"各店本周经营表现如何？"})).toBeEnabled();
-  expect(screen.queryByRole("button",{name:/添加文件|上传文件|拍摄门店现场|资料空间|分析报表/})).toBeNull();
+  expect(screen.queryByRole("button",{name:/添加资料|上传文件|拍摄门店现场|资料空间|分析报表/})).toBeNull();
   expect(first.container.querySelector('input[type="file"]')).toBeNull();
   expect(requests).toHaveLength(0);
   expect(chat[0].pathname).toBe("/api/merchant/diagnosis/chat/history");
@@ -185,73 +159,31 @@ it("跨店工作台隔离会话、草稿与授权集合，切换后可恢复未�
   expect(new URL(location.href).searchParams.has("shop")).toBe(false);
 });
 
-it.each(["#b1-traffic","#b1-data"])("跨店会话里的 %s 在同一窗口区分各店客流，无数据不显示为 0",async anchor=>{
+it.each(["#b1-traffic","#b1-data"])("跨店历史中的 %s 只显示原文，保留当前会话和范围",async anchor=>{
   record={id:"group",kind:"diagnosis",title:"各店情况",period:"lastWeek",asOf,updatedAt:asOf,status:"done",
     turns:[{turnId:"group-turn",question:"情况如何？",answer:"[查看门店依据]("+anchor+")",progress:[]}]};
   history.replaceState({},"",page+"?scope=all&sessionId=group");
   render(<B1Workspace {...all}/>);
-  const link=await screen.findByRole("link",{name:"查看门店依据"});
-  expect(requests).toHaveLength(0);
+  expect(await screen.findByText("查看门店依据")).toBeVisible();
+  expect(screen.queryByRole("link", { name:"查看门店依据" })).toBeNull();
   expect(screen.queryByRole("button",{name:/笔记|本次引用资料|报告/})).toBeNull();
-  fireEvent.click(link);
-  const panel=await screen.findByRole("dialog",{name:"经营依据"});
-  await within(panel).findByText("暂无客流数据");
-  await within(panel).findByText("未启用客流");
-  expect(requests).toHaveLength(2);
-  expect(requests.map(url=>url.pathname)).toEqual([shop,other].map(s=>"/api/merchant/shops/"+s.id+"/diagnosis"));
-  for(const url of requests){
-    expect(url.searchParams.get("period")).toBe("lastWeek");
-    expect(url.searchParams.get("asOf")).toBe(asOf);
-  }
-  fireEvent.click(within(panel).getByRole("button",{name:/东街店/}));
-  if(anchor==="#b1-data")fireEvent.click(within(panel).getByRole("button",{name:/门店客流/}));
-  expect(within(panel).getByText(/暂无客流数据。/)).toBeVisible();
-  expect(location.hash).toBe("#b1-traffic");
-  fireEvent.click(within(panel).getByRole("button",{name:"所有门店"}));
-  expect(location.hash).toBe(anchor);
-  fireEvent.click(within(panel).getByRole("button",{name:/西街店/}));
-  expect(within(panel).getByText("本店尚未启用客流分析。")).toBeVisible();
-  expect(requests).toHaveLength(2);
-  fireEvent.click(screen.getByLabelText("关闭资料面板"));
-  expect(location.hash).toBe("");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(requests).toHaveLength(0);
   const params=new URL(location.href).searchParams;
   expect(params.get("scope")).toBe("all");
   expect(params.has("shop")).toBe(false);
   expect(params.get("sessionId")).toBe("group");
-  expect(link).toBeVisible();
 });
 
-it("未开通跨店模型仍可读取依据，只请求当前页的门店",async()=>{
-  const shops=Array.from({length:6},(_,i)=>({id:"store-"+i,name:"示例店 "+i,address:""}));
-  render(<B1Workspace {...all} shops={shops} chatEnabled={false}/>);
-  expect(await screen.findByRole("textbox")).toBeDisabled();
-  expect(requests).toHaveLength(0);
-  expect(screen.queryByRole("button",{name:"添加文件"})).toBeNull();
-  fireEvent.click(screen.getByRole("button",{name:"经营依据"}));
-  await waitFor(()=>expect(requests).toHaveLength(5));
-  const panel=screen.getByRole("dialog",{name:"经营依据"});
-  expect(within(panel).queryByText("示例店 5")).toBeNull();
-  fireEvent.click(within(panel).getByRole("button",{name:"下一页"}));
-  await within(panel).findByText("暂无客流数据");
-  expect(requests).toHaveLength(6);
-});
-
-it("某店读取失败时仍能查另一店，只有失败的门店需要重试",async()=>{
-  const original=globalThis.fetch;
-  let attempts=0;
-  vi.stubGlobal("fetch",(input:RequestInfo|URL,init?:RequestInit)=>{
-    if(String(input).includes("/shops/second/")&&!attempts++)return Response.json({}, {status:503});
-    return original(input,init);
-  });
-  render(<B1Workspace {...all}/>);
-  fireEvent.click(await screen.findByRole("button",{name:"经营依据"}));
-  const panel=screen.getByRole("dialog",{name:"经营依据"});
-  await within(panel).findByText("暂无客流数据");
-  fireEvent.click(await within(panel).findByRole("button",{name:/西街店.*重试/}));
-  await within(panel).findByText("未启用客流");
-  expect(attempts).toBe(2);
-  expect(requests.filter(url=>url.pathname.includes("/shops/store/"))).toHaveLength(1);
-});
+it("未开通跨店模型不读取各门店资料",
+  /** 关闭对话时同样不提供独立经营依据入口。 */
+  async (): Promise<void> => {
+    render(<B1Workspace {...all} chatEnabled={false}/>);
+    expect(await screen.findByRole("textbox")).toBeDisabled();
+    expect(requests).toHaveLength(0);
+    expect(screen.queryByRole("button", { name: /添加资料|经营依据/ })).toBeNull();
+  },
+);
 
 it("同一经营窗口补录两期指标，允许只填一期，发送前明确选择持久化",
   /** 实际工作台表单通过受理路由发送零、缺失、自定义指标和经营范围。 */
@@ -264,6 +196,7 @@ it("同一经营窗口补录两期指标，允许只填一期，发送前明确�
         options?.method === "POST" ? post(url, options) : server(url, options),
     );
     render(<B1Workspace {...props} chatEnabled/>);
+    fireEvent.click(await screen.findByRole("button", { name: "添加资料" }));
     fireEvent.click(await screen.findByRole("button", { name: "补录经营数据" }));
     const editor = within(screen.getByRole("dialog", { name: "补录经营数据" }));
     expect(editor.getByText(/本期 ·/)).toBeVisible();
@@ -321,6 +254,7 @@ it("会话开关之外还须手填本轮长期授权原话，发送前可以移�
     );
     render(<B1Workspace {...props} chatEnabled/>);
     fireEvent.change(await screen.findByRole("textbox", { name: "想分析的经营问题" }), { target: { value: "帮我查看客流" } });
+    fireEvent.click(await screen.findByRole("button", { name: "添加资料" }));
     fireEvent.click(screen.getByRole("button", { name: "授权自动整理" }));
     const activate = await screen.findByRole("checkbox", { name: /逐轮授权/ });
     expect(activate).not.toBeChecked();
@@ -337,6 +271,7 @@ it("会话开关之外还须手填本轮长期授权原话，发送前可以移�
       sessionId, captureText: "东门施工", message: "帮我查看客流\n东门施工", evidenceScope: "store",
     });
     expect(screen.getByRole("button", { name: /授权长期保存 · 东门施工/ })).toBeVisible();
+    fireEvent.click(await screen.findByRole("button", { name: "添加资料" }));
     fireEvent.click(screen.getByRole("button", { name: "补录经营数据" }));
     fireEvent.change(screen.getByLabelText("统计范围"), { target: { value: "全天" } });
     fireEvent.change(screen.getByRole("combobox", { name: "指标 1" }), { target: { value: "visitors" } });
@@ -345,6 +280,7 @@ it("会话开关之外还须手填本轮长期授权原话，发送前可以移�
     expect(screen.queryByRole("button", { name: /授权自动整理|授权长期保存/ })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "移除补录" }));
     expect(screen.queryByRole("button", { name: /授权长期保存/ })).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: "添加资料" }));
     fireEvent.click(screen.getByRole("button", { name: "授权自动整理" }));
     expect(await screen.findByLabelText("本轮授权原话")).toHaveValue("");
     expect(post).toHaveBeenCalledOnce();

@@ -11,7 +11,7 @@
 
 /* 仅扩展经营诊断的内容区，工作台其它页面继续使用全局边距。 */
 :global(.b-workspace-content):has(> .page) { padding:0; max-width:none; }
-.page { display:flex; flex-direction:column; gap:.8rem; height:calc(100dvh - 65px); min-height:0; padding:.9rem clamp(.75rem,1.5vw,1.5rem) .9rem; }
+.page { display:flex; flex-direction:column; gap:.8rem; height:min(calc(100dvh - 65px),var(--b1-available,100dvh)); min-height:0; padding-block:.9rem; padding-inline:clamp(.75rem,1.5%,1.5rem); }
 .page > header { flex:none; }
 .stage { position:relative; display:grid; grid-template-columns:minmax(0,1fr); min-height:0; flex:1; }
 .stage[data-split=true] { grid-template-columns:minmax(0,1fr) clamp(22rem,31%,34rem); gap:.75rem; }
@@ -34,8 +34,11 @@
 .detailBody iframe { width:100%; min-height:0; flex:1; border:0; }
 @media(max-width:700px){
   .page { gap:.5rem; padding:.55rem .5rem max(.5rem,env(safe-area-inset-bottom)); }
-  .page > header { align-items:center; gap:.35rem .6rem; }
+  .page > header { padding-inline:3px; align-items:center; gap:.35rem .6rem; }
   .page > header h1 { font-size:1.22rem; }
+  .page > header form { gap:5px; min-width:0; }
+  .page > header label { font-size:12px; }
+  .page > header select { font-size:13px; max-width:min(48vw,12rem); padding:7px 8px; }
   .detailPane[data-wide=false],.detailPane[data-wide=false][data-report=true] { width:100vw; border:0; border-radius:0; }
   .detailHeading { padding:max(.6rem,env(safe-area-inset-top)) .65rem .6rem; }
   .detailBody { padding-bottom:max(1rem,env(safe-area-inset-bottom)); }

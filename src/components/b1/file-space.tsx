@@ -2,7 +2,7 @@
 "use client";
 
 import {useCallback,useEffect,useRef,useState,type ChangeEvent,type ReactElement} from "react";
-import {ArrowLeft,Check,ChevronRight,Database,Download,FileChartColumn,FileSpreadsheet,FileText,FolderOpen,ImageIcon,NotebookPen,Paperclip,Search,Upload} from "lucide-react";
+import {ArrowLeft,Check,ChevronRight,Download,FileChartColumn,FileSpreadsheet,FileText,FolderOpen,ImageIcon,NotebookPen,Paperclip,Search,Upload} from "lucide-react";
 import { CaptureSetting } from "./operating-note";
 import type { NoteSource, OperatingNote as Note } from "@/domain/b1/operating-note";
 import {workspaceAttachmentLimit,type WorkspaceItem,type WorkspaceScope} from "@/domain/b1/workspace";
@@ -176,8 +176,8 @@ function NoteEditor({endpoint,request,noteId,onDone,onBack}:{endpoint:string;req
   </section>;
 }
 /** 当前门店的文件浏览、选入与笔记维护，按服务端回执更新状态。 */
-export function FileSpace({endpoint,request,onClose,attach,onOpenEvidence}:{
-  endpoint:string;request:SpaceRequest;onClose:()=>void;attach?:Choice;onOpenEvidence?:()=>void;
+export function FileSpace({endpoint,request,onClose,attach}:{
+  endpoint:string;request:SpaceRequest;onClose:()=>void;attach?:Choice;
 }):ReactElement{
   const picking=request.mode==="pick",sources=request.mode==="sources";
   const [scope,setScope]=useState<Scope>("all"),[category,setCategory]=useState<Category|"all">("all");
@@ -357,7 +357,7 @@ export function FileSpace({endpoint,request,onClose,attach,onOpenEvidence}:{
     }><Upload size={16}/>
       {picking ? "上传并选中" : scope === "shop" ? "上传并保存到门店" : "上传并保留在会话"}</button>
       {!picking&&<button type="button" className={styles.secondary} onClick={()=>setNoteEdit(null)}><NotebookPen size={15}/>新建笔记</button>}
-      {onOpenEvidence&&<button type="button" disabled={!!busy} className={styles.secondary} onClick={onOpenEvidence}><Database size={15}/>经营依据</button>}</div>
+    </div>
     <input type="file" hidden multiple ref={input} accept={acceptedFiles} aria-label="选择上传的资料文件" onChange={
       /** 只有浏览模式显式选择保存到门店时才创建共享件。 */
       (event: ChangeEvent<HTMLInputElement>): void => {

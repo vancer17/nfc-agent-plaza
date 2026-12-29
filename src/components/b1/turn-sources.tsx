@@ -25,19 +25,19 @@ interface TurnSourcesProps {
   sessionId?: string;
 }
 
-/** 在回答下展开来源、工作表、统计口径与限制，展开本身不发起文件请求。 */
+/** 在公开分析步骤内展示来源、工作表、统计口径与限制，展开本身不发起文件请求。 */
 function SourceList({ sources, shopId, sessionId }: TurnSourcesProps): ReactElement {
   const { rows, pager } = useTurnPage(sources, "本轮依据分页");
   const limited = sources.some(
-    /** 在折叠时也提醒经营者检查截断或缺测。 */
+    /** 提醒经营者检查截断或缺测。 */
     (item: ChatSource): boolean => Boolean(item.truncated || item.limitations?.length ||
       item.imageStatus === "unknown" || item.imageStatus === "failed" || item.imageStatus === "preview"),
   );
-  return <details className={styles.sources}>
-    <summary>
-      <span>查看本轮依据（{sources.length}）</span>
+  return <section className={styles.sources}>
+    <h4>
+      <span>资料来源（{sources.length}）</span>
       {limited && <span className={styles.sourceAlert}>部分资料受限</span>}
-    </summary>
+    </h4>
     {pager}
     <dl>{rows.map(
       /** 每条计算结果单独呈现，文件名和页签相同也不合并结果。 */
@@ -86,7 +86,7 @@ function SourceList({ sources, shopId, sessionId }: TurnSourcesProps): ReactElem
         </div>;
       },
     )}</dl>
-  </details>;
+  </section>;
 }
 
 /** 仅在来源、当前授权范围或页码改变时更新明细，流式回答不触发整表扫描。 */
