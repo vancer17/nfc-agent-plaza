@@ -10,16 +10,24 @@ export const clarificationTool = "ask_clarification";
 export const executionLimits = {
   /** 派发前可重领的总尝试次数。 */
   attempts: 3,
-  /** 单轮实际工具调用上限。 */
-  tools: 12,
+  /** 每个 MCP 请求含信封的字节上限。 */
+  toolInputBytes: 64 * 1024,
   /** 每个实际出站包扣除图像数据网址后的字节上限。 */
   requestBytes: 512 * 1024,
   /** 单包所有图像数据网址的编码后字节上限，工具续答也按整包核验。 */
   imageBytes: 8 * 1024 * 1024,
   /** 模型收到的单份工具返回体字节数。 */
   receiptBytes: 32768,
-  /** 从领取到子进程退出的单轮时限。 */
-  timeoutMs: 150000,
+  /** 本轮可持久化的可见正文长度。 */
+  answerChars: 32768,
+  /** 单次模型响应事件流的传输上限，按解码后的实际字节计量。 */
+  responseBytes: 8 * 1024 * 1024,
+  /** 每包向提供方声明的最大生成量，包含推理输出。 */
+  maxOutputTokens: 16384,
+  /** 单个上游请求连同事件流的 I/O 时限。 */
+  upstreamMs: 60000,
+  /** 从首次领取开始的进程保护，正常完成由原生终态决定。 */
+  lifetimeMs: 30 * 60_000,
 } as const;
 
 const lease = z.strictObject({
@@ -53,6 +61,20 @@ export const jobSchema = lease.extend({
 /** 经过校验的一次任务领取结果。 */
 export type Job = z.infer<typeof jobSchema>;
 
+/** 模型代理允许传回的异常原因，不含上游响应正文或图像。 */
+const providerFailures = [
+  /** 上游单次请求未及时结束。 */
+  "upstream_timeout",
+  /** 实际请求、响应或上下文超出可传输范围。 */
+  "payload_too_large",
+  /** 已发出的请求没有可信终帧。 */
+  "upstream_interrupted",
+  /** 续包丢失本轮已验证的操作与回执。 */
+  "context_changed",
+] as const;
+/** 原生回合和请求代理共用的可见故障分类。 */
+export type ProviderFailure = typeof providerFailures[number];
+
 /** 可重复提交的执行事实，业务终态由工作台原子决定。 */
 export const reportSchema = z.discriminatedUnion("kind", [
   /** 代理发出请求之前登记临时线程，避免失租重放。 */
@@ -65,16 +87,23 @@ export const reportSchema = z.discriminatedUnion("kind", [
   }),
   /** 上游已返回成功的事件流响应头，不代表已经理解图像。 */
   z.strictObject({ kind: z.literal("received"), sequence: z.int().positive() }),
+  /** 单个上游请求的完整响应。供应商没有返回用量时不能把未知值当成零。 */
+  z.strictObject({
+    kind: z.literal("settled"), sequence: z.int().positive(),
+    responseBytes: z.int().positive().max(executionLimits.responseBytes),
+    input: z.int().nonnegative().optional(), output: z.int().nonnegative().optional(),
+  }),
   /** 已确认属于最终回答的正文分片。 */
-  z.strictObject({ kind: z.literal("delta"), text: z.string().min(1).max(32768) }),
+  z.strictObject({ kind: z.literal("delta"), text: z.string().min(1).max(executionLimits.answerChars) }),
   /** 原生回合的累计模型用量。 */
   z.strictObject({ kind: z.literal("usage"), input: z.int().nonnegative(), output: z.int().nonnegative() }),
   /** 子进程成功终结后才接收最终正文。 */
-  z.strictObject({ kind: z.literal("done"), text: z.string().trim().min(1).max(32768) }),
+  z.strictObject({ kind: z.literal("done"), text: z.string().trim().min(1).max(executionLimits.answerChars) }),
   /** 执行异常以有限原因码回传，不写入原始模型错误。 */
   z.strictObject({ kind: z.literal("failed"), reason: z.enum([
-    /** 超过本轮时限。 */
-    "timeout",
+    /** 到达进程保护边界。 */
+    "lifetime",
+    ...providerFailures,
     /** 运行环境中断。 */
     "runtime",
     /** 执行进程关闭。 */
@@ -103,11 +132,22 @@ export const executionRequest = z.discriminatedUnion("op", [
   /** 由工作台决定是否继续运行。 */
   lease.extend({ op: z.literal("renew") }),
   /** 单个执行槽按发送顺序递增编号，重传时保持原值。 */
-  lease.extend({ op: z.literal("report"), eventKey: z.int().positive().max(4096), event: reportSchema }),
+  lease.extend({ op: z.literal("report"), eventKey: z.int().positive(), event: reportSchema }),
 ]);
 /** 内部任务请求，不包含任何可由模型修改的授权字段。 */
 export type ExecutionRequest = z.infer<typeof executionRequest>;
 /** 续租和回执的控制结果，停止中仍需要进程确认退出。 */
-export const controlSchema = z.strictObject({ state: z.enum(["running", "stopping", "closed"]) });
+export const controlSchema = z.strictObject({
+  state: z.enum([
+    /** 当前尝试继续执行。 */
+    "running",
+    /** 已撤销工具授权，等待进程回收确认。 */
+    "stopping",
+    /** 本轮不再接受新的工作。 */
+    "closed",
+  ]),
+  /** 仅结算接近资源边界时随下一次工具回执转交。 */
+  resourceHint: z.string().max(256).optional(),
+});
 /** 服务端返回的运行指令。 */
 export type Control = z.infer<typeof controlSchema>;

@@ -14,7 +14,7 @@ const submissionSchema = z.strictObject({
 });
 /** 运行回执尚未确定时也可通过原请求编号查询。 */
 export type Submission = z.infer<typeof submissionSchema>;
-/** 单次订阅和初次提交各自的重连预算，重收片段不会重置次数。 */
+/** 同一次断线和初次提交各自的重试预算，重收片段不会重置次数。 */
 const retries = 3;
 /** 对账和事件订阅共用首包等待上限。 */
 const requestTimeoutMs = 20_000;
@@ -145,7 +145,7 @@ export async function acceptRun(
   throw new PendingReceipt();
 }
 
-/** 仅应用当前运行的连续事件。重复帧不再追加，缺号时从最后应用的序号重读。 */
+/** 同一运行按连续序号续读，连接稳定且有新进展后重新计算连续故障次数。 */
 export async function watchRun(
   base: string, run: ClientRun, signal: AbortSignal,
   apply: (event: ChatEvent, sequence: number) => void, notice: (text: string) => void, after: number = 0,
@@ -167,6 +167,7 @@ export async function watchRun(
       );
       await verify(response);
       notice("");
+      const connectedAt = performance.now();
       for await (const { sequence, event } of readDiagnosisEvents(response)) {
         signal.throwIfAborted();
         if (sequence <= cursor) continue;
@@ -174,6 +175,8 @@ export async function watchRun(
         if (event.type === "session" && event.sessionId !== run.sessionId) throw new InvalidFrame();
         apply(event, sequence);
         cursor = sequence;
+        // 至少维持一个完整的请求等待窗口，避免每次接回一帧就断开时无限重试。
+        if (attempt && performance.now() - connectedAt >= requestTimeoutMs) attempt = 0;
         if (event.type === "done" || event.type === "error" || event.type === "clarification") return;
       }
     } catch (error) {

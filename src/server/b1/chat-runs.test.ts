@@ -610,7 +610,7 @@ it("仅附件通过真实 MCP 核对第二页取消率，复用同轮结果并�
     expect(summary).not.toContain("核对线上渠道。");
     expect(await tool(job.access, "generate_report", spec)).toEqual(delivery);
     expect(await tool(job.access, "generate_report", { ...spec, title: "替换报告" })).toContain("已生成");
-    expect(await tool(job.access, "cite_sources", { ids: [resultId] })).toContain(file.id);
+    expect(JSON.parse(await tool(job.access, "cite_sources", { ids: [resultId] }))).toEqual({ confirmed: 2, added: 2 });
     const second = "多出的取消都来自线上渠道。";
     await report(job, 3, { kind: "delta", text: second });
     expect(historyDetail(owner, shop, run.sessionId).turns[0]).toMatchObject({
@@ -729,30 +729,131 @@ it("仅附件通过真实 MCP 核对第二页取消率，复用同轮结果并�
   }, 30000,
 );
 
-it("读取资料后修订笔记，重放相同调用也不能取回未授权旧版，通用方法按需获取",
-  /** 搜索、正文、明确引用和缓存分别检查最新可见版本；查阅方法不塑造经营证据。 */
+it("同轮核算八份表格，报告独立于分批引用，越权批次回滚且补件仍可核对最后一节",
+  /** 从原始 CSV 经真实 MCP 和数据库生成明细，跨过旧调用、引用和节数限制，检查重传与重开。 */
   async (): Promise<void> => {
+    const draftId = randomUUID(), workspaceFileIds: string[] = [];
+    const outside = createShop(owner, { name: "另一家门店", category: "hotel" }).merchant.id;
+    const foreign = await saveWorkspaceUpload(owner, outside, {}, new File(["金额\n3200"], "店外.csv"), "shop", randomUUID());
+    for (let i = 1; i <= 8; i++) {
+      const file = new File(["渠道,营业额\n堂食," + (7300 + i) + "\n外卖,20"], "分区" + i + ".csv");
+      const uploaded = await saveWorkspaceUpload(owner, shop, { draftId }, file, "session", randomUUID());
+      workspaceFileIds.push(uploaded.id);
+    }
+    const { sessionId, runId } = await accept({ draftId, workspaceFileIds, message: "逐区核算并制作渠道报告。" });
+    const job = await claim();
+    await report(job, 1, started);
+    const sections: { resultId: string }[] = [];
+    const ids = workspaceFileIds.slice(0, 7);
+    for (const id of workspaceFileIds) {
+      const lease = await internal({ op: "renew", runId, attempt: job.attempt, ticket: job.ticket });
+      expect(await lease.json()).toEqual({ state: "running" });
+      const opened = await tool(job.access, "open_workspace_file", { id });
+      const { data } = z.object({ data: z.object({ sheets: z.array(z.object({ datasetId: z.uuid() })) }) }).parse(JSON.parse(opened));
+      const result = await tool(job.access, "aggregate_dataset", {
+        datasetId: data.sheets[0].datasetId, groupBy: ["c1"], metric: { kind: "sum", field: "c2" },
+      });
+      const section = z.object({ resultId: z.uuid() }).parse(JSON.parse(result));
+      sections.push(section);
+      if (sections.length <= 6) ids.push(section.resultId);
+    }
+    const title = "门店营业额分区与渠道核算";
+    const receipt: unknown = JSON.parse(await tool(job.access, "generate_report", { title, sections }));
+    expect(receipt).toMatchObject({ sectionCount: 8, preview: true, downloads: ["PDF", "Excel 明细", "Word"] });
+    expect(receipt).not.toHaveProperty("resultIds");
+    expect(ids).toHaveLength(13);
+    const large = Array<string>(Math.ceil(executionLimits.toolInputBytes / ids[0].length)).fill(ids[0]);
+    const oversized = await storePost(new Request(base + "/api/b1/store-tools", {
+      method: "POST", headers: { [storeToolHeader]: job.access, Accept: "application/json, text/event-stream", "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "cite_sources", arguments: { ids: large }, _meta: { callId: "batch" } } }),
+    }));
+    expect(oversized.status).toBe(413);
+    expect(await tool(job.access, "cite_sources", { ids: [...ids, foreign.id] })).toContain("只能引用");
+    const batch = { ids: [...ids, ids[0]] };
+    const first = await tool(job.access, "cite_sources", batch, "batch");
+    expect(JSON.parse(first)).toEqual({ confirmed: 13, added: 13 });
+    expect(await tool(job.access, "cite_sources", batch, "batch")).toBe(first);
+    expect(await tool(job.access, "cite_sources", { ids }, "batch")).toContain("已使用");
+    expect(JSON.parse(await tool(job.access, "cite_sources", { ids }))).toEqual({ confirmed: 13, added: 0 });
+    const more = { ids: [sections[6].resultId] };
+    expect(JSON.parse(await tool(job.access, "cite_sources", more))).toEqual({ confirmed: 2, added: 1 });
+    await report(job, 2, done);
+    const [turn] = historyDetail(owner, shop, sessionId).turns;
+    const turnId = z.uuid().parse(turn.turnId);
+    expect(turn.sources).toHaveLength(16);
+    const cited = new Set<string>();
+    for (const source of turn.sources ?? []) if (source.stage === "cited") cited.add(source.id);
+    expect(cited).toEqual(new Set([...ids, sections[6].resultId]));
+    const ctx = { params: Promise.resolve({ id: shop }) };
+    const url = "/?sessionId=" + sessionId + "&turnId=" + turnId + "&format=";
+    const html = await (await getReport(req(url + "html"), ctx)).text();
+    expect(html.match(/<section\b/g)).toHaveLength(8);
+    expect(html).toContain("7308");
+    const book = new ExcelJS.Workbook();
+    await book.xlsx.load(await (await getReport(req(url + "xlsx"), ctx)).arrayBuffer());
+    expect(book.worksheets).toHaveLength(9);
+    expect(book.worksheets[8].getCell("B3").value).toBe(7308);
+    const replay = await (await eventsGET(req("/"), params(runId))).text();
+    expect(replay.match(/"stage":"cited"/g)).toHaveLength(14);
+    withShopDb(
+      /** 第八节未被回答显式引用，补件只能由归档配方、计算回执及已读取的原件版本恢复。 */
+      (db: DatabaseSync): void => {
+        expect(db.prepare("DELETE FROM b1_workspace_items WHERE sessionId=? AND turnId=? AND title=?")
+          .run(sessionId, turnId, title + ".html").changes).toBe(1);
+      },
+    );
+    expect((await repair(req("/", "POST", { sessionId, turnId }), ctx)).status).toBe(200);
+    expect(await (await getReport(req(url + "html"), ctx)).text()).toBe(html);
+    withShopDb(
+      /** 仅有第八节的计算结果仍不足以恢复，实读记录缺失时拒绝重新发布。 */
+      (db: DatabaseSync): void => {
+        db.prepare("DELETE FROM b1_workspace_items WHERE sessionId=? AND turnId=? AND title=?").run(sessionId, turnId, title + ".html");
+        expect(db.prepare("DELETE FROM b1_workspace_turn_refs WHERE sessionId=? AND turnId=? AND item=?")
+          .run(sessionId, turnId, workspaceFileIds[7]).changes).toBe(1);
+      },
+    );
+    expect((await repair(req("/", "POST", { sessionId, turnId }), ctx)).status).toBe(403);
+    expect((await getReport(req(url + "html"), ctx)).status).toBe(404);
+  }, 30000,
+);
+
+it.each(["续发", "终答"])("读取资料后修订笔记，工具重放及%s均不能使用未授权旧版",
+  /** 搜索、正文、明确引用和缓存分别检查最新可见版本；查阅方法不塑造经营证据。 */
+  async (phase: string): Promise<void> => {
     const note = { noteId: randomUUID(), title: "营业说明", revision: 1, markdown: "旧版营业时间" };
     const file = seedNote(note);
     const run = await accept({ message: "核对营业说明" });
     const job = await claim();
     await report(job, 1, started);
+    await report(job, 2, { kind: "sending", sequence: 1, bodyBytes: 100, imageBytes: 0, images: [] });
+    await report(job, 3, { kind: "received", sequence: 1 });
+    await report(job, 4, { kind: "settled", sequence: 1, responseBytes: 100 });
     expect(await tool(job.access, "search_workspace", { query: "营业说明" })).toContain(file.id);
     const open = { id: file.id };
     expect(await tool(job.access, "open_workspace_file", open, "doc")).toContain("旧版营业时间");
+    expect(JSON.parse(await tool(job.access, "cite_sources", { ids: [file.id] }, "cite"))).toEqual({ confirmed: 1, added: 1 });
     const current = seedNote({ ...note, revision: 2, markdown: "新版营业时间" });
     expect(await tool(job.access, "open_workspace_file", open, "doc")).toContain("请选择");
     expect(await tool(job.access, "open_workspace_file", open)).toContain("请选择");
     expect(await tool(job.access, "cite_sources", { ids: [file.id] })).toContain("请选择");
+    expect(await tool(job.access, "cite_sources", { ids: [file.id] }, "cite")).toContain("请选择");
     expect(await tool(job.access, "open_workspace_file", { id: current.id })).toContain("新版营业时间");
     for (const method of ["b1-review-reputation", "b1-growth-pulse"]) {
       const guide = await tool(job.access, "get_analysis_method", { method });
       expect(guide).toContain("方法来源");
       expect(guide).not.toMatch(/Host|上传路径|__b1_maps__/);
     }
-    await report(job, 2, done);
+    await report(job, 5, phase === "续发" ? { kind: "sending", sequence: 2, bodyBytes: 200, imageBytes: 0, images: [] } : done);
     const [turn] = historyDetail(owner, shop, run.sessionId).turns;
-    expect(turn.sources).toMatchObject([{ id: file.id, stage: "read" }, { id: current.id, stage: "read" }]);
+    expect(turn).toMatchObject({ answer: "", errorCode: "source_unavailable" });
+    withShopDb(
+      /** 旧版进入原生上下文后，即使又读取了新版，也不得再次发送旧回执。 */
+      (db: DatabaseSync): void => {
+        expect(db.prepare("SELECT count(*) n FROM b1_run_packets WHERE run=?").get(job.runId)?.n).toBe(1);
+      },
+    );
+    expect(turn.sources).toMatchObject([{ id: file.id, stage: "cited" }, { id: current.id, stage: "read" }]);
   },
 );
 
@@ -872,7 +973,7 @@ it("同轮保留待确认笔记和独立经营报告，未保存补录不进入�
       expect(final?.report).toMatchObject({ title, summary, version: links.length + 1 });
       expect(final?.answer).toBe(wrong);
       expect(final?.report?.summary).not.toContain("99999");
-      expect(final?.sources).toContainEqual(expect.objectContaining({ resultId, stage: "cited" }));
+      expect(final?.sources).toContainEqual(expect.objectContaining({ resultId, stage: "read" }));
       for (const source of final?.sources ?? []) {
         expect([source.summary, ...(source.details ?? [])].join(" ")).not.toContain("99999");
       }
@@ -939,8 +1040,8 @@ it.each(["stopped", "failed", "waiting"])("报告交付后进入 %s 仍能回看
   },
 );
 
-it("未登记版式的历史报告补件恢复原件，原登记摘要及回答不变",
-  /** 以旧版未标注来源的建议段落和历史摘要构造已归档报告，补件仍须通过原件哈希校验。 */
+it("前两版历史报告补件均恢复原件，保留原登记摘要及回答",
+  /** 构造旧版建议段落和历史自动引用，补件仍须通过引用和原件哈希校验。 */
   async (): Promise<void> => {
     const { sessionId, runId } = await accept({ message: "汇总门店概况。" });
     const job = await claim();
@@ -949,6 +1050,7 @@ it("未登记版式的历史报告补件恢复原件，原登记摘要及回答�
     const input = { title: "门店概况", sections: [{ resultId, note: "核对营业时间。" }] };
     const receipt = await tool(job.access, "generate_report", input);
     const { reportId } = z.object({ reportId: z.uuid() }).parse(JSON.parse(receipt));
+    await tool(job.access, "cite_sources", { ids: [resultId] });
     await report(job, 2, done);
     const turnId = z.uuid().parse(findRun(owner, shop, "session", sessionId)?.turnId);
     const ctx = { params: Promise.resolve({ id: shop }) };
@@ -956,17 +1058,19 @@ it("未登记版式的历史报告补件恢复原件，原登记摘要及回答�
     const current = await (await getReport(req(url), ctx)).text();
     const archived = current.replace("助手建议：核对营业时间。", "核对营业时间。");
     expect(archived).not.toBe(current);
-    withShopDb(
-      /** 不重建工具现场。仅保留原始配方、摘要和旧版原件的校验值。 */
-      (db: DatabaseSync): void => {
-        db.prepare("DELETE FROM b1_workspace_items WHERE id=?").run(reportId);
-        db.prepare("UPDATE b1_run_reports SET recipe=?,summary=?,html_digest=? WHERE run=?")
-          .run(JSON.stringify(input), "原登记摘要", createHash("sha256").update(archived).digest("hex"), runId);
-      },
-    );
-    const response = await repair(req("/", "POST", { sessionId, turnId }), ctx);
-    expect(await response.json()).toMatchObject({ report: { artifactId: reportId, summary: "原登记摘要", html: true } });
-    expect(await (await getReport(req(url), ctx)).text()).toBe(archived);
+    for (const [recipe, expected] of [[input, archived], [{ ...input, layout: 2 }, current]] as const) {
+      withShopDb(
+        /** 不重建工具现场。仅保留原始配方、摘要和旧版原件的校验值。 */
+        (db: DatabaseSync): void => {
+          db.prepare("DELETE FROM b1_workspace_items WHERE id=?").run(reportId);
+          db.prepare("UPDATE b1_run_reports SET recipe=?,summary=?,html_digest=? WHERE run=?")
+            .run(JSON.stringify(recipe), "原登记摘要", createHash("sha256").update(expected).digest("hex"), runId);
+        },
+      );
+      const response = await repair(req("/", "POST", { sessionId, turnId }), ctx);
+      expect(await response.json()).toMatchObject({ report: { artifactId: reportId, summary: "原登记摘要", html: true } });
+      expect(await (await getReport(req(url), ctx)).text()).toBe(expected);
+    }
     expect(historyDetail(owner, shop, sessionId).turns[0].answer).toBe(done.text);
   },
 );
@@ -1165,10 +1269,11 @@ it("只有已获准图块的有效送达回执才允许引用，续包仍须逐�
     expect(await tool(job.access, "cite_sources", citation)).toContain("送达确认");
     expect(historyDetail(owner, shop, run.sessionId).turns[0].sources?.[0]).toMatchObject({ imageStatus: "unknown", stage: "provided" });
     await report(job, 3, { kind: "received", sequence: 1 });
-    expect(JSON.parse(await tool(job.access, "cite_sources", citation))).toEqual({ cited: [ref.id] });
-    await report(job, 4, { ...packet, sequence: 2, images: [], imageBytes: 0 }, 409);
-    await report(job, 4, { ...packet, sequence: 2 });
-    await report(job, 5, done);
+    await report(job, 4, { kind: "settled", sequence: 1, responseBytes: 100 });
+    expect(JSON.parse(await tool(job.access, "cite_sources", citation))).toEqual({ confirmed: 1, added: 1 });
+    await report(job, 5, { ...packet, sequence: 2, images: [], imageBytes: 0 }, 409);
+    await report(job, 5, { ...packet, sequence: 2 });
+    await report(job, 6, done);
     const [turn] = historyDetail(owner, shop, run.sessionId).turns;
     expect(turn).toMatchObject({ answer: "", errorCode: "image_unavailable", sources: [
       { id: ref.id, stage: "cited", imageStatus: "sent" }, { stage: "provided", imageStatus: "preview" },
@@ -1193,6 +1298,7 @@ it.each([
       await report(job, 1, started);
       await report(job, 2, packet);
       await report(job, 3, { kind: "received", sequence: 1 });
+      await report(job, 4, { kind: "settled", sequence: 1, responseBytes: 100 });
     }
     const replaced = change === "图片换版", expired = change === "租约过期";
     if (expired) lose(job);
@@ -1209,13 +1315,13 @@ it.each([
       expect(await (await internal({ op: "renew", runId, attempt, ticket })).json()).toEqual({ state: "closed" });
     } else {
       const event = phase === "续包" ? { ...packet, sequence: 2 } : done;
-      const result = await internal({ op: "report", runId, attempt, ticket, eventKey: 4, event });
+      const result = await internal({ op: "report", runId, attempt, ticket, eventKey: 5, event });
       if (expired) expect(result.status).toBe(403);
       else expect(await result.json()).toEqual({ state: "closed" });
     }
     expect(findRun(owner, shop, "session", run.sessionId)?.status).toBe("failed");
     expect(historyDetail(owner, shop, run.sessionId).turns[0]).toMatchObject({
-      answer: "", errorCode: expired ? "lease_lost" : "image_unavailable",
+      answer: "", errorCode: expired ? "lease_lost" : replaced ? "image_unavailable" : "processor_changed",
     });
     expect(await tool(job.access)).toBe("已撤权");
   },
@@ -1230,8 +1336,9 @@ it.each(["跳过", "继续答复"])("%s 可以保留原件目录，不能沿用�
     await report(job, 1, started);
     await report(job, 2, packet);
     await report(job, 3, { kind: "received", sequence: 1 });
+    await report(job, 4, { kind: "settled", sequence: 1, responseBytes: 100 });
     const citation = { ids: [command.image.id] };
-    expect(await tool(job.access, "cite_sources", citation)).toContain(command.image.id);
+    expect(JSON.parse(await tool(job.access, "cite_sources", citation))).toEqual({ confirmed: 1, added: 1 });
     expect(await tool(job.access, clarificationTool, ask)).toContain("等待经营者");
     const question = clarificationSchema.parse(historyDetail(owner, shop, sessionId).turns[0].clarification);
     expect(findRun(owner, shop, "session", sessionId)?.imageFileIds).toBeUndefined();

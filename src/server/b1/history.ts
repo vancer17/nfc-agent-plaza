@@ -7,7 +7,7 @@ import type { B1Period } from "@/domain/b1/evidence";
 import type { HistoryDetail, HistoryExchange, HistoryItem, HistoryStatus } from "@/domain/b1/history";
 import { withShopDb } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
-import { chatSchema, writeChat } from "./chat-store";
+import { chatSchema, liveExchange, readRun, writeChat } from "./chat-store";
 import { stopBeforeHistoryDeletion } from "./chat-runs";
 import { currentScope, isGroupScope } from "./group-scope";
 import { historyTitle } from "./history-store";
@@ -165,9 +165,10 @@ export function historyDetail(owner: string, scope: string, id: string): History
       const row = readOwned(db, owner, scope, id);
       if (row.kind === "workbook") return workbookDetail(db, row);
       const detail: HistoryDetail = { ...item(row), turns: [] };
-      const runs = db.prepare("SELECT id,visible FROM b1_runs WHERE session=? AND owner=? AND scope=? ORDER BY seq");
+      const runs = db.prepare("SELECT id,visible,status FROM b1_runs WHERE session=? AND owner=? AND scope=? ORDER BY seq");
       for (const stored of runs.iterate(id, owner, scope)) {
-        const turn: HistoryExchange = JSON.parse(String(stored.visible));
+        const turn: HistoryExchange = ["accepted", "running", "stopping"].includes(String(stored.status))
+          ? liveExchange(db, readRun(db, String(stored.id))) : JSON.parse(String(stored.visible));
         if (turn.noteProposals) turn.noteProposals = refreshProposals(db, String(stored.id));
         if (turn.report) turn.report = projectReport(db, String(stored.id));
         if (turn.clarification) {

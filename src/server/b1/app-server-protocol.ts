@@ -5,7 +5,14 @@
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { z } from "zod";
-import { executionLimits } from "../../domain/b1/execution.ts";
+import { executionLimits, type ProviderFailure } from "../../domain/b1/execution.ts";
+
+/** 工具正文与主机资源提示分开传递，提示不参与业务结果的解析、引用或归档。 */
+export interface ToolReply {
+  success: boolean;
+  text: string;
+  resourceHint?: string;
+}
 
 /** 本次运行的图文、临时工具清单及已绑定业务租约的回调。 */
 export interface AppServerTurn {
@@ -21,7 +28,7 @@ export interface AppServerTurn {
   /** 只投影明确标记为最终回答的增量正文。 */
   delta(text: string): Promise<void>;
   /** 由执行进程将本轮动态工具请求送至受控 MCP，返回单条业务回执。 */
-  call(callId: string, name: string, args: unknown): Promise<{ success: boolean; text: string }>;
+  call(callId: string, name: string, args: unknown): Promise<ToolReply>;
   /** 按原生临时线程的累计用量更新本轮成本，重复通知不累加。 */
   usage(input: number, output: number): Promise<void>;
 }
@@ -49,6 +56,19 @@ const usage = owned.extend({ tokenUsage: z.object({ total: z.object({ inputToken
 const completed = z.object({
   threadId: z.string(), turn: z.object({ id: z.string(), status: z.string(), items: z.array(item) }),
 });
+
+/** 模型请求失败的可见分类。禁止携带原始请求体、上游事件和凭证。 */
+export class ProviderError extends Error {
+  readonly reason: ProviderFailure;
+  /** 对预算、单次请求超时和传输异常使用固定原因，供执行槽持久化。 */
+  constructor(reason: ProviderError["reason"]) {
+    super(reason === "payload_too_large" ? "模型请求或响应超过大小上限"
+      : reason === "context_changed" ? "模型上下文无法核实"
+      : reason === "upstream_timeout" ? "模型单次请求超时" : "模型事件流中断");
+    this.name = "ProviderError";
+    this.reason = reason;
+  }
+}
 
 /** 回合虽然可能成功，但缺少可信正文边界。业务层区分答复缺失和执行故障。 */
 export class MissingAnswerError extends Error {
@@ -110,6 +130,7 @@ class TurnAnswer {
     }
     parts.push(current.delta);
     const text = parts.join("\n\n");
+    if (text.length > executionLimits.answerChars) throw new ProviderError("payload_too_large");
     if (!text.startsWith(this.streamed)) throw new MissingAnswerError();
     const extra = text.slice(this.streamed.length);
     this.streamed = text;
@@ -149,6 +170,7 @@ class TurnAnswer {
       end = message;
     }
     const text = parts.join("\n\n");
+    if (text.length > executionLimits.answerChars) throw new ProviderError("payload_too_large");
     if (end !== last || !text.startsWith(this.streamed)) throw new MissingAnswerError();
     return text;
   }
@@ -177,7 +199,18 @@ export async function runTurn(
   signal.throwIfAborted();
   const lines = createInterface({ input: output });
   const calls = new Set<string>();
-  const interrupted = Promise.withResolvers<void>();
+  // 上层的 abort 同时取消工具或回执本身，当前回调结束后立刻移除本次监听。
+  // 若所有片段都与同一个长驻 Promise 竞速，其订阅会一直保留到本轮结束。
+  /** 单次等待受中断信号约束，取消后不把迟到的工具结果写回原生线程。 */
+  async function cancellable<T>(work: Promise<T>): Promise<T | undefined> {
+    const interrupted = Promise.withResolvers<undefined>();
+    /** 只标记中断，不引入来自事件总线的返回值。 */
+    function cancel(): void { interrupted.resolve(undefined); }
+    signal.addEventListener("abort", cancel, { once: true });
+    if (signal.aborted) interrupted.resolve(undefined);
+    try { return await Promise.race([work, interrupted.promise]); }
+    finally { signal.removeEventListener("abort", cancel); }
+  }
   let expected: number | undefined = 1;
   let threadId = "", turnId = "";
   let pendingUserTurn: string | undefined;
@@ -196,7 +229,6 @@ export async function runTurn(
 
   /** 已启动的回合先请求中断，等终态或短暂宽限期结束再回收子进程。 */
   function interrupt(): void {
-    interrupted.resolve();
     if (!turnId || !input.writable) {
       lines.close();
       return;
@@ -228,7 +260,7 @@ export async function runTurn(
       if (method && id !== undefined) {
         const request = toolCall.safeParse(params);
         if (method !== "item/tool/call" || !request.success || !belongs(request.data) ||
-            calls.size >= executionLimits.tools || calls.has(request.data.callId) ||
+            calls.has(request.data.callId) ||
             !tools.some(
               /** 只有从本轮 MCP 目录下发的名称才允许转发。 */
               (tool: AppServerTurn["tools"][number]): boolean => tool.name === request.data.tool,
@@ -238,10 +270,15 @@ export async function runTurn(
         }
         const call = request.data;
         calls.add(call.callId);
-        const receipt = await Promise.race([options.call(call.callId, call.tool, call.arguments), interrupted.promise]);
+        const receipt = await cancellable(options.call(call.callId, call.tool, call.arguments));
         if (!receipt || signal.aborted) continue;
-        if (Buffer.byteLength(receipt.text) > executionLimits.receiptBytes) throw new Error("经营工具回执超过本轮上限");
-        send({ id, result: { success: receipt.success, contentItems: [{ type: "inputText", text: receipt.text }] } });
+        const bytes = Buffer.byteLength(receipt.text);
+        if (bytes > executionLimits.receiptBytes) throw new Error("经营工具回执超过本轮上限");
+        const contentItems = [{ type: "inputText", text: receipt.text }];
+        if (receipt.resourceHint && bytes + Buffer.byteLength(receipt.resourceHint) <= executionLimits.receiptBytes) {
+          contentItems.push({ type: "inputText", text: receipt.resourceHint });
+        }
+        send({ id, result: { success: receipt.success, contentItems } });
       } else if (id === 1) {
         checked(initialized, result);
         expected = 2;
@@ -264,7 +301,7 @@ export async function runTurn(
         expected = undefined;
         turnId = checked(turnStarted, result).turn.id;
         if (pendingUserTurn !== undefined && pendingUserTurn !== turnId) throw new Error("经营分析消息不属于当前回合");
-        await Promise.race([options.started(threadId, turnId), interrupted.promise]);
+        await cancellable(options.started(threadId, turnId));
         if (!signal.aborted) allowProvider();
       } else if (method === "item/started" || method === "item/completed") {
         const event = checked(itemEvent, params);
@@ -280,11 +317,11 @@ export async function runTurn(
         const event = checked(messageDelta, params);
         if (!belongs(event)) throw new Error("经营分析正文不属于当前回合");
         const text = answer.append(event.itemId, event.delta);
-        if (text) await Promise.race([options.delta(text), interrupted.promise]);
+        if (text) await cancellable(options.delta(text));
       } else if (method === "thread/tokenUsage/updated") {
         const event = checked(usage, params);
         if (!belongs(event)) throw new Error("经营分析用量不属于当前回合");
-        await Promise.race([options.usage(event.tokenUsage.total.inputTokens, event.tokenUsage.total.outputTokens), interrupted.promise]);
+        await cancellable(options.usage(event.tokenUsage.total.inputTokens, event.tokenUsage.total.outputTokens));
       } else if (method === "turn/completed") {
         const event = checked(completed, params);
         if (!turnId || event.threadId !== threadId || event.turn.id !== turnId || event.turn.status !== "completed") {

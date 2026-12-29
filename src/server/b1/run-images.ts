@@ -4,15 +4,15 @@ import type { DatabaseSync } from "node:sqlite";
 import sharp from "sharp";
 import type { z } from "zod";
 import { getServerRuntimeConfig } from "@/config/runtime";
-import type { ChatSource } from "@/domain/b1/chat";
 import { executionLimits, type ExecutionRequest, type RunReport, type imageResponseSchema } from "@/domain/b1/execution";
 import { workspaceAttachmentLimit } from "@/domain/b1/workspace";
 import { withShopDb } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
 import { contextSchema, previewImageNotice } from "./chat-input";
-import { digest, exchange, publish, readRun, writeChat, type Run } from "./chat-store";
+import { digest, readSource, publish, readRun, writeChat, type Run } from "./chat-store";
 import { currentScope } from "./group-scope";
 import { imageMimeFromBytes } from "./image-mime";
+import { pendingModel, reserveTransfer } from "./run-resources";
 import { runFiles, workspaceBytesIn, workspaceImageIn } from "./workspace-store";
 
 /** 受理时固定的原件版本、文件位置和内容摘要。 */
@@ -22,13 +22,21 @@ type ImageRequest = Extract<ExecutionRequest, { op: "image" }>;
 /** 单张受信图块，准备失败时只返回对应的原件标识。 */
 type ImageResponse = z.infer<typeof imageResponseSchema>;
 
+/** 接收方变化会影响所有任务，不能误报为图片读取错误。 */
+export class ProcessorChanged extends ShopError {
+  /** 只返回重新授权所需的操作，不暴露端点和配置。 */
+  constructor() {
+    super(409, "主模型接收方已变化，请刷新页面后核对。");
+  }
+}
+
 /** 每次读取、续租、发包和提交结果都从授权事实复查。已换版或失去可见性的上下文必须整体关闭。 */
 export function currentImages(db: DatabaseSync, run: Run): Grant[] {
   const { images, processorId, files: selected } = contextSchema.parse(JSON.parse(run.input));
-  if (!images) return [];
   if (processorId !== getServerRuntimeConfig().b1.processor?.id) {
-    throw new ShopError(409, "主模型接收方已变化，请刷新页面后重新核对图片许可。");
+    throw new ProcessorChanged();
   }
+  if (!images) return [];
   const files = runFiles(db, run.owner, run.scope, run.session, run.turn_id);
   if (files.length !== selected.length) throw new ShopError(410, "本问资料范围已变更，请重新选择并授权。");
   for (const image of images) {
@@ -72,11 +80,8 @@ export function imageReceipt(db: DatabaseSync, run: Run, id: string): string {
 
 /** 只更新原文件的可见投递状态。是否引用仍由独立的引用事务决定。 */
 function projectImage(db: DatabaseSync, run: Run, image: Grant, status: "failed" | "unknown" | "sent"): void {
-  const source = exchange(run).sources?.find(
-    /** 文件编号与版本同时匹配，不按标题合并。 */
-    (item: ChatSource): boolean => item.id === image.id && item.version === image.version,
-  );
-  if (!source) throw new ShopError(409, "找不到本轮图片记录。");
+  const source = readSource(db, run, image.id);
+  if (source?.version !== image.version) throw new ShopError(409, "找不到本轮图片记录。");
   const failed = status === "failed";
   publish(db, run, { type: "source", source: {
     ...source, imageStatus: status, stage: status === "sent" ? "read" : "provided",
@@ -169,7 +174,7 @@ export async function prepareImage(command: ImageRequest, signal: AbortSignal): 
 }
 
 /** 逐包核对真实负载与获准版本。只有代理收到接收方成功响应后才给图像登记可引用的读取事实。 */
-export function recordPacket(db: DatabaseSync, run: Run, event: Extract<RunReport, { kind: "sending" | "received" }>): void {
+export function recordPacket(db: DatabaseSync, run: Run, event: Extract<RunReport, { kind: "sending" | "received" }>): boolean {
   const grants = currentImages(db, run);
   const prepared = grants.length ? db.prepare(`SELECT position,digest,bytes FROM b1_run_images
     WHERE run=? AND attempt=? ORDER BY position`).all(run.id, run.attempt) : [];
@@ -194,6 +199,9 @@ export function recordPacket(db: DatabaseSync, run: Run, event: Extract<RunRepor
     const overhead = event.bodyBytes - bytes;
     if (event.sequence !== Number(last?.sequence ?? 0) + 1 || (last && !last.received) || sent.length !== event.images.length ||
         bytes !== event.imageBytes || overhead <= 0 || overhead > executionLimits.requestBytes) throw invalid;
+    if (pendingModel(db, run)) throw new ShopError(409, "上一份模型请求尚未确认完成。");
+    if (!reserveTransfer(db, run, { operation: "model", sequence: event.sequence },
+      event.bodyBytes, executionLimits.responseBytes)) return false;
     db.prepare("INSERT INTO b1_run_packets(run,attempt,sequence,body_bytes,image_bytes) VALUES(?,?,?,?,?)")
       .run(run.id, run.attempt, event.sequence, event.bodyBytes, bytes);
     if (!last) for (const image of sent) projectImage(db, run, image, "unknown");
@@ -206,4 +214,5 @@ export function recordPacket(db: DatabaseSync, run: Run, event: Extract<RunRepor
       projectImage(db, run, image, "sent");
     }
   }
+  return true;
 }

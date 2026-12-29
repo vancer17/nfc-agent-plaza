@@ -20,7 +20,7 @@ export function sameOrigin(request: Request): void {
 }
 
 /** 同时限制声明长度和实际流量；未提供 Content-Length 的请求也适用。 */
-export async function boundedBody(request: Request, maxBytes: number): Promise<Buffer> {
+export async function boundedBody(request: Pick<Request, "headers" | "body">, maxBytes: number): Promise<Buffer> {
   if (Number(request.headers.get("content-length")) > maxBytes) throw new RequestError(413, "文件或请求超出大小限制。");
   if (!request.body) throw new RequestError(400, "请求内容为空。");
   const reader = request.body.getReader();

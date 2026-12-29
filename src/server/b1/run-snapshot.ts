@@ -85,11 +85,11 @@ export async function cleanupSnapshots(): Promise<void> {
     /** 仅清理抽样时已有且数据库已撤权的尝试，新领取的尝试使用独立路径。 */
     (db: DatabaseSync): string[] => {
       chatSchema(db);
-      const active = db.prepare("SELECT 1 FROM b1_runs WHERE id=? AND attempt=? AND tool_hash IS NOT NULL AND until_ms>?");
-      const stale = [];
+      const active = db.prepare("SELECT 1 FROM b1_runs WHERE id=? AND attempt=? AND tool_hash IS NOT NULL AND until_ms>? AND deadline_ms>?");
+      const stale = [], now = Date.now();
       for (const file of files) {
         const match = /^([0-9a-f-]{36})-(\d+)\.(?:datasets|sqlite(?:\.[0-9a-f-]{36}(?:-journal)?)?)$/.exec(file);
-        if (match && !active.get(match[1], Number(match[2]), Date.now())) stale.push(file);
+        if (match && !active.get(match[1], Number(match[2]), now, now)) stale.push(file);
         if (stale.length >= 32) break;
       }
       return stale;

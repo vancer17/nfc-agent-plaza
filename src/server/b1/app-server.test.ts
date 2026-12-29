@@ -13,7 +13,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
 import { executionLimits } from "../../domain/b1/execution";
 import { respond } from "../../test/b1-responses";
-import { ImageInputError, providerBody, runAppServer, type AppServerOptions } from "./app-server";
+import { ImageInputError, providerBody, responseFrames, runAppServer, type AppServerOptions } from "./app-server";
 import { baseInstructions, MissingAnswerError, runTurn, type AppServerTurn } from "./app-server-protocol";
 
 /** 生成一个合成回合，所有外部回调只记录发生顺序和约定的业务字段。 */
@@ -253,13 +253,33 @@ it("逐包核对图块数量、顺序、内容和类型，不允许在其他位�
     const receipt = { type: "function_call_output", call_id: "c", output: "预约17笔" };
     const injected = { type: "input_image", image_url: black, detail: "high" };
     const followUp = packet(turn, images, [{ ...call, status: "completed" }, receipt]);
-    expect(providerBody(followUp, turn, 2).body).toContain("预约17笔");
+    const first = providerBody(packet(turn, images), turn);
+    const second = providerBody(followUp, turn, first.completed);
+    expect(second.body).toContain("预约17笔");
+    expect(
+      /** 历史包重放没有新增回执，不能仅靠换出站序号再次发送。 */
+      (): unknown => providerBody(followUp, turn, second.completed),
+    ).toThrow();
+    const replaced = packet(turn, images, [
+      { ...call, call_id: "d" }, { ...receipt, call_id: "d" }, { ...call, call_id: "e" }, { ...receipt, call_id: "e" },
+    ]);
+    expect(
+      /** 即使回执数量更多，也必须保留先前已授权的工具调用。 */
+      (): unknown => providerBody(replaced, turn, second.completed),
+    ).toThrow();
+    const next = [{ ...call, call_id: "next" }, { ...receipt, call_id: "next" }];
+    const compact = packet(turn, images, [call, receipt, ...next]);
+    expect(providerBody(compact, turn, second.completed).completed.size).toBe(2);
+    expect(
+      /** 压缩或改写不能以相同编号替换过往的真实回执。 */
+      (): unknown => providerBody(packet(turn, images, [call, { ...receipt, output: "其他结果" }, ...next]), turn, second.completed),
+    ).toThrow("上下文无法核实");
     for (const candidate of [[white, black], [black], [], [black, white, black], [black, black], [black, "https://example.org/2.jpg"]]) {
-      for (const sequence of [1, 2]) {
-        const raw = packet(turn, candidate, sequence === 1 ? [] : [call, receipt]);
+      for (const previous of [undefined, first.completed]) {
+        const raw = packet(turn, candidate, previous ? [call, receipt] : []);
         expect(
           /** 首包和续包都必须与同一有序图块清单匹配。 */
-          (): unknown => providerBody(raw, turn, sequence),
+          (): unknown => providerBody(raw, turn, previous),
         ).toThrow(ImageInputError);
       }
     }
@@ -273,17 +293,17 @@ it("逐包核对图块数量、顺序、内容和类型，不允许在其他位�
     ]) {
       expect(
         /** 代理只接受已授权且对应同一编号的调用和纯文本回执。 */
-        (): unknown => providerBody(packet(turn, images, history), turn, 2),
+        (): unknown => providerBody(packet(turn, images, history), turn, first.completed),
       ).toThrow();
     }
     expect(
       /** 无图授权时拒绝任意图块。 */
-      (): unknown => providerBody(packet(turn, images), { ...turn, images: [] }, 1),
+      (): unknown => providerBody(packet(turn, images), { ...turn, images: [] }),
     ).toThrow();
     const remote = { ...turn, images: ["https://example.org/2.jpg"] };
     expect(
       /** 即使错误地给定远程地址作为授权清单，也不得让提供方发起任意下载。 */
-      (): unknown => providerBody(packet(remote, remote.images), remote, 1),
+      (): unknown => providerBody(packet(remote, remote.images), remote),
     ).toThrow();
   },
 );
@@ -293,19 +313,19 @@ it("整包和图块分别按 UTF-8 字节计量，大图不能为文字或工具
   async (): Promise<void> => {
     const images = ["data:image/jpeg;base64," + "A".repeat(executionLimits.requestBytes)];
     const turn = { ...turnOptions(new AbortController(), []), images };
-    const result = providerBody(packet(turn, images), turn, 1);
+    const result = providerBody(packet(turn, images), turn);
     expect(result.imageBytes).toBe(Buffer.byteLength(images[0]));
     expect(result.bodyBytes).toBe(Buffer.byteLength(result.body));
     expect(result.bodyBytes).toBeGreaterThan(executionLimits.requestBytes);
     const big = { ...turn, prompt: "图".repeat(executionLimits.requestBytes / 2) };
     expect(
       /** 图片预算不能用于容纳额外的文字。 */
-      (): unknown => providerBody(packet(big, images), big, 1),
+      (): unknown => providerBody(packet(big, images), big),
     ).toThrow("大小上限");
     const oversized = { ...turn, images: ["data:image/jpeg;base64," + "A".repeat(executionLimits.imageBytes)] };
     expect(
       /** 图像数据网址的前缀也占用图像预算。 */
-      (): unknown => providerBody(packet(oversized, oversized.images), oversized, 1),
+      (): unknown => providerBody(packet(oversized, oversized.images), oversized),
     ).toThrow(ImageInputError);
     await expect(runAppServer({
       ...oversized, binary: "/不存在的测试程序", baseUrl: "http://127.0.0.1", apiKey: "offline",
@@ -313,18 +333,104 @@ it("整包和图块分别按 UTF-8 字节计量，大图不能为文字或工具
       async beforeSend(): Promise<void> { throw new Error("不应发起请求"); },
       /** 启动前失败不能产生送达登记。 */
       async received(): Promise<void> { throw new Error("不应确认送达"); },
+      /** 未送达不能产生结算。 */
+      async settled(): Promise<void> { throw new Error("不应结算"); },
     })).rejects.toBeInstanceOf(ImageInputError);
+  },
+);
+
+it.each(["final_answer", null])("超长正文不能截取为成功答复 · %s",
+  /** 明确阶段的累计流式正文和无阶段终态都受同一交付上限保护。 */
+  async (phase: string | null): Promise<void> => {
+    const trace: string[] = [], scope = { threadId: "t", turnId: "r" };
+    const item = { type: "agentMessage", id: "a", phase };
+    const text = "图".repeat(executionLimits.answerChars + 1);
+    const { result } = replay([
+      { method: "item/started", params: { ...scope, item } },
+      { method: "item/agentMessage/delta", params: { ...scope, itemId: item.id, delta: text } },
+      terminal({ ...item, text }),
+    ], trace);
+    await expect(result).rejects.toMatchObject({ reason: "payload_too_large" });
+    expect(trace).toEqual(["登记", "放行"]);
+  },
+);
+
+/** 指定网络分片，覆盖帧边界、UTF-8 字符跨包及半包断流。 */
+function upstream(...chunks: Uint8Array[]): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    /** 只发送测试指定的原始字节，结束时不自动补齐分隔符。 */
+    start(controller: ReadableStreamDefaultController<Uint8Array>): void {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      controller.close();
+    },
+  });
+}
+
+it.each([true, false])("收到完整终帧时仅结算单次实际用量 · 提供方报告用量 %s",
+  /** 含中文和伪造用量的正文按原文透传。注释不会触发结算，终帧交付前必须结算完成。 */
+  async (known: boolean): Promise<void> => {
+    const trace: string[] = [];
+    const comment = ": keep-alive\r\n\r\n";
+    const delta = 'data: {"type":"response.output_text.delta","delta":"图","usage":{"input_tokens":999}}\r\n\r\n';
+    const usage = known ? { input_tokens: 12, output_tokens: 8 } : undefined;
+    const complete = 'data: {"type":"response.completed",\r\ndata: "response":' +
+      JSON.stringify({ id: "r", status: "completed", usage }) + "}\r\n\r\n";
+    const bytes = Buffer.from(comment + delta + complete);
+    const split = bytes.indexOf("图") + 1;
+    const body = upstream(bytes.subarray(0, split), bytes.subarray(split, -2), bytes.subarray(-2));
+    const frames = responseFrames(body, 19,
+      /** 缺少计量时仅允许记录响应字节，不得以零或原生累计值替代。 */
+      async (packet: Parameters<AppServerOptions["settled"]>[0]): Promise<void> => {
+        await delay(1);
+        expect(packet).toEqual({ sequence: 19, responseBytes: bytes.length, input: usage?.input_tokens, output: usage?.output_tokens });
+        trace.push("已结算");
+      }, new AbortController().signal,
+    );
+    for await (const frame of frames) trace.push(frame);
+    expect(trace).toEqual([comment, delta, "已结算", complete]);
+  },
+);
+
+it.each(["半包", "异常终态", "错包", "超量", "输出耗尽"])("不可信或超限的事件流不能交付成功终帧 · %s",
+  /** 只有提供方明确确认的未完成响应可以核算实际用量，其他中断保留未知。 */
+  async (scenario: string): Promise<void> => {
+    let settled = 0;
+    const start = 'data: {"type":"response.created","response":{"id":"r","status":"in_progress"}}\n\n';
+    const limited = scenario === "输出耗尽";
+    const terminal = JSON.stringify({
+      type: limited ? "response.incomplete" : "response.completed",
+      response: {
+        id: scenario === "错包" ? "other" : "r",
+        status: limited ? "incomplete" : scenario === "异常终态" ? "failed" : "completed",
+        incomplete_details: limited ? { reason: "max_output_tokens" } : null,
+        usage: { input_tokens: 10, output_tokens: 3 },
+      },
+    });
+    const end = scenario === "超量" ? Buffer.alloc(executionLimits.responseBytes) :
+      Buffer.from("data: " + terminal + (scenario === "半包" ? "\n" : "\n\n"));
+    const frames = responseFrames(upstream(Buffer.from(start), end), 1,
+      /** 只记录成功解析的独立终态，不依赖原生回合成功。 */
+      async (): Promise<void> => { settled++; }, new AbortController().signal,
+    );
+    expect(await frames.next()).toEqual({ done: false, value: start });
+    await expect(frames.next()).rejects.toMatchObject({
+      reason: limited || scenario === "超量" ? "payload_too_large" : "upstream_interrupted",
+    });
+    expect(settled).toBe(limited ? 1 : 0);
   },
 );
 
 const binary = process.env.B1_CODEX_BINARY;
 it.skipIf(!binary).each([
   "完成", "登记失败", "工具取消", "模型取消", "重定向", "双图续答", "无阶段双图分段", "图像解码失败", "发送前撤权", "确认前撤权",
+  "长任务完成", "长任务停止", "长任务预算拒绝", "断流", "上游超时",
 ])("隔离进程连接合成 Responses · %s",
   /** 用真实子进程核对出站内容、工具往返、取消或失败后没有新请求，临时套接字随运行销毁。 */
   async (scenario: string): Promise<void> => {
     if (!binary) throw new Error("未指定固定版本执行程序");
     const trace: string[] = [], requests: string[] = [];
+    const long = ["长任务完成", "长任务停止", "长任务预算拒绝"].includes(scenario);
+    let attempts = 0, settlements = 0;
     const observation = "图一为黑色，图二为白色。";
     const controller = new AbortController(), turn = turnOptions(controller, trace);
     const dir = await mkdtemp(join(tmpdir(), "b1-sandbox-"));
@@ -351,6 +457,12 @@ it.skipIf(!binary).each([
               controller.abort();
             } else if (scenario === "重定向") {
               response.writeHead(307, { Location: "/elsewhere" }).end();
+            } else if (scenario === "上游超时") {
+              response.writeHead(504).end();
+            } else if (scenario === "断流") {
+              respond(response, true, "get_records", {}, undefined, "c", "dropBeforeCall");
+            } else if (long) {
+              respond(response, requests.length <= 15, "get_records", {}, "长任务完成", "c" + requests.length);
             } else if (scenario === "无阶段双图分段") {
               respond(response, requests.length === 1, "get_records", {}, "图形如上，本期预约17笔。", "c", "complete", observation);
             } else respond(response, requests.length === 1);
@@ -373,7 +485,26 @@ it.skipIf(!binary).each([
           return { success: true, text: "等待追问" };
         };
       }
-      const options: AppServerOptions = { ...turn, binary, apiKey: "test-token", baseUrl: "http://127.0.0.1:" + address.port + "/v1" };
+      const options: AppServerOptions = {
+        ...turn, binary, apiKey: "test-token", baseUrl: "http://127.0.0.1:" + address.port + "/v1",
+        /** 无图请求同样必须按实际出站次序获得批准。 */
+        async beforeSend(packet: { sequence: number; imageBytes: number }): Promise<void> {
+          attempts++;
+          expect(packet).toMatchObject({ sequence: requests.length + 1, imageBytes: 0 });
+          if (scenario === "长任务预算拒绝" && packet.sequence === 15) throw new Error("预算不足");
+        },
+        /** 模拟提供方已受理请求、用量尚未确认时用户主动停止。 */
+        async received(sequence: number): Promise<void> {
+          expect(sequence).toBe(requests.length);
+          if (scenario === "长任务停止" && sequence === 15) controller.abort();
+        },
+        /** 上游回传的是本包用量，不能使用原生累计值结算。 */
+        async settled(packet: Parameters<AppServerOptions["settled"]>[0]): Promise<void> {
+          expect(packet).toMatchObject({ sequence: requests.length, input: 10, output: 5 });
+          expect(packet.responseBytes).toBeGreaterThan(0);
+          settlements++;
+        },
+      };
       const bytes: number[] = [];
       if (["双图续答", "无阶段双图分段", "图像解码失败", "发送前撤权", "确认前撤权"].includes(scenario)) {
         options.images = [black, scenario === "图像解码失败" ? "data:image/png;base64,AAAA" : white];
@@ -420,6 +551,22 @@ it.skipIf(!binary).each([
             { type: "input_image", image_url: white, detail: "high" },
           ]);
         }
+      } else if (long) {
+        if (scenario === "长任务完成") {
+          await expect(result).resolves.toBe("长任务完成");
+          expect([attempts, requests.length, settlements]).toEqual([16, 16, 16]);
+          expect(trace).toContain("c15 get_records {}");
+          expect(trace.at(-1)).toBe("用量 160/80");
+        } else {
+          if (scenario === "长任务停止") await expect(result).rejects.toMatchObject({ name: "AbortError" });
+          else await expect(result).rejects.toThrow("预算不足");
+          expect([attempts, requests.length, settlements]).toEqual([15, scenario === "长任务停止" ? 15 : 14, 14]);
+          expect(trace).not.toContain("c15 get_records {}");
+        }
+        for (const body of requests) expect(JSON.parse(body).max_output_tokens).toBe(executionLimits.maxOutputTokens);
+      } else if (scenario === "断流" || scenario === "上游超时") {
+        await expect(result).rejects.toMatchObject({ reason: scenario === "断流" ? "upstream_interrupted" : "upstream_timeout" });
+        expect([attempts, requests.length, settlements]).toEqual([1, 1, 0]);
       } else if (scenario === "完成") {
         await expect(result).resolves.toBe("本期预约17笔。");
         expect(requests).toHaveLength(2);

@@ -3,6 +3,7 @@
  * 两个入口共用工作表版式，不解释单元格公式或链接。
  */
 import { basename } from "node:path/posix";
+import { setImmediate } from "node:timers/promises";
 import { parse } from "csv-parse/sync";
 import ExcelJS from "exceljs";
 import AdmZip from "adm-zip";
@@ -72,6 +73,8 @@ export async function reportWorkbook(
   // 正式创建时间由资料库登记。将 OOXML 及 ZIP 时间固定在 ZIP 纪元，便于缺件修复时按字节核对。
   workbook.created = workbook.modified = new Date("1980-01-01T00:00:00.000Z");
   const names = new Set<string>();
+  // 同口径可能有许多独立结果。保留每个基础名称的下一个后缀，避免逐表从头查重。
+  const suffixes = new Map<string, number>();
   for (const source of sources) {
     signal?.throwIfAborted();
     const table = "csv" in source ? legacyTable(source.path, source.csv) : source;
@@ -79,11 +82,13 @@ export async function reportWorkbook(
     const { title, headers, rows } = table;
     if (!headers.length || rows.length >= 1048576 || headers.length > 16384) throw new ShopError(422, "经营明细超出 Excel 单表容量。");
     const base = (title.replace(/[\\/?*\[\]:']/g, " ").trim() || "明细").slice(0, 31);
-    let name = base;
-    for (let n = 2; names.has(name.toLowerCase()); n++) {
-      const suffix = "-" + n;
+    const key = base.toLowerCase();
+    let name = base, next = suffixes.get(key) ?? 2;
+    while (names.has(name.toLowerCase())) {
+      const suffix = "-" + next++;
       name = base.slice(0, 31 - suffix.length) + suffix;
     }
+    suffixes.set(key, next);
     names.add(name.toLowerCase());
     const sheet = workbook.addWorksheet(name, { views: [{ state: "frozen", ySplit: 1 }] });
     const widths: number[] = [];
@@ -111,6 +116,8 @@ export async function reportWorkbook(
       sheet.getColumn(i + 1).width = width;
     }
     sheet.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: headers.length } };
+    // 数据表之间释放事件循环，让取消和租约回收能在打包前生效。
+    await setImmediate(undefined, { signal });
   }
   if (!workbook.worksheets.length) throw new ShopError(422, "这次报告没有可导出的明细行。");
   signal?.throwIfAborted();

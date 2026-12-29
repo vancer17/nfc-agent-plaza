@@ -12,6 +12,7 @@ import { askSchema, contextSchema, createClarification, hasSelectedTable } from 
 import { digest, finish, publish, writeChat, type Run } from "./chat-store";
 import { aggregateDatasetSchema, comparePeriodsSchema, describeDatasetSchema } from "./dataset";
 import { datasetDefaults, datasetResultSchema } from "./dataset-schema";
+import { mapTransfer } from "./maps/providers";
 import { isGroupScope } from "./group-scope";
 import { proposalSchema, proposeNote, refreshProposals } from "./note-proposals";
 import type { ReportInput } from "./report-generate";
@@ -19,9 +20,10 @@ import { prepareReport, reportReceipt } from "./run-report";
 import { imageReceipt } from "./run-images";
 import { runField, type FieldTool } from "./run-field";
 import {
-  analyzeMaterial, datasetRef, openMaterial, openSchema, readOriginal, searchMaterials, searchSchema,
+  analyzeMaterial, checkContextFiles, datasetRef, openMaterial, openSchema, readOriginal, searchMaterials, searchSchema,
 } from "./run-materials";
 import { analysisRevision, checkReceipt, citeSchema, citeSources, saveResult, searchResult } from "./run-results";
+import { finishComputation, reserveComputation, reserveTransfer, settleTransfer } from "./run-resources";
 import { authorizedRun, prepareSnapshot } from "./run-snapshot";
 import { runFiles, workspaceSchema } from "./workspace-store";
 
@@ -169,25 +171,62 @@ async function compute(token: string, run: Run, tool: RunTool, signal: AbortSign
   return (db: DatabaseSync, current: Run): string => saveResult(db, current, kind, name, args, { result, files }, evidence);
 }
 
+/** 本轮工具资源耗尽时先提交终态，事务外再向调用方报告拒绝。 */
+function exhausted(db: DatabaseSync, run: Run): ShopError {
+  finish(db, run, { status: "failed", code: "resource_exhausted", text: "本轮可用的处理额度不足，请核对已有结果后分开提问。" });
+  return new ShopError(429, "本轮可用的处理额度不足。");
+}
+
+/** 一个地图动作可能拆成多个独立收费请求，每次实际发送前重新核权并登记。 */
+function mapMeter(token: string, callId: string): (sent: number, limit: number) => (received: number) => void {
+  let sequence = 0;
+  /** 并行地图请求按出站顺序区分，响应可以乱序完成。 */
+  return (sent: number, limit: number): (received: number) => void => {
+    const key = { operation: "map:" + callId, sequence: ++sequence };
+    const allowed = writeChat(
+      /** 禁止在地图请求之间撤权后继续传输。 */
+      (db: DatabaseSync): boolean | ShopError => {
+        const run = authorizedRun(db, token);
+        if (!checkContextFiles(db, run)) return new ShopError(403, "本轮资料已失效。");
+        return reserveTransfer(db, run, key, sent, limit) || exhausted(db, run);
+      },
+    );
+    if (allowed instanceof ShopError) throw allowed;
+    /** 只有完整返回的同一请求可释放余量。 */
+    return (responseBytes: number): void => writeChat(
+      /** 晚到响应不得重开已经关闭的业务运行。 */
+      (db: DatabaseSync): void => settleTransfer(db, authorizedRun(db, token), key, limit, { responseBytes }),
+    );
+  };
+}
+
+/** 单轮同时进行的异步工具数，已完成的调用不占执行槽。 */
+const parallelTools = 4;
+
 /** 本轮工具调用按编号防重放，按不可变输入复用。目录搜索随可见资料变化，仅同一调用重试时复用。 */
 export async function runTool(token: string, callId: unknown, tool: RunTool, signal: AbortSignal): Promise<string> {
   if (typeof callId !== "string" || !callId.trim() || callId.length > 200) throw new ShopError(422, "缺少本轮工具调用标识。");
   signal.throwIfAborted();
   const pending = writeChat(
     /** 每轮已有不可变范围、文件版本和快照，按租约代次隔离调用；进行中的查询拒绝并发重放。 */
-    (db: DatabaseSync): Run | string => {
+    (db: DatabaseSync): Run | string | ShopError => {
       const run = authorizedRun(db, token);
       const operation = tool.kind === "store" ? tool.operation : tool.kind;
       const hash = digest(JSON.stringify([run.attempt, analysisRevision, operation, parameters(run, tool)]));
       const prior = db.prepare("SELECT digest,result FROM b1_run_tools WHERE run=? AND call_id=?").get(run.id, callId);
       if (prior && (hash !== prior.digest || !prior.result)) throw new ShopError(409, "本次工具调用标识已使用。");
-      if (!prior && Number(db.prepare("SELECT count(*) n FROM b1_run_tools WHERE run=?").get(run.id)?.n) >= executionLimits.tools) {
-        throw new ShopError(429, "本轮工具调用已达上限。");
+      if (tool.kind === "ask" && !checkContextFiles(db, run)) return new ShopError(403, "本轮资料已失效。");
+      if (!prior) {
+        const bytes = Buffer.byteLength(JSON.stringify(tool.input));
+        if (bytes > executionLimits.toolInputBytes) throw new ShopError(413, "单次工具参数过大，请分批提交。");
+        if (!reserveComputation(db, run, callId, operation, bytes)) return exhausted(db, run);
       }
       if (tool.kind === "ask") {
         if (contextSchema.parse(JSON.parse(run.input)).skip) throw new ShopError(403, "经营者已跳过追问。");
+        const text = "问题已提交，等待经营者补充。";
+        finishComputation(db, run, callId, "completed", text);
         finish(db, run, { status: "waiting", question: createClarification(tool.input), text: tool.input.title });
-        return "问题已提交，等待经营者补充。";
+        return text;
       }
       const cached = prior ?? (tool.kind !== "search" && tool.kind !== "cite" ?
         db.prepare("SELECT result FROM b1_run_tools WHERE run=? AND digest=? AND (result IS NULL OR result!='') LIMIT 1")
@@ -196,40 +235,47 @@ export async function runTool(token: string, callId: unknown, tool: RunTool, sig
       if (!prior) db.prepare("INSERT INTO b1_run_tools(run,call_id,digest,result) VALUES(?,?,?,?)")
         .run(run.id, callId, hash, cached?.result ?? null);
       if (cached) {
-        if (tool.kind === "cite") return citeSources(db, run, tool.input.ids);
-        if (tool.kind === "report") return reportReceipt(db, run, tool.input);
-        if (tool.kind === "proposal") {
+        let text = String(cached.result);
+        if (tool.kind === "cite") citeSources(db, run, tool.input.ids);
+        else if (tool.kind === "report") text = reportReceipt(db, run, tool.input);
+        else if (tool.kind === "proposal") {
           const { proposalId } = z.object({ proposalId: z.uuid() }).parse(JSON.parse(String(cached.result)));
-          for (const card of refreshProposals(db, run.id)) {
-            if (card.id === proposalId) return JSON.stringify({ proposalId, status: card.status });
-          }
-          throw new ShopError(410, "草案已失效。");
-        }
-        if (tool.kind !== "method") checkReceipt(db, run, String(cached.result));
-        return String(cached.result);
+          const card = refreshProposals(db, run.id).find(
+            /** 草案状态由经营者确认，复用时仍须核对当前状态。 */
+            (item: { id: string }): boolean => item.id === proposalId,
+          );
+          if (!card) throw new ShopError(410, "草案已失效。");
+          text = JSON.stringify({ proposalId, status: card.status });
+        } else if (tool.kind !== "method") checkReceipt(db, run, text);
+        if (!prior) finishComputation(db, run, callId, "cached", text);
+        return text;
       }
+      const active = db.prepare("SELECT count(*) n FROM b1_run_tools WHERE run=? AND result IS NULL").get(run.id);
+      if (Number(active?.n) > parallelTools) throw new ShopError(429, "仍有多个查询在执行，请等待结果。");
       publish(db, run, { type: "progress", kind: "tool", text: "正在核对" + tool.name });
       return run;
     },
   );
+  if (pending instanceof ShopError) throw pending;
   if (typeof pending === "string") return pending;
   try {
-    const commit = await compute(token, pending, tool, signal);
+    const commit = await mapTransfer.run(mapMeter(token, callId), compute, token, pending, tool, signal);
     signal.throwIfAborted();
     return writeChat(
       /** 停止、失租、转店或撤权均禁止发布。超限时整笔事务回滚，不留下半份依据。 */
       (db: DatabaseSync): string => {
         const current = authorizedRun(db, token);
         const text = commit(db, current);
-        if (Buffer.byteLength(text) > executionLimits.receiptBytes) throw new ShopError(413, "结果过多，请缩小查询范围。");
+        finishComputation(db, current, callId, "completed", text);
         db.prepare("UPDATE b1_run_tools SET result=? WHERE run=? AND call_id=?").run(text, current.id, callId);
         return text;
       },
     );
   } catch (error) {
     writeChat(
-      /** 失败调用仍计入上限，允许新调用编号纠正参数或重试，旧编号不能改参。 */
+      /** 失败仍保留调用编号和入参用量，释放未交付的回执空间。 */
       (db: DatabaseSync): void => {
+        finishComputation(db, pending, callId, "failed", "");
         db.prepare("UPDATE b1_run_tools SET result='' WHERE run=? AND call_id=? AND result IS NULL").run(pending.id, callId);
       },
     );

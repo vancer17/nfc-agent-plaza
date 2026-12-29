@@ -26,15 +26,18 @@ import { diagnosisCapabilities } from "./capabilities";
 import { registeredReport } from "./run-report";
 import { historyDetail } from "./history";
 import { saveWorkspaceUpload } from "./workspace-store";
+import { runLimits } from "./run-resources";
 import { exchange, readRun } from "./chat-store";
 import { seedSupplement } from "@/test/b1-supplement";
 
+/** 独立慢测使用真实时钟和心跳，常规回归使用相同文件及协议快速重放。 */
+const slow = process.env.B1_LONG_TEST === "1";
 const binary = process.env.B1_CODEX_BINARY;
 const owner = "worker-fixture";
 const asOf = "2025-01-08T03:04:00.000Z";
 
 it.skipIf(!binary).each([
-  "仅发第二张", "图文查数与报告", "报告后空答复", "工具续答前撤回", "部分图像损坏", "唯一图片损坏",
+  "工具请求过大", "长文末尾续读", "长文末尾停止", "仅发第二张", "图文查数与报告", "报告后空答复", "工具续答前撤回", "部分图像损坏", "唯一图片损坏",
   "回执丢失", "仅选文件", "接收方不符", "追问", "追问后主动关流", "追问前断流", "主动停止", "停止后迟到", "租约失效", "服务退出",
 ])("真实工作进程、沙箱和业务路由 · %s",
   /** 对照数据库中的填报、工具授权和持久化事件，验证重传、等待与运行中停止都能收尾。 */
@@ -52,6 +55,8 @@ it.skipIf(!binary).each([
     const draftId = randomUUID();
     let orders = "";
     const workspaceFileIds: string[] = [];
+    const stopReading = scenario === "长文末尾停止", reading = stopReading || scenario === "长文末尾续读";
+    const paced = slow && reading && !stopReading;
     const empty = scenario === "报告后空答复";
     const combined = empty || scenario === "图文查数与报告", withdraw = scenario === "工具续答前撤回";
     const second = scenario === "仅发第二张", partial = scenario === "部分图像损坏", broken = scenario === "唯一图片损坏";
@@ -71,6 +76,33 @@ it.skipIf(!binary).each([
           throw new Error("模型凭证或上下文隔离失败");
         }
         requests.push(body);
+        if (scenario === "工具请求过大") {
+          if (requests.length === 1) {
+            // 参数本身可放入 64 KiB，加入 MCP 信封后超出边界。执行进程不得将其当成回合失败。
+            respond(response, true, "cite_sources", { ids: Array(1679).fill(randomUUID()) });
+          } else if (requests.length === 2) {
+            expect(body).toContain("单次工具请求过大");
+            respond(response, true, "get_business_records", {}, undefined, "corrected");
+          } else {
+            expect(body.includes("可用传输")).toBe(true);
+            respond(response, false, undefined, {}, answer);
+          }
+          return;
+        }
+        if (reading) {
+          const { input } = z.object({ input: z.array(z.object({ output: z.string().optional() })) }).parse(JSON.parse(body));
+          const previous = input.at(-1)?.output;
+          const offset = requests.length === 1 ? 0 : JSON.parse(previous ?? "{}").data?.nextOffset;
+          if (offset !== undefined) {
+            if (paced) await delay(10200);
+            respond(response, true, "open_workspace_file", { id: workspaceFileIds[0], offset }, undefined, "page-" + requests.length);
+          } else {
+            expect(JSON.parse(previous ?? "{}").data.text).toContain("核对标记青橙");
+            if (stopReading) stopChatRun(owner, shop, runId);
+            respond(response, false, undefined, {}, "已读到末尾的核对标记。");
+          }
+          return;
+        }
         if (pictured) {
           if (requests.length === 1 && (combined || withdraw)) {
             respond(response, true, "get_business_records");
@@ -163,6 +195,14 @@ it.skipIf(!binary).each([
           ticket = command.ticket;
           reports.push(command.event.kind);
           if (command.event.kind === "started" && reply.ok && command.runId === runId) attempt = command.attempt;
+          if (scenario === "工具请求过大" && command.event.kind === "started") {
+            withShopDb(
+              /** 模拟持续执行后仍能正常外发、但已接近传输边界的回合。 */
+              (db: DatabaseSync): void => {
+                db.prepare("UPDATE b1_run_resources SET transfer_bytes=? WHERE run=?").run(runLimits.transferBytes - 24 * 1024 * 1024, runId);
+              },
+            );
+          }
           if (scenario === "回执丢失" && command.event.kind === "started" && reply.ok) {
             if (!started) {
               started = body;
@@ -240,7 +280,12 @@ it.skipIf(!binary).each([
         orders = sheet.id;
         workspaceFileIds.push(sheet.id, image.id);
       }
-      const run = acceptChatRun({ message: combined ? "看看两张图片，核对本期营业额并做一份报告。"
+      if (reading) {
+        const file = await saveWorkspaceUpload(owner, shop, { draftId },
+          new File(["甲".repeat(50000) + "核对标记青橙"], "巡店记录.txt"), "session", randomUUID());
+        workspaceFileIds.push(file.id);
+      }
+      const run = acceptChatRun({ message: reading ? "请检查巡店记录最后一段。" : combined ? "看看两张图片，核对本期营业额并做一份报告。"
         : pictured ? "请分析图片。" : "请核对本期填报的营业额", asOf, processorId,
         ...(pictured ? { imageFileIds: second ? workspaceFileIds.slice(1) : workspaceFileIds,
           evidenceScope: combined || withdraw ? "store" : "selectedFiles", attachmentsOnly: broken } : {}),
@@ -255,7 +300,7 @@ it.skipIf(!binary).each([
         await writeFile(settings, JSON.stringify({ baseUrl: origin + "/v1", model: "qwen3.5-plus", concurrency: 1 }));
       }
       const worker = spawn(process.execPath, ["scripts/b1-worker/run.mts"], {
-        timeout: 20000, killSignal: "SIGKILL",
+        timeout: paced ? 210000 : 20000, killSignal: "SIGKILL",
         env: {
           NODE_ENV: "test", TMPDIR: scratch, HOME: scratch, PATH: "/usr/bin:/bin",
           B1_EXECUTION_URL: origin, B1_CODEX_BINARY: binary,
@@ -273,7 +318,7 @@ it.skipIf(!binary).each([
           await Promise.race([dispatched.promise, delay(5000, undefined, { ref: false })]);
           worker.kill("SIGTERM");
         }
-        events = await runEvents(owner, shop, runId, 0, AbortSignal.timeout(12000)).text();
+        events = await runEvents(owner, shop, runId, 0, AbortSignal.timeout(paced ? 200000 : 12000)).text();
         if (scenario === "追问后主动关流") {
           const closed = Promise.all([disconnected.promise, available.promise]);
           expect(await Promise.race([closed, delay(4000, "超时", { ref: false })])).not.toBe("超时");
@@ -294,7 +339,30 @@ it.skipIf(!binary).each([
       expect(await readdir(scratch)).toEqual(mounted ? ["b1-heartbeat"] : []);
       expect(events).not.toMatch(/处理中|run_[a-f0-9]{64}|client_metadata|tool_hash/);
       const stored = findRun(owner, shop, "request_id", requestId);
-      if (pictured) {
+      if (scenario === "工具请求过大") {
+        expect(stored?.status).toBe("done");
+        expect(requests).toHaveLength(3);
+        expect(calls).toBe(1);
+        expect(historyDetail(owner, shop, run.sessionId).turns[0].answer).toBe(answer);
+      } else if (reading) {
+        expect(requests).toHaveLength(16);
+        expect(calls).toBe(15);
+        expect(stored?.status).toBe(stopReading ? "stopped" : "done");
+        const turn = historyDetail(owner, shop, run.sessionId).turns[0];
+        expect(turn.answer).toBe(stopReading ? "" : "已读到末尾的核对标记。");
+        if (paced) expect(turn.elapsedMs).toBeGreaterThan(150000);
+        withShopDb(
+          /** 分包用量与原生累计分别核对。已发送但被主动停止的最后一包保持待核对。 */
+          (db: DatabaseSync): void => {
+            const totals = db.prepare(`SELECT count(*) packets,count(settled_ms) settled,
+              sum(input_tokens) input,sum(output_tokens) output FROM b1_run_transfers WHERE run=?`).get(runId);
+            const settled = stopReading ? 15 : 16;
+            expect(totals).toEqual({ packets: 16, settled, input: settled * 10, output: settled * 5 });
+            expect(db.prepare("SELECT count(*) n FROM b1_run_computations WHERE run=? AND outcome='completed'").get(runId)?.n).toBe(15);
+            expect(db.prepare("SELECT count(*) n FROM b1_active_sources WHERE run=?").get(runId)?.n).toBe(0);
+          },
+        );
+      } else if (pictured) {
         expect(events).not.toContain("data:image");
         expect(requests).toHaveLength(broken ? 0 : withdraw ? 1 : combined ? 4 : partial ? 3 : 2);
         expect(stored?.status, events).toBe(broken || empty ? "failed" : withdraw ? "stopped" : "done");
@@ -405,7 +473,7 @@ it.skipIf(!binary).each([
         expect(calls).toBe(0);
         expect(stored?.status).toBe("failed");
         expect(reports).toEqual(["started", "sending", "received", "failed"]);
-        expect(events).toContain('"code":"runtime"');
+        expect(events).toContain('"code":"upstream_interrupted"');
         expect(events).not.toMatch(/"type":"(clarification|answer|done)"/);
       } else if (scenario === "主动停止") {
         expect(requests).toHaveLength(1);
@@ -447,5 +515,5 @@ it.skipIf(!binary).each([
       await rm(dir, { recursive: true, force: true });
     }
   },
-  25000,
+  slow ? 220000 : 25000,
 );

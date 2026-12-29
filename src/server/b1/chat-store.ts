@@ -2,12 +2,13 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { chatEventSchema, mergeChatSource, clientRunSchema, evidenceScopeSchema, type ChatEvent, type Clarification, type ClientRun } from "@/domain/b1/chat";
+import { chatEventSchema, sourceStage, type ChatSource, clientRunSchema, evidenceScopeSchema, type ChatEvent, type Clarification, type ClientRun } from "@/domain/b1/chat";
 import { executionLimits } from "@/domain/b1/execution";
 import type { HistoryExchange } from "@/domain/b1/history";
 import { withShopDb } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
 import { historySchema, transaction } from "./history-store";
+import { lifetimeEnd, resourceSchema } from "./run-resources";
 import { currentScope } from "./group-scope";
 
 /** 保留独立工作簿及管理表。业务会话不引用旧 Host 线程，也不导入旧任务。 */
@@ -32,6 +33,14 @@ export function chatSchema(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS b1_run_events(
       run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, seq INTEGER NOT NULL, payload TEXT NOT NULL,
       PRIMARY KEY(run,seq));
+    -- 在途来源只索引事件，不重复保存正文。按首次出现顺序读，终态快照生成后释放。
+    CREATE TABLE IF NOT EXISTS b1_active_sources(
+      run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, source TEXT NOT NULL,
+      seq INTEGER NOT NULL, stage INTEGER NOT NULL, PRIMARY KEY(run,source));
+    -- 模型上下文包含的资料版本。原件消失时仍需据此阻断续发，不能级联删除此项或从引用状态反推。
+    CREATE TABLE IF NOT EXISTS b1_run_context_files(
+      run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, file TEXT NOT NULL, version INTEGER NOT NULL,
+      PRIMARY KEY(run,file,version));
     CREATE TABLE IF NOT EXISTS b1_run_receipts(
       run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, attempt INTEGER NOT NULL, event_key INTEGER NOT NULL,
       digest TEXT NOT NULL, PRIMARY KEY(run,attempt,event_key));
@@ -56,7 +65,7 @@ export function chatSchema(db: DatabaseSync): void {
       id TEXT PRIMARY KEY, run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE,
       operation TEXT NOT NULL, revision INTEGER NOT NULL, parameters TEXT NOT NULL, receipt TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS b1_results_run ON b1_run_results(run);
-    -- 主报告的配方、内容校验值和明细编号与业务轮次一一对应，缺件可按已引用的结果恢复。
+    -- 主报告的配方、内容校验值和明细编号与业务轮次一一对应，缺件可按配方及已核实回执恢复。
     CREATE TABLE IF NOT EXISTS b1_run_reports(
       run TEXT PRIMARY KEY REFERENCES b1_runs(id) ON DELETE CASCADE, recipe TEXT NOT NULL,
       version INTEGER NOT NULL, summary TEXT NOT NULL, html_id TEXT NOT NULL UNIQUE, html_digest TEXT NOT NULL,
@@ -68,6 +77,7 @@ export function chatSchema(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS b1_run_citations(
       run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, source TEXT NOT NULL,
       PRIMARY KEY(run,source));`);
+  resourceSchema(db);
 }
 
 /** 一次原子变更的连接范围。只接收同步仓储操作，不跨网络请求持有锁。 */
@@ -109,9 +119,44 @@ export function readRun(db: DatabaseSync, id: string): Run {
   return rowSchema.parse(row);
 }
 
-/** 仅读取本模块写入的可见记录，不接受客户端或执行进程提交的历史对象。 */
+/** 在文件目录或工具内容交付时保存对应授权依赖。只记录版本，不持有原始资料。 */
+export function bindContextFile(db: DatabaseSync, run: Run, id: string, version: number): void {
+  db.prepare("INSERT OR IGNORE INTO b1_run_context_files(run,file,version) VALUES(?,?,?)").run(run.id, id, version);
+}
+
+/** 在途来源通过事件序号定位，禁止按资料标题或跨轮查找。 */
+const sourceQuery = `SELECT e.payload FROM b1_active_sources s JOIN b1_run_events e
+  ON s.run=e.run AND s.seq=e.seq WHERE s.run=?`;
+
+/** 校验单项引用和文件状态时只加载对应版本。归档轮次的索引已释放。 */
+export function readSource(db: DatabaseSync, run: Run, id: string): ChatSource | undefined {
+  const row = db.prepare(sourceQuery + " AND s.source=?").get(run.id, id);
+  if (row) return JSON.parse(String(row.payload)).source;
+  return exchange(run).sources?.find(
+    /** 已归档的材料仍按不可变编号匹配。 */
+    (source: ChatSource): boolean => source.id === id,
+  );
+}
+
+/** 控制与报告登记只读基础快照，已归档轮次直接使用完整快照。 */
 export function exchange(run: Run): HistoryExchange {
   return JSON.parse(run.visible);
+}
+
+/** 只在刷新在途历史或提交终态时一次性还原进度和正文。 */
+export function liveExchange(db: DatabaseSync, run: Run): HistoryExchange {
+  const turn = exchange(run);
+  for (const row of db.prepare(sourceQuery + " ORDER BY s.rowid").iterate(run.id)) {
+    (turn.sources ??= []).push(JSON.parse(String(row.payload)).source);
+  }
+  const events = db.prepare(`SELECT payload FROM b1_run_events WHERE run=?
+    AND json_extract(payload,'$.type') IN ('delta','progress') ORDER BY seq`);
+  for (const row of events.iterate(run.id)) {
+    const event: ChatEvent = JSON.parse(String(row.payload));
+    if (event.type === "delta") turn.answer += event.text;
+    if (event.type === "progress") turn.progress.push({ kind: event.kind, text: event.text });
+  }
+  return turn;
 }
 
 /** 从持久化输入只投影本次可用的目标，避免把内部处理标识和原始回答带回草稿。 */
@@ -136,30 +181,34 @@ export function clientView(run: Run): ClientRun {
 }
 
 /** 已授权的业务事件按运行内连续序号发布，协议序号不混入业务数据。 */
-export function append(db: DatabaseSync, run: string, event: ChatEvent): void {
-  db.prepare(`INSERT INTO b1_run_events(run,seq,payload)
-    SELECT ?,coalesce(max(seq),0)+1,? FROM b1_run_events WHERE run=?`)
-    .run(run, JSON.stringify(chatEventSchema.parse(event)), run);
+export function append(db: DatabaseSync, run: string, event: ChatEvent): number {
+  const row = db.prepare(`INSERT INTO b1_run_events(run,seq,payload)
+    SELECT ?,coalesce(max(seq),0)+1,? FROM b1_run_events WHERE run=? RETURNING seq`)
+    .get(run, JSON.stringify(chatEventSchema.parse(event)), run);
+  if (!row) throw new ShopError(409, "未能登记本轮事件。");
+  return Number(row.seq);
 }
 
-/** 进度、依据和正文按同一事件投影到历史，刷新后可见内容与事件回放一致。 */
+/** 高频进度、依据和正文只追加事件，避免长任务每次重写全部历史。 */
 export function publish(db: DatabaseSync, run: Run, event: Extract<ChatEvent, { type: "delta" | "progress" | "source" | "evidence" | "noteProposal" }>): void {
-  const visible = exchange(run);
-  if (event.type === "delta") {
-    if (visible.answer.length + event.text.length > 32768) throw new ShopError(413, "回答超过本轮长度限制。");
-    visible.answer += event.text;
-  } else if (event.type === "progress") {
-    visible.progress.push({ kind: event.kind, text: event.text });
-  } else if (event.type === "noteProposal") {
-    (visible.noteProposals ??= []).push(event.proposal);
-  } else if (event.type === "evidence") {
-    (visible.fieldEvidence ??= []).push(event.evidence);
-  } else {
-    visible.sources = mergeChatSource(visible.sources, event.source);
+  const seq = append(db, run.id, event);
+  if (event.type === "source") {
+    const { id, stage } = event.source;
+    db.prepare(`INSERT INTO b1_active_sources(run,source,seq,stage) VALUES(?,?,?,?)
+      ON CONFLICT(run,source) DO UPDATE SET seq=excluded.seq,stage=excluded.stage
+      WHERE excluded.stage>=b1_active_sources.stage`)
+      .run(run.id, id, seq, stage ? sourceStage.options.indexOf(stage) : -1);
+  } else if (event.type === "delta") {
+    const changed = db.prepare(`UPDATE b1_run_resources SET answer_chars=answer_chars+?
+      WHERE run=? AND answer_chars+?<=?`).run(event.text.length, run.id, event.text.length, executionLimits.answerChars);
+    if (!changed.changes) throw new ShopError(413, "回答超过本轮长度限制。");
+  } else if (event.type !== "progress") {
+    const visible = exchange(run);
+    if (event.type === "noteProposal") (visible.noteProposals ??= []).push(event.proposal);
+    else (visible.fieldEvidence ??= []).push(event.evidence);
+    run.visible = JSON.stringify(visible);
+    db.prepare("UPDATE b1_runs SET visible=? WHERE id=?").run(run.visible, run.id);
   }
-  run.visible = JSON.stringify(visible);
-  db.prepare("UPDATE b1_runs SET visible=? WHERE id=?").run(run.visible, run.id);
-  append(db, run.id, event);
 }
 
 /** 终态只能由业务事务提交一次，追问是本次运行的终点。 */
@@ -171,7 +220,7 @@ type Outcome =
 
 /** 原子写入终态、可见答案和待答事项，并使两种凭证立即失效。 */
 export function finish(db: DatabaseSync, run: Run, outcome: Outcome): void {
-  const visible = exchange(run);
+  const visible = liveExchange(db, run);
   const now = new Date();
   visible.elapsedMs = Math.max(0, now.getTime() - Date.parse(run.created_at));
   const delivery = visible.report ? { report: visible.report, turnId: run.turn_id } : {};
@@ -198,6 +247,8 @@ export function finish(db: DatabaseSync, run: Run, outcome: Outcome): void {
     outcome.status === "done" || outcome.status === "waiting" ? outcome.status : "interrupted", now.toISOString(),
     outcome.status === "waiting" ? JSON.stringify(outcome.question) : null, run.session,
   );
+  db.prepare("DELETE FROM b1_run_context_files WHERE run=?").run(run.id);
+  db.prepare("DELETE FROM b1_active_sources WHERE run=?").run(run.id);
   db.prepare("DELETE FROM b1_run_tools WHERE run=?").run(run.id);
   db.prepare("DELETE FROM b1_run_datasets WHERE run=?").run(run.id);
 }
@@ -207,10 +258,16 @@ export function expireRun(db: DatabaseSync, run: Run, now: number): void {
   if (!["accepted", "running", "stopping"].includes(run.status)) return;
   if (!currentScope(db, run.owner, run.scope)) {
     finish(db, run, { status: "failed", code: "scope_changed", text: "门店归属已变更，请刷新后重试。" });
-  } else if (run.status === "stopping" && run.until_ms <= now) {
+  } else if (run.status === "stopping" && Math.min(run.until_ms, run.deadline_ms) <= now) {
     finish(db, run, { status: "stopped" });
-  } else if (run.deadline_ms <= now || (run.status === "running" && run.until_ms <= now && (run.thread || run.attempt >= executionLimits.attempts))) {
-    finish(db, run, { status: "failed", code: run.deadline_ms <= now ? "timeout" : "lease_lost",
-      text: "执行已中断，已有内容已保留，请核对后重新提问。" });
+  } else if (run.status === "accepted" && run.deadline_ms <= now) {
+    finish(db, run, { status: "failed", code: "queue_timeout", text: "等待执行超时，本轮尚未派发，请稍后重试。" });
+  } else if (run.status === "running" && run.until_ms < run.deadline_ms && run.until_ms <= now &&
+      (run.thread || run.attempt >= executionLimits.attempts)) {
+    finish(db, run, { status: "failed", code: "lease_lost", text: "诊断进程失去连接，请先核对已交付内容再继续。" });
+  } else if (run.deadline_ms <= now) {
+    const lifetime = run.deadline_ms >= lifetimeEnd(db, run);
+    finish(db, run, { status: "failed", code: lifetime ? "lifetime" : "idle_timeout",
+      text: lifetime ? "本轮已达到运行时长上限，请核对已有结果后分开提问。" : "诊断长时间没有新进展，已中止。请核对已有结果后重试。" });
   }
 }

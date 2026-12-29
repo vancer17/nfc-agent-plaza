@@ -1,8 +1,9 @@
 /** B1 单轮依据。只展示经业务服务确认的摘要，打开原件时按当前门店、会话和不可变文件编号重新鉴权。 */
-import type { ReactElement } from "react";
+import { memo, type ReactElement } from "react";
 import { Download, ExternalLink } from "lucide-react";
 import type { ChatSource } from "@/domain/b1/chat";
 import { mediaEndpoint } from "./turn-media";
+import { useTurnPage } from "./turn-page";
 import styles from "./chat.module.css";
 
 /** 每个标签只对应已记录的业务动作。 */
@@ -25,7 +26,8 @@ interface TurnSourcesProps {
 }
 
 /** 在回答下展开来源、工作表、统计口径与限制，展开本身不发起文件请求。 */
-export function TurnSources({ sources, shopId, sessionId }: TurnSourcesProps): ReactElement {
+function SourceList({ sources, shopId, sessionId }: TurnSourcesProps): ReactElement {
+  const { rows, pager } = useTurnPage(sources, "本轮依据分页");
   const limited = sources.some(
     /** 在折叠时也提醒经营者检查截断或缺测。 */
     (item: ChatSource): boolean => Boolean(item.truncated || item.limitations?.length ||
@@ -36,7 +38,8 @@ export function TurnSources({ sources, shopId, sessionId }: TurnSourcesProps): R
       <span>查看本轮依据（{sources.length}）</span>
       {limited && <span className={styles.sourceAlert}>部分资料受限</span>}
     </summary>
-    <dl>{sources.map(
+    {pager}
+    <dl>{rows.map(
       /** 每条计算结果单独呈现，文件名和页签相同也不合并结果。 */
       (source: ChatSource): ReactElement => {
         const file = shopId && sessionId && source.fileId
@@ -85,3 +88,6 @@ export function TurnSources({ sources, shopId, sessionId }: TurnSourcesProps): R
     )}</dl>
   </details>;
 }
+
+/** 仅在来源、当前授权范围或页码改变时更新明细，流式回答不触发整表扫描。 */
+export const TurnSources = memo(SourceList);

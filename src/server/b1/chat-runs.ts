@@ -12,12 +12,13 @@ import { withShopDb } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
 import { merchantSupplement } from "./chat-supplement";
 import { refreshProposals } from "./note-proposals";
+import { runLimits } from "./run-resources";
 import { projectReport } from "./run-report";
 import { queueNoteCapture } from "./notes";
 import { saveResult } from "./run-results";
 import { effectiveInput, previewImageNotice, submissionSchema } from "./chat-input";
 import {
-  append, chatSchema, clientView, digest, expireRun, finish, publish, readRun, writeChat, type Run,
+  append, bindContextFile, chatSchema, clientView, digest, expireRun, finish, publish, readRun, writeChat, type Run,
 } from "./chat-store";
 import { currentScope, type chatContext } from "./group-scope";
 import { historyTitle } from "./history-store";
@@ -100,7 +101,7 @@ export function acceptChatRun(
       };
       db.prepare(`INSERT INTO b1_runs(id,owner,scope,request_id,session,turn_id,digest,input,created_at,visible,status,deadline_ms)
         VALUES(?,?,?,?,?,?,?,?,?,?,'accepted',?)`).run(id, owner, scope, requestId, session, turn, hash,
-        JSON.stringify(effective), created, JSON.stringify(visible), now.getTime() + 120000);
+        JSON.stringify(effective), created, JSON.stringify(visible), now.getTime() + runLimits.queueMs);
       db.prepare("UPDATE b1_sessions SET status='running',pending=NULL,updated_at=? WHERE id=?").run(created, session);
       append(db, id, { type: "session", sessionId: session, supplement: input.supplement, workspaceFileIds: effective.files });
       const run = readRun(db, id);
@@ -117,6 +118,7 @@ export function acceptChatRun(
       }
       if (selected.length) {
         for (const file of selected) {
+          bindContextFile(db, run, file.id, file.version);
           const image = file.mime.startsWith("image/"), allowed = input.imageFileIds?.includes(file.id);
           publish(db, run, { type: "source", source: {
             id: file.id, fileId: file.id, fileName: file.title, version: file.version, name: "所选资料",

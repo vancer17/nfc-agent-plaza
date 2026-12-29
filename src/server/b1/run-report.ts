@@ -3,13 +3,13 @@ import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { reportDownloads, type ChatReport } from "@/domain/b1/chat";
-import { workspaceMimes } from "@/domain/b1/workspace";
+import { workspaceFileLimit, workspaceMimes } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
 import { withShopDb } from "@/server/shops/store";
 import { exchange, readRun, writeChat, type Run } from "./chat-store";
 import { currentScope, isGroupScope } from "./group-scope";
 import { generateReport, reportLayout, reportSchema, type ReportInput, type ReportLayout, type ReportSource } from "./report-generate";
-import { checkReceipt, citeSources } from "./run-results";
+import { checkReceipt } from "./run-results";
 import { authorizedRun } from "./run-snapshot";
 import { insertWorkspaceItem, workspaceBytesIn, workspaceSchema } from "./workspace-store";
 
@@ -17,7 +17,7 @@ import { insertWorkspaceItem, workspaceBytesIn, workspaceSchema } from "./worksp
 interface Address { owner: string; shop: string; sessionId: string; turnId: string }
 /** 仅对已登记的两类原件开放读取。PDF 与 Word 都从同一份 HTML 离线导出。 */
 type Format = "html" | "xlsx";
-const recipeSchema = reportSchema.extend({ layout: z.literal(reportLayout).optional() });
+const recipeSchema = reportSchema.extend({ layout: z.literal([2, reportLayout]).optional() });
 
 /** 配方版式独立于同名报告的版本号。未登记版式的原件按首版修复，不将版式作为工具参数。 */
 function readRecipe(raw: string): { input: ReportInput; layout: ReportLayout } {
@@ -37,18 +37,23 @@ function checksum(bytes: Buffer): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-/** 只允许通过同轮真实计算回执生成，修复还必须具有原报告发布时的引用事实。 */
-function sources(db: DatabaseSync, run: Run, input: ReportInput, archived = false): ReportSource[] {
+/** 逐节复核同轮回执和原件版本。补件的结果清单取自原配方，旧版还需核验当时随报告写入的自动引用。 */
+function sources(db: DatabaseSync, run: Run, input: ReportInput, layout?: ReportLayout): ReportSource[] {
   if (isGroupScope(run.scope)) throw new ShopError(403, "经营报告仅适用于本店会话。");
+  const archived = layout === undefined ? undefined : layout === 1 || layout === 2 ? "legacy" : "recipe";
+  let remaining = workspaceFileLimit;
   const records = [];
   const lookup = db.prepare(`SELECT operation,parameters,receipt FROM b1_run_results r WHERE id=? AND run=?
     AND (?=0 OR EXISTS(SELECT 1 FROM b1_run_citations c WHERE c.run=r.run AND c.source=r.id))`);
   for (const { resultId } of input.sections) {
-    const row = lookup.get(resultId, run.id, Number(archived));
+    const row = lookup.get(resultId, run.id, Number(archived === "legacy"));
     if (!row) throw new ShopError(403, "请只选用本轮已经核实的结果。");
-    const receipt = String(row.receipt);
-    if (checkReceipt(db, run, receipt, archived).status === "unavailable") throw new ShopError(422, "缺少可核实的经营数据。");
-    records.push({ id: resultId, operation: String(row.operation), parameters: String(row.parameters), receipt });
+    const receipt = String(row.receipt), parameters = String(row.parameters);
+    remaining -= Buffer.byteLength(receipt) + Buffer.byteLength(parameters);
+    if (remaining < 0) throw new ShopError(413, "所选结果的原始数据过大，请按范围汇总后再生成报告。");
+    const checked = checkReceipt(db, run, receipt, archived);
+    if (checked.resultId !== resultId || checked.status === "unavailable") throw new ShopError(422, "缺少可核实的经营数据。");
+    records.push({ id: resultId, operation: String(row.operation), parameters, receipt });
   }
   return records;
 }
@@ -104,12 +109,11 @@ export function reportReceipt(db: DatabaseSync, run: Run, input: ReportInput): s
   if (!record || JSON.stringify(record.recipe.input) !== JSON.stringify(input)) {
     throw new ShopError(409, "本轮已有一份主报告，请新开一轮生成其他版本。");
   }
-  const ids = [];
-  for (const source of sources(db, run, input)) ids.push(source.id);
+  const sectionCount = sources(db, run, input).length;
   const report = projectReport(db, run.id);
   if (!report) throw new ShopError(409, "本轮报告尚未登记。");
   return JSON.stringify({
-    reportId: record.html_id, version: record.version, resultIds: ids, summary: record.summary,
+    reportId: record.html_id, version: record.version, sectionCount, summary: record.summary,
     preview: report.html, missing: report.missing, downloads: reportDownloads(report).map(
       /** 模型只需知道经营者能在报告卡选择哪些格式。 */
       (download: { name: string }): string => download.name,
@@ -117,7 +121,7 @@ export function reportReceipt(db: DatabaseSync, run: Run, input: ReportInput): s
   });
 }
 
-/** 在有效工具授权下核验回执，等待离线生成后交给工具事务一次性发布引用、原件、版本与回执。 */
+/** 离线生成后在工具事务内复核并登记原件、版本及依赖配方。仅显式引用工具可以标注回答依据。 */
 export async function prepareReport(
   token: string, input: ReportInput, signal: AbortSignal,
 ): Promise<(db: DatabaseSync, run: Run) => string> {
@@ -135,9 +139,6 @@ export async function prepareReport(
   return (db: DatabaseSync, run: Run): string => {
     workspaceSchema(db);
     if (registered(db, run.id)) return reportReceipt(db, run, input);
-    const ids = [];
-    for (const source of selected) ids.push(source.id);
-    citeSources(db, run, ids);
     const highest = db.prepare(`SELECT MAX(version) n FROM (
       SELECT version FROM b1_workspace_items WHERE owner=? AND shop=? AND origin LIKE 'b1-report/%' AND title IN (?,?)
       UNION ALL SELECT p.version FROM b1_run_reports p JOIN b1_runs r ON r.id=p.run
@@ -177,7 +178,7 @@ export async function repairReport(address: Address, signal: AbortSignal): Promi
       const { recipe } = record;
       if (!report.missing?.length) return { report, recipe };
       if (["accepted", "running", "stopping"].includes(run.status)) throw new ShopError(409, "请在本轮结束后补齐报告。");
-      return { report, recipe, selected: sources(db, run, recipe.input, true) };
+      return { report, recipe, selected: sources(db, run, recipe.input, recipe.layout) };
     },
   );
   if (!plan.selected) return plan.report;
@@ -190,7 +191,7 @@ export async function repairReport(address: Address, signal: AbortSignal): Promi
       const run = ownedRun(db, address);
       const record = run && registered(db, run.id);
       if (!run || !record || record.html_id !== plan.report.artifactId) throw new ShopError(410, "原报告已失效。");
-      sources(db, run, input, true);
+      sources(db, run, input, layout);
       const missing = projectReport(db, run.id)?.missing ?? [];
       if (missing.includes("html")) {
         if (checksum(output.html) !== record.html_digest) throw new ShopError(409, "无法复现原报告，未覆盖该版本。");

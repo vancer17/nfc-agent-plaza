@@ -6,7 +6,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { clarificationTool, storeToolHeader } from "@/domain/b1/execution";
+import { clarificationTool, executionLimits, storeToolHeader } from "@/domain/b1/execution";
 import { askSchema } from "@/server/b1/chat-input";
 import { aggregateDatasetSchema, comparePeriodsSchema, describeDatasetSchema } from "@/server/b1/dataset";
 import { proposalSchema } from "@/server/b1/note-proposals";
@@ -116,7 +116,7 @@ export async function POST(request: Request): Promise<Response> {
   }
   if (scope.single) {
     server.registerTool("generate_report", {
-      description: "用已核算结果或本轮补录的 resultId 生成经营报告，报告卡提供预览、PDF 和 Word，有真实明细时同时交付 Excel。报告独立于对话回答，只归档到当前会话，生成后可继续分析。",
+      description: "用已核算结果或本轮补录的 resultId 生成经营报告，报告卡提供预览、PDF 和 Word，有真实明细时同时交付 Excel。报告按节登记依赖，独立于回答引用，只归档到当前会话，生成后可继续分析。",
       inputSchema: reportSchema,
     },
     /** 报告引用由当前授权运行核对，文件和数值全部在服务端生成。 */
@@ -207,7 +207,7 @@ export async function POST(request: Request): Promise<Response> {
       reply(extra, { kind: "walk", name: "步行路线", input }));
   }
   server.registerTool("cite_sources", {
-    description: "标记本次结论实际采用的结果或正文。只接受本轮可用的 resultId、实读文件或随附图片的 id，引用计算结果会同时标注原件。",
+    description: "标记回答实际采用的依据。只接受本轮可用的 resultId、实读文件或已送达图片的 id。可分批追加，返回含原件的本批去重确认数 confirmed 和新增数 added。",
     inputSchema: citeSchema,
   },
   /** 引用由真实读取和计算记录验证。 */
@@ -224,7 +224,7 @@ export async function POST(request: Request): Promise<Response> {
   }
 
   const transport = new WebStandardStreamableHTTPServerTransport({
-    sessionIdGenerator: undefined, enableJsonResponse: true, maxRequestBodySize: 65536,
+    sessionIdGenerator: undefined, enableJsonResponse: true, maxRequestBodySize: executionLimits.toolInputBytes,
   });
   try {
     await server.connect(transport);

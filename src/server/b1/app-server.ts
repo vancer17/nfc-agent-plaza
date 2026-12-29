@@ -3,15 +3,17 @@
  * 服务凭证保留在外层，外层校验实际出站内容并在回合结束、失败或取消时回收全部资源。
  */
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, realpath, rm, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Writable } from "node:stream";
 import { z } from "zod";
-import { executionLimits } from "../../domain/b1/execution.ts";
-import { baseInstructions, runTurn, type AppServerTurn } from "./app-server-protocol.ts";
+import { executionLimits, type RunReport } from "../../domain/b1/execution.ts";
+import { baseInstructions, ProviderError, runTurn, type AppServerTurn } from "./app-server-protocol.ts";
+
+export { ProviderError };
 
 /** 由执行进程装配的原生程序、模型目标和当轮授权上下文。 */
 export interface AppServerOptions extends AppServerTurn {
@@ -19,9 +21,11 @@ export interface AppServerOptions extends AppServerTurn {
   baseUrl: string;
   apiKey: string;
   /** 对通过校验的每个实际出站包复核当轮授权并登记发送尝试。 */
-  beforeSend?(packet: { sequence: number; bodyBytes: number; imageBytes: number }): Promise<void>;
+  beforeSend(packet: Omit<Extract<RunReport, { kind: "sending" }>, "kind" | "images">): Promise<void>;
   /** 上游接受该包并返回事件流后登记送达，然后才向原生进程开放结果。 */
-  received?(sequence: number): Promise<void>;
+  received(sequence: number): Promise<void>;
+  /** 完整终帧在交给原生线程前单独结算。只有上游明确提供用量时才填入数字。 */
+  settled(packet: Omit<Extract<RunReport, { kind: "settled" }>, "kind">): Promise<void>;
 }
 
 /** 图像被原生进程省略、替换或无法按授权清单发送。由执行进程映射为可恢复的图像错误。 */
@@ -69,8 +73,8 @@ const requestSchema = z.object({
 
 /** 逐包核对受信的图文清单及续答工具，剔除本地元数据后按实际序列化结果计量。 */
 export function providerBody(
-  raw: unknown, options: AppServerTurn, sequence: number,
-): { body: string; imageBytes: number; bodyBytes: number } {
+  raw: unknown, options: AppServerTurn, previous?: ReadonlyMap<string, string>,
+): { body: string; imageBytes: number; bodyBytes: number; completed: ReadonlyMap<string, string> } {
   const parsed = requestSchema.safeParse(raw);
   const expected = options.images ?? [];
   if (!parsed.success) {
@@ -78,6 +82,7 @@ export function providerBody(
     for (const { path } of parsed.error.issues) {
       if (expected.length && path[0] === "input" && path[1] === 2 && path[2] === "content") throw new ImageInputError();
     }
+    if (previous) throw new ProviderError("context_changed");
     throw new Error("经营分析模型或请求类型与本轮不符");
   }
   if (parsed.data.model !== options.model) throw new Error("经营分析模型与本轮不符");
@@ -102,25 +107,32 @@ export function providerBody(
     }
     imageBytes += Buffer.byteLength(block.image_url);
   }
-  const pending = new Set<string>(), completed = new Set<string>();
+  const pending = new Map<string, string>(), completed = new Map<string, string>();
   for (const entry of history) {
     if (entry.type === "function_call") {
       if (!allowed.has(entry.name) || pending.has(entry.call_id) || completed.has(entry.call_id)) {
         throw new Error("模型续答包含未授权的工具");
       }
-      pending.add(entry.call_id);
+      pending.set(entry.call_id, JSON.stringify([entry.name, entry.arguments]));
     } else if (entry.type === "function_call_output") {
-      if (!pending.delete(entry.call_id)) throw new Error("模型续答包含未知工具回执");
-      completed.add(entry.call_id);
+      const operation = pending.get(entry.call_id);
+      if (!operation) throw new Error("模型续答包含未知工具回执");
+      pending.delete(entry.call_id);
+      const hash = createHash("sha256").update(operation).update(JSON.stringify(entry.output)).digest("hex");
+      completed.set(entry.call_id, hash);
     }
   }
-  if ((sequence === 1 && history.length) || pending.size || completed.size < sequence - 1) {
-    throw new Error("模型请求包含额外或不完整的上下文");
+  // 可省略过程说明。压缩后必须仍能核实先前的工具、参数和回执，编号相同不能替换内容。
+  if (pending.size || (previous ? previous.size >= completed.size : history.length)) throw new ProviderError("context_changed");
+  if (previous) for (const [id, hash] of previous) {
+    if (completed.get(id) !== hash) throw new ProviderError("context_changed");
   }
-  const body = JSON.stringify(parsed.data), bodyBytes = Buffer.byteLength(body);
+  // 输出预算由代理强制写入，与工作台的出站预留使用同一上限。
+  const body = JSON.stringify({ ...parsed.data, max_output_tokens: executionLimits.maxOutputTokens });
+  const bodyBytes = Buffer.byteLength(body);
   if (imageBytes > executionLimits.imageBytes) throw new ImageInputError();
-  if (bodyBytes - imageBytes > executionLimits.requestBytes) throw new Error("模型请求超过大小上限");
-  return { body, bodyBytes, imageBytes };
+  if (bodyBytes - imageBytes > executionLimits.requestBytes) throw new ProviderError("payload_too_large");
+  return { body, bodyBytes, imageBytes, completed };
 }
 
 /** 按启动前核准的最大包长限制沙箱入站读取量，无图时沿用文本上限。 */
@@ -128,11 +140,86 @@ async function readPacket(request: IncomingMessage, budget: number): Promise<unk
   const chunks: Buffer[] = [];
   let bytes = 0;
   for await (const chunk of request) {
-    if (!Buffer.isBuffer(chunk) || (bytes += chunk.length) > budget) throw new Error("模型请求超过大小上限");
+    if (!Buffer.isBuffer(chunk) || (bytes += chunk.length) > budget) throw new ProviderError("payload_too_large");
     chunks.push(chunk);
   }
   try { return JSON.parse(Buffer.concat(chunks).toString("utf8")); }
   catch { throw new Error("模型请求格式无效"); }
+}
+
+const frameSchema = z.object({ type: z.string(), response: z.unknown().optional() });
+const responseMeta = z.object({
+  id: z.string().min(1), status: z.string(), usage: z.unknown().optional(),
+  incomplete_details: z.object({ reason: z.string() }).nullish(),
+});
+const tokenPair = z.object({ input_tokens: z.int().nonnegative(), output_tokens: z.int().nonnegative() });
+
+/** 只从完整 SSE 帧识别提供方协议事件。注释心跳不构成终态，不从回答正文推测用量。 */
+function parseFrame(frame: string): z.infer<typeof frameSchema> | undefined {
+  const data: string[] = [];
+  for (const line of frame.split(/\r?\n/)) {
+    if (line.startsWith("data:")) data.push(line.slice(5));
+  }
+  if (!data.length) return;
+  try { return frameSchema.parse(JSON.parse(data.join("\n"))); }
+  catch { throw new ProviderError("upstream_interrupted"); }
+}
+
+/** 按原始字节限制单包响应，完整帧逐个流向本机。结算以提供方终帧为准，缺失时保留待核对的预留。 */
+export async function* responseFrames(
+  body: ReadableStream<Uint8Array>, sequence: number, settled: AppServerOptions["settled"], signal: AbortSignal,
+): AsyncGenerator<string, void> {
+  const reader = body.getReader(), decoder = new TextDecoder("utf-8", { fatal: true });
+  const boundary = /\r?\n\r?\n/g;
+  let pending = "", tail = "", responseBytes = 0, id: string | undefined;
+  try {
+    while (!signal.aborted) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      responseBytes += value.byteLength;
+      if (responseBytes > executionLimits.responseBytes) throw new ProviderError("payload_too_large");
+      // 最长分隔符为两个 CRLF。仅用末三字符与新分片匹配，避免逐包复制或扫描长事件。
+      const chunk = tail + decoder.decode(value, { stream: true });
+      let offset = 0;
+      while (boundary.test(chunk)) {
+        signal.throwIfAborted();
+        const frame = pending + chunk.slice(offset, boundary.lastIndex);
+        pending = "";
+        offset = boundary.lastIndex;
+        const event = parseFrame(frame);
+        if (event?.type === "response.created") {
+          const start = responseMeta.safeParse(event.response);
+          if (id || !start.success) throw new ProviderError("upstream_interrupted");
+          id = start.data.id;
+        } else if (event?.type === "response.completed" || event?.type === "response.incomplete" || event?.type === "response.failed") {
+          const terminal = responseMeta.safeParse(event.response).data;
+          if (!terminal || (id && terminal.id !== id) || event.type !== "response." + terminal.status) {
+            throw new ProviderError("upstream_interrupted");
+          }
+          const usage = tokenPair.safeParse(terminal.usage);
+          await settled({
+            sequence, responseBytes, input: usage.data?.input_tokens, output: usage.data?.output_tokens,
+          });
+          signal.throwIfAborted();
+          if (terminal.status !== "completed") {
+            throw new ProviderError(terminal.incomplete_details?.reason === "max_output_tokens"
+              ? "payload_too_large" : "upstream_interrupted");
+          }
+          yield frame;
+          return;
+        } else if (event?.type === "error") {
+          throw new ProviderError("upstream_interrupted");
+        }
+        yield frame;
+      }
+      const split = Math.max(offset, chunk.length - 3);
+      pending += chunk.slice(offset, split);
+      tail = chunk.slice(split);
+    }
+    throw new ProviderError("upstream_interrupted");
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 /** 在独立文件与网络命名空间启动唯一的 stdio 子进程，内部回环只连本轮 Unix 套接字。 */
@@ -154,14 +241,13 @@ function launch(binary: string, socket: string): ChildProcessWithoutNullStreams 
     "-c", 'web_search="disabled"', "-c", "analytics.enabled=false", "-c", "check_for_update_on_startup=false",
   ], {
     env: { NODE_ENV: "production", PATH: "/bin", HOME: "/home/runner", CODEX_HOME: "/home/runner/.codex", LANG: "C.UTF-8" },
-    timeout: executionLimits.timeoutMs, killSignal: "SIGKILL",
+    timeout: executionLimits.lifetimeMs, killSignal: "SIGKILL",
   });
 }
 
 /** 运行一次隔离的经营诊断。启动回执落库前阻止模型访问，只有终态确认且清理完成才交付纯文本。 */
 export async function runAppServer(options: AppServerOptions): Promise<string> {
   options.signal.throwIfAborted();
-  if (options.images?.length && (!options.beforeSend || !options.received)) throw new Error("图片缺少逐包授权和送达登记");
   // 在原生进程接触图块之前拒绝超量输入，整包实际计量仍在代理完成。
   let budget = executionLimits.requestBytes;
   for (const url of options.images ?? []) budget += Buffer.byteLength(url);
@@ -171,14 +257,16 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
   const binary = await realpath(options.binary);
   if (!(await stat(binary)).isFile()) throw new Error("经营分析程序必须是普通文件");
   const stop = new AbortController();
-  const signal = AbortSignal.any([options.signal, stop.signal, AbortSignal.timeout(executionLimits.timeoutMs)]);
+  const signal = AbortSignal.any([options.signal, stop.signal, AbortSignal.timeout(executionLimits.lifetimeMs)]);
   const ready = Promise.withResolvers<void>();
-  const transfers: Promise<void>[] = [];
+  const transfers = new Set<Promise<void>>();
+  let sequence = 0;
+  let previous: ReadonlyMap<string, string> | undefined;
 
   /** 只转发到执行进程指定的 Responses 地址，禁止沿用沙箱请求头、跨站重定向或后台重试。 */
   async function forward(request: IncomingMessage, response: ServerResponse, sequence: number): Promise<void> {
     const raw = await readPacket(request, budget);
-    const { body, bodyBytes, imageBytes } = providerBody(raw, options, sequence);
+    const { body, bodyBytes, imageBytes, completed } = providerBody(raw, options, previous);
     await ready.promise;
     signal.throwIfAborted();
     if (response.destroyed) return;
@@ -187,45 +275,61 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
       /** 沙箱主动断开时立即取消尚未结束的上游调用。 */
       (): void => disconnected.abort(),
     );
-    const upstreamSignal = AbortSignal.any([disconnected.signal, signal, AbortSignal.timeout(60000)]);
-    await options.beforeSend?.({ sequence, bodyBytes, imageBytes });
+    await options.beforeSend({ sequence, bodyBytes, imageBytes });
+    const timeout = AbortSignal.timeout(executionLimits.upstreamMs);
+    const upstreamSignal = AbortSignal.any([disconnected.signal, signal, timeout]);
     upstreamSignal.throwIfAborted();
-    let upstream: Response;
+    previous = completed;
     try {
-      upstream = await fetch(target, {
+      const upstream = await fetch(target, {
         method: "POST", body, redirect: "error", signal: upstreamSignal,
         headers: { Authorization: "Bearer " + options.apiKey, "Content-Type": "application/json" },
-      });
-    } catch {
-      // 原生请求头校验失败时错误可能包含凭据，不向业务事件或日志转抛。
-      throw new Error("经营分析模型连接失败");
+      }).catch(
+        /** 网络异常可能带有上游地址和凭据，仅区分超时与未确认。 */
+        (): never => { throw new ProviderError(timeout.aborted ? "upstream_timeout" : "upstream_interrupted"); },
+      );
+      if (upstream.status === 413) throw new ProviderError("payload_too_large");
+      if (upstream.status === 408 || upstream.status === 504) throw new ProviderError("upstream_timeout");
+      if (upstream.status !== 200 || !upstream.body || upstream.headers.get("content-type")?.split(";")[0].trim() !== "text/event-stream") {
+        throw new ProviderError("upstream_interrupted");
+      }
+      upstreamSignal.throwIfAborted();
+      await options.received(sequence);
+      try {
+        upstreamSignal.throwIfAborted();
+        response.writeHead(200, { "Content-Type": "text/event-stream" });
+        for await (const frame of responseFrames(upstream.body, sequence, options.settled, upstreamSignal)) {
+          if (!response.write(frame)) await once(response, "drain", { signal: upstreamSignal });
+        }
+        response.end();
+      } catch (error) {
+        if (error instanceof ProviderError) throw error;
+        throw new ProviderError(timeout.aborted ? "upstream_timeout" : "upstream_interrupted");
+      }
+    } finally {
+      // 已收到终帧或传输异常时，关闭可能仍在等待网络数据的连接，不再读取尾随内容。
+      disconnected.abort();
     }
-    if (upstream.status !== 200 || !upstream.body || upstream.headers.get("content-type")?.split(";")[0].trim() !== "text/event-stream") {
-      await upstream.body?.cancel();
-      throw new Error("模型未返回事件流，HTTP " + upstream.status);
-    }
-    upstreamSignal.throwIfAborted();
-    await options.received?.(sequence);
-    upstreamSignal.throwIfAborted();
-    response.writeHead(200, { "Content-Type": "text/event-stream" });
-    try { await upstream.body.pipeTo(Writable.toWeb(response), { signal: upstreamSignal, preventAbort: true }); }
-    catch { throw new Error("经营分析模型事件流中断"); }
   }
 
   const server = createServer({ requestTimeout: 10000 },
-    /** 单轮最多一次初始请求及每个工具回执一次续答，违规立即中断本轮。 */
+    /** 同一原生线程只允许一包在途，序号用于核对回执，完成后即释放传输任务。 */
     (request: IncomingMessage, response: ServerResponse): void => {
-      if (signal.aborted || request.method !== "POST" || request.url !== "/v1/responses" || transfers.length >= executionLimits.tools + 1) {
+      if (signal.aborted || request.method !== "POST" || request.url !== "/v1/responses" || transfers.size) {
         stop.abort(new Error("模型请求超出本轮授权范围"));
         response.destroy();
         return;
       }
-      transfers.push(forward(request, response, transfers.length + 1).catch(
-        /** 上游失败时只保留受控错误，不将请求体、密钥或原始响应带到业务事件。 */
+      const transfer = forward(request, response, ++sequence).catch(
+        /** 上游失败只保留受控错误，不把原始网络消息写入业务事件或日志。 */
         (error: unknown): void => {
-          if (!signal.aborted) stop.abort(error instanceof Error ? error : new Error("经营分析模型转发失败"));
+          if (!signal.aborted) stop.abort(error instanceof Error ? error : new ProviderError("upstream_interrupted"));
         },
-      ));
+      ).finally(
+        /** 连接结束后立即释放请求、响应及相关闭包。 */
+        (): void => { transfers.delete(transfer); },
+      );
+      transfers.add(transfer);
     },
   );
   const dir = await mkdtemp(join(tmpdir(), "b1-app-"));

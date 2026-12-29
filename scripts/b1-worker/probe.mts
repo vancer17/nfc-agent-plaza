@@ -1,6 +1,7 @@
 /** 执行镜像的离线自检。使用本机合成事件流验证沙箱、图文输入和工具续答，不读取密钥或领取业务任务。 */
 import { once } from "node:events";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { executionLimits, type RunReport } from "../../src/domain/b1/execution.ts";
 import { runAppServer } from "../../src/server/b1/app-server.ts";
 import { respond } from "../../src/test/b1-responses.ts";
 
@@ -8,7 +9,7 @@ import { respond } from "../../src/test/b1-responses.ts";
 export async function probe(binary: string): Promise<void> {
   // 固定的单像素 PNG，无需依赖工作台取图或在执行镜像内引入图像解码器。
   const image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
-  let requests = 0, calls = 0, received = 0;
+  let requests = 0, calls = 0, received = 0, settled = 0;
   const server = createServer(
     /** 只向本机模型代理响应固定的合成工具请求和答案。 */
     (request: IncomingMessage, response: ServerResponse): void => {
@@ -19,10 +20,11 @@ export async function probe(binary: string): Promise<void> {
         (chunk: string): void => { body += chunk; },
       );
       request.on("end",
-        /** 首包与续包均应实收单个自检图块，漏发或重复均阻止启动。 */
+        /** 首包与续包均须实收单个自检图块及输出预算。 */
         (): void => {
-          if (body.split(image).length !== 2) response.writeHead(400).end();
-          else respond(response, ++requests === 1, "verify_worker", {}, "检查通过");
+          if (body.split(image).length !== 2 || JSON.parse(body).max_output_tokens !== executionLimits.maxOutputTokens) {
+            response.writeHead(400).end();
+          } else respond(response, ++requests === 1, "verify_worker", {}, "检查通过");
         },
       );
     },
@@ -46,6 +48,12 @@ export async function probe(binary: string): Promise<void> {
       async received(sequence: number): Promise<void> {
         if (sequence !== requests || sequence !== ++received) throw new Error("自检图像送达不符");
       },
+      /** 验证终帧结算使用每个请求的独立用量，不把原生线程累计用量重复计入。 */
+      async settled(packet: Omit<Extract<RunReport, { kind: "settled" }>, "kind">): Promise<void> {
+        if (packet.sequence !== ++settled || settled !== received || !packet.responseBytes || packet.input !== 10 || packet.output !== 5) {
+          throw new Error("自检模型用量不符");
+        }
+      },
       /** 自检不向经营者推送正文。 */
       async delta(): Promise<void> {},
       /** 仅允许本次自检工具，必须真实完成一次回调。 */
@@ -57,7 +65,7 @@ export async function probe(binary: string): Promise<void> {
       /** 合成用量不计费。 */
       async usage(): Promise<void> {},
     });
-    if (requests !== 2 || received !== 2 || calls !== 1 || answer !== "检查通过") throw new Error("执行自检回执不一致");
+    if (requests !== 2 || received !== 2 || settled !== 2 || calls !== 1 || answer !== "检查通过") throw new Error("执行自检回执不一致");
   } finally {
     server.close();
     server.closeAllConnections();

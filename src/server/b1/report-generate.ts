@@ -2,7 +2,9 @@
  * B1 经营报告生成。外部只选择结果和表达方式，标题、说明不会参与取值。
  * 仅生成离线 HTML 与有真实行集的工作簿，权限复核和文件登记由调用方在同一轮完成。
  */
+import { setImmediate } from "node:timers/promises";
 import { z } from "zod";
+import { workspaceFileLimit } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
 import { reportFacts, reportText, type ReportFacts, type ReportSource, type ResultTable } from "./report-facts";
 import { reportWorkbook, type ReportCell, type ReportTable } from "./report-workbook";
@@ -30,7 +32,7 @@ const section = z.strictObject({
 export const reportSchema = z.strictObject({
   title: z.string().trim().min(1).max(60).refine(prose, "标题请使用不含数字的文字。")
     .describe("报告标题，不含数字、扩展名、代码或链接。"),
-  sections: z.array(section).min(1).max(6).refine(
+  sections: z.array(section).min(1).refine(
     /** 一个结果只能引用一次，避免在同一份报告中重复计数。 */
     (sections: z.infer<typeof section>[]): boolean => {
       const ids = new Set<string>();
@@ -100,20 +102,34 @@ function chart(table: ResultTable, index: number): string {
     (rows.length < table.rows.length ? '图示前八项，详见下表' : '') + '</div>' + content + '</div>';
 }
 
-/** 使用可打印且能被 Word 导出器逐格提取的原生数据表，宽表允许在小屏内横向滚动。 */
-function grid(table: ReportTable): string {
+/** 分页以实际 HTML 字节估算排印负担，超长表格在完整行之间换页，浏览器还可按纸张高度换页。 */
+const pageBytes = 32 * 1024;
+/** 对话中的短摘要按 JSON 编码字节计量。文件内容、节数和核算工作簿独立于此预算。 */
+const summaryBytes = 4 * 1024;
+
+/** 生成可供 Word 提取的原生表格。长表分页后重列表头，旧版补件仍按原字节拼接。 */
+function grid(table: ReportTable, paginate: boolean): string {
   let columns = "", body = "";
   for (const name of table.headers) columns += "<th>" + escape(name) + "</th>";
+  const head = '<div class="grid"><table><thead><tr>' + columns + "</tr></thead><tbody>";
+  const end = "</tbody></table></div>";
+  let bytes = 0;
   for (const record of table.rows) {
-    body += "<tr>";
+    let row = "<tr>";
     for (const cell of record) {
       const tag = amount(cell) === null ? "<td>" : '<td class="number">';
-      body += tag + escape(reportText(cell)) + "</td>";
+      row += tag + escape(reportText(cell)) + "</td>";
     }
-    body += "</tr>";
+    row += "</tr>";
+    const size = Buffer.byteLength(row);
+    if (paginate && bytes && bytes + size > pageBytes) {
+      body += end + '<h3 style="break-before:page">' + escape(table.title) + "（续）</h3>" + head;
+      bytes = 0;
+    }
+    body += row;
+    bytes += size;
   }
-  return "<h3>" + escape(table.title) + '</h3><div class="grid"><table><thead><tr>' + columns + "</tr></thead><tbody>" +
-    body + "</tbody></table></div>";
+  return "<h3>" + escape(table.title) + "</h3>" + head + body + end;
 }
 
 const css = `
@@ -142,7 +158,7 @@ header,h2,h3,.scope{break-after:avoid}tr,.finding,.note{break-inside:avoid}}
 `;
 
 /** 核算摘要只从回执生成。去掉原始表格可能带入的 Markdown 链接、标签和换行。 */
-function conclusion(facts: ReportFacts, allowance: number): string {
+function conclusion(facts: ReportFacts): string {
   const [first, ...other] = facts.findings;
   const text = [facts.title, first, facts.scope, ...other.slice(0, 3), ...facts.limitations];
   let summary = "";
@@ -150,17 +166,15 @@ function conclusion(facts: ReportFacts, allowance: number): string {
     if (!item) continue;
     const next = item.replace(/\s+/g, " ").replace(/[<>\[\]#`*_~|\\]/g, " ").replaceAll("://", "：／／")
       .replaceAll("@", "＠").replace(/www\./gi, "www。");
-    if (summary.length + next.length + 1 > allowance) continue;
     summary += (summary ? "　" : "") + next;
   }
-  if (!summary) throw new ShopError(422, "指标名称过长，请缩短列名或减少报告小节。");
   return summary;
 }
 
-/** 新报告在 HTML 和工作簿中标明建议来源。版式只由服务端登记，旧版仅供缺件按原字节修复。 */
-export const reportLayout = 2;
-/** 最后一份未登记版式的报告退出后，移除首版及其修复分支。 */
-export type ReportLayout = 1 | typeof reportLayout;
+/** 服务端登记的新版式支持长表分页，配方中的逐节结果直接作为报告依赖。 */
+export const reportLayout = 3;
+/** 首版未标注建议来源，第二版未分页。相应归档原件退出后移除对应补件分支。 */
+export type ReportLayout = 1 | 2 | typeof reportLayout;
 
 /** 从校验后的结果一次生成核算摘要、离线图表和工作簿，提交前仍须复查授权与取消状态。 */
 export async function generateReport(
@@ -174,18 +188,39 @@ export async function generateReport(
   for (const source of sources) receipts.set(source.id, source);
   const label = layout === 1 ? "建议" : "助手建议";
   const summaryTable: ReportTable = { title: "报告摘要", headers: ["口径", "核算结果", "统计范围", "限制", label], rows: [] };
-  const tables: ReportTable[] = [summaryTable], summaries = [];
-  let content = "", hasDetails = false;
+  const tables: ReportTable[] = [summaryTable];
+  const excerpt = "摘要仅列出部分内容，完整 " + sections.length + " 节见报告。";
+  const paginate = layout === reportLayout;
+  const parts: Buffer[] = [];
+  let summary = "", shortened = false, hasDetails = false, bytes = 0, page = 0;
+  /** 逐片累计编码后的实际字节，在创建最终文件前拒绝超出单件容量的内容。 */
+  function append(value: string): void {
+    const part = Buffer.from(value);
+    bytes += part.length;
+    if (bytes > workspaceFileLimit) throw new ShopError(413, "报告正文超过单个文件的容量，请按范围汇总后再生成。");
+    parts.push(part);
+  }
+  append('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
+    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1"><title>' + escape(title) +
+    "</title><style>" + css + "</style></head><body><main><header><p>经营诊断报告</p><h1>" + escape(title) + "</h1></header>");
   for (const [i, item] of sections.entries()) {
     signal.throwIfAborted();
     const source = receipts.get(item.resultId);
     if (!source) throw new ShopError(422, "请选用本轮已核实的报告依据。");
     const facts = reportFacts(source);
     hasDetails ||= facts.hasDetails;
-    const summary = conclusion(facts, Math.floor(1980 / sections.length));
-    summaries.push(summary);
+    if (!shortened) {
+      const candidate = (summary ? summary + "\n\n" : "") + conclusion(facts);
+      const preview = i + 1 === sections.length ? candidate : candidate + "\n\n" + excerpt;
+      if (Buffer.byteLength(JSON.stringify(preview)) <= summaryBytes) summary = candidate;
+      else {
+        summary = summary ? summary + "\n\n" + excerpt : "完整 " + sections.length + " 节及统计限制见报告。";
+        shortened = true;
+      }
+    }
     summaryTable.rows.push([facts.title, facts.findings.slice(0, 4).join("\n"), facts.scope, facts.limitations.join("\n"), item.note ?? null]);
-    content += "<section><h2>" + escape(facts.title) + '</h2><p class="scope">' + escape(facts.scope) + '</p>';
+    let content = "<h2>" + escape(facts.title) + '</h2><p class="scope">' + escape(facts.scope) + '</p>';
     if (facts.findings.length) content += '<p class="finding">' + escape(facts.findings[0]) + "</p>";
     let graph = "";
     for (const table of facts.tables) {
@@ -194,19 +229,27 @@ export async function generateReport(
     }
     if (!graph && item.chart === "bar") throw new ShopError(422, "该结果没有适合条形图的可比数列，请使用 table。");
     content += graph;
-    for (const table of facts.tables) content += grid(table);
+    for (const table of facts.tables) content += grid(table, paginate);
     for (const reason of facts.limitations) content += '<p class="limit">' + escape(reason) + "</p>";
     if (item.note) content += '<p class="note">' + (layout === 1 ? "" : label + "：") + escape(item.note) + "</p>";
-    content += "</section>";
+    const size = Buffer.byteLength(content);
+    const separate = page > 0 && page + size > pageBytes;
+    if (separate) {
+      await setImmediate(undefined, { signal });
+      page = 0;
+    }
+    append((paginate && separate ? '<section style="break-before:page">' : "<section>") + content + "</section>");
+    page += size;
   }
-  const html = Buffer.from('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
-    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">' +
-    '<meta name="viewport" content="width=device-width,initial-scale=1"><title>' + escape(title) +
-    "</title><style>" + css + "</style></head><body><main><header><p>经营诊断报告</p><h1>" + escape(title) +
-    "</h1></header>" + content + "</main></body></html>");
-  const report: GeneratedReport = { title, html, summary: summaries.join("\n\n") };
+  append("</main></body></html>");
+  const report: GeneratedReport = { title, html: Buffer.concat(parts, bytes), summary };
   if (hasDetails) {
-    try { report.workbook = await reportWorkbook(tables, signal); }
+    try {
+      report.workbook = await reportWorkbook(tables, signal);
+      if (report.workbook.length > workspaceFileLimit) {
+        throw new ShopError(413, "报告明细超过单个文件的容量，请按范围汇总后再生成。");
+      }
+    }
     catch (error) {
       signal.throwIfAborted();
       if (error instanceof ShopError) throw error;

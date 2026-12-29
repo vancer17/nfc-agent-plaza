@@ -68,7 +68,7 @@ export const clarificationSchema = questions.refine(
 export type Clarification = z.infer<typeof clarificationSchema>;
 
 /** 资料使用程度从低到高排列，文件已提供并不代表读过或引用过。 */
-const sourceStage = z.enum([
+export const sourceStage = z.enum([
   /** 经营者选入，仅授予本轮访问权限。 */
   "provided",
   /** 工具检索到目录条目，尚未读取内容。 */
@@ -111,22 +111,17 @@ export const sourceSchema = z.strictObject({
 /** 当前轮次和已存历史共用的来源摘要。未记录使用程度的旧摘要只显示原文。 */
 export type ChatSource = z.infer<typeof sourceSchema>;
 
-/** 按来源编号更新完整快照。迟到的较低阶段不能覆盖引用，同一文件的多次计算分别保留。 */
-export function mergeChatSource(sources: readonly ChatSource[] | undefined, source: ChatSource): ChatSource[] {
-  const result = sources?.slice() ?? [];
-  const index = result.findIndex(
-    /** 同名文件和相同工作表都不能作为结果身份。 */
-    (item: ChatSource): boolean => item.id === source.id,
-  );
-  if (index < 0) {
-    result.push(source);
-  } else {
-    const previous = result[index].stage;
+/** 按编号合并一批依据快照，保留首次出现顺序。迟到的低阶段不能覆盖引用，同文件的多次计算分别保留。 */
+export function mergeChatSources(sources: readonly ChatSource[] | undefined, incoming: readonly ChatSource[]): ChatSource[] {
+  const result = new Map<string, ChatSource>();
+  for (const source of sources ?? []) result.set(source.id, source);
+  for (const source of incoming) {
+    const previous = result.get(source.id)?.stage;
     if (!previous || (source.stage && sourceStage.options.indexOf(source.stage) >= sourceStage.options.indexOf(previous))) {
-      result[index] = source;
+      result.set(source.id, source);
     }
   }
-  return result;
+  return Array.from(result.values());
 }
 
 /** 已归档报告的可用格式，预览与下载地址按业务轮次生成。 */

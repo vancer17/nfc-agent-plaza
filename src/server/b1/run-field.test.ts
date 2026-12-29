@@ -84,6 +84,9 @@ it("仅按请求调查门店，详情和步行比较必须核对本轮真实供�
     withShopDb(
       /** 当轮可见的商业字段不能通过持久化工具结果或调用缓存进入历史。 */
       (db: DatabaseSync): void => {
+        const transfers = db.prepare(`SELECT count(*) calls,sum(response_bytes>0) completed FROM b1_run_transfers
+          WHERE run=? AND operation LIKE 'map:%'`).get(job.runId);
+        expect(transfers).toMatchObject({ calls: calls.length, completed: calls.length });
         const stored = db.prepare("SELECT receipt FROM b1_run_results WHERE run=? AND operation='place'").get(job.runId);
         const receipt = String(stored?.receipt);
         expect(JSON.parse(receipt)).toMatchObject({ data: { details: [{ reference: ref, name: "甲站" }] } });
@@ -135,6 +138,30 @@ it("仅附件不允许地图查询，所有门店不允许任何现场资料工�
     const tools: FieldTool[] = [...maps, { kind: "reviews", input: { id } }];
     for (const tool of tools) await expect(invoke(all.access, tool)).rejects.toMatchObject({ status: 403 });
     expect(external).not.toHaveBeenCalled();
+  },
+);
+
+it.each([204, 304])("地图服务返回 %i 空响应时按零字节结算",
+  /** 空响应的请求已实际发送，响应长度已知，不能继续占用整包预留。 */
+  async (status: number): Promise<void> => {
+    const job = startField(shop, {});
+    let sent = 0;
+    vi.stubGlobal("fetch",
+      /** 累加实际请求地址字节，模拟没有正文的服务响应。 */
+      async (url: URL): Promise<Response> => {
+        sent += Buffer.byteLength(url.href);
+        return new Response(null, { status });
+      },
+    );
+    await invoke(job.access, { kind: "area", input: { keyword: "车站" } });
+    expect(sent).toBeGreaterThan(0);
+    withShopDb(
+      /** 只收取真实传输，计量记录不能留下待确认响应。 */
+      (db: DatabaseSync): void => {
+        expect(db.prepare("SELECT transfer_bytes FROM b1_run_resources WHERE run=?").get(job.runId)?.transfer_bytes).toBe(sent);
+        expect(db.prepare("SELECT response_bytes FROM b1_run_transfers WHERE run=?").get(job.runId)?.response_bytes).toBe(0);
+      },
+    );
   },
 );
 

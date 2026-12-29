@@ -5,7 +5,7 @@
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import type { getB1WorkerConfig } from "../../config/runtime.ts";
@@ -13,8 +13,8 @@ import {
   clarificationTool, controlSchema, executionLimits, imageResponseSchema, jobSchema, reportSchema, storeToolHeader,
   type Control, type ExecutionRequest, type Job, type RunReport,
 } from "../../domain/b1/execution.ts";
-import { MissingAnswerError } from "./app-server-protocol.ts";
-import { ImageInputError, runAppServer } from "./app-server.ts";
+import { MissingAnswerError, type ToolReply } from "./app-server-protocol.ts";
+import { ImageInputError, ProviderError, runAppServer } from "./app-server.ts";
 
 /** 仅包含执行服务所需的已校验配置。 */
 type WorkerConfig = ReturnType<typeof getB1WorkerConfig> & {
@@ -67,6 +67,9 @@ async function connectTools(client: Client, origin: string, access: string, sign
     /** 工具请求只走绑定地址，租约结束时连同上游 HTTP 请求一并中止。 */
     fetch: async (target: string | URL, init?: RequestInit): Promise<Response> => {
       if (String(target) !== url.href || init?.method !== "POST") return new Response(null, { status: 405 });
+      if (typeof init.body === "string" && Buffer.byteLength(init.body) > executionLimits.toolInputBytes) {
+        return new Response(null, { status: 413 });
+      }
       const signals = [signal, AbortSignal.timeout(toolTimeoutMs)];
       if (init.signal) signals.push(init.signal);
       return fetch(url, { ...init, redirect: "error", signal: AbortSignal.any(signals) });
@@ -114,7 +117,7 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
   const { runId, attempt, ticket } = job;
   const lease = { runId, attempt, ticket };
   const control: Control = { state: "running" };
-  const stop = new AbortController(), timeout = AbortSignal.timeout(executionLimits.timeoutMs);
+  const stop = new AbortController(), timeout = AbortSignal.timeout(executionLimits.lifetimeMs);
   const signal = AbortSignal.any([shutdown, timeout, stop.signal]);
   const client = new Client({ name: "b1-worker", version: "1" });
   let eventKey = 0, pending = "", lastSent = 0;
@@ -136,7 +139,9 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
         const validated = reportSchema.parse(event);
         try {
           const reply = await post(config, { ...lease, op: "report", eventKey: ++eventKey, event: validated });
-          apply(controlSchema.parse(reply));
+          const next = controlSchema.parse(reply);
+          if (validated.kind === "settled") control.resourceHint = next.resourceHint;
+          apply(next);
         } catch (error) {
           logFailure("运行回执未确认", error, job);
           apply({ state: "closed" });
@@ -206,6 +211,11 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
         await report({ kind: "received", sequence }, signal);
         signal.throwIfAborted();
       },
+      /** 上游单包结算独立于原生累计用量，必须在开放终帧前完成。 */
+      settled: async (packet: { sequence: number; responseBytes: number; input?: number; output?: number }): Promise<void> => {
+        await report({ kind: "settled", ...packet }, signal);
+        signal.throwIfAborted();
+      },
       /** 工作台必须先确认派发检查点，之后代理才会发送首个模型请求。 */
       started: async (thread: string, turn: string): Promise<void> => report({ kind: "started", thread, turn }, signal),
       /** 接收已确认的可见回答，按时间或字符数合并后回传。 */
@@ -214,17 +224,25 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
         if (pending.length >= 128 || Date.now() - lastSent >= 100) await flush();
       },
       /** 仅转发受控清单中的调用，业务 MCP 自行校验参数和权限。追问已落库时不再启动下一次模型请求。 */
-      call: async (callId: string, name: string, args: unknown): Promise<{ success: boolean; text: string }> => {
+      call: async (callId: string, name: string, args: unknown): Promise<ToolReply> => {
         const input = z.record(z.string(), z.unknown()).safeParse(args);
         if (!input.success) return { success: false, text: "请使用对象形式的工具参数。" };
-        const receipt = CallToolResultSchema.parse(await client.callTool({
-          name, arguments: input.data, _meta: { callId },
-        }, undefined, { signal, timeout: toolTimeoutMs }));
+        let receipt: z.infer<typeof CallToolResultSchema>;
+        try {
+          receipt = CallToolResultSchema.parse(await client.callTool({
+            name, arguments: input.data, _meta: { callId },
+          }, undefined, { signal, timeout: toolTimeoutMs }));
+        } catch (error) {
+          if (error instanceof StreamableHTTPError && error.code === 413) {
+            return { success: false, text: "单次工具请求过大，请缩小内容或分批提交。", resourceHint: control.resourceHint };
+          }
+          throw error;
+        }
         const block = receipt.content[0];
         if (block?.type !== "text" || receipt.content.length !== 1) throw new Error("经营工具回执格式无效");
         if (name === clarificationTool && !receipt.isError) apply({ state: "closed" });
         if (Buffer.byteLength(block.text) > executionLimits.receiptBytes) return { success: false, text: "本次结果过大，请缩小查询范围。" };
-        return { success: !receipt.isError, text: block.text };
+        return { success: !receipt.isError, text: block.text, resourceHint: control.resourceHint };
       },
       /** 登记原生线程累计用量，先交付前序正文以保持事件顺序。 */
       usage: async (input: number, output: number): Promise<void> => {
@@ -236,7 +254,8 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
     terminal = reportSchema.parse({ kind: "done", text });
   } catch (error) {
     if (!signal.aborted) logFailure("经营分析执行失败", error, job);
-    terminal = { kind: "failed", reason: shutdown.aborted ? "shutdown" : timeout.aborted ? "timeout"
+    terminal = { kind: "failed", reason: shutdown.aborted ? "shutdown" : timeout.aborted ? "lifetime"
+      : error instanceof ProviderError ? error.reason
       : preparing || error instanceof ImageInputError ? "image_unavailable" : error instanceof MissingAnswerError ? "answer_missing" : "runtime" };
   } finally {
     stop.abort();

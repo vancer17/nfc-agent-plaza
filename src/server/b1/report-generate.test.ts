@@ -10,6 +10,7 @@ import ExcelJS from "exceljs";
 import { chromium } from "playwright-core";
 import { expect, it, vi } from "vitest";
 import { diagnosisWindows } from "@/domain/b1/evidence";
+import { executionLimits } from "@/domain/b1/execution";
 import { parseDatasets, queryDataset } from "./dataset";
 import { generateReport, reportSchema, type ReportInput, type ReportSource } from "./report-generate";
 import { renderReport, staticReportCsp } from "./report-render";
@@ -57,6 +58,60 @@ it("只接收本轮回执，不接受数字、网址、代码、图表数据、�
     await expect(generateReport({ title, sections: [{ resultId: entry.id, chart: "bar" }] }, [entry], signal))
       .rejects.toThrow("条形图");
     await expect(generateReport(input, [], AbortSignal.abort())).rejects.toMatchObject({ name: "AbortError" });
+  },
+);
+
+it("长指标名和多章节独立于摘要，分页与工作簿保留末节的每一行",
+  /** 合成逐节不同的统计回执，核对摘要按实际字节收束，跨页时末节数值仍可回查。 */
+  async (): Promise<void> => {
+    const sources: ReportSource[] = [], sections: ReportInput["sections"] = [];
+    const params = { metric: { kind: "sum", field: "c2" }, groupBy: ["c1"] };
+    const metric = "外卖与堂食订单的已收营业额".repeat(8);
+    for (let i = 1; i <= 120; i++) {
+      const groups = [{ group: { c1: "渠道" + i }, rows: 1, value: 32600 + i }];
+      const record = source("aggregate_dataset", { ...params, groups });
+      record.parameters = JSON.stringify(params);
+      record.receipt = JSON.stringify({ ...JSON.parse(record.receipt), metric });
+      sources.push(record);
+      sections.push({ resultId: record.id, chart: "table" });
+    }
+    const input = { title: "本店渠道经营周报".repeat(7), sections };
+    const result = await generateReport(input, sources, signal);
+    expect(result.summary).toContain("渠道1");
+    expect(result.summary).toContain("完整 120 节见报告");
+    expect(result.summary).not.toContain("32720");
+    expect(Buffer.byteLength(JSON.stringify(result.summary))).toBeLessThan(executionLimits.receiptBytes);
+    const html = result.html.toString();
+    expect(html.match(/<section\b/g)).toHaveLength(120);
+    expect(html).toContain("break-before:page");
+    expect(html).toContain("32720");
+    if (!result.workbook) throw new Error("末节未生成明细");
+    const book = new ExcelJS.Workbook();
+    await book.xlsx.load(new Uint8Array(result.workbook).buffer);
+    expect(book.getWorksheet("报告摘要")?.getCell("A121").value).toBe(metric);
+    expect(book.getWorksheet("统计结果-120")?.getCell("B2").value).toBe(32720);
+  }, 20000,
+);
+
+it("转义后跨页的长表保留完整行，首节文字超过摘要容量时仍交付原文",
+  /** 用字节膨胀明显的原始分组名检验分段，统计回执本身仍符合工具传输边界。 */
+  async (): Promise<void> => {
+    const params = { metric: { kind: "sum", field: "c2" }, groupBy: ["c1"] };
+    const groups = [];
+    for (let i = 1; i <= 30; i++) groups.push({ group: { c1: "范围" + i + "&".repeat(300) }, rows: 1, value: 5300 + i });
+    const record = source("aggregate_dataset", { ...params, groups });
+    const metric = "营业额".repeat(500);
+    record.parameters = JSON.stringify(params);
+    record.receipt = JSON.stringify({ ...JSON.parse(record.receipt), metric });
+    expect(Buffer.byteLength(record.receipt)).toBeLessThan(executionLimits.receiptBytes);
+    const report = await generateReport({ title, sections: [{ resultId: record.id, chart: "table" }] }, [record], signal);
+    const html = report.html.toString();
+    expect(report.summary).toContain("见报告");
+    expect(html).toContain(metric);
+    expect(html).toContain("统计结果（续）");
+    expect(html.match(/<thead>/g)?.length).toBeGreaterThan(1);
+    expect(html.match(/<td>范围\d+(&amp;){300}<\/td>/g)).toHaveLength(30);
+    expect(html).toContain("5330");
   },
 );
 
@@ -251,7 +306,13 @@ it.skipIf(!existsSync(executablePath))("真实 CSV → 同期计算 → HTML、P
     try {
       const result = await bookings();
       const input: ReportInput = { title, sections: [{ resultId: result.id, chart: "bar", note: "核对线上渠道。" }] };
-      const report = await generateReport(input, [result], signal);
+      const sources = [result];
+      for (const name of ["南区", "北区", "东区", "西区", "中心", "商街末店"]) {
+        const record = source("get_store_overview", { 门店: [{ 门店: name, 业态: "餐饮" }] });
+        sources.push(record);
+        input.sections.push({ resultId: record.id });
+      }
+      const report = await generateReport(input, sources, signal);
       const html = report.html.toString();
       expect(html).toContain("<svg");
       expect(html).not.toContain("<script");
@@ -265,11 +326,13 @@ it.skipIf(!existsSync(executablePath))("真实 CSV → 同期计算 → HTML、P
       expect(sheet?.getCell("G2").value).toBe(0.1);
       expect(sheet?.getCell("H2").value).toBe(2.5);
       expect(sheet?.getCell("I3").value).toBe(4);
+      expect(book.getWorksheet("门店概况-6")?.getCell("A2").value).toBe("商街末店");
       const docx = new AdmZip(await renderReport(html, "docx", signal, staticReportCsp));
       const xml = docx.readAsText("word/document.xml");
       expect(xml).toContain("取消合计");
       expect(xml).toContain("变化 +2.5 个百分点");
       expect(xml).toContain("助手建议：核对线上渠道。");
+      expect(xml).toContain("商街末店");
       expect(xml).toContain("<w:tbl>");
       expect(xml).toContain("<w:drawing>");
       const pdf = await renderReport(html, "pdf", signal, staticReportCsp);
@@ -283,6 +346,7 @@ it.skipIf(!existsSync(executablePath))("真实 CSV → 同期计算 → HTML、P
           for (const item of (await page.getTextContent()).items) if ("str" in item) text += item.str;
         }
         expect(text).toContain(title);
+        expect(text.replace(/\s+/g, "")).toContain("商街末店");
         expect(text.replace(/\s+/g, "")).toContain("变化+2.5个百分点");
         // PDF 提取器可能把“手”识别成同形的康熙部首，先归一化兼容字形。
         expect(text.normalize("NFKC").replace(/\s+/g, "")).toContain("助手建议:核对线上渠道。");

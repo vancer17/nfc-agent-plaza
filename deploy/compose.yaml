@@ -475,6 +475,9 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=256m
     cap_drop: [ALL]
+    # 为四个并发执行槽设置容器总量保护，独立于模型单次调用与回合进度。
+    cpus: 4.0
+    mem_limit: 2g
     pids_limit: 512
     security_opt:
       - no-new-privileges:true

@@ -9,7 +9,7 @@ import { workspaceKinds, workspaceMimes, type WorkspaceItem } from "@/domain/b1/
 import { ShopError } from "@/server/shops/http";
 import { shopDataRoot, withShopDb } from "@/server/shops/store";
 import { contextSchema } from "./chat-input";
-import type { Run } from "./chat-store";
+import { finish, type Run } from "./chat-store";
 import { parseDatasets, queryDataset, type DatasetKind, type DatasetResult } from "./dataset";
 import { extractDocument } from "./document-text";
 import { isGroupScope } from "./group-scope";
@@ -57,6 +57,22 @@ export function readFileMeta(db: DatabaseSync, run: Run, id: string): WorkspaceI
     AND sourceNoteId=? AND version>? AND (scope='shop' OR sessionId=?)`)
     .get(run.owner, run.scope, item.sourceNoteId, item.version, run.session)) throw denied;
   return item;
+}
+
+/** 续包包含之前的工具回执。复核所有选入、检索或实读的版本，失效后在同一事务内撤权并终止。 */
+export function checkContextFiles(db: DatabaseSync, run: Run): boolean {
+  const files = db.prepare("SELECT file,version FROM b1_run_context_files WHERE run=?");
+  try {
+    for (const row of files.iterate(run.id)) {
+      const current = readFileMeta(db, run, String(row.file));
+      if (current.version !== row.version) throw new ShopError(410, "本轮资料版本已变更。");
+    }
+    return true;
+  } catch (error) {
+    if (!(error instanceof ShopError)) throw error;
+    finish(db, run, { status: "failed", code: "source_unavailable", text: "本轮资料的版本或访问范围已变化，请核对后重新提问。" });
+    return false;
+  }
 }
 
 /** 仅在实际打开或处理指定文件时读取原件，查询页签不再传输整本工作簿。 */

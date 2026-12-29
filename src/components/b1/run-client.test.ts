@@ -123,6 +123,37 @@ it("提前结束或乱序到达的终态不能越过缺失内容，连续补齐�
   },
 );
 
+it("长诊断多次恢复后可以继续订阅，每次只接收上次进度之后的事件",
+  /** 用稳定的长连接隔开多次短暂断线，确认总时长和累计断线次数都不会截断正常回合。 */
+  async (): Promise<void> => {
+    vi.useFakeTimers();
+    let sequence = 0;
+    const request = vi.fn<typeof fetch>().mockImplementation(
+      /** 先建立连接，三十秒后才收到一条新进度，再模拟连接关闭。 */
+      async (): Promise<Response> => new Response(new ReadableStream({
+        /** 以测试时钟模拟网络耗时，最后一段连接返回终态。 */
+        start(controller: ReadableStreamDefaultController<Uint8Array>): void {
+          setTimeout(
+            /** 各次连接均推送下一条真实格式的业务帧。 */
+            (): void => {
+              const event = ++sequence === 7 ? { type: "done", text: "完成" } : { type: "delta", text: "核对中" };
+              controller.enqueue(new TextEncoder().encode("id: " + sequence + "\ndata: " + JSON.stringify(event) + "\n\n"));
+              controller.close();
+            }, 30_000,
+          );
+        },
+      }), { headers: { "Content-Type": "text/event-stream" } }),
+    );
+    vi.stubGlobal("fetch", request);
+    const apply = vi.fn();
+    const result = watchRun("/runs", run, new AbortController().signal, apply, vi.fn());
+    await vi.runAllTimersAsync();
+    await result;
+    expect(request.mock.calls.at(-1)?.[0]).toBe("/runs/t1/events?after=6");
+    expect(apply).toHaveBeenLastCalledWith({ type: "done", text: "完成" }, 7);
+  },
+);
+
 it("多次提前断流后停止自动续读，即使每次都有新进度也不会无限重试",
   /** 整个恢复预算内仅能重读原业务运行。 */
   async (): Promise<void> => {

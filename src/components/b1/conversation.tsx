@@ -1,12 +1,13 @@
 /** 门店经营诊断会话。只读执行进度、经营者答复和可核对的最终报告分别呈现。 */
 "use client";
 
-import { useCallback, useContext, useEffect, useId, useRef, useState, type MutableRefObject, type ReactElement, type ReactNode } from "react";
+import { memo, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type MutableRefObject, type ReactElement, type ReactNode } from "react";
 import { Answer } from "./answer";
 import { InputFiles } from "./turn-media";
 import { TurnSources } from "./turn-sources";
+import { useTurnPage } from "./turn-page";
 import { ArrowUpRight, ChartNoAxesCombined, ChevronRight, Database, NotebookPen, Square, Terminal } from "lucide-react";
-import { mergeChatSource, type B1Processor, type ChatEvent, type ClientRun } from "@/domain/b1/chat";
+import { mergeChatSources, type B1Processor, type ChatEvent, type ChatSource, type ClientRun } from "@/domain/b1/chat";
 import type { WorkspaceItem } from "@/domain/b1/workspace";
 import type { NoteProposal } from "@/domain/b1/operating-note";
 import type {ShopMapPin} from "@/domain/shops";
@@ -68,10 +69,32 @@ function progressTimeline(progress: ProgressEntry[]): TimelineItem[] {
   }
   return timeline;
 }
-/** 展示服务端公开的过程和已确认的终态，只依据业务码识别手动停止。 */
-function Process({turn,running,waiting}:{turn:Exchange;running:boolean;waiting:boolean}):ReactElement{
-  const phase=running?"正在分析":turn.errorCode==="user_stopped"?"已手动停止":turn.error?"分析已中断":waiting?"等待补充资料":"分析过程";
-  const timeline=progressTimeline(turn.progress);
+/** 分组计数来自全部可见步骤，分页切换保留序号及重复的同名操作。 */
+const ToolGroup = memo(
+  /** 展开连续的工具进度，运行中的末组随新增步骤更新。 */
+  function ToolGroup({ items, active }: { items: string[]; active: boolean }): ReactElement {
+    const { rows, offset, pager } = useTurnPage(items, "分析步骤分页", active);
+    return <details className={styles.toolGroup}>
+      <summary><Terminal size={14} aria-hidden/>
+        <span>{active ? "正在执行 " : "已执行 "}{items.length} 个分析步骤</span><ChevronRight size={14} aria-hidden/>
+      </summary>
+      {pager}
+      <ol start={offset + 1}>{rows.map(
+        /** 使用组内原始序号区分同名步骤。 */
+        (step: string, i: number): ReactElement => <li key={offset + i}>{step}</li>,
+      )}</ol>
+    </details>;
+  },
+);
+/** 展示服务端公开的过程和已确认的终态，连接暂时丢失时不推定任务已失败。 */
+function Process({turn,running,waiting,disconnected}:{
+  turn:Exchange;running:boolean;waiting:boolean;disconnected:boolean;
+}):ReactElement{
+  const phase=running?"正在分析":disconnected?"连接中断":turn.errorCode==="user_stopped"?"已手动停止":turn.error?"分析已中断":waiting?"等待补充资料":"分析过程";
+  const timeline=useMemo(
+    /** 仅在进度快照变化时重组时间线。 */
+    (): TimelineItem[] => progressTimeline(turn.progress), [turn.progress],
+  );
   return <details className={styles.steps} open={running}>
     <summary><ChevronRight size={15} aria-hidden/>{phase}{!running && turn.elapsedMs!==undefined && <span> · {duration(turn.elapsedMs)}</span>}</summary>
     {timeline.length ? <div className={styles.progressTimeline}>{timeline.map(
@@ -80,16 +103,7 @@ function Process({turn,running,waiting}:{turn:Exchange;running:boolean;waiting:b
         if (item.kind !== "tool") {
           return <p className={styles.stageProgress} key={index}>{item.text}</p>;
         }
-        const active = running && index === timeline.length - 1;
-        return <details className={styles.toolGroup} key={index}>
-          <summary><Terminal size={14} aria-hidden/>
-            <span>{active ? "正在执行 " : "已执行 "}{item.items.length} 个分析步骤</span><ChevronRight size={14} aria-hidden/>
-          </summary>
-          <ol>{item.items.map(
-            /** 同名操作也逐条保留。 */
-            (step: string, i: number): ReactElement => <li key={i}>{step}</li>,
-          )}</ol>
-        </details>;
+        return <ToolGroup key={index} items={item.items} active={running && index === timeline.length - 1}/>;
       },
     )}</div> : running && !turn.answer && <p role="status">正在提交问题…</p>}
   </details>;
@@ -176,7 +190,11 @@ export function Conversation(props:Props):ReactElement {
     if(!enabled || (connectionRef.current && !connectionRef.current.signal.aborted))return false;
     const active=new AbortController();
     localConnection.current=active;connectionRef.current=active;
-    setBusy(true);setStopping(false);setActiveRun(undefined);setUnconfirmed(undefined);follow.current=true;
+    if(!saved?.runId || saved.runId!==activeRun?.runId){
+      setActiveRun(undefined);
+      setStopping(false);
+    }
+    setBusy(true);setUnconfirmed(undefined);follow.current=true;
     setRejected(undefined);
     let sessionId=thread.sessionId,admitted=false,finished=false,wasFailure=false,uncertain=false,userStopped=false;
     const submission: Submission = saved ? { ...saved } : {
@@ -211,7 +229,7 @@ export function Conversation(props:Props):ReactElement {
       noteProposals: prior?.noteProposals, supplement: prior?.supplement, report: prior?.report,
       runId: submission.runId,
       question: input?.message ?? prior?.question ?? resume?.question ?? "",
-      answer: prior?.answer ?? "", progress: prior?.progress.slice() ?? [], sources: prior?.sources,
+      answer: prior?.answer ?? "", progress: prior?.progress ?? [], sources: prior?.sources,
       requestId: submission.requestId, skipped: input?.skip ?? prior?.skipped,
       attachmentsOnly: input?.attachmentsOnly ?? prior?.attachmentsOnly,
       workspaceFiles: input?.workspaceFiles ?? prior?.workspaceFiles,
@@ -223,9 +241,22 @@ export function Conversation(props:Props):ReactElement {
     let started=Date.now();
     /** 每次异步恢复后确认订阅仍属于当前页面。 */
     const current = (): boolean => !active.signal.aborted && connectionRef.current === active;
-    /** 以新数组呈现本次变化，切换页面后不再写入。 */
+    const steps: ProgressEntry[] = [];
+    const sources: ChatSource[] = [];
+    let scheduled: ReturnType<typeof setTimeout> | undefined;
+    /** 同批回放只更新一次视图，保留未变化的进度与来源快照供列表复用。 */
     const show = (): void => {
-      if (current()) setThread({ asOf, sessionId, turns: [...previous, { ...turn, progress: turn.progress.slice() }] });
+      scheduled = undefined;
+      if (!current()) return;
+      if (steps.length) {
+        turn.progress = turn.progress.concat(steps);
+        steps.length = 0;
+      }
+      if (sources.length) {
+        turn.sources = mergeChatSources(turn.sources, sources);
+        sources.length = 0;
+      }
+      setThread({ asOf, sessionId, turns: [...previous, { ...turn }] });
     };
     /** 只为本次订阅展示网络和对账进度。 */
     const notice = (text: string): void => { if (current()) setConnectionNotice(text); };
@@ -233,7 +264,9 @@ export function Conversation(props:Props):ReactElement {
     function assign(run:ClientRun):void {
       if (submission.draftId) fileDraft.release(submission.draftId);
       turn.draftId = undefined;
-      admitted=true;setActiveRun(run);sessionId=run.sessionId;turn.runId=run.runId;
+      admitted=true;sessionId=run.sessionId;turn.runId=run.runId;
+      // 查询回执可能已经到达终态，回放历史消息时不再提供停止入口。
+      setActiveRun(run.status==="accepted" || run.status==="running" || run.status==="stopping" ? run : undefined);
       if(run.status==="stopping")setStopping(true);
       if(run.createdAt && Number.isFinite(Date.parse(run.createdAt)))started=Date.parse(run.createdAt);
       turn.question = run.question;
@@ -305,11 +338,12 @@ export function Conversation(props:Props):ReactElement {
           case "progress":
             if(event.text){
               const entry: ProgressEntry = { kind: event.kind, text: event.text };
-              if(entry.kind==="tool"||turn.progress.at(-1)?.text!==entry.text)turn.progress.push(entry);
+              const previousStep = steps.at(-1) ?? turn.progress.at(-1);
+              if(entry.kind==="tool"||previousStep?.text!==entry.text)steps.push(entry);
             }
             break;
           case "source":
-            turn.sources = mergeChatSource(turn.sources, event.source);
+            sources.push(event.source);
             break;
           case "evidence":turn.fieldEvidence=[...(turn.fieldEvidence??[]),event.evidence];break;
           case "delta":turn.answer+=event.text;break;
@@ -338,7 +372,7 @@ export function Conversation(props:Props):ReactElement {
           }
         }
         cursor = sequence;
-        show();
+        scheduled ??= setTimeout(show, 0);
       },notice,cursor);
       return finished && !wasFailure;
     }catch(error){
@@ -351,6 +385,7 @@ export function Conversation(props:Props):ReactElement {
       wasFailure=true;
       return false;
     }finally{
+      clearTimeout(scheduled);
       if(current()){
         if(!uncertain)turn.elapsedMs=Math.max(0,Date.now()-started);
         if(finished && (!wasFailure||userStopped))clearComposer(draftToClear);
@@ -359,7 +394,8 @@ export function Conversation(props:Props):ReactElement {
           if(sessionId)putSubmission(submissionKey(storage,sessionId),null);
         }
         show();connectionRef.current=null;localConnection.current=null;
-        setBusy(false);setActiveRun(undefined);setStopping(false);setConnectionNotice("");
+        if(!uncertain)setActiveRun(undefined);
+        setBusy(false);setStopping(false);setConnectionNotice("");
         if(sessionId&&!uncertain)onThread(sessionId,previous[0]?.question||turn.question,
           wasFailure?(question&&!admitted?"waiting":"interrupted"):turn.clarification?"waiting":"done");
       }
@@ -369,17 +405,30 @@ export function Conversation(props:Props):ReactElement {
     if(!input.message.trim() || navigating || !enabled)return false;
     return execute(input);
   }
-  /** 停止仅发出请求，直到订阅确认终态前保留等待状态。 */
+  /** 只停止已受理的运行。断流时仍可请求停止，随后按原游标核对终态。 */
   async function stop():Promise<void>{
-    const connection = localConnection.current;
-    if(!activeRun || !connection || stopping)return;
+    if(!activeRun || stopping || navigating || (!localConnection.current && !unconfirmed))return;
+    const connection = localConnection.current ?? new AbortController();
+    if(unconfirmed){
+      if(connectionRef.current || unconfirmed.submission.runId!==activeRun.runId)return;
+      localConnection.current=connection;
+      connectionRef.current=connection;
+    }
     setStopping(true);
-    try {await requestRunStop(base,activeRun.runId);}
-    catch(error){
-      if(localConnection.current === connection){
+    try {
+      await requestRunStop(base,activeRun.runId);
+    } catch(error){
+      if(!connection.signal.aborted && localConnection.current===connection){
         setStopping(false);setConnectionNotice(error instanceof Error?error.message:"停止请求未确认，请重试。");
       }
+      return;
+    } finally {
+      if(unconfirmed && connectionRef.current===connection){
+        connectionRef.current=null;
+        localConnection.current=null;
+      }
     }
+    if(unconfirmed && !connection.signal.aborted)await execute(undefined,unconfirmed.submission,undefined,unconfirmed.after);
   }
   const modeAtMount=useRef(mode);
   useEffect(
@@ -462,6 +511,7 @@ export function Conversation(props:Props):ReactElement {
         /** 在同一视图呈现历史和正在订阅的轮次，操作只依赖业务回执。 */
         (turn:Exchange,i:number):ReactElement=>{
         const running=busy && i===thread.turns.length-1;
+        const disconnected=Boolean(unconfirmed && turn.requestId===unconfirmed.submission.requestId);
         const hasFiles = !!shopId && Boolean(turn.workspaceFileIds?.length);
         const showQuestion=turn.question && !(hasFiles && turn.attachmentsOnly);
         return <article className={styles.exchange} key={i} id={turn.turnId?"b1-turn-"+turn.turnId:undefined}>
@@ -478,7 +528,8 @@ export function Conversation(props:Props):ReactElement {
             {shopId && turn.supplement && <SupplementCard supplement={turn.supplement} period={period} asOf={asOf}/>}
           </div>}
           <div className={styles.reply}><div className={styles.author}><ChartNoAxesCombined size={15} aria-hidden/>经营分析助手</div>
-            {(running || turn.errorCode || turn.progress.length>0 || turn.elapsedMs!==undefined) && <Process turn={turn} running={running} waiting={Boolean(question && turn===completed)}/>}
+            {(running || disconnected || turn.errorCode || turn.progress.length>0 || turn.elapsedMs!==undefined) &&
+              <Process turn={turn} running={running} waiting={Boolean(question && turn===completed)} disconnected={disconnected}/>}
             {turn.clarification?<div className={styles.pending}><strong>{turn.answer}</strong>
               {turn.clarification.questions.map((q,j)=><div key={j}>{q!==turn.answer && <p>{q}</p>}{turn.clarification?.descriptions?.[j] && <p>{turn.clarification.descriptions[j]}</p>}</div>)}</div>
               : turn.answer && <Answer text={turn.answer}/>}
@@ -487,7 +538,7 @@ export function Conversation(props:Props):ReactElement {
             {turn.report && !running && !turn.error && !turn.answer.trim() &&
               <p role="alert" className={styles.error}>本轮答复未完成，可单独查看报告。</p>}
             {shopId && thread.sessionId && !running && turn.errorCode !== "user_stopped" && turn.evidenceScope === "store" &&
-              !turn.skipped && !turn.attachmentsOnly && !(unconfirmed && turn.requestId === unconfirmed.submission.requestId) &&
+              !turn.skipped && !turn.attachmentsOnly && !disconnected &&
               turn.noteProposals?.map(
                 /** 仅在本店终态后处理待确认提案，提案失败不影响分析和报告。 */
                 (proposal: NoteProposal): ReactElement | null => thread.sessionId ? <OperatingNoteCard
@@ -514,18 +565,17 @@ export function Conversation(props:Props):ReactElement {
     {enabled && expired && <p className={styles.statusNote}>上次补数已超时，可重新发送经营问题。</p>}
     {connectionNotice&&<p className={styles.statusNote} role="status">{connectionNotice}</p>}
     {recoveryFailed && mode==="running"&&!busy && <p className={styles.statusNote}>暂时无法确认诊断进度。<button type="button" onClick={onReload}>刷新进度</button></p>}
-    {!enabled?<InactiveComposer allShops={!shopId}/>:unconfirmed?<div className={styles.runningBar}>
-      <button type="button" disabled={navigating} onClick={
+    {!enabled?<InactiveComposer allShops={!shopId}/>:(unconfirmed || busy)?<div className={styles.runningBar}>
+      {!!activeRun?.imageFileIds?.length && <small>停止诊断会撤回本问图片授权，已发送的内容无法追回。</small>}
+      {unconfirmed && <button type="button" disabled={navigating || stopping} onClick={
         /** 继续已确认的运行，携带页面最后实际应用的序号。 */
         ():void=>void execute(undefined,unconfirmed.submission,undefined,unconfirmed.after)
-      }>重新连接</button>
-    </div>:(busy || mode!=="running") && (busy?<div className={styles.runningBar}>
-      {!!activeRun?.imageFileIds?.length && <small>停止诊断会撤回本问图片授权，已发送的内容无法追回。</small>}
-      <button type="button" disabled={!activeRun || stopping} onClick={
+      }>重新连接</button>}
+      {(!unconfirmed || activeRun) && <button type="button" disabled={!activeRun || stopping || navigating} onClick={
         /** 使用同一停止入口撤回本次运行的图片授权，等待服务端确认。 */
         (): void => void stop()
-      }><Square size={14} aria-hidden/>{stopping?"正在停止诊断…":"停止诊断"}</button>
-    </div>:
+      }><Square size={14} aria-hidden/>{stopping?"正在停止诊断…":"停止诊断"}</button>}
+    </div>:mode!=="running" && (
       awaitingFiles ? <p role="status" className={styles.statusNote}>请先在上条消息中核对附件，读取失败时可重新读取。</p> :
       <ReplyComposer formId={formId} key={composerKey} storageKey={composerKey} question={question} hasThread={hasTurns}
         getLocation={fileDraft.getLocation} processor={processor} inheritedIds={inheritedIds} reselectRef={reselectRef}
