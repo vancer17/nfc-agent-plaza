@@ -141,12 +141,12 @@ export function Conversation(props:Props):ReactElement {
     const timer=window.setTimeout(()=>onExpire.current(),Math.max(remaining,0));return ()=>window.clearTimeout(timer);
   },[pending]);
   const formId = useId();
+  const reselectRef = useRef<((files: FileRef[]) => void) | null>(null);
   const keyBase="b1:composer:v2:"+storage+":"+(thread.sessionId||draftKey)+":";
   const composerKey=keyBase+(question?.id||"message");
   const base=chatEndpoint(props,"runs");
   const localConnection=useRef<AbortController|null>(null);
-  const activeRun=useRef<ClientRun|null>(null);
-  const [runId,setRunId]=useState("");
+  const [activeRun, setActiveRun] = useState<ClientRun>();
   const [connectionNotice,setConnectionNotice]=useState("");
   // 游标只与本页内已应用的内容配对，刷新后由服务端历史和完整回放恢复。
   const [unconfirmed,setUnconfirmed]=useState<{ submission: Submission; after: number }>();
@@ -155,15 +155,28 @@ export function Conversation(props:Props):ReactElement {
   const [stopping,setStopping]=useState(false);
   const [recoveryFailed,setRecoveryFailed]=useState(false);
   const recoveryCallback=useRef<()=>void>(()=>{});
-  useEffect(()=>{
-    if(follow.current && pane.current)pane.current.scrollTop=pane.current.scrollHeight;
-  },[thread]);
+  /** 用户在底部时跟随新增正文。异步恢复附件也可能改变对话区可见高度。 */
+  function followLatest(): void {
+    if (follow.current && pane.current) pane.current.scrollTop = pane.current.scrollHeight;
+  }
+  useEffect(followLatest, [thread]);
+  const hasTurns = Boolean(thread.turns.length);
+  useEffect(
+    /** 追问输入区变高后仍能看到回答，向上翻阅历史时不抢滚动位置。 */
+    (): (() => void) | undefined => {
+      if (!pane.current || typeof ResizeObserver === "undefined") return;
+      const observer = new ResizeObserver(followLatest);
+      observer.observe(pane.current);
+      /** 切换到空会话或卸载时解除当前记录区的观察。 */
+      return (): void => observer.disconnect();
+    }, [hasTurns],
+  );
   /** 绑定一次提交或恢复操作。仅有新输入才能提交，已有编号只可查询和订阅。 */
   async function execute(input?:UserInput,saved?:Submission,resume?:ClientRun,after:number=0):Promise<boolean> {
     if(!enabled || (connectionRef.current && !connectionRef.current.signal.aborted))return false;
     const active=new AbortController();
-    localConnection.current=active;connectionRef.current=active;activeRun.current=null;
-    setBusy(true);setStopping(false);setRunId("");setUnconfirmed(undefined);follow.current=true;
+    localConnection.current=active;connectionRef.current=active;
+    setBusy(true);setStopping(false);setActiveRun(undefined);setUnconfirmed(undefined);follow.current=true;
     setRejected(undefined);
     let sessionId=thread.sessionId,admitted=false,finished=false,wasFailure=false,uncertain=false,userStopped=false;
     const submission: Submission = saved ? { ...saved } : {
@@ -184,7 +197,8 @@ export function Conversation(props:Props):ReactElement {
       responses: input.responses, clarificationId: input.clarificationId, skip: input.skip,
       ...(shopId ? {
         draftId: submission.draftId, confirmedGoal: input.confirmedGoal,
-        workspaceFileIds: input.workspaceFileIds, attachmentsOnly: input.attachmentsOnly, location: input.location,
+        workspaceFileIds: input.workspaceFileIds, imageFileIds: input.imageFileIds,
+        attachmentsOnly: input.attachmentsOnly, location: input.location,
         supplement: input.supplement, captureText: input.captureText,
       } : {}),
     });
@@ -219,7 +233,7 @@ export function Conversation(props:Props):ReactElement {
     function assign(run:ClientRun):void {
       if (submission.draftId) fileDraft.release(submission.draftId);
       turn.draftId = undefined;
-      admitted=true;activeRun.current=run;setRunId(run.runId);sessionId=run.sessionId;turn.runId=run.runId;
+      admitted=true;setActiveRun(run);sessionId=run.sessionId;turn.runId=run.runId;
       if(run.status==="stopping")setStopping(true);
       if(run.createdAt && Number.isFinite(Date.parse(run.createdAt)))started=Date.parse(run.createdAt);
       turn.question = run.question;
@@ -344,8 +358,8 @@ export function Conversation(props:Props):ReactElement {
           putSubmission(scopeKey,null);
           if(sessionId)putSubmission(submissionKey(storage,sessionId),null);
         }
-        show();connectionRef.current=null;localConnection.current=null;activeRun.current=null;
-        setBusy(false);setRunId("");setStopping(false);setConnectionNotice("");
+        show();connectionRef.current=null;localConnection.current=null;
+        setBusy(false);setActiveRun(undefined);setStopping(false);setConnectionNotice("");
         if(sessionId&&!uncertain)onThread(sessionId,previous[0]?.question||turn.question,
           wasFailure?(question&&!admitted?"waiting":"interrupted"):turn.clarification?"waiting":"done");
       }
@@ -357,12 +371,12 @@ export function Conversation(props:Props):ReactElement {
   }
   /** 停止仅发出请求，直到订阅确认终态前保留等待状态。 */
   async function stop():Promise<void>{
-    const run=activeRun.current;
-    if(!run || stopping)return;
+    const connection = localConnection.current;
+    if(!activeRun || !connection || stopping)return;
     setStopping(true);
-    try {await requestRunStop(base,run.runId);}
+    try {await requestRunStop(base,activeRun.runId);}
     catch(error){
-      if(activeRun.current?.runId===run.runId){
+      if(localConnection.current === connection){
         setStopping(false);setConnectionNotice(error instanceof Error?error.message:"停止请求未确认，请重试。");
       }
     }
@@ -456,6 +470,9 @@ export function Conversation(props:Props):ReactElement {
             {hasFiles && (turn.draftId ? <small>待确认附件 · {turn.workspaceFileIds?.length} 份</small> :
               <InputFiles shopId={shopId} location={thread.sessionId ? { sessionId: thread.sessionId } : {}}
                 ids={turn.workspaceFileIds} files={turn.workspaceFiles} active={running}
+                onReselect={enabled && processor && !busy && !unconfirmed && mode !== "running" && !awaitingFiles && !navigating ?
+                  /** 只向当前输入框追加图片，用户逐张重新授权后再发起新的运行。 */
+                  (files: FileRef[]): void => reselectRef.current?.(files) : undefined}
                 onResolved={question && turn === completed ? resolveFiles : undefined}/>)}
             {showQuestion&&<div className={styles.user}>{turn.question}</div>}
             {shopId && turn.supplement && <SupplementCard supplement={turn.supplement} period={period} asOf={asOf}/>}
@@ -467,6 +484,8 @@ export function Conversation(props:Props):ReactElement {
               : turn.answer && <Answer text={turn.answer}/>}
             {shopId && thread.sessionId && turn.turnId && turn.report && !running && <ReportCard key={turn.turnId}
               report={turn.report} answer={turn.answer} shopId={shopId} sessionId={thread.sessionId} turnId={turn.turnId}/>}
+            {turn.report && !running && !turn.error && !turn.answer.trim() &&
+              <p role="alert" className={styles.error}>本轮答复未完成，可单独查看报告。</p>}
             {shopId && thread.sessionId && !running && turn.errorCode !== "user_stopped" && turn.evidenceScope === "store" &&
               !turn.skipped && !turn.attachmentsOnly && !(unconfirmed && turn.requestId === unconfirmed.submission.requestId) &&
               turn.noteProposals?.map(
@@ -500,10 +519,16 @@ export function Conversation(props:Props):ReactElement {
         /** 继续已确认的运行，携带页面最后实际应用的序号。 */
         ():void=>void execute(undefined,unconfirmed.submission,undefined,unconfirmed.after)
       }>重新连接</button>
-    </div>:(busy || mode!=="running") && (busy?<div className={styles.runningBar}><button type="button" disabled={!runId || stopping} onClick={()=>void stop()}><Square size={14} aria-hidden/>{stopping?"正在停止诊断…":"停止诊断"}</button></div>:
+    </div>:(busy || mode!=="running") && (busy?<div className={styles.runningBar}>
+      {!!activeRun?.imageFileIds?.length && <small>停止诊断会撤回本问图片授权，已发送的内容无法追回。</small>}
+      <button type="button" disabled={!activeRun || stopping} onClick={
+        /** 使用同一停止入口撤回本次运行的图片授权，等待服务端确认。 */
+        (): void => void stop()
+      }><Square size={14} aria-hidden/>{stopping?"正在停止诊断…":"停止诊断"}</button>
+    </div>:
       awaitingFiles ? <p role="status" className={styles.statusNote}>请先在上条消息中核对附件，读取失败时可重新读取。</p> :
-      <ReplyComposer formId={formId} key={composerKey} storageKey={composerKey} question={question} hasThread={Boolean(thread.turns.length)}
-        getLocation={fileDraft.getLocation} processor={processor} inheritedIds={inheritedIds}
+      <ReplyComposer formId={formId} key={composerKey} storageKey={composerKey} question={question} hasThread={hasTurns}
+        getLocation={fileDraft.getLocation} processor={processor} inheritedIds={inheritedIds} reselectRef={reselectRef}
         inheritedFiles={resolved?.id === questionId ? resolved?.items : undefined}
         shopId={shopId} shopName={shopName} mapPin={mapPin} period={period} asOf={asOf} sessionId={thread.sessionId}
         rejected={rejected?.key === composerKey ? rejected : undefined}

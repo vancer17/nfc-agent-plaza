@@ -2,13 +2,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import type { ChatReport } from "@/domain/b1/chat";
+import { reportDownloads, type ChatReport } from "@/domain/b1/chat";
 import { workspaceMimes } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
 import { withShopDb } from "@/server/shops/store";
 import { exchange, readRun, writeChat, type Run } from "./chat-store";
 import { currentScope, isGroupScope } from "./group-scope";
-import { generateReport, reportSchema, type ReportInput, type ReportSource } from "./report-generate";
+import { generateReport, reportLayout, reportSchema, type ReportInput, type ReportLayout, type ReportSource } from "./report-generate";
 import { checkReceipt, citeSources } from "./run-results";
 import { authorizedRun } from "./run-snapshot";
 import { insertWorkspaceItem, workspaceBytesIn, workspaceSchema } from "./workspace-store";
@@ -17,8 +17,16 @@ import { insertWorkspaceItem, workspaceBytesIn, workspaceSchema } from "./worksp
 interface Address { owner: string; shop: string; sessionId: string; turnId: string }
 /** 仅对已登记的两类原件开放读取。PDF 与 Word 都从同一份 HTML 离线导出。 */
 type Format = "html" | "xlsx";
+const recipeSchema = reportSchema.extend({ layout: z.literal(reportLayout).optional() });
+
+/** 配方版式独立于同名报告的版本号。未登记版式的原件按首版修复，不将版式作为工具参数。 */
+function readRecipe(raw: string): { input: ReportInput; layout: ReportLayout } {
+  const { layout = 1, ...input } = recipeSchema.parse(JSON.parse(raw));
+  return { input, layout };
+}
+
 const registration = z.object({
-  recipe: z.string(), version: z.int().positive(), summary: z.string(), html_id: z.uuid(), html_digest: z.string(),
+  recipe: z.string().transform(readRecipe), version: z.int().positive(), summary: z.string(), html_id: z.uuid(), html_digest: z.string(),
   workbook_id: z.uuid().nullable(), workbook_digest: z.string().nullable(),
 });
 /** 取自业务登记表的不可变生成配方与原件身份，未请求明细与明细待恢复分别表示。 */
@@ -56,7 +64,7 @@ function registered(db: DatabaseSync, runId: string): Registration | null {
 export function projectReport(db: DatabaseSync, runId: string): ChatReport | null {
   const record = registered(db, runId);
   if (!record) return null;
-  const { title } = reportSchema.parse(JSON.parse(record.recipe));
+  const { title } = record.recipe.input;
   const available = db.prepare(`SELECT 1 FROM b1_workspace_items i JOIN b1_workspace_blobs b ON b.digest=i.digest
     JOIN b1_runs r ON r.owner=i.owner AND r.scope=i.shop AND r.session=i.sessionId AND r.turn_id=i.turnId
     WHERE r.id=? AND i.id=? AND i.digest=? AND i.version=? AND i.kind='result' AND length(b.bytes)=i.size`);
@@ -93,12 +101,20 @@ function updateTurn(db: DatabaseSync, run: Run): ChatReport {
 /** 重放只返回经复核的原登记。调用参数和已登记配方不一致时禁止替换本轮报告。 */
 export function reportReceipt(db: DatabaseSync, run: Run, input: ReportInput): string {
   const record = registered(db, run.id);
-  if (!record || record.recipe !== JSON.stringify(input)) throw new ShopError(409, "本轮已有一份主报告，请新开一轮生成其他版本。");
+  if (!record || JSON.stringify(record.recipe.input) !== JSON.stringify(input)) {
+    throw new ShopError(409, "本轮已有一份主报告，请新开一轮生成其他版本。");
+  }
   const ids = [];
   for (const source of sources(db, run, input)) ids.push(source.id);
   const report = projectReport(db, run.id);
-  return JSON.stringify({ reportId: record.html_id, version: record.version, resultIds: ids,
-    summary: record.summary, html: report?.html, excel: report?.excel, missing: report?.missing });
+  if (!report) throw new ShopError(409, "本轮报告尚未登记。");
+  return JSON.stringify({
+    reportId: record.html_id, version: record.version, resultIds: ids, summary: record.summary,
+    preview: report.html, missing: report.missing, downloads: reportDownloads(report).map(
+      /** 模型只需知道经营者能在报告卡选择哪些格式。 */
+      (download: { name: string }): string => download.name,
+    ),
+  });
 }
 
 /** 在有效工具授权下核验回执，等待离线生成后交给工具事务一次性发布引用、原件、版本与回执。 */
@@ -131,8 +147,9 @@ export async function prepareReport(
     const workbookId = output.workbook || output.workbookMissing ? randomUUID() : null;
     storeFile(db, run, input, version, "html", htmlId, output.html);
     if (workbookId && output.workbook) storeFile(db, run, input, version, "xlsx", workbookId, output.workbook);
+    const recipe = JSON.stringify({ ...input, layout: reportLayout });
     db.prepare(`INSERT INTO b1_run_reports(run,recipe,version,summary,html_id,html_digest,workbook_id,workbook_digest)
-      VALUES(?,?,?,?,?,?,?,?)`).run(run.id, JSON.stringify(input), version, output.summary, htmlId, htmlDigest, workbookId, workbookDigest);
+      VALUES(?,?,?,?,?,?,?,?)`).run(run.id, recipe, version, output.summary, htmlId, htmlDigest, workbookId, workbookDigest);
     updateTurn(db, run);
     return reportReceipt(db, run, input);
   };
@@ -151,20 +168,21 @@ function ownedRun(db: DatabaseSync, address: Address): Run | null {
 export async function repairReport(address: Address, signal: AbortSignal): Promise<ChatReport> {
   const plan = withShopDb(
     /** 已齐全时幂等返回。缺件时仅在原轮次结束后核对固定回执。 */
-    (db: DatabaseSync): { report: ChatReport; input: ReportInput; selected?: ReportSource[] } => {
+    (db: DatabaseSync): { report: ChatReport; recipe: Registration["recipe"]; selected?: ReportSource[] } => {
       workspaceSchema(db);
       const run = ownedRun(db, address);
       const record = run && registered(db, run.id);
       const report = run && projectReport(db, run.id);
       if (!run || !record || !report) throw new ShopError(404, "当前会话没有可恢复的报告。");
-      const input = reportSchema.parse(JSON.parse(record.recipe));
-      if (!report.missing?.length) return { report, input };
+      const { recipe } = record;
+      if (!report.missing?.length) return { report, recipe };
       if (["accepted", "running", "stopping"].includes(run.status)) throw new ShopError(409, "请在本轮结束后补齐报告。");
-      return { report, input, selected: sources(db, run, input, true) };
+      return { report, recipe, selected: sources(db, run, recipe.input, true) };
     },
   );
   if (!plan.selected) return plan.report;
-  const output = await generateReport(plan.input, plan.selected, signal);
+  const { input, layout } = plan.recipe;
+  const output = await generateReport(input, plan.selected, signal, layout);
   signal.throwIfAborted();
   return writeChat(
     /** 再次检查归属和原始内容。只修复仍然缺失的格式，无法复现原文时保留已有下载。 */
@@ -172,16 +190,16 @@ export async function repairReport(address: Address, signal: AbortSignal): Promi
       const run = ownedRun(db, address);
       const record = run && registered(db, run.id);
       if (!run || !record || record.html_id !== plan.report.artifactId) throw new ShopError(410, "原报告已失效。");
-      sources(db, run, plan.input, true);
+      sources(db, run, input, true);
       const missing = projectReport(db, run.id)?.missing ?? [];
       if (missing.includes("html")) {
         if (checksum(output.html) !== record.html_digest) throw new ShopError(409, "无法复现原报告，未覆盖该版本。");
-        storeFile(db, run, plan.input, record.version, "html", record.html_id, output.html);
+        storeFile(db, run, input, record.version, "html", record.html_id, output.html);
       }
       if (missing.includes("xlsx") && record.workbook_id && output.workbook) {
         const digest = checksum(output.workbook);
         if (record.workbook_digest && digest !== record.workbook_digest) throw new ShopError(409, "无法复现原明细，未覆盖该版本。");
-        storeFile(db, run, plan.input, record.version, "xlsx", record.workbook_id, output.workbook);
+        storeFile(db, run, input, record.version, "xlsx", record.workbook_id, output.workbook);
         db.prepare("UPDATE b1_run_reports SET workbook_digest=? WHERE run=?").run(digest, run.id);
       }
       return updateTurn(db, run);

@@ -11,9 +11,9 @@ import { datasetRef, fileRef, readFileMeta, type FileRef, type Material } from "
 
 /** 缓存与归档共用口径版本。新版提供实际填报区间与北京时间，避免命中旧的门店可用性回执。 */
 export const analysisRevision = 3;
-/** 模型只能引用本轮工具返回过的实读文件或有效计算结果。 */
+/** 模型只能引用本轮实读文件、确认送达的图片或有效计算结果。 */
 export const citeSchema = z.strictObject({
-  ids: z.array(z.uuid()).min(1).max(executionLimits.tools).describe("支撑本次回答的 resultId 或已读取正文的文件版本 id。"),
+  ids: z.array(z.uuid()).min(1).max(executionLimits.tools).describe("支撑本次回答的 resultId、已读取正文或随附图片的文件版本 id。"),
 });
 
 /** 校验回执与本轮文件和页签的绑定。缓存中的数据不能延长原件授权。 */
@@ -84,15 +84,15 @@ export function citeSources(db: DatabaseSync, run: Run, ids: readonly string[]):
 /** 将目录查询转换为有限的模型回执，逐项复核实际可见版本，排除预览链接和内部来源。 */
 export function searchResult(db: DatabaseSync, run: Run, ids: readonly string[]): string {
   const sourceRefs = [], items = [];
-  const known = new Set<string>();
-  for (const source of exchange(run).sources ?? []) {
-    if (source.stage !== "provided") known.add(source.id);
-  }
+  const known = new Map<string, ChatSource>();
+  for (const source of exchange(run).sources ?? []) known.set(source.id, source);
   for (const id of ids.slice(0, 10)) {
     const { title, version, kind, mime, size } = readFileMeta(db, run, id);
     sourceRefs.push({ fileId: id, version });
     items.push({ id, title, version, kind, mime, size });
-    if (!known.has(id)) publish(db, run, { type: "source", source: {
+    const prior = known.get(id);
+    if (prior && prior.stage !== "provided") continue;
+    publish(db, run, { type: "source", source: prior?.imageStatus ? { ...prior, stage: "searched" } : {
       id, fileId: id, version, fileName: title, name: "经营资料", stage: "searched", summary: "已在资料目录中找到，尚未读取原件。",
     } });
   }

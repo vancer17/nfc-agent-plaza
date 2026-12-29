@@ -48,6 +48,7 @@ it("只接收本轮回执，不接受数字、网址、代码、图表数据、�
       { values: [5] }, { chart: "script" }, { note: "https://example.test" }, { note: "增长999%" }, { note: "<script>" },
     ]) expect(reportSchema.safeParse({ title, sections: [{ ...part, ...section }] }).success).toBe(false);
     expect(reportSchema.safeParse({ title: "随意替代100", sections: [part] }).success).toBe(false);
+    expect(reportSchema.safeParse({ title, sections: [part], layout: 1 }).success).toBe(false);
     expect(reportSchema.safeParse({ title, sections: [part, part] }).success).toBe(false);
     const input = { title, sections: [part] };
     await expect(generateReport(input, [], signal)).rejects.toThrow("本轮");
@@ -99,6 +100,35 @@ it("经营记录按真实行集分表，隔离 HTML、公式和内部标识，�
     expect(book.getWorksheet("评价任务")?.getCell("D2").value).toBeNull();
     const repaired = await generateReport(input, [record], signal);
     expect(report.workbook.equals(repaired.workbook ?? Buffer.alloc(0))).toBe(true);
+  },
+);
+
+it("助手建议单独标注，不改变核算摘要、核算列和原始明细",
+  /** 同一回执分别生成有无建议的报告，核实模型文字不能转为核算事实。 */
+  async (): Promise<void> => {
+    const record = source("get_store_overview", { 门店: [{ 门店: "示例门店", 业态: "餐饮" }] });
+    const note = "客流翻倍，建议增设收银台。";
+    const resultId = record.id;
+    const plain = await generateReport({ title, sections: [{ resultId }] }, [record], signal);
+    const input = { title, sections: [{ resultId, note }] };
+    const report = await generateReport(input, [record], signal);
+    expect(report.summary).toBe(plain.summary);
+    expect(report.summary).not.toContain(note);
+    expect(report.html.toString()).toContain('<p class="note">助手建议：' + note + "</p>");
+    if (!report.workbook) throw new Error("缺少明细工作簿");
+    const book = new ExcelJS.Workbook();
+    await book.xlsx.load(new Uint8Array(report.workbook).buffer);
+    const sheet = book.getWorksheet("报告摘要");
+    expect(sheet?.getCell("E1").value).toBe("助手建议");
+    expect(sheet?.getCell("E2").value).toBe(note);
+    expect(String(sheet?.getCell("B2").value)).not.toContain(note);
+    expect(book.getWorksheet("门店概况")?.getCell("A2").value).toBe("示例门店");
+    const original = await generateReport(input, [record], signal, 1);
+    expect(original.html.toString()).toContain('<p class="note">' + note + "</p>");
+    if (!original.workbook) throw new Error("缺少原版工作簿");
+    const archived = new ExcelJS.Workbook();
+    await archived.xlsx.load(new Uint8Array(original.workbook).buffer);
+    expect(archived.getWorksheet("报告摘要")?.getCell("E1").value).toBe("建议");
   },
 );
 
@@ -220,13 +250,13 @@ it.skipIf(!existsSync(executablePath))("真实 CSV → 同期计算 → HTML、P
     vi.stubEnv("B1_REPORT_CHROMIUM", executablePath);
     try {
       const result = await bookings();
-      const input: ReportInput = { title, sections: [{ resultId: result.id, chart: "bar", note: "建议核对线上渠道。" }] };
+      const input: ReportInput = { title, sections: [{ resultId: result.id, chart: "bar", note: "核对线上渠道。" }] };
       const report = await generateReport(input, [result], signal);
       const html = report.html.toString();
       expect(html).toContain("<svg");
       expect(html).not.toContain("<script");
       expect(report.summary).toContain("6/80（7.5%） → 10/100（10%），变化 +2.5 个百分点");
-      expect(report.summary).toContain("建议核对线上渠道。");
+      expect(report.summary).not.toContain("核对线上渠道。");
       if (!report.workbook) throw new Error("未生成可用工作簿");
       const book = new ExcelJS.Workbook();
       await book.xlsx.load(new Uint8Array(report.workbook).buffer);
@@ -239,6 +269,7 @@ it.skipIf(!existsSync(executablePath))("真实 CSV → 同期计算 → HTML、P
       const xml = docx.readAsText("word/document.xml");
       expect(xml).toContain("取消合计");
       expect(xml).toContain("变化 +2.5 个百分点");
+      expect(xml).toContain("助手建议：核对线上渠道。");
       expect(xml).toContain("<w:tbl>");
       expect(xml).toContain("<w:drawing>");
       const pdf = await renderReport(html, "pdf", signal, staticReportCsp);
@@ -253,6 +284,8 @@ it.skipIf(!existsSync(executablePath))("真实 CSV → 同期计算 → HTML、P
         }
         expect(text).toContain(title);
         expect(text.replace(/\s+/g, "")).toContain("变化+2.5个百分点");
+        // PDF 提取器可能把“手”识别成同形的康熙部首，先归一化兼容字形。
+        expect(text.normalize("NFKC").replace(/\s+/g, "")).toContain("助手建议:核对线上渠道。");
       } finally { await task.destroy(); }
     } finally { vi.unstubAllEnvs(); }
   }, 55000,

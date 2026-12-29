@@ -12,6 +12,10 @@ export const executionLimits = {
   attempts: 3,
   /** 单轮实际工具调用上限。 */
   tools: 12,
+  /** 每个实际出站包扣除图像数据网址后的字节上限。 */
+  requestBytes: 512 * 1024,
+  /** 单包所有图像数据网址的编码后字节上限，工具续答也按整包核验。 */
+  imageBytes: 8 * 1024 * 1024,
   /** 模型收到的单份工具返回体字节数。 */
   receiptBytes: 32768,
   /** 从领取到子进程退出的单轮时限。 */
@@ -22,10 +26,28 @@ const lease = z.strictObject({
   runId: z.uuid(), attempt: z.int().positive(), ticket: z.string().regex(/^[0-9a-f]{64}$/),
 });
 
+/** 图像序号以本次最终文件清单为准，从一开始，允许只授权其中一部分。 */
+export const imageRefSchema = z.strictObject({
+  id: z.uuid(), version: z.int().positive(), position: z.int().positive(),
+});
+/** 图片内容和来源版本均使用 SHA-256 摘要绑定，原件摘要仅在工作台保存。 */
+export const imageDigestSchema = z.string().regex(/^[0-9a-f]{64}$/);
+/** 一次读取只返回指定版本的无元数据 JPEG，处理失败时没有可投递内容。 */
+export const imageResponseSchema = imageRefSchema.extend({
+  content: z.strictObject({
+    url: z.string().max(executionLimits.imageBytes).startsWith("data:image/jpeg;base64,"),
+    digest: imageDigestSchema,
+  }).optional(),
+});
+
 /** Web 按当前授权组装任务。工具仅使用独立的工具凭证，不能持有执行票据。 */
 export const jobSchema = lease.extend({
   /** 绑定经营者提交时已核对的主模型接收方。 */
   processorId: z.string().regex(/^[0-9a-f]{64}$/),
+  /** 任务不含图片内容，执行槽按代次另行领取。 */
+  images: z.array(imageRefSchema).nonempty().optional(),
+  /** 仅提交图片且没有其他材料时，所有图片准备失败不能伪装成正常问答。 */
+  imagesOnly: z.boolean().optional(),
   prompt: z.string().min(1), instructions: z.string().min(1), access: z.string().regex(/^run_[0-9a-f]{64}$/),
 });
 /** 经过校验的一次任务领取结果。 */
@@ -35,6 +57,14 @@ export type Job = z.infer<typeof jobSchema>;
 export const reportSchema = z.discriminatedUnion("kind", [
   /** 代理发出请求之前登记临时线程，避免失租重放。 */
   z.strictObject({ kind: z.literal("started"), thread: z.string().min(1).max(160), turn: z.string().min(1).max(160) }),
+  /** 代理已验证整包，出站前请求重新核验当前授权和有序图像摘要。 */
+  z.strictObject({
+    kind: z.literal("sending"), sequence: z.int().positive(), bodyBytes: z.int().positive(),
+    imageBytes: z.int().nonnegative().max(executionLimits.imageBytes),
+    images: z.array(imageRefSchema.extend({ digest: imageDigestSchema })),
+  }),
+  /** 上游已返回成功的事件流响应头，不代表已经理解图像。 */
+  z.strictObject({ kind: z.literal("received"), sequence: z.int().positive() }),
   /** 已确认属于最终回答的正文分片。 */
   z.strictObject({ kind: z.literal("delta"), text: z.string().min(1).max(32768) }),
   /** 原生回合的累计模型用量。 */
@@ -42,7 +72,20 @@ export const reportSchema = z.discriminatedUnion("kind", [
   /** 子进程成功终结后才接收最终正文。 */
   z.strictObject({ kind: z.literal("done"), text: z.string().trim().min(1).max(32768) }),
   /** 执行异常以有限原因码回传，不写入原始模型错误。 */
-  z.strictObject({ kind: z.literal("failed"), reason: z.enum(["timeout", "runtime", "shutdown", "processor_changed"]) }),
+  z.strictObject({ kind: z.literal("failed"), reason: z.enum([
+    /** 超过本轮时限。 */
+    "timeout",
+    /** 运行环境中断。 */
+    "runtime",
+    /** 执行进程关闭。 */
+    "shutdown",
+    /** 目标与商户确认的接收方不一致。 */
+    "processor_changed",
+    /** 原生回合未能确认完整终答。 */
+    "answer_missing",
+    /** 唯一依据无法随问发送。 */
+    "image_unavailable",
+  ]) }),
   /** 中止已生效或子进程已回收。 */
   z.strictObject({ kind: z.literal("stopped") }),
 ]);
@@ -55,6 +98,8 @@ export const executionRequest = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("claim") }),
   /** 由工作台领取并提交一项已获明确授权的自动整理任务。 */
   z.strictObject({ op: z.literal("capture") }),
+  /** 独立于工具通道的单版本原生图片读取。 */
+  lease.extend({ op: z.literal("image"), image: imageRefSchema }),
   /** 由工作台决定是否继续运行。 */
   lease.extend({ op: z.literal("renew") }),
   /** 单个执行槽按发送顺序递增编号，重传时保持原值。 */

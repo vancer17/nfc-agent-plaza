@@ -19,5 +19,7 @@
 .preview header :is(a,button) { min-width:2rem; min-height:2rem; justify-content:center; border-radius:.4rem; color:#36577e; background:#f1f5fb; }
 .preview iframe { width:100%; flex:1; min-height:0; border:0; }
 .summary,.missing { grid-column:1/-1; margin:0; padding:.1rem .85rem .65rem; color:#516782; font-size:.8rem; line-height:1.6; overflow-wrap:anywhere; }
+.summary summary { width:fit-content; color:#365b8a; cursor:pointer; }
+.summary p { margin:.4rem 0 0; white-space:pre-wrap; }
 .missing { background:#fff8eb; color:#805010; padding:.42rem .85rem; }
 .missing p { color:#a33b29; margin:0; }

@@ -93,7 +93,8 @@
 .continue { color:white; background:#345e9c; font-weight:600; }
 .continue:disabled { color:#697a90; background:#e2e9f2; }
 .runningBar { justify-content:flex-end; margin:.25rem 1rem .9rem; }
-.runningBar button { border:1px solid #d5dfed; color:#476185; }
+.runningBar button { border:1px solid #d5dfed; color:#476185; flex:none; }
+.runningBar small { color:#516882; font-size:.78rem; }
 .measure { margin:.5rem .85rem; border:1px solid #dce5f0; border-radius:.6rem; padding:.7rem .8rem; color:#263d59; }
 .measure header { justify-content:space-between; }
 .measure h4 { font-size:.88rem; font-weight:650; }
@@ -191,6 +192,16 @@
 .scopePicker label { display:inline-flex; align-items:center; gap:.32rem; min-height:1.8rem; cursor:pointer; }
 .scopePicker input { margin:0; accent-color:#3769b7; }
 .scopePicker label:has(input:checked) { color:#254e88; font-weight:550; }
+.imagePicker { margin:.45rem .75rem .1rem; padding:.35rem .65rem .5rem; min-width:0; color:#435e7e; background:#f7faff; border:1px solid #dbe6f5; border-radius:.65rem; font-size:.8rem; line-height:1.45; }
+.imagePicker legend { float:left; width:100%; padding:0; color:#294d7e; font-weight:550; overflow-wrap:anywhere; }
+.imageChoices { clear:left; }
+.imageChoices,.imageActions { display:flex; align-items:center; flex-wrap:wrap; gap:.25rem .55rem; }
+.imageChoices label { display:inline-flex; align-items:center; gap:.35rem; min-width:0; min-height:1.8rem; cursor:pointer; overflow-wrap:anywhere; }
+.imageChoices input { flex:none; accent-color:#3769b7; }
+.imageChoices label:has(input:checked) { color:#254e88; font-weight:550; }
+.imageActions button { color:#315d99; padding:.3rem .45rem; border:1px solid #cedcf0; background:#fff; border-radius:.42rem; font-size:.77rem; }
+.imageActions button:hover,.imageActions button:focus-visible { border-color:#8eafd7; }
+.imagePicker p { margin:.3rem 0 0; font-size:.77rem; }
 .answerGroup legend { margin-bottom:.3rem; color:#354f73; font-size:.85rem; line-height:1.45; overflow-wrap:anywhere; }
 .sources { margin:.65rem 0 .4rem; border:1px solid #dfe8f4; border-radius:.6rem; background:#f8fafc; color:#354f73; }
 .sources summary { cursor:pointer; font-size:.8rem; padding:.54rem .72rem; font-weight:550; }
@@ -207,6 +218,8 @@
 .sourceStage[data-stage=cited] { color:#11624e; background:#e5f6ef; }
 .sources .sourceMeta { color:#606f85; font-size:.78rem; }
 .sources .sourceSummary { color:#2e4462; }
+.sources .sourceSummary[data-image=sent] { color:#11624e; }
+.sources .sourceSummary[data-image=unknown],.sources .sourceSummary[data-image=failed] { color:#8b510e; }
 .sources .sourceAlert { color:#8b510e; }
 .sourceDetails { background:#f5f8fc; border-radius:.4rem; padding:.4rem .65rem; font-variant-numeric:tabular-nums; margin:.38rem 0; list-style:none; }
 .sourceDetails li+li { margin-top:.2rem; }

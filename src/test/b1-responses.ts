@@ -4,11 +4,12 @@
  */
 import type { ServerResponse } from "node:http";
 
-/** 写入一次合成模型事件流。可在工具参数到齐前断流，或在工具请求完整后等待调用方主动关流。 */
+/** 写入一次合成模型事件流。可模拟工具断流，或传入工具前的观察正文以重放无阶段的跨包答复。 */
 export function respond(
   response: ServerResponse, first: boolean, toolName: string = "get_records",
   args: Record<string, unknown> = {}, answer: string = "本期预约17笔。", callId: string = "c",
   stream: "complete" | "dropBeforeCall" | "holdAfterCall" = "complete",
+  unphasedObservation?: string,
 ): void {
   response.writeHead(200, { "Content-Type": "text/event-stream" });
   /** 每个事件都按真实 Responses 的命名事件与 JSON 数据行编码。 */
@@ -17,8 +18,9 @@ export function respond(
   }
   const id = first ? "r-" + callId : "r2", output = [];
   send("response.created", { response: { id, status: "in_progress", output: [] } });
-  const text = first ? "处理中" : answer;
-  const item = { type: "message", id: "m" + id, role: "assistant", phase: first ? "commentary" : "final_answer" };
+  const text = first ? unphasedObservation ?? "处理中" : answer;
+  const phase = unphasedObservation !== undefined ? undefined : first ? "commentary" : "final_answer";
+  const item = { type: "message", id: "m" + id, role: "assistant", phase };
   send("response.output_item.added", { output_index: 0, item: { ...item, status: "in_progress", content: [] } });
   send("response.output_text.delta", { item_id: item.id, output_index: 0, content_index: 0, delta: text });
   output.push({ ...item, status: "completed", content: [{ type: "output_text", text }] });

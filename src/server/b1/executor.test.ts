@@ -13,6 +13,7 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { text } from "node:stream/consumers";
 import { setTimeout as delay } from "node:timers/promises";
+import sharp from "sharp";
 import { expect, it, vi } from "vitest";
 import { z } from "zod";
 import { POST as execute } from "@/app/api/internal/b1/execution/route";
@@ -22,6 +23,8 @@ import { createShop, withShopDb } from "@/server/shops/store";
 import { respond } from "@/test/b1-responses";
 import { acceptChatRun, findRun, runEvents, stopChatRun } from "./chat-runs";
 import { diagnosisCapabilities } from "./capabilities";
+import { registeredReport } from "./run-report";
+import { historyDetail } from "./history";
 import { saveWorkspaceUpload } from "./workspace-store";
 import { exchange, readRun } from "./chat-store";
 import { seedSupplement } from "@/test/b1-supplement";
@@ -31,6 +34,7 @@ const owner = "worker-fixture";
 const asOf = "2025-01-08T03:04:00.000Z";
 
 it.skipIf(!binary).each([
+  "仅发第二张", "图文查数与报告", "报告后空答复", "工具续答前撤回", "部分图像损坏", "唯一图片损坏",
   "回执丢失", "仅选文件", "接收方不符", "追问", "追问后主动关流", "追问前断流", "主动停止", "停止后迟到", "租约失效", "服务退出",
 ])("真实工作进程、沙箱和业务路由 · %s",
   /** 对照数据库中的填报、工具授权和持久化事件，验证重传、等待与运行中停止都能收尾。 */
@@ -47,6 +51,13 @@ it.skipIf(!binary).each([
     const answer = "本期营业额为 1736 元。需要继续核对上期吗？";
     const draftId = randomUUID();
     let orders = "";
+    const workspaceFileIds: string[] = [];
+    const empty = scenario === "报告后空答复";
+    const combined = empty || scenario === "图文查数与报告", withdraw = scenario === "工具续答前撤回";
+    const second = scenario === "仅发第二张", partial = scenario === "部分图像损坏", broken = scenario === "唯一图片损坏";
+    const pictured = combined || withdraw || second || partial || broken;
+    const observation = combined ? "第一张红色，第二张蓝色。本期营业额为 1736 元。可以对照两个位置试摆。" : "第二张是蓝色。";
+
 
     /** 本地 HTTP 桥原样传递请求头和请求体给业务路由，仅用合成事件流代替外部模型。 */
     async function dispatch(input: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -60,6 +71,28 @@ it.skipIf(!binary).each([
           throw new Error("模型凭证或上下文隔离失败");
         }
         requests.push(body);
+        if (pictured) {
+          if (requests.length === 1 && (combined || withdraw)) {
+            respond(response, true, "get_business_records");
+          } else if (combined && requests.length === 2) {
+            const { input } = z.object({ input: z.array(z.object({ output: z.string().optional() })) }).parse(JSON.parse(body));
+            const receipt = JSON.parse(input.at(-1)?.output ?? "null");
+            expect(receipt).toMatchObject({ data: { 经营者填报: [{ 指标: "营业额", 数值: 1736 }] } });
+            const { resultId } = z.object({ resultId: z.uuid() }).parse(receipt);
+            respond(response, true, "generate_report", { title: "营业额核对", sections: [{ resultId }] }, undefined, "make");
+          } else if (partial && requests.length === 1) {
+            respond(response, true, "open_workspace_file", { id: workspaceFileIds[1] });
+          } else if (requests.length === (combined ? 3 : partial ? 2 : 1)) {
+            if (partial) {
+              const { input } = z.object({ input: z.array(z.object({ output: z.string().optional() })) }).parse(JSON.parse(body));
+              expect(JSON.parse(input.at(-1)?.output ?? "null")).toMatchObject({
+                data: { 图块: 1, 文件序号: 2 }, sourceRefs: [{ fileId: workspaceFileIds[1], version: 1 }],
+              });
+            }
+            respond(response, true, "cite_sources", { ids: [workspaceFileIds[1]] }, undefined, "cite");
+          } else respond(response, false, undefined, {}, empty ? "" : observation);
+          return;
+        }
         if (scenario === "仅选文件") {
           if (requests.length === 1) respond(response, true, "open_workspace_file", { id: orders });
           else if (requests.length <= 3) {
@@ -122,6 +155,9 @@ it.skipIf(!binary).each([
         const command = executionRequest.parse(JSON.parse(body));
         // 再次领取证明执行槽已自行结束上轮，避免测试发出的 SIGTERM 掩盖迟到请求。
         if (command.op === "claim" && attempt !== undefined) available.resolve();
+        if (withdraw && command.op === "report" && command.event.kind === "sending" && command.event.sequence === 2) {
+          stopChatRun(owner, shop, runId);
+        }
         reply = await execute(request);
         if (command.op === "report") {
           ticket = command.ticket;
@@ -187,7 +223,15 @@ it.skipIf(!binary).each([
       vi.stubEnv("B1_RESPONSES_URL", origin + "/v1/");
       vi.stubEnv("B1_RESPONSES_MODEL", scenario === "接收方不符" ? "other" : "qwen3.5-plus");
       const processorId = diagnosisCapabilities(shop).processor?.id;
-      const workspaceFileIds = [];
+      if (pictured) {
+        for (const background of broken ? ["red"] : ["red", "blue"]) {
+          const bytes = (broken || (partial && background === "red")) ? Buffer.from("损坏的合成图片")
+            : await sharp({ create: { width: 80, height: 60, channels: 3, background } }).png().toBuffer();
+          const image = await saveWorkspaceUpload(owner, shop, { draftId },
+            new File([new Uint8Array(bytes)], String(workspaceFileIds.length + 1) + ".png"), "session", randomUUID());
+          workspaceFileIds.push(image.id);
+        }
+      }
       if (scenario === "仅选文件") {
         const sheet = await saveWorkspaceUpload(owner, shop, { draftId },
           new File(["日期,金额,联系备注\n2025-01-08,89654,模拟私人字段甲"], "销售.csv"), "session", randomUUID());
@@ -196,7 +240,10 @@ it.skipIf(!binary).each([
         orders = sheet.id;
         workspaceFileIds.push(sheet.id, image.id);
       }
-      const run = acceptChatRun({ message: "请核对本期填报的营业额", asOf, processorId,
+      const run = acceptChatRun({ message: combined ? "看看两张图片，核对本期营业额并做一份报告。"
+        : pictured ? "请分析图片。" : "请核对本期填报的营业额", asOf, processorId,
+        ...(pictured ? { imageFileIds: second ? workspaceFileIds.slice(1) : workspaceFileIds,
+          evidenceScope: combined || withdraw ? "store" : "selectedFiles", attachmentsOnly: broken } : {}),
         ...(workspaceFileIds.length ? { draftId, workspaceFileIds } : {}) },
         { owner, scope: shop, shopIds: [shop] }, requestId);
       runId = run.runId;
@@ -238,6 +285,7 @@ it.skipIf(!binary).each([
         if (!worker.killed) worker.kill("SIGTERM");
         const [status] = await exit;
         const output = (await logs).join("");
+        expect(output).not.toContain("data:image");
         if (output.includes(token) || output.includes(apiKey) || (access && output.includes(access)) ||
             (ticket && output.includes(ticket))) throw new Error("日志出现凭证");
         expect(status, output).toBe(0);
@@ -246,7 +294,61 @@ it.skipIf(!binary).each([
       expect(await readdir(scratch)).toEqual(mounted ? ["b1-heartbeat"] : []);
       expect(events).not.toMatch(/处理中|run_[a-f0-9]{64}|client_metadata|tool_hash/);
       const stored = findRun(owner, shop, "request_id", requestId);
-      if (scenario === "回执丢失") {
+      if (pictured) {
+        expect(events).not.toContain("data:image");
+        expect(requests).toHaveLength(broken ? 0 : withdraw ? 1 : combined ? 4 : partial ? 3 : 2);
+        expect(stored?.status, events).toBe(broken || empty ? "failed" : withdraw ? "stopped" : "done");
+        const turn = historyDetail(owner, shop, run.sessionId).turns[0];
+        if (broken) {
+          expect(turn).toMatchObject({ errorCode: "image_unavailable", sources: [{ imageStatus: "failed" }] });
+        } else {
+          const packets = withShopDb(
+            /** 对照实收的每包字节，不能只计首包或按原文件字节估算。 */
+            (db: DatabaseSync): unknown[] => db.prepare(`SELECT body_bytes,image_bytes,received FROM b1_run_packets
+              WHERE run=? ORDER BY sequence`).all(runId),
+          );
+          expect(packets).toHaveLength(requests.length);
+          for (const [index, body] of requests.entries()) {
+            const { input } = z.object({ input: z.array(z.object({ content: z.unknown().optional() })) }).parse(JSON.parse(body));
+            const [prompt, ...blocks] = z.tuple([z.object({ text: z.string() })],
+              z.object({ type: z.literal("input_image"), image_url: z.string() })).parse(input[2].content);
+            const metadata = JSON.parse(prompt.text);
+            expect(prompt.text).not.toMatch(/data:image|损坏的合成图片/);
+            const single = second || partial;
+            if (single) {
+              expect(body).not.toMatch(/get_business_records|get_store_overview|lookup_place/);
+              expect(metadata.随附图片).toEqual([{ 图块: 1, 文件序号: 2, 版本: 1, id: workspaceFileIds[1] }]);
+              if (partial) expect(metadata.处理失败未发送的图片).toMatchObject([{ 文件序号: 1 }]);
+              else expect(metadata.未附画面的图片).toEqual({ 文件序号: [1], 说明: expect.stringContaining("无需重新上传") });
+            }
+            expect(blocks).toHaveLength(single ? 1 : 2);
+            let size = 0;
+            for (const [position, block] of blocks.entries()) {
+              size += Buffer.byteLength(block.image_url);
+              const image = sharp(Buffer.from(block.image_url.split(",")[1], "base64"));
+              const { data } = await image.raw().toBuffer({ resolveWithObject: true });
+              expect(data[single || position === 1 ? 2 : 0]).toBeGreaterThan(245);
+            }
+            expect(packets[index]).toEqual({ body_bytes: Buffer.byteLength(body), image_bytes: size, received: 1 });
+          }
+          expect(turn.sources?.slice(0, 2)).toMatchObject([
+            { fileId: workspaceFileIds[0], imageStatus: second ? "preview" : partial ? "failed" : "sent" },
+            { fileId: workspaceFileIds[1], imageStatus: "sent", stage: withdraw ? "read" : "cited" },
+          ]);
+          expect(turn.answer).toBe(withdraw || empty ? "" : observation);
+          if (empty) {
+            expect(turn.errorCode).toBe("answer_missing");
+            expect(events).not.toContain('"type":"done"');
+          }
+          if (combined) {
+            expect(turn.report?.summary).toContain("1736");
+            expect(turn.report?.summary).not.toContain("试摆");
+            const file = registeredReport(owner, shop, run.sessionId, turn.turnId ?? "", "html", AbortSignal.timeout(1000));
+            expect(String(file.body)).toContain("1736");
+            expect(String(file.body)).not.toMatch(/试摆|data:image/);
+          }
+        }
+      } else if (scenario === "回执丢失") {
         expect(retried).toBe(true);
         expect(requests).toHaveLength(2);
         const { input } = z.object({ input: z.array(z.object({
@@ -302,7 +404,7 @@ it.skipIf(!binary).each([
         expect(requests).toHaveLength(1);
         expect(calls).toBe(0);
         expect(stored?.status).toBe("failed");
-        expect(reports).toEqual(["started", "failed"]);
+        expect(reports).toEqual(["started", "sending", "received", "failed"]);
         expect(events).toContain('"code":"runtime"');
         expect(events).not.toMatch(/"type":"(clarification|answer|done)"/);
       } else if (scenario === "主动停止") {
@@ -328,7 +430,9 @@ it.skipIf(!binary).each([
         expect(requests).toHaveLength(1);
         expect(calls).toBe(0);
         expect(stored?.status).toBe("failed");
-        expect(reports).toEqual(scenario === "租约失效" ? ["started"] : ["started", "failed"]);
+        expect(reports.slice(0, 2)).toEqual(["started", "sending"]);
+        if (scenario === "服务退出") expect(reports.at(-1)).toBe("failed");
+        else expect(reports).not.toContain("failed");
         expect(events).toContain(scenario === "租约失效" ? "lease_lost" : "shutdown");
       }
       const revoked = await tools(new Request(origin + "/api/b1/store-tools", {

@@ -9,6 +9,7 @@ import { currentScope } from "./group-scope";
 import { reserveGenerationIn } from "./private-inputs";
 import { executionInput } from "./chat-input";
 import { digest, expireRun, finish, publish, readRun, writeChat, type Run } from "./chat-store";
+import { currentImages, recordPacket, requireDelivery } from "./run-images";
 import { cleanupSnapshots } from "./run-snapshot";
 
 /** 允许心跳短暂抖动，过期后不能通过下一次续租恢复权限。 */
@@ -80,6 +81,8 @@ function applyReport(db: DatabaseSync, run: Run, event: RunReport): Control {
   if (event.kind === "failed") {
     finish(db, run, { status: "failed", code: event.reason,
       text: event.reason === "processor_changed" ? "主模型接收方已变化，请刷新页面后核对。"
+        : event.reason === "answer_missing" ? "未收到完整答复，请核对本轮已交付的内容后重试。"
+        : event.reason === "image_unavailable" ? "图片未能随本问发送，请重新选择图片、缩小后上传或补充文字。"
         : event.reason === "timeout" ? "本轮诊断超时，请缩小范围后重试。" : "本轮执行中断，请核对已显示的内容后重试。" });
     return { state: "closed" };
   }
@@ -93,6 +96,7 @@ function applyReport(db: DatabaseSync, run: Run, event: RunReport): Control {
     publish(db, run, { type: "progress", kind: "stage", text: "正在分析经营问题" });
   } else {
     if (!run.thread) throw new ShopError(409, "本轮尚未派发。");
+    if (event.kind === "sending" || event.kind === "received") recordPacket(db, run, event);
     if (event.kind === "done") {
       finish(db, run, { status: "done", text: event.text });
       return { state: "closed" };
@@ -105,7 +109,7 @@ function applyReport(db: DatabaseSync, run: Run, event: RunReport): Control {
 }
 
 /** 按尝试代次和递增序号去重。已提交的相同回执只读状态，不允许旧票据改写已接管的任务。 */
-export function controlRun(command: Exclude<ExecutionRequest, { op: "claim" | "capture" }>): Control {
+export function controlRun(command: Exclude<ExecutionRequest, { op: "claim" | "capture" | "image" }>): Control {
   return writeChat(
     /** 在同一事务内决定续租、停止、重复回执或原子提交。 */
     (db: DatabaseSync): Control => {
@@ -124,6 +128,17 @@ export function controlRun(command: Exclude<ExecutionRequest, { op: "claim" | "c
         return { state: "closed" };
       }
       const state = run.status === "stopping" ? "stopping" : "running";
+      if (state === "running") {
+        try {
+          if (command.op === "report" && (command.event.kind === "done" || command.event.kind === "delta")) {
+            requireDelivery(db, run);
+          } else currentImages(db, run);
+        } catch (error) {
+          if (!(error instanceof ShopError)) throw error;
+          finish(db, run, { status: "failed", code: "image_unavailable", text: error.message });
+          return { state: "closed" };
+        }
+      }
       if (command.op === "renew") {
         if (state === "running") db.prepare("UPDATE b1_runs SET until_ms=? WHERE id=?")
           .run(Math.min(now + leaseMs, run.deadline_ms), run.id);

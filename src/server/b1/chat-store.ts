@@ -35,6 +35,15 @@ export function chatSchema(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS b1_run_receipts(
       run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, attempt INTEGER NOT NULL, event_key INTEGER NOT NULL,
       digest TEXT NOT NULL, PRIMARY KEY(run,attempt,event_key));
+    -- 每次尝试按最终文件序号留存标准图像摘要和编码字节数，失败项没有摘要。原件仍由资料库管理。
+    CREATE TABLE IF NOT EXISTS b1_run_images(
+      run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, attempt INTEGER NOT NULL,
+      position INTEGER NOT NULL, digest TEXT, bytes INTEGER NOT NULL, PRIMARY KEY(run,attempt,position));
+    -- 每包单独记账。只有接收方响应成功才可登记送达，续答的重复字节不去重。
+    CREATE TABLE IF NOT EXISTS b1_run_packets(
+      run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, attempt INTEGER NOT NULL,
+      sequence INTEGER NOT NULL, body_bytes INTEGER NOT NULL, image_bytes INTEGER NOT NULL,
+      received INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(run,attempt,sequence));
     CREATE TABLE IF NOT EXISTS b1_run_tools(
       run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, call_id TEXT NOT NULL, digest TEXT NOT NULL,
       result TEXT, PRIMARY KEY(run,call_id));
@@ -86,7 +95,7 @@ const rowSchema = z.object({
   request_id: z.uuid(), created_at: z.string(), input: z.string(), visible: z.string(),
   status: clientRunSchema.shape.status, attempt: z.int(), until_ms: z.int(), deadline_ms: z.int(),
   ticket_hash: z.string().nullable(), thread: z.string().nullable(), native_turn: z.string().nullable(),
-  report_summary: z.string().nullable(), period: z.enum(["week", "lastWeek"]), as_of: z.string(), shops: z.string(),
+  period: z.enum(["week", "lastWeek"]), as_of: z.string(), shops: z.string(),
 });
 /** 已读入的业务轮次与所属会话。 */
 export type Run = z.infer<typeof rowSchema>;
@@ -94,8 +103,7 @@ export type Run = z.infer<typeof rowSchema>;
 /** 仅通过内部编号读取轮次，调用方另行核验用户范围或服务票据。 */
 export function readRun(db: DatabaseSync, id: string): Run {
   const row = db.prepare(`SELECT r.id,r.session,r.owner,r.scope,r.turn_id,r.request_id,r.created_at,r.input,r.visible,
-    r.status,r.attempt,r.until_ms,r.deadline_ms,r.ticket_hash,r.thread,r.native_turn,s.period,s.as_of,s.shops,
-    (SELECT summary FROM b1_run_reports WHERE run=r.id) report_summary
+    r.status,r.attempt,r.until_ms,r.deadline_ms,r.ticket_hash,r.thread,r.native_turn,s.period,s.as_of,s.shops
     FROM b1_runs r JOIN b1_sessions s ON s.id=r.session AND s.owner=r.owner AND s.scope=r.scope WHERE r.id=?`).get(id);
   if (!row) throw new ShopError(404, "未找到当前门店的诊断轮次。");
   return rowSchema.parse(row);
@@ -107,16 +115,22 @@ export function exchange(run: Run): HistoryExchange {
 }
 
 /** 从持久化输入只投影本次可用的目标，避免把内部处理标识和原始回答带回草稿。 */
-const recoveryGoal = clientRunSchema.pick({ original: true }).strip();
+const recoveryGoal = clientRunSchema.pick({ original: true }).extend({
+  images: z.array(z.object({ id: z.uuid() })).optional(),
+}).strip();
 
 /** 从已提交的业务轮次派生浏览器受理和恢复视图。 */
 export function clientView(run: Run): ClientRun {
   const turn = exchange(run);
-  const { original } = recoveryGoal.parse(JSON.parse(run.input));
+  const { original, images } = recoveryGoal.parse(JSON.parse(run.input));
   return clientRunSchema.parse({
     runId: run.id, sessionId: run.session, requestId: run.request_id, status: run.status, createdAt: run.created_at,
     question: turn.question, original, evidenceScope: evidenceScopeSchema.parse(turn.evidenceScope),
     supplement: turn.supplement, skipped: turn.skipped, attachmentsOnly: turn.attachmentsOnly, workspaceFileIds: turn.workspaceFileIds ?? [],
+    imageFileIds: ["accepted", "running", "stopping"].includes(run.status) ? images?.map(
+      /** 恢复在途许可的文件清单，不返回版本摘要。 */
+      (image: { id: string }): string => image.id,
+    ) : undefined,
     ...(run.status === "done" || turn.report ? { turnId: run.turn_id } : {}),
   });
 }
@@ -132,8 +146,6 @@ export function append(db: DatabaseSync, run: string, event: ChatEvent): void {
 export function publish(db: DatabaseSync, run: Run, event: Extract<ChatEvent, { type: "delta" | "progress" | "source" | "evidence" | "noteProposal" }>): void {
   const visible = exchange(run);
   if (event.type === "delta") {
-    // 报告已提供同源的数字与结论，后续的自由转述不覆盖交付摘要。
-    if (run.report_summary) return;
     if (visible.answer.length + event.text.length > 32768) throw new ShopError(413, "回答超过本轮长度限制。");
     visible.answer += event.text;
   } else if (event.type === "progress") {
@@ -165,7 +177,7 @@ export function finish(db: DatabaseSync, run: Run, outcome: Outcome): void {
   const delivery = visible.report ? { report: visible.report, turnId: run.turn_id } : {};
   if (visible.report) visible.turnId = run.turn_id;
   if (outcome.status === "done") {
-    visible.answer = run.report_summary ?? outcome.text;
+    visible.answer = outcome.text;
     visible.turnId = run.turn_id;
     append(db, run.id, { type: "answer", text: visible.answer, turnId: run.turn_id });
     append(db, run.id, { type: "done", text: visible.answer, turnId: run.turn_id, report: visible.report });

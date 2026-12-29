@@ -2,6 +2,7 @@
  * B1 执行进程。每个任务槽独立长轮询、续租和回传，只有服务端可改变业务状态。
  * 服务身份、运行票据、单轮工具授权和模型凭据分别用于各自的连接。
  */
+import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -9,10 +10,11 @@ import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import type { getB1WorkerConfig } from "../../config/runtime.ts";
 import {
-  clarificationTool, controlSchema, executionLimits, jobSchema, reportSchema, storeToolHeader,
+  clarificationTool, controlSchema, executionLimits, imageResponseSchema, jobSchema, reportSchema, storeToolHeader,
   type Control, type ExecutionRequest, type Job, type RunReport,
 } from "../../domain/b1/execution.ts";
-import { runAppServer } from "./app-server.ts";
+import { MissingAnswerError } from "./app-server-protocol.ts";
+import { ImageInputError, runAppServer } from "./app-server.ts";
 
 /** 仅包含执行服务所需的已校验配置。 */
 type WorkerConfig = ReturnType<typeof getB1WorkerConfig> & {
@@ -36,7 +38,7 @@ async function post(config: WorkerConfig, request: ExecutionRequest, signal?: Ab
   const body = JSON.stringify(request);
   const claim = request.op === "claim" || request.op === "capture";
   for (let retry = 0; retry <= (claim ? 0 : 1); retry++) {
-    const timeout = AbortSignal.timeout(request.op === "capture" ? 220000 : claim ? 10000 : 3000);
+    const timeout = AbortSignal.timeout(request.op === "capture" ? 220000 : claim || request.op === "image" ? 10000 : 3000);
     const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
     let status: number | undefined;
     try {
@@ -73,6 +75,40 @@ async function connectTools(client: Client, origin: string, access: string, sign
   await client.connect(transport, { signal, timeout: toolTimeoutMs });
 }
 
+/** 原生输入、正文中的图块位置及逐包核验凭据由同一批受信读取派生。 */
+type Prepared = {
+  prompt: string; images: string[]; refs: Extract<RunReport, { kind: "sending" }>["images"];
+};
+
+/** 串行按本次尝试读取图片，避免并行解码放大内存。单项失败保留原序号并显式告知，图像本身不进入文字。 */
+async function prepareInput(config: WorkerConfig, job: Job, signal: AbortSignal): Promise<Prepared> {
+  const prepared: Prepared = { prompt: job.prompt, images: [], refs: [] };
+  if (!job.images) return prepared;
+  const attached = [], failed = [];
+  const { runId, attempt, ticket } = job;
+  for (const image of job.images) {
+    const response = imageResponseSchema.parse(await post(config, { op: "image", runId, attempt, ticket, image }, signal));
+    if (image.id !== response.id || image.position !== response.position || image.version !== response.version) {
+      throw new Error("图块与本次许可版本不符");
+    }
+    const ref = { 文件序号: image.position, 版本: image.version, id: image.id };
+    if (!response.content) {
+      failed.push(ref);
+      continue;
+    }
+    const { url, digest } = response.content;
+    if (createHash("sha256").update(url).digest("hex") !== digest) throw new Error("图块校验失败");
+    prepared.images.push(url);
+    prepared.refs.push({ ...image, digest });
+    attached.push({ 图块: prepared.images.length, ...ref });
+  }
+  prepared.prompt = JSON.stringify({
+    ...z.record(z.string(), z.unknown()).parse(JSON.parse(job.prompt)),
+    随附图片: attached, 处理失败未发送的图片: failed.length ? failed : undefined,
+  });
+  return prepared;
+}
+
 /** 持有单轮租约运行受控工具和模型。仅在进程退出后提交终态，等待追问或失租则停止回传。 */
 export async function executeJob(config: WorkerConfig, job: Job, shutdown: AbortSignal): Promise<void> {
   const { runId, attempt, ticket } = job;
@@ -82,7 +118,7 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
   const signal = AbortSignal.any([shutdown, timeout, stop.signal]);
   const client = new Client({ name: "b1-worker", version: "1" });
   let eventKey = 0, pending = "", lastSent = 0;
-  let sending: Promise<unknown> | undefined;
+  let sending = Promise.resolve();
 
   /** 续租和业务回执都可撤销本轮权限，迟到的继续运行通知不能逆转正在停止的状态。 */
   function apply(next: Control): void {
@@ -91,21 +127,24 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
     stop.abort();
   }
 
-  /** 按发送顺序分配事件键。工作台无法确认时停止后续派发，等待持久化租约回收。 */
-  async function report(event: RunReport, active?: AbortSignal): Promise<void> {
-    active?.throwIfAborted();
-    const validated = reportSchema.parse(event);
-    try {
-      // 已分配的回执键必须对账完毕，停止信号不能把在途请求截断并跳到下一个键。
-      sending = post(config, { ...lease, op: "report", eventKey: ++eventKey, event: validated });
-      apply(controlSchema.parse(await sending));
-    } catch (error) {
-      logFailure("运行回执未确认", error, job);
-      apply({ state: "closed" });
-      throw error;
-    } finally {
-      sending = undefined;
-    }
+  /** 代理和原生消息共用按序回执队列。已分配的键必须对账完毕，不能在取消时跳号。 */
+  function report(event: RunReport, active?: AbortSignal): Promise<void> {
+    sending = sending.then(
+      /** 排到本条时重新核验中止状态，未确认的请求禁止继续派发。 */
+      async (): Promise<void> => {
+        active?.throwIfAborted();
+        const validated = reportSchema.parse(event);
+        try {
+          const reply = await post(config, { ...lease, op: "report", eventKey: ++eventKey, event: validated });
+          apply(controlSchema.parse(reply));
+        } catch (error) {
+          logFailure("运行回执未确认", error, job);
+          apply({ state: "closed" });
+          throw error;
+        }
+      },
+    );
+    return sending;
   }
 
   /** 同一个租约只会有一个续租请求在途，网络异常时及时停用工具和子进程。 */
@@ -141,7 +180,11 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
   }
   const heartbeat = renew();
   let terminal: RunReport;
+  let preparing = Boolean(job.images);
   try {
+    const prepared = await prepareInput(config, job, signal);
+    if (job.imagesOnly && !prepared.images.length) throw new Error("没有可用的图片");
+    preparing = false;
     await connectTools(client, config.origin, job.access, signal);
     const listed = await client.listTools(undefined, { signal, timeout: toolTimeoutMs });
     if (listed.nextCursor) throw new Error("本轮经营工具目录不完整");
@@ -152,7 +195,17 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
     }
     const text = await runAppServer({
       binary: config.binary, model: config.model, baseUrl: config.baseUrl, apiKey: config.apiKey,
-      instructions: job.instructions, prompt: job.prompt, tools, signal,
+      instructions: job.instructions, prompt: prepared.prompt, images: prepared.images, tools, signal,
+      /** 按实际请求体逐包复查授权，停止或失租时不能继续外发。 */
+      beforeSend: async (packet: { sequence: number; bodyBytes: number; imageBytes: number }): Promise<void> => {
+        await report({ kind: "sending", ...packet, images: prepared.refs }, signal);
+        signal.throwIfAborted();
+      },
+      /** 在原生进程接触上游结果前登记接收凭据。 */
+      received: async (sequence: number): Promise<void> => {
+        await report({ kind: "received", sequence }, signal);
+        signal.throwIfAborted();
+      },
       /** 工作台必须先确认派发检查点，之后代理才会发送首个模型请求。 */
       started: async (thread: string, turn: string): Promise<void> => report({ kind: "started", thread, turn }, signal),
       /** 接收已确认的可见回答，按时间或字符数合并后回传。 */
@@ -183,13 +236,15 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
     terminal = reportSchema.parse({ kind: "done", text });
   } catch (error) {
     if (!signal.aborted) logFailure("经营分析执行失败", error, job);
-    terminal = { kind: "failed", reason: shutdown.aborted ? "shutdown" : timeout.aborted ? "timeout" : "runtime" };
+    terminal = { kind: "failed", reason: shutdown.aborted ? "shutdown" : timeout.aborted ? "timeout"
+      : preparing || error instanceof ImageInputError ? "image_unavailable" : error instanceof MissingAnswerError ? "answer_missing" : "runtime" };
   } finally {
     stop.abort();
     await heartbeat;
     await client.close();
     // 反向调用可能在中断的同时结束，等待已发送的回执完成有限重传后再确定终态。
-    if (sending) await Promise.allSettled([sending]);
+    await Promise.allSettled([sending]);
+    sending = Promise.resolve();
   }
   if (control.state === "closed") return;
   if (control.state === "stopping") terminal = { kind: "stopped" };

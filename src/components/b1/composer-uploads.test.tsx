@@ -14,6 +14,45 @@ function paste(input:HTMLElement,files:File[],text=""){
 }
 afterEach(()=>{sessionStorage.clear();vi.unstubAllGlobals();props.onSend.mockClear();});
 
+it("追问重新确认图片后可以继续，许可不随草稿刷新或处理方变化而恢复",
+  /** 同名不同版本分别选择，最终按清单序号发送，文档不得进入图片集合。 */
+  async (): Promise<void> => {
+    const files = [
+      { id: "front", title: "现场.jpg", version: 1, mime: "image/jpeg" },
+      { id: "table", title: "数据.csv", version: 1, mime: "text/csv" },
+      { id: "side", title: "现场.jpg", version: 2, mime: "image/jpeg" },
+    ];
+    const inherited = { inheritedFiles: files, inheritedIds: ["front", "table", "side"] };
+    const processor = { id: "a".repeat(64), label: "图文模型甲" };
+    const view = <ReplyComposer {...props} {...inherited} question={question} processor={processor} inheritedScope="selectedFiles"/>;
+    const page = render(view);
+    expect(screen.getByRole("button", { name: "提交补充信息" })).toBeDisabled();
+    expect(screen.getAllByRole("checkbox")).toHaveLength(2);
+    fireEvent.click(screen.getByRole("checkbox", { name: /3. 现场.jpg · v2/ }));
+    expect(screen.getByRole("button", { name: "提交补充信息" })).toBeEnabled();
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "请继续" } });
+    page.unmount();
+    const restored = render(view);
+    expect(screen.getByRole("textbox")).toHaveValue("请继续");
+    expect(screen.getByRole("checkbox", { name: /v2/ })).not.toBeChecked();
+    fireEvent.click(screen.getByRole("checkbox", { name: /v2/ }));
+    restored.rerender(<ReplyComposer {...props} {...inherited} question={question} inheritedScope="selectedFiles"
+      processor={{ id: "b".repeat(64), label: "图文模型乙" }}/>);
+    expect(screen.getByRole("checkbox", { name: /v2/ })).not.toBeChecked();
+    fireEvent.click(screen.getByRole("checkbox", { name: /v2/ }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /v1/ }));
+    fireEvent.click(screen.getByRole("button", { name: "提交补充信息" }));
+    await waitFor(
+      /** 点击顺序与清单顺序相反，提交仍应遵从清单。 */
+      (): void => {
+        expect(props.onSend).toHaveBeenCalledWith(expect.objectContaining({
+          imageFileIds: ["front", "side"], workspaceFileIds: inherited.inheritedIds, evidenceScope: "selectedFiles",
+        }));
+      },
+    );
+  },
+);
+
 it("普通粘贴保留原生文本，图文混合替换选区，重复的剪贴板表示只上传一次，发送稳定引用",
   /** 验证从剪贴板选入本轮的附件只在上传成功后提交。 */
   async (): Promise<void> => {

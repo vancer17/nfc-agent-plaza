@@ -141,27 +141,30 @@ td:first-child,th:first-child{text-align:left}th{background:#203e59;color:white}
 header,h2,h3,.scope{break-after:avoid}tr,.finding,.note{break-inside:avoid}}
 `;
 
-/** 只输出本地事实行及必要说明，去掉原始表格可能带入的 Markdown 链接、标签和换行。 */
-function conclusion(facts: ReportFacts, allowance: number, note?: string): string {
+/** 核算摘要只从回执生成。去掉原始表格可能带入的 Markdown 链接、标签和换行。 */
+function conclusion(facts: ReportFacts, allowance: number): string {
   const [first, ...other] = facts.findings;
   const text = [facts.title, first, facts.scope, ...other.slice(0, 3), ...facts.limitations];
-  const suggestion = note ? "　" + note : "";
-  const limit = allowance - suggestion.length;
   let summary = "";
   for (const item of text) {
     if (!item) continue;
     const next = item.replace(/\s+/g, " ").replace(/[<>\[\]#`*_~|\\]/g, " ").replaceAll("://", "：／／")
       .replaceAll("@", "＠").replace(/www\./gi, "www。");
-    if (summary.length + next.length + 1 > limit) continue;
+    if (summary.length + next.length + 1 > allowance) continue;
     summary += (summary ? "　" : "") + next;
   }
   if (!summary) throw new ShopError(422, "指标名称过长，请缩短列名或减少报告小节。");
-  return summary + suggestion;
+  return summary;
 }
 
-/** 从校验后的结果一次生成正文、离线图表和工作簿，调用方提交前仍须复查授权与取消状态。 */
+/** 新报告在 HTML 和工作簿中标明建议来源。版式只由服务端登记，旧版仅供缺件按原字节修复。 */
+export const reportLayout = 2;
+/** 最后一份未登记版式的报告退出后，移除首版及其修复分支。 */
+export type ReportLayout = 1 | typeof reportLayout;
+
+/** 从校验后的结果一次生成核算摘要、离线图表和工作簿，提交前仍须复查授权与取消状态。 */
 export async function generateReport(
-  input: ReportInput, sources: readonly ReportSource[], signal: AbortSignal,
+  input: ReportInput, sources: readonly ReportSource[], signal: AbortSignal, layout: ReportLayout = reportLayout,
 ): Promise<GeneratedReport> {
   signal.throwIfAborted();
   const checked = reportSchema.safeParse(input);
@@ -169,7 +172,8 @@ export async function generateReport(
   const { title, sections } = checked.data;
   const receipts = new Map<string, ReportSource>();
   for (const source of sources) receipts.set(source.id, source);
-  const summaryTable: ReportTable = { title: "报告摘要", headers: ["口径", "核算结果", "统计范围", "限制", "建议"], rows: [] };
+  const label = layout === 1 ? "建议" : "助手建议";
+  const summaryTable: ReportTable = { title: "报告摘要", headers: ["口径", "核算结果", "统计范围", "限制", label], rows: [] };
   const tables: ReportTable[] = [summaryTable], summaries = [];
   let content = "", hasDetails = false;
   for (const [i, item] of sections.entries()) {
@@ -178,7 +182,7 @@ export async function generateReport(
     if (!source) throw new ShopError(422, "请选用本轮已核实的报告依据。");
     const facts = reportFacts(source);
     hasDetails ||= facts.hasDetails;
-    const summary = conclusion(facts, Math.floor(1980 / sections.length), item.note);
+    const summary = conclusion(facts, Math.floor(1980 / sections.length));
     summaries.push(summary);
     summaryTable.rows.push([facts.title, facts.findings.slice(0, 4).join("\n"), facts.scope, facts.limitations.join("\n"), item.note ?? null]);
     content += "<section><h2>" + escape(facts.title) + '</h2><p class="scope">' + escape(facts.scope) + '</p>';
@@ -192,7 +196,7 @@ export async function generateReport(
     content += graph;
     for (const table of facts.tables) content += grid(table);
     for (const reason of facts.limitations) content += '<p class="limit">' + escape(reason) + "</p>";
-    if (item.note) content += '<p class="note">' + escape(item.note) + "</p>";
+    if (item.note) content += '<p class="note">' + (layout === 1 ? "" : label + "：") + escape(item.note) + "</p>";
     content += "</section>";
   }
   const html = Buffer.from('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +

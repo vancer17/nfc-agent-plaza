@@ -3,6 +3,7 @@ import { timingSafeEqual } from "node:crypto";
 import { getServerRuntimeConfig } from "@/config/runtime";
 import { executionRequest } from "@/domain/b1/execution";
 import { controlRun, pollJob } from "@/server/b1/chat-execution";
+import { prepareImage } from "@/server/b1/run-images";
 import { processNoteCapture } from "@/server/b1/notes";
 import { boundedBody } from "@/server/request";
 import { ShopError, shopEndpoint } from "@/server/shops/http";
@@ -30,6 +31,9 @@ export function POST(request: Request): Promise<Response> {
       const command = executionRequest.parse(body);
       if (command.op === "claim") return Response.json({ job: await pollJob(request.signal) });
       if (command.op === "capture") return Response.json({ processed: await processNoteCapture(request.signal) });
+      if (command.op === "image") {
+        return Response.json(await prepareImage(command, request.signal), { headers: { "Cache-Control": "no-store" } });
+      }
       return Response.json(controlRun(command));
     },
   );

@@ -28,7 +28,8 @@ interface TurnSourcesProps {
 export function TurnSources({ sources, shopId, sessionId }: TurnSourcesProps): ReactElement {
   const limited = sources.some(
     /** 在折叠时也提醒经营者检查截断或缺测。 */
-    (item: ChatSource): boolean => Boolean(item.truncated || item.limitations?.length),
+    (item: ChatSource): boolean => Boolean(item.truncated || item.limitations?.length ||
+      item.imageStatus === "unknown" || item.imageStatus === "failed" || item.imageStatus === "preview"),
   );
   return <details className={styles.sources}>
     <summary>
@@ -41,21 +42,24 @@ export function TurnSources({ sources, shopId, sessionId }: TurnSourcesProps): R
         const file = shopId && sessionId && source.fileId
           ? mediaEndpoint(shopId) + "?" + new URLSearchParams({ sessionId, id: source.fileId })
           : undefined;
+        const name = source.imageStatus && source.fileName ? source.fileName : source.name;
         const metadata = [
-          source.fileName !== source.name ? source.fileName : undefined,
+          source.fileName !== name ? source.fileName : undefined,
           source.version && "版本 " + source.version,
           source.sheet && "工作表「" + source.sheet + "」",
         ].filter(Boolean).join(" · ");
         return <div key={source.id}>
           <dt>
-            {source.stage && <span className={styles.sourceStage} data-stage={source.stage}>
-              {stageLabels[source.stage]}
-            </span>}
-            {source.name}
+            {/* 图片的投递回执单独显示，不能据此断言模型已理解画面。 */}
+            {source.stage && (!source.imageStatus || source.stage === "cited" || source.stage === "searched") &&
+              <span className={styles.sourceStage} data-stage={source.stage}>
+                {stageLabels[source.stage]}
+              </span>}
+            {name}
           </dt>
           {metadata && <dd className={styles.sourceMeta}>{metadata}</dd>}
           {source.metric && <dd>统计口径 · {source.metric}</dd>}
-          <dd className={styles.sourceSummary}>{source.summary}</dd>
+          <dd className={styles.sourceSummary} data-image={source.imageStatus}>{source.summary}</dd>
           {!!source.details?.length && <dd>
             <ul className={styles.sourceDetails} aria-label="核算明细">{source.details.map(
               /** 逐项保留工具返回的原始计数、分母、单位与分组变化。 */

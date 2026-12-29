@@ -11,6 +11,7 @@ import { ShopError } from "@/server/shops/http";
 import { shopDataRoot, withShopDb } from "@/server/shops/store";
 import { contextSchema } from "./chat-input";
 import { chatSchema, digest, readRun, type Run } from "./chat-store";
+import { requireDelivery } from "./run-images";
 import { currentScope, isGroupScope } from "./group-scope";
 
 /** 当前尝试可读的临时快照与统计范围。 */
@@ -32,6 +33,7 @@ export function authorizedRun(db: DatabaseSync, token: string, listing = false):
   if ((!listing && !run.thread) || !currentScope(db, run.owner, run.scope)) {
     throw new ShopError(403, "本轮工具授权无效。");
   }
+  if (!listing) requireDelivery(db, run);
   return run;
 }
 

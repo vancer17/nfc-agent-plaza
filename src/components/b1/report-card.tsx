@@ -3,7 +3,7 @@
 
 import { useContext, useEffect, useRef, useState, type ReactElement } from "react";
 import { Download, ExternalLink, FileChartColumn, FileSpreadsheet, X } from "lucide-react";
-import { reportSchema, type ChatReport } from "@/domain/b1/chat";
+import { reportDownloads, reportSchema, type ChatReport } from "@/domain/b1/chat";
 import { ReportPreviewContext } from "./detail-pane";
 import { diagnosisEndpoint } from "./diagnosis-scope";
 import styles from "./report-card.module.css";
@@ -78,12 +78,14 @@ export function ReportCard({ shopId, sessionId, turnId, report: initial, answer 
         /** 展开当前报告的可用格式。 */
         (): void => setDownloads(!downloads)
       }><Download size={16} aria-hidden/></button>}
-    {report.summary && report.summary.trim() !== answer?.trim() && <p className={styles.summary}>{report.summary}</p>}
-    {downloads && <div className={styles.exports}>
-      {html && <a href={base + "&format=pdf"} download>下载 PDF</a>}
-      {excel && <a href={base + "&format=xlsx"} download>下载 Excel 明细</a>}
-      {html && <a href={base + "&format=docx"} download>下载 Word</a>}
-    </div>}
+    {report.summary && report.summary.trim() !== answer?.trim() && <details className={styles.summary}>
+      <summary>查看报告摘要</summary><p>{report.summary}</p>
+    </details>}
+    {downloads && <div className={styles.exports}>{reportDownloads(report).map(
+      /** 只呈现当前存档可导出的格式，预览链接仍按本轮编号单独构造。 */
+      ({ format, name }: { format: string; name: string }): ReactElement =>
+        <a key={format} href={base + "&format=" + format} download>下载 {name}</a>,
+    )}</div>}
     {missing.length ? <div className={styles.missing}>
       <span>{missing.map(
         /** HTML 同时是 Word 和 PDF 的生成依据。 */

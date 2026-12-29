@@ -116,7 +116,7 @@ export async function POST(request: Request): Promise<Response> {
   }
   if (scope.single) {
     server.registerTool("generate_report", {
-      description: "为本轮生成一份可下载的经营报告。使用已核算结果或本轮补录的 resultId。正文沿用报告摘要，有真实明细时同时交付 Excel。只归档到当前会话。",
+      description: "用已核算结果或本轮补录的 resultId 生成经营报告，报告卡提供预览、PDF 和 Word，有真实明细时同时交付 Excel。报告独立于对话回答，只归档到当前会话，生成后可继续分析。",
       inputSchema: reportSchema,
     },
     /** 报告引用由当前授权运行核对，文件和数值全部在服务端生成。 */
@@ -130,7 +130,7 @@ export async function POST(request: Request): Promise<Response> {
     (input: z.infer<typeof searchSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
       reply(extra, { kind: "search", name: "资料目录", input }));
     server.registerTool("open_workspace_file", {
-      description: "按版本编号读取资料。CSV、XLSX 返回页签、行列与 datasetId，不返回表格正文。文本、PDF、DOCX 返回有限片段和提取缺口。图片仅供经营者预览，评价样本由专用工具读取。",
+      description: "按版本编号读取资料。CSV、XLSX 返回页签、行列与 datasetId，不返回表格正文。文本、PDF、DOCX 返回有限片段和提取缺口。图片随问题直接附上，此工具仅核对图块位置，评价样本由专用工具读取。",
       inputSchema: openSchema, annotations: { readOnlyHint: true },
     },
     /** 模型不能指定路径或工作区。 */
@@ -207,7 +207,7 @@ export async function POST(request: Request): Promise<Response> {
       reply(extra, { kind: "walk", name: "步行路线", input }));
   }
   server.registerTool("cite_sources", {
-    description: "标记本次结论实际采用的结果或正文。只接受本轮可用的 resultId 或实读文件 id，引用计算结果会同时标注原件。",
+    description: "标记本次结论实际采用的结果或正文。只接受本轮可用的 resultId、实读文件或随附图片的 id，引用计算结果会同时标注原件。",
     inputSchema: citeSchema,
   },
   /** 引用由真实读取和计算记录验证。 */

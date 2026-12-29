@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState, type ReactElement } from "react";
 import { ChevronLeft, ChevronRight, Download, FileSpreadsheet, FileText, ImageOff, X, ZoomIn, ZoomOut } from "lucide-react";
 import type { WorkspaceItem } from "@/domain/b1/workspace";
-import type { FileRef,SpaceLocation } from "./space-context";
+import { toFileRef, type FileRef, type SpaceLocation } from "./space-context";
 import css from "./turn-media.module.css";
 
 export interface Photo {id:string;title:string;role:string;url:string;downloadUrl:string}
@@ -68,9 +68,10 @@ export function PhotoViewer({photos,id,onClose}:{photos:Photo[];id:string;onClos
   </dialog>;
 }
 /** 按受理回执中的文件编号读取附件。仅在提交尚未完成时有限重试。 */
-export function InputFiles({ shopId, location, ids = [], files = [], active = false, onResolved }: {
+export function InputFiles({ shopId, location, ids = [], files = [], active = false, onResolved, onReselect }: {
   shopId: string; location: SpaceLocation; ids?: string[]; files?: FileRef[]; active?: boolean;
   onResolved?: (items: WorkspaceItem[]) => void;
+  onReselect?: (files: FileRef[]) => void;
 }): ReactElement | null {
   const [loaded,setLoaded]=useState<{key:string;items:WorkspaceItem[];failed?:boolean}>();
   const [opened,setOpened]=useState<string>(),[reload,setReload]=useState(0);
@@ -122,6 +123,10 @@ export function InputFiles({ shopId, location, ids = [], files = [], active = fa
         <AttachmentIcon name={item.title}/><span>{item.title}</span></a>)}</div>}
     {url&&!ready&&!items.length&&<small role="status">正在读取附件…</small>}
     {ready&&ready.items.length<ids.length&&<span className={css.missing}>{ready.failed?"附件暂时无法读取":"部分附件不可用"} <button type="button" onClick={()=>setReload(n=>n+1)}>重新读取附件</button></span>}
+    {onReselect && ready && !!photos.length && <button type="button" className={css.reselect} onClick={
+      /** 只用本次查询返回的可见图片，按消息顺序放回输入区，禁止自动发送。 */
+      (): void => onReselect(items.filter(imageMime).map(toFileRef))
+    }>重新选择图片</button>}
     {opened&&photos.length>0&&<PhotoViewer key={opened} photos={photos} id={opened} onClose={()=>setOpened(undefined)}/>}
   </div>;
 }

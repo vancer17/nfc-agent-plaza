@@ -85,6 +85,19 @@ export const sourceSchema = z.strictObject({
   name: nonblank,
   summary: nonblank,
   stage: sourceStage.optional(),
+  /** 图像投递状态与资料检索、引用阶段各自独立。 */
+  imageStatus: z.enum([
+    /** 用户可预览，未授权发送。 */
+    "preview",
+    /** 本次运行已获许可，尚无投递凭据。 */
+    "allowed",
+    /** 该版本未能生成可用图块。 */
+    "failed",
+    /** 已进入发送阶段，尚无上游确认。 */
+    "unknown",
+    /** 至少一包获得上游确认。 */
+    "sent",
+  ]).optional(),
   fileId: z.uuid().optional(),
   fileName: nonblank.optional(),
   version: z.int().positive().optional(),
@@ -129,6 +142,16 @@ export const reportSchema = z.strictObject({
 });
 /** 会话只展示服务端已确认的报告。 */
 export type ChatReport = z.infer<typeof reportSchema>;
+
+/** 报告卡下载入口与模型回执共用实际可用的导出格式，HTML 原件用于在线预览。 */
+export function reportDownloads(report: ChatReport): { format: string; name: string }[] {
+  const html = report.html && !report.missing?.includes("html");
+  const downloads = [];
+  if (html) downloads.push({ format: "pdf", name: "PDF" });
+  if (report.excel && !report.missing?.includes("xlsx")) downloads.push({ format: "xlsx", name: "Excel 明细" });
+  if (html) downloads.push({ format: "docx", name: "Word" });
+  return downloads;
+}
 
 /** 公开的进度条目类别，不承载工具原始参数。 */
 const progressKind = z.enum([
@@ -271,6 +294,8 @@ export const clientRunSchema = z.strictObject({
   attachmentsOnly: z.boolean().optional(),
   skipped: z.boolean().optional(),
   workspaceFileIds: distinctIds.optional(),
+  /** 仅供在途运行提示和撤回，不作为后续提交的授权。 */
+  imageFileIds: distinctIds.optional(),
   createdAt: timestamp.optional(),
   turnId: nonblank.optional(),
 });

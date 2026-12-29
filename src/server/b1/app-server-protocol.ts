@@ -7,10 +7,12 @@ import type { Readable, Writable } from "node:stream";
 import { z } from "zod";
 import { executionLimits } from "../../domain/b1/execution.ts";
 
-/** 本次运行的文本、临时工具清单及已绑定业务租约的回调。 */
+/** 本次运行的图文、临时工具清单及已绑定业务租约的回调。 */
 export interface AppServerTurn {
   model: string;
   prompt: string;
+  /** Worker 按本次许可和文件版本取得的有序图块，仅用于原生用户输入。 */
+  images?: readonly string[];
   instructions: string;
   tools: { name: string; description: string; inputSchema: Record<string, unknown> }[];
   signal: AbortSignal;
@@ -40,15 +42,117 @@ const threadStarted = z.object({
 const turnStarted = z.object({ turn: z.object({ id: z.string().min(1), status: z.literal("inProgress") }) });
 const owned = z.object({ threadId: z.string(), turnId: z.string() });
 const toolCall = owned.extend({ namespace: z.null(), tool: z.string(), callId: z.string().min(1), arguments: z.unknown() });
-const itemStarted = owned.extend({ item: z.object({ type: z.string(), id: z.string(), phase: z.string().nullish() }) });
+const item = z.object({ type: z.string(), id: z.string().min(1), phase: z.string().nullish(), text: z.unknown().optional() });
+const itemEvent = owned.extend({ item });
 const messageDelta = owned.extend({ itemId: z.string(), delta: z.string() });
 const usage = owned.extend({ tokenUsage: z.object({ total: z.object({ inputTokens: z.int().nonnegative(), outputTokens: z.int().nonnegative() }) }) });
 const completed = z.object({
-  threadId: z.string(), turn: z.object({ id: z.string(), status: z.string(), items: z.array(z.unknown()) }),
+  threadId: z.string(), turn: z.object({ id: z.string(), status: z.string(), items: z.array(item) }),
 });
-const answer = z.object({
-  type: z.literal("agentMessage"), id: z.string(), text: z.string(), phase: z.literal("final_answer").nullish(),
-});
+
+/** 回合虽然可能成功，但缺少可信正文边界。业务层区分答复缺失和执行故障。 */
+export class MissingAnswerError extends Error {
+  /** 仅携带可归类的固定说明，不回显未确认的消息或工具内容。 */
+  constructor() {
+    super("无法确认经营分析的完整回答");
+    this.name = "MissingAnswerError";
+  }
+}
+
+/** 同一线程和回合内，按原生消息编号合并流式片段、完成回执和终态摘要。 */
+interface Message {
+  phase?: string;
+  delta: string;
+  text?: string;
+  tools: number;
+}
+
+/** 仅接受原生助理消息。过程说明永不投影，缺阶段的完成消息等回合成功再归并。 */
+class TurnAnswer {
+  private readonly messages = new Map<string, Message>();
+  private readonly otherIds = new Set<string>();
+  private streamed = "";
+
+  /** 记录首见顺序及当时已调用的工具数。同一编号的明确阶段与完成正文必须一致。 */
+  record(event: z.infer<typeof item>, tools: number, complete: boolean): void {
+    if (event.type !== "agentMessage") {
+      if (this.messages.has(event.id)) throw new MissingAnswerError();
+      this.otherIds.add(event.id);
+      return;
+    }
+    if (this.otherIds.has(event.id)) throw new MissingAnswerError();
+    const message: Message = this.messages.get(event.id) ?? { delta: "", tools };
+    if (event.phase != null) {
+      if (message.phase !== undefined && message.phase !== event.phase) throw new MissingAnswerError();
+      message.phase = event.phase;
+    }
+    if (complete) {
+      if (typeof event.text !== "string" || !event.text.startsWith(message.delta) ||
+          (message.text !== undefined && message.text !== event.text)) throw new MissingAnswerError();
+      message.text = event.text;
+    }
+    this.messages.set(event.id, message);
+  }
+
+  /** 增量只补到已经开始的同编号消息，按最终消息顺序发布尚未展示的前缀。 */
+  append(id: string, delta: string): string {
+    const current = this.messages.get(id);
+    if (!current || current.text !== undefined) throw new MissingAnswerError();
+    current.delta += delta;
+    if (!delta || current.phase !== "final_answer") return "";
+    const parts: string[] = [];
+    for (const message of this.messages.values()) {
+      if (message.phase === undefined && message.text?.trim()) return "";
+      if (message.phase !== "final_answer") continue;
+      if (message === current) break;
+      if (message.text === undefined) return "";
+      parts.push(message.text);
+    }
+    parts.push(current.delta);
+    const text = parts.join("\n\n");
+    if (!text.startsWith(this.streamed)) throw new MissingAnswerError();
+    const extra = text.slice(this.streamed.length);
+    this.streamed = text;
+    return extra;
+  }
+
+  /** 原生摘要可能只有末段。用其核准最后一条消息，前段须有独立的完成回执或明确最终阶段。 */
+  finish(items: z.infer<typeof item>[], tools: number): string {
+    let terminal: z.infer<typeof item> | undefined;
+    for (const event of items) {
+      if (event.type === "dynamicToolCall") terminal = undefined;
+      if (event.type !== "agentMessage") {
+        this.record(event, tools, true);
+        continue;
+      }
+      const prior = this.messages.get(event.id);
+      const phase = event.phase ?? prior?.phase;
+      if (phase != null || prior?.text !== undefined) this.record(event, tools, true);
+      if (phase != null && phase !== "final_answer") continue;
+      // 同一段摘要内有多条候选正文时，前一条不能只凭它在列表中出现就当作已完成。
+      if (terminal && terminal.id !== event.id && this.messages.get(terminal.id)?.text === undefined) throw new MissingAnswerError();
+      terminal = event;
+    }
+    if (!terminal) throw new MissingAnswerError();
+    this.record(terminal, tools, true);
+    const last = this.messages.get(terminal.id);
+    if (!last?.text?.trim() || last.tools !== tools) throw new MissingAnswerError();
+    const parts: string[] = [];
+    let end: Message | undefined;
+    for (const message of this.messages.values()) {
+      if (message.phase === "final_answer" && message.text === undefined) throw new MissingAnswerError();
+      if (message.phase !== undefined && message.phase !== "final_answer") continue;
+      if (!message.text?.trim()) continue;
+      // 完整的无阶段消息和明确终答混在一起时，无法排除前文被漏发或过程文字被误发。
+      if (message.phase !== last.phase) throw new MissingAnswerError();
+      parts.push(message.text);
+      end = message;
+    }
+    const text = parts.join("\n\n");
+    if (end !== last || !text.startsWith(this.streamed)) throw new MissingAnswerError();
+    return text;
+  }
+}
 
 /** 按本机固定版本的实验协议校验消息。错误不包含模型输出、工具入参或原始响应。 */
 function checked<T>(schema: z.ZodType<T>, data: unknown): T {
@@ -65,7 +169,7 @@ function decode(line: string): z.infer<typeof envelope> {
   return checked(envelope, data);
 }
 
-/** 在新连接完成初始化、隔离校验及单回合双向调用，只以当前回合成功终态的最后一条回答为准。 */
+/** 在新连接完成初始化、隔离校验及单回合双向调用，成功终态核准后交付完整正文。 */
 export async function runTurn(
   options: AppServerTurn, input: Writable, output: Readable, allowProvider: () => void,
 ): Promise<string> {
@@ -77,7 +181,7 @@ export async function runTurn(
   let expected: number | undefined = 1;
   let threadId = "", turnId = "";
   let pendingUserTurn: string | undefined;
-  let streaming: { id: string; text: string } | undefined;
+  const answer = new TurnAnswer();
   let interruptTimer: NodeJS.Timeout | undefined;
 
   /** 写入本连接上的一条消息。App Server 的 stdio 约定不附加 JSON-RPC 版本字段。 */
@@ -153,32 +257,30 @@ export async function runTurn(
         if (started.model !== model) throw new Error("经营分析模型不匹配");
         expected = 3;
         threadId = started.thread.id;
-        send({ id: 3, method: "turn/start", params: { threadId, input: [{ type: "text", text: options.prompt }] } });
+        const content: ({ type: "text"; text: string } | { type: "image"; url: string })[] = [{ type: "text", text: options.prompt }];
+        for (const url of options.images ?? []) content.push({ type: "image", url });
+        send({ id: 3, method: "turn/start", params: { threadId, input: content } });
       } else if (id === 3) {
         expected = undefined;
         turnId = checked(turnStarted, result).turn.id;
         if (pendingUserTurn !== undefined && pendingUserTurn !== turnId) throw new Error("经营分析消息不属于当前回合");
         await Promise.race([options.started(threadId, turnId), interrupted.promise]);
         if (!signal.aborted) allowProvider();
-      } else if (method === "item/started") {
-        const event = checked(itemStarted, params);
+      } else if (method === "item/started" || method === "item/completed") {
+        const event = checked(itemEvent, params);
         // 原生用户消息通知可先于 turn/start 回执抵达。只记下待核对编号，不提前登记或出站。
-        if (expected === 3 && event.threadId === threadId && event.item.type === "userMessage" && pendingUserTurn === undefined) {
+        if (expected === 3 && event.threadId === threadId && event.item.type === "userMessage" &&
+            (pendingUserTurn === undefined || pendingUserTurn === event.turnId)) {
           pendingUserTurn = event.turnId;
           continue;
         }
         if (!belongs(event)) throw new Error("经营分析消息不属于当前回合");
-        if (event.item.type === "agentMessage" && event.item.phase === "final_answer") {
-          if (streaming) throw new Error("经营分析进程返回了多条最终回答");
-          streaming = { id: event.item.id, text: "" };
-        }
+        answer.record(event.item, calls.size, method === "item/completed");
       } else if (method === "item/agentMessage/delta") {
         const event = checked(messageDelta, params);
         if (!belongs(event)) throw new Error("经营分析正文不属于当前回合");
-        if (streaming && event.itemId === streaming.id && event.delta) {
-          streaming.text += event.delta;
-          await Promise.race([options.delta(event.delta), interrupted.promise]);
-        }
+        const text = answer.append(event.itemId, event.delta);
+        if (text) await Promise.race([options.delta(text), interrupted.promise]);
       } else if (method === "thread/tokenUsage/updated") {
         const event = checked(usage, params);
         if (!belongs(event)) throw new Error("经营分析用量不属于当前回合");
@@ -188,11 +290,7 @@ export async function runTurn(
         if (!turnId || event.threadId !== threadId || event.turn.id !== turnId || event.turn.status !== "completed") {
           throw new Error("经营分析回合未成功完成");
         }
-        const message = checked(answer, event.turn.items.at(-1));
-        if (!message.text.trim() || (streaming && (message.id !== streaming.id || !message.text.startsWith(streaming.text)))) {
-          throw new Error("经营分析最终回答为空或与流式正文不符");
-        }
-        return message.text;
+        return answer.finish(event.turn.items, calls.size);
       }
     }
     signal.throwIfAborted();

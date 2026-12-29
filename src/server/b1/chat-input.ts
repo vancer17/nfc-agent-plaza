@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { chatMessageLimit, clarificationSchema, evidenceScopeSchema, responseSchema, type Clarification, type EvidenceScope } from "@/domain/b1/chat";
 import { businessTimestamp, businessWindow, diagnosisWindows } from "@/domain/b1/evidence";
-import { jobSchema } from "@/domain/b1/execution";
+import { imageDigestSchema, imageRefSchema, jobSchema } from "@/domain/b1/execution";
 import { supplementSchema } from "@/domain/b1/supplement";
 import { noteQuoteSchema } from "@/domain/b1/operating-note";
 import { workspaceAttachmentLimit, workspaceMimes } from "@/domain/b1/workspace";
@@ -13,6 +13,9 @@ import { supplementPrompt } from "./chat-supplement";
 import { isGroupScope } from "./group-scope";
 import type { Run } from "./chat-store";
 import { runFiles, workspaceItemIn } from "./workspace-store";
+
+/** 预览权限和可用恢复入口同时告诉经营者及主模型，避免误报上传失败。 */
+export const previewImageNotice = "仅供预览，本问未授权发送画面。可在原消息点“重新选择图片”并授权，无需重新上传。";
 
 const location = z.strictObject({
   label: z.string().trim().min(1).max(160), latitude: z.number().min(-90).max(90), longitude: z.number().min(-180).max(180),
@@ -26,6 +29,8 @@ export const submissionSchema = z.strictObject({
   confirmedGoal: z.string().trim().min(1).max(chatMessageLimit).optional(),
   skip: z.boolean().optional(), location: location.optional(), draftId: z.uuid().optional(),
   attachmentsOnly: z.boolean().optional(), workspaceFileIds: z.array(z.uuid()).max(workspaceAttachmentLimit).optional(),
+  /** 本次明确同意发送的图片，按最终文件顺序列出，不从上一问继承。 */
+  imageFileIds: z.array(z.uuid()).min(1).max(workspaceAttachmentLimit).optional(),
   evidenceScope: evidenceScopeSchema.optional(), supplement: supplementSchema.optional(), captureText: noteQuoteSchema.optional(),
   processorId: jobSchema.shape.processorId,
 });
@@ -65,6 +70,8 @@ export function createClarification(input: z.infer<typeof askSchema>): Clarifica
 /** 持久化输入是执行范围的依据，浏览器投影不参与工具授权。 */
 export const contextSchema = z.strictObject({
   message: z.string(), evidenceScope: evidenceScopeSchema, files: z.array(z.uuid()), skip: z.boolean(),
+  /** 授权原件的内容摘要只保留在 Web 侧。 */
+  images: z.array(imageRefSchema.extend({ digest: imageDigestSchema })).min(1).max(workspaceAttachmentLimit).optional(),
   // 仅历史输入可缺少接收方。领取时必须具有主模型的明确绑定。
   processorId: jobSchema.shape.processorId.optional(),
   attachmentsOnly: z.boolean().optional(), captureText: noteQuoteSchema.optional(),
@@ -109,7 +116,7 @@ function resolveResponses(
     /** 原清单原样提交或仅调整顺序不能代替新增资料或明确跳过。 */
     (id: string): boolean => !inherited.files.includes(id),
   );
-  if (!input.skip && !answered && !input.supplement && !input.location && !added && !input.confirmedGoal) {
+  if (!input.skip && !answered && !input.supplement && !input.location && !added && !input.imageFileIds && !input.confirmedGoal) {
     throw new ShopError(422, "请补充资料、回答问题或明确跳过。");
   }
   return narrowed && !answered ? [] : resolved;
@@ -120,6 +127,7 @@ export function effectiveInput(
   db: DatabaseSync, session: string, scope: string, input: Submission, pending: Clarification | null,
 ): Context {
   const files = new Set(input.workspaceFileIds);
+  if (input.imageFileIds && !input.workspaceFileIds?.length) throw new ShopError(422, "请在本次文件清单中明确选择允许分析的图片。");
   if (files.size !== (input.workspaceFileIds?.length ?? 0)) throw new ShopError(422, "不能重复选择同一文件版本。");
   if (isGroupScope(scope) && (files.size || input.location || input.draftId || input.attachmentsOnly || input.evidenceScope === "selectedFiles")) {
     throw new ShopError(422, "所有门店只支持经营数据问答。");
@@ -138,7 +146,7 @@ export function effectiveInput(
     replyTo = String(previous.id);
     inherited = contextSchema.parse(JSON.parse(String(previous.input)));
     // 题干可能复述本轮限定的标注或补录。续答只传经营者主动选中或手填的信息。
-    temporary = Boolean(inherited.location || previous.temporary);
+    temporary = Boolean(inherited.location || inherited.images || previous.temporary);
   }
   const evidenceScope: EvidenceScope = input.evidenceScope ??
     (input.workspaceFileIds?.length ? "selectedFiles" : inherited?.evidenceScope ?? "store");
@@ -174,7 +182,7 @@ export function effectiveInput(
     message: input.message, evidenceScope, files: [...files], skip: Boolean(input.skip),
     location: input.location,
     replyTo, clarificationId: valid?.id, original: input.confirmedGoal ?? keep?.original ?? keep?.message,
-    responses: replies?.length ? [...(narrowed ? [] : keep?.responses ?? []), ...replies].slice(-18) : undefined,
+    responses: replies?.length ? [...(narrowed || temporary ? [] : keep?.responses ?? []), ...replies].slice(-18) : undefined,
   };
 }
 
@@ -219,7 +227,7 @@ export function hasSelectedTable(files: ReturnType<typeof runFiles>): boolean {
 }
 
 /** 临时线程只接收必要的授权事实与问题。默认区间随工具提供，经营者的问题和本轮补录单独保留。 */
-export function executionInput(db: DatabaseSync, run: Run): Pick<z.infer<typeof jobSchema>, "prompt" | "instructions" | "processorId"> {
+export function executionInput(db: DatabaseSync, run: Run): Pick<z.infer<typeof jobSchema>, "prompt" | "instructions" | "processorId" | "images" | "imagesOnly"> {
   const input = contextSchema.parse(JSON.parse(run.input));
   if (!input.processorId) throw new ShopError(409, "缺少主模型接收方，请重新提交。");
   const files = input.files.length ? runFiles(db, run.owner, run.scope, run.session, run.turn_id) : [];
@@ -239,6 +247,21 @@ export function executionInput(db: DatabaseSync, run: Run): Pick<z.infer<typeof 
       position: number; question?: string; choices: string[]; text: string;
     } => ({ position, question, choices, text }),
   );
+  const images = input.images?.map(
+    /** 不将原始摘要、路径或图像内容装入派发任务。 */
+    ({ id, position, version }: NonNullable<Context["images"]>[number]): z.infer<typeof imageRefSchema> => ({ id, position, version }),
+  );
+  const previews = [];
+  let pictures = 0;
+  for (const [index, file] of files.entries()) {
+    if (!file.mime.startsWith("image/")) continue;
+    pictures++;
+    if (!images?.some(
+      /** 标记未获本次许可的原件，避免与后续实际附图混淆。 */
+      (image: z.infer<typeof imageRefSchema>): boolean => image.id === file.id,
+    )) previews.push(index + 1);
+  }
+  const imagesOnly = input.attachmentsOnly && files.length === pictures;
   const prompt = JSON.stringify({
     时区: windows && "北京时间",
     统计截止: store ? businessTimestamp(run.as_of) : undefined,
@@ -250,10 +273,7 @@ export function executionInput(db: DatabaseSync, run: Run): Pick<z.infer<typeof 
     ...previousContext(db, run, input), 问题: input.original ?? input.message,
     本轮补充: input.original && input.original !== input.message ? input.message : undefined,
     已回答: responses, 已跳过: input.skip, 经营者标注: input.location, 选中文件: files,
-    仅供预览未附画面: files.some(
-      /** 图片目录只代表选中的原件，模型当前仅收到文字。 */
-      (file: typeof files[number]): boolean => file.mime.startsWith("image/"),
-    ) || undefined,
+    未附画面的图片: previews.length ? { 文件序号: previews, 说明: previewImageNotice } : undefined,
   });
-  return { prompt, instructions, processorId: input.processorId };
+  return { prompt, instructions, processorId: input.processorId, images, imagesOnly: imagesOnly || undefined };
 }

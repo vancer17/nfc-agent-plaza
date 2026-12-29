@@ -1,7 +1,7 @@
 /** 门店经营提问、业务追问与当前草稿的多文件引用。 */
 "use client";
 
-import {useCallback,useContext,useEffect,useRef,useState,useSyncExternalStore,type ChangeEvent,type ClipboardEvent,type FormEvent,type ReactElement} from "react";
+import {useCallback,useContext,useEffect,useImperativeHandle,useRef,useState,useSyncExternalStore,type ChangeEvent,type ClipboardEvent,type FormEvent,type ReactElement,type Ref} from "react";
 import {ArrowUp,Camera,ListPlus,MapPin,NotebookPen,Plus,Upload,X} from "lucide-react";
 import {
   chatMessageLimit, responseTextLimit, type B1Processor, type Clarification, type ClarificationResponse,
@@ -39,6 +39,7 @@ export interface UserInput {
   location?: { label: string; latitude: number; longitude: number };
   pin?: ShopMapPin;
   workspaceFileIds?: string[];
+  imageFileIds?: string[];
   workspaceFiles?: FileRef[];
   attachmentsOnly?: boolean;
 }
@@ -50,6 +51,8 @@ interface StoredDraft {
   includeStore?: boolean;
   confirmedGoal?: string;
 }
+/** 图片按最终资料清单的序号展示，夹在中间的文档也占用序号。 */
+interface ImageChoice { file: DraftFile; position: number }
 const empty: StoredDraft = { text: "", responses: [], references: [] };
 /** 输入区只恢复尚未提交的文字及附件，不允许从本地草稿复原位置或写入许可。 */
 function restore(key: string): StoredDraft | undefined {
@@ -97,6 +100,7 @@ interface ComposerProps {
   processor?: B1Processor;
   inheritedIds?: string[];
   inheritedFiles?: FileRef[];
+  reselectRef?: Ref<(files: FileRef[]) => void>;
   rejected?: Pick<UserInput, "supplement" | "captureText" | "pin">;
   address?:string;shopId?:string;shopName:string;mapPin?:ShopMapPin;inheritedScope?:EvidenceScope;
   getLocation:()=>SpaceLocation;onSend:(input:UserInput)=>Promise<boolean>;
@@ -115,14 +119,20 @@ export function InactiveComposer({allShops=false}:{allShops?:boolean}): ReactEle
 /** 浏览器水合后才读取该经营者在本标签页的草稿。 */
 export function ReplyComposer(props:ComposerProps):ReactElement|null{
   // 草稿含当前标签页私有数据，首次服务端渲染与客户端水合共用空状态。
-  const ready=useSyncExternalStore(subscribeHydration,()=>true,()=>false);
-  return ready?<DraftComposer {...props}/>:null;
+  const ready = useSyncExternalStore(subscribeHydration,
+    /** 浏览器完成水合后可读取当前标签页的输入。 */
+    (): boolean => true,
+    /** 服务端没有本地草稿。 */
+    (): boolean => false,
+  );
+  // 处理方变更后恢复普通草稿，要求经营者重新选择允许发送的画面。
+  return ready?<DraftComposer key={props.processor?.id} {...props}/>:null;
 }
 /** 结合当前追问与已选择的文件组装提交，位置必须由经营者主动标注。 */
 function DraftComposer({
   storageKey, question, hasThread, formId, onSend, address = "", shopId, shopName, mapPin,
   inheritedScope = "store", getLocation, period, asOf, sessionId, rejected, processor,
-  inheritedIds = [], inheritedFiles = [],
+  inheritedIds = [], inheritedFiles = [], reselectRef,
 }: ComposerProps): ReactElement {
   const [draft,setDraft]=useState(
     /** 跨店草稿移除所有单店专属信息。 */
@@ -148,10 +158,16 @@ function DraftComposer({
   const [supplement, setSupplement] = useState<Supplement | undefined>(rejected?.supplement);
   const [marked, setMarked] = useState<ShopMapPin | undefined>(rejected?.pin);
   const [captureText, setCaptureText] = useState(rejected?.captureText ?? "");
+  // 画面许可仅存在于当前输入框，不能从草稿、历史消息或预览状态恢复。
+  const [allowedImages, setAllowedImages] = useState<string[]>([]);
+  const imagePicker = useRef<HTMLFieldSetElement>(null);
   /** 取消单店专属操作，切回含门店的范围时需要重新指定。 */
   const clearExtras = useCallback(
     /** 关闭可能仍在编辑的授权框并释放尚未发送的内容。 */
-    (): void => { setEditor(undefined); setSupplement(undefined); setCaptureText(""); setMarked(undefined); setPicker(false); }, [],
+    (): void => {
+      setEditor(undefined); setSupplement(undefined); setCaptureText(""); setMarked(undefined); setPicker(false);
+      setAllowedImages([]);
+    }, [],
   );
   /** 取消编辑不影响此前已附到本轮的内容。 */
   function closeEditor(): void { setEditor(undefined); }
@@ -217,6 +233,19 @@ function DraftComposer({
     setError("");
     update({ references, includeStore, confirmedGoal: undefined });
   },[update,clearExtras]);
+  useImperativeHandle(reselectRef,
+    /** 向原问题提供重新选图入口，仅追加当前会话仍可读的版本。 */
+    (): ((files: FileRef[]) => void) =>
+      /** 不代填原问题，不恢复旧许可，保留已编辑的本问文字。 */
+      (files: FileRef[]): void => {
+        setAllowedImages([]);
+        setReferences([...current.current.references, ...files], pending.current);
+        requestAnimationFrame(
+          /** 在手机输入区内定位到本轮需要逐张确认的选择。 */
+          (): void => imagePicker.current?.focus(),
+        );
+      }, [setReferences, pending],
+  );
   useEffect(
     /** 浏览资料面板时允许追加引用，按选择结束时的实际排队数量校验。 */
     (): (() => void) => {
@@ -300,13 +329,18 @@ function DraftComposer({
     /** 原文件已随问题展示，单纯继承这些版本不能代替答复。 */
     (file: DraftFile): boolean => !inheritedIds.includes(file.id),
   );
+  // 固定使用最终文件序号，独立于用户勾选的先后顺序。
+  const photos: ImageChoice[] = [];
+  const imageFileIds: string[] = [];
+  for (const [index, file] of draft.references.entries()) {
+    if (!file.mime?.startsWith("image/")) continue;
+    photos.push({ file, position: index + 1 });
+    if (processor && allowedImages.includes(file.id)) imageFileIds.push(file.id);
+  }
+  const onlyPreviews = withFiles && photos.length === draft.references.length && !imageFileIds.length;
   const canSubmit = !uploads.pending.length && !unavailable && (!filesOnly || withFiles) && Boolean(
-    narrowed ? draft.confirmedGoal?.trim() : added || pin || (maySupplement && supplement) ||
+    narrowed ? draft.confirmedGoal?.trim() : (added && !onlyPreviews) || imageFileIds.length || pin || (maySupplement && supplement) ||
       (question ? answered : draft.text.trim() || (mayCapture && captureText)),
-  );
-  const hasPhotos = draft.references.some(
-    /** 新增附件和历史引用均依据文件类型提示可用能力。 */
-    (file: DraftFile): boolean => Boolean(file.mime?.startsWith("image/")),
   );
 
   /** 单选再次点击可清空，多选按选项编号独立切换。 */
@@ -382,6 +416,7 @@ function DraftComposer({
       ...(question ? { clarificationId: question.id, skip: false, ...(narrowed ? { confirmedGoal } : { responses: replies }) } : {}),
       ...(withFiles || inheritedIds.length ? {
         attachmentsOnly,
+        ...(imageFileIds.length ? { imageFileIds } : {}),
         workspaceFiles: draft.references.map(toFileRef),
         workspaceFileIds: draft.references.map(
           /** 提交时只携带服务端已签发的引用编号。 */
@@ -401,7 +436,6 @@ function DraftComposer({
           (file: DraftFile): boolean => file.id !== id,
         ), pending.current)
       } onCancel={uploads.remove} onRetry={uploads.retry}/>}
-    {hasPhotos && <p className={styles.scopeHint}>图片仅供预览，当前不会将画面发送给模型。</p>}
     {unavailable && <p className={styles.scopeHint} role="alert">原文件不可用，请重新读取或移除后再继续。</p>}
     {shopId && withFiles && inheritedScope === "store" ? (
       <fieldset className={styles.scopePicker}>
@@ -420,10 +454,45 @@ function DraftComposer({
         question ? shopId ? "沿用原问题范围，使用本店资料" : "沿用原问题范围，使用所有门店的经营资料" :
           shopId ? "本问使用本店资料" : "本问使用所有门店的经营资料"}
     </p>}
+    {!!photos.length && (processor ? <fieldset className={styles.imagePicker} ref={imagePicker} tabIndex={-1}>
+      <legend>本问发送给 {processor.label} 的图片</legend>
+      <div className={styles.imageChoices}>{photos.map(
+        /** 每个复选框只控制一个明确版本，文件名可相同。 */
+        ({ file, position }: ImageChoice): ReactElement =>
+          <label key={file.id}>
+            <input type="checkbox" checked={imageFileIds.includes(file.id)} onChange={
+              /** 从当前有序清单切换许可，取消勾选不影响附件本身。 */
+              (event: ChangeEvent<HTMLInputElement>): void => {
+                const next = new Set(imageFileIds);
+                if (event.target.checked) next.add(file.id);
+                else next.delete(file.id);
+                setAllowedImages([...next]);
+              }
+            }/>
+            <span>{position}. {file.title}{file.version && " · v" + file.version}</span>
+          </label>,
+      )}</div>
+      <div className={styles.imageActions}>
+        <button type="button" onClick={
+          /** 只同意当前列出的图片，后续新上传的文件没有许可。 */
+          (): void => setAllowedImages(photos.map(
+            /** 精确到已上传的文件版本。 */
+            ({ file }: ImageChoice): string => file.id,
+          ))
+        }>允许本问分析{photos.length > 1 ? "全部 " + photos.length + " 张图片" : "所选图片"}</button>
+        <button type="button" onClick={
+          /** 只撤销尚未提交的画面许可，保留文字和文件。 */
+          (): void => setAllowedImages([])
+        }>不发送图片继续</button>
+      </div>
+      <p aria-live="polite">{imageFileIds.length
+        ? "将发送 " + imageFileIds.length + " 张图片。本问分析中可能重复发送，停止诊断可撤回授权，已发送的内容无法追回。"
+        : "未勾选的图片仅供预览，可用文字或其他资料继续提问。"}</p>
+    </fieldset> : <p className={styles.scopeHint}>图片仅供预览，暂时无法确认处理方。可用文字或其他资料继续提问。</p>)}
     <details className={styles.scopeHint}>
-      <summary>{processor?.label ?? "主模型"} · 资料使用说明</summary>
+      <summary>{!photos.length && (processor?.label ?? "主模型") + " · "}资料使用说明</summary>
       <p>提交的文字、{shopId && "所选文件名、"}获准的工具结果将发送给模型。</p>
-      {shopId && <p>选中的新文件在发送时保存到会话。取消勾选只移除本次引用，使用本店资料时仍可查询已保存的文件。</p>}
+      {shopId && <p>选中的新文件在发送时保存到会话。移除附件只取消本次引用，使用本店资料时仍可查询已保存的文件。</p>}
       {asOf && <p>统计截止 {new Date(asOf).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}（北京时间）</p>}
     </details>
     {maySupplement && supplement && <div className={writeStyles.chip}>

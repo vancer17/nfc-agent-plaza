@@ -73,6 +73,7 @@ function liveStream(sessionId: string): { send: (event: ChatEvent) => void; clos
 const continuation = vi.fn<(after: number) => Response>();
 const histories = new Map<string, HistoryDetail>();
 const runs = new Map<string, ClientRun>();
+const photos = new Map<string, string>();
 /** 在模拟的服务端保留可见会话，浏览器清空存储后仍可经历史恢复。 */
 function saveHistory(run: ClientRun, events: ChatEvent[]): void {
   const session: HistoryDetail = histories.get(run.sessionId) ?? {
@@ -95,6 +96,8 @@ function saveHistory(run: ClientRun, events: ChatEvent[]): void {
     if (event.type === "source") (turn.sources ??= []).push(event.source);
     if (event.type === "error") {
       turn.answer = event.partialText ?? turn.answer;
+      turn.turnId = event.turnId;
+      turn.report = event.report;
       turn.error = event.text;
       turn.errorCode = event.code;
       session.status = "interrupted";
@@ -114,7 +117,7 @@ function saveHistory(run: ClientRun, events: ChatEvent[]): void {
 beforeEach(
   /** 每例独立模拟受理、订阅、历史和文件引用。 */
   (): void => {
-  sessionStorage.clear();histories.clear();runs.clear();window.history.replaceState({},"","/agents/operation-diagnosis");
+  sessionStorage.clear();histories.clear();runs.clear();photos.clear();window.history.replaceState({},"","/agents/operation-diagnosis");
   const streams=new Map<string,Response>();
   continuation.mockReset();
   vi.stubGlobal("fetch",
@@ -133,7 +136,8 @@ beforeEach(
         runId, sessionId,
         requestId: new Headers(options.headers).get("X-B1-Request-Id") ?? "",
         status: "accepted", question: body.message, evidenceScope: body.evidenceScope,
-        attachmentsOnly: body.attachmentsOnly, workspaceFileIds: body.workspaceFileIds, original: body.confirmedGoal ?? previous?.question,
+        attachmentsOnly: body.attachmentsOnly, workspaceFileIds: body.workspaceFileIds, imageFileIds: body.imageFileIds,
+        original: body.confirmedGoal ?? previous?.question,
       };
       runs.set(run.requestId, run);
       const events = receipts.get(stream);
@@ -158,7 +162,8 @@ beforeEach(
         const items = (url.searchParams.get("ids") ?? "").split(",").map(
           /** 模拟当前会话可见的已绑定版本，浏览器不应重复读取。 */
           (id: string): {id:string;version:number;title:string;mime:string;url:string} => ({
-            id, version: 1, title: id === "a" ? "预约.csv" : id + ".csv", mime: "text/csv", url: "/preview/" + id,
+            id, version: 1, title: photos.get(id) ?? (id === "a" ? "预约.csv" : id + ".csv"),
+            mime: photos.has(id) ? "image/jpeg" : "text/csv", url: "/preview/" + id,
           }),
         );
         return Response.json({ items });
@@ -565,12 +570,139 @@ it("跳过只续用已获准的内容，处理方沿用可见配置",
       (): void => open.mock.calls[0][0].onChoose?.([{ id: "draft-photo", title: "门店.jpg", mime: "image/jpeg" }]),
     );
     fireEvent.click(screen.getByRole("radio", { name: "同时使用门店资料" }));
-    expect(screen.getByText(/图片仅供预览/)).toBeVisible();
+    fireEvent.click(screen.getByRole("checkbox", { name: /门店.jpg/ }));
     fireEvent.click(screen.getByRole("button", { name: "本次跳过" }));
     await screen.findByText("已按原问题回答。");
     const body = String(fetchMock.mock.calls[1][1]?.body);
     expect(JSON.parse(body)).toMatchObject({ skip: true, processorId: processor.id, evidenceScope: "store" });
-    expect(body).not.toMatch(/待确认的渠道|draft-photo|workspaceFileIds|location|supplement|responses/);
+    expect(body).not.toMatch(/待确认的渠道|draft-photo|workspaceFileIds|imageFileIds|location|supplement|responses/);
+  },
+);
+
+it("拒绝外发后可从原问题重新选图，逐张授权不扩大查阅范围，停止时撤回",
+  /** 以相同的文件版本发起两个独立运行，查看原件与重选都不能代替授权。 */
+  async (): Promise<void> => {
+    const open = vi.fn<(request: SpaceRequest) => void>();
+    const processor = { id: "a".repeat(64), label: "图文模型甲" };
+    const first = crypto.randomUUID(), second = crypto.randomUUID();
+    photos.set(first, "门头.jpg");
+    photos.set(second, "过道.jpg");
+    fetchMock.mockResolvedValueOnce(response({ type: "session", sessionId: "pictures" },
+      { type: "done", text: "本次只使用了文字。" }));
+    const stream = liveStream("pictures");
+    fetchMock.mockResolvedValueOnce(Response.json({ ok: true }));
+    render(<SpaceContext.Provider value={{ open, register: vi.fn() }}>
+      <DiagnosisChat {...props} processor={processor}/>
+    </SpaceContext.Provider>);
+    fireEvent.click(await screen.findByRole("button", { name: "添加文件" }));
+    act(
+      /** 实际提交与浏览器所示的选入顺序保持一致。 */
+      (): void => open.mock.calls[0][0].onChoose?.([
+        { id: first, title: "门头.jpg", mime: "image/jpeg", version: 1 },
+        { id: second, title: "过道.jpg", mime: "image/jpeg", version: 1 },
+      ]),
+    );
+    for (const checkbox of screen.getAllByRole("checkbox")) expect(checkbox).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "发送经营问题" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "允许本问分析全部 2 张图片" }));
+    expect(screen.getByText(/将发送 2 张图片/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "移除 过道.jpg" }));
+    expect(screen.getByRole("checkbox", { name: /门头.jpg/ })).not.toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "添加文件" }));
+    act(
+      /** 把同一版本重新加入清单，移除之前的许可也不能恢复。 */
+      (): void => open.mock.calls[1][0].onChoose?.([
+        ...(open.mock.calls[1][0].selected ?? []),
+        { id: second, title: "过道.jpg", mime: "image/jpeg", version: 1 },
+      ]),
+    );
+    expect(screen.getByRole("checkbox", { name: /过道.jpg/ })).not.toBeChecked();
+    fireEvent.click(screen.getByRole("checkbox", { name: /过道.jpg/ }));
+    fireEvent.click(screen.getByRole("button", { name: "不发送图片继续" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "只看这条文字" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送经营问题" }));
+    await screen.findByText("本次只使用了文字。");
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).not.toHaveProperty("imageFileIds");
+    fireEvent.click(await screen.findByRole("button", { name: "重新选择图片" }));
+    expect(screen.getByRole("radio", { name: "仅用选中文件" })).toBeChecked();
+    expect(screen.getByRole("textbox")).toHaveValue("");
+    for (const checkbox of screen.getAllByRole("checkbox")) expect(checkbox).not.toBeChecked();
+    fireEvent.click(screen.getByRole("checkbox", { name: /过道.jpg/ }));
+    fireEvent.click(screen.getByRole("button", { name: "发送经营问题" }));
+    expect(await screen.findByText(/停止诊断会撤回本问图片授权/)).toBeVisible();
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({
+      imageFileIds: [second], workspaceFileIds: [first, second], evidenceScope: "selectedFiles", processorId: processor.id,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "停止诊断" }));
+    expect(fetchMock.mock.calls[2][1]?.method).toBe("DELETE");
+    await act(
+      /** 停止确认只结束当前运行，旧授权不得绑定到新输入框。 */
+      async (): Promise<void> => {
+        stream.send({ type: "error", code: "user_stopped", text: "已停止本轮诊断。" });
+        stream.close();
+      },
+    );
+    expect(await screen.findByText("已手动停止")).toBeVisible();
+    expect(screen.queryByRole("checkbox")).toBeNull();
+  },
+);
+
+it("已送达的图片与明确引用独立，完整正文和归档报告刷新后各自可读",
+  /** 模拟用户可见的消息快照与独立报告，测试未授权、发送未知和已引用状态。 */
+  async (): Promise<void> => {
+    const sessionId = crypto.randomUUID(), turnId = crypto.randomUUID();
+    const report: ChatReport = { title: "本周营业额", html: true, excel: true, summary: "本周已核对营业额。" };
+    const answer = "第二张图的过道略窄。\n\n午间营业额最高，建议先调整午间排队路线。";
+    const first: ChatSource = { id: "first", name: "所选资料", fileName: "门头.jpg", stage: "provided",
+      imageStatus: "preview", summary: "仅供预览，本问未获图片发送许可。" };
+    const second: ChatSource = { id: "second", name: "所选资料", fileName: "过道.jpg", stage: "cited",
+      imageStatus: "sent", summary: "已发送给主模型。" };
+    const unknown: ChatSource = { id: "third", name: "所选资料", fileName: "柜台.jpg", stage: "provided",
+      imageStatus: "unknown", summary: "已尝试发送，送达结果未知。" };
+    fetchMock.mockResolvedValueOnce(response({ type: "session", sessionId },
+      { type: "source", source: first }, { type: "source", source: second }, { type: "source", source: unknown },
+      { type: "delta", text: "第二张图" }, { type: "answer", text: answer, turnId },
+      { type: "done", text: answer, turnId, report }));
+    const page = render(<DiagnosisChat {...props}/>);
+    fireEvent.click(await screen.findByRole("button", { name: "最近的经营情况怎么样？" }));
+    /** 两次展示读取同一份业务回执，展开摘要与依据不应请求模型。 */
+    async function verify(): Promise<void> {
+      expect(await screen.findByText("第二张图的过道略窄。")).toBeVisible();
+      expect(screen.getByText("午间营业额最高，建议先调整午间排队路线。")).toBeVisible();
+      const card = within(screen.getByRole("region", { name: "本轮经营报告" }));
+      const summary = card.getByText("查看报告摘要");
+      expect(summary.closest("details")).not.toHaveAttribute("open");
+      fireEvent.click(summary);
+      expect(card.getByText("本周已核对营业额。")).toBeVisible();
+      fireEvent.click(screen.getByText("查看本轮依据（3）"));
+      expect(screen.getByText(first.summary)).toBeVisible();
+      expect(screen.getByText(second.summary)).toBeVisible();
+      expect(screen.getByText(unknown.summary)).toBeVisible();
+      expect(screen.getAllByText("已引用")).toHaveLength(1);
+      expect(screen.queryByText("已读取")).toBeNull();
+    }
+    await verify();
+    page.unmount();
+    sessionStorage.clear();
+    window.history.replaceState({}, "", "?sessionId=" + sessionId);
+    render(<DiagnosisChat {...props}/>);
+    await verify();
+    expect(fetchMock).toHaveBeenCalledOnce();
+  },
+);
+
+it("正文缺失时标明答复未完成，已生成的报告仍可单独下载",
+  /** 错误终态不能用报告摘要填充正文。 */
+  async (): Promise<void> => {
+    const report: ChatReport = { title: "经营回顾", summary: "这是报告摘要。", html: true, excel: false };
+    fetchMock.mockResolvedValueOnce(response({ type: "session", sessionId: "unfinished" },
+      { type: "error", code: "answer_missing", text: "本轮答复未完成。", report, turnId: "registered" }));
+    render(<DiagnosisChat {...props}/>);
+    fireEvent.click(await screen.findByRole("button", { name: "最近的经营情况怎么样？" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("答复未完成");
+    expect(screen.getByText("这是报告摘要。").closest("details")).not.toHaveAttribute("open");
+    fireEvent.click(screen.getByRole("button", { name: "报告下载选项" }));
+    expect(screen.getByRole("link", { name: "下载 PDF" })).toHaveAttribute("href", expect.stringContaining("turnId=registered"));
   },
 );
 

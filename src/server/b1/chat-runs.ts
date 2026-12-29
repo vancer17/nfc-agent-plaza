@@ -15,14 +15,14 @@ import { refreshProposals } from "./note-proposals";
 import { projectReport } from "./run-report";
 import { queueNoteCapture } from "./notes";
 import { saveResult } from "./run-results";
-import { effectiveInput, submissionSchema } from "./chat-input";
+import { effectiveInput, previewImageNotice, submissionSchema } from "./chat-input";
 import {
   append, chatSchema, clientView, digest, expireRun, finish, publish, readRun, writeChat, type Run,
 } from "./chat-store";
 import { currentScope, type chatContext } from "./group-scope";
 import { historyTitle } from "./history-store";
 import { validAsOf, validPeriod } from "./validation";
-import { bindRunFiles, bindWorkspaceDraftIn } from "./workspace-store";
+import { bindRunFiles, bindWorkspaceDraftIn, workspaceImageIn } from "./workspace-store";
 
 /** 单轮可见性始终从当前经营者与门店范围校验，不能凭运行编号直接读取。 */
 function owned(db: DatabaseSync, owner: string, scope: string, id: string): Run {
@@ -78,6 +78,21 @@ export function acceptChatRun(
       const id = randomUUID(), turn = randomUUID();
       if (input.draftId) bindWorkspaceDraftIn(db, owner, scope, input.draftId, session, effective.files, input.sessionId);
       const selected = effective.files.length ? bindRunFiles(db, owner, scope, session, turn, effective.files) : [];
+      if (input.attachmentsOnly && !input.imageFileIds && selected.every(
+        /** 只有预览而没有提问或其他材料时，在受理前保留原草稿供经营者重新选择。 */
+        (file: typeof selected[number]): boolean => file.mime.startsWith("image/"),
+      )) throw new ShopError(422, "所选图片仅供预览，请允许本问分析图片或补充文字。");
+      if (input.imageFileIds) {
+        effective.images = [];
+        let position = 0;
+        for (const fileId of input.imageFileIds) {
+          const next = effective.files.indexOf(fileId) + 1;
+          if (next <= position) throw new ShopError(422, "请按本问文件顺序授权图片，不能重复或另选版本。");
+          position = next;
+          const { version, digest } = workspaceImageIn(db, owner, scope, session, fileId);
+          effective.images.push({ id: fileId, version, position, digest });
+        }
+      }
       const visible: HistoryExchange = {
         runId: id, requestId, recordedAt: created, question: input.message, answer: "", progress: [],
         attachmentsOnly: input.attachmentsOnly, workspaceFileIds: effective.files, evidenceScope: effective.evidenceScope,
@@ -102,10 +117,12 @@ export function acceptChatRun(
       }
       if (selected.length) {
         for (const file of selected) {
+          const image = file.mime.startsWith("image/"), allowed = input.imageFileIds?.includes(file.id);
           publish(db, run, { type: "source", source: {
             id: file.id, fileId: file.id, fileName: file.title, version: file.version, name: "所选资料",
-            stage: "provided", summary: file.mime.startsWith("image/")
-              ? "仅供预览，图片内容不会发送给模型。" : "已选入本轮，尚未读取内容。",
+            stage: "provided", imageStatus: image ? (allowed ? "allowed" : "preview") : undefined,
+            summary: image ? (allowed ? "已允许本问分析，尚未发送。" : previewImageNotice)
+              : "已选入本轮，尚未读取内容。",
           } });
         }
       }

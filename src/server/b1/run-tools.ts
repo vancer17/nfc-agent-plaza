@@ -16,6 +16,7 @@ import { isGroupScope } from "./group-scope";
 import { proposalSchema, proposeNote, refreshProposals } from "./note-proposals";
 import type { ReportInput } from "./report-generate";
 import { prepareReport, reportReceipt } from "./run-report";
+import { imageReceipt } from "./run-images";
 import { runField, type FieldTool } from "./run-field";
 import {
   analyzeMaterial, datasetRef, openMaterial, openSchema, readOriginal, searchMaterials, searchSchema,
@@ -150,7 +151,10 @@ async function compute(token: string, run: Run, tool: RunTool, signal: AbortSign
   }
   if (kind === "file") {
     const file = readOriginal(token, tool.input.id);
-    if (file.item.mime.startsWith("image/")) throw new ShopError(415, "图片仅支持在资料区预览，未向模型发送画面。");
+    if (file.item.mime.startsWith("image/")) {
+      /** 图片路径不重新取原件，只返回当前版本在原生输入中的投递事实。 */
+      return (db: DatabaseSync, current: Run): string => imageReceipt(db, current, file.item.id);
+    }
     const material = await openMaterial(run, file.item, file.bytes(), tool.input.offset ?? 0, signal);
     /** 只为完全写好的工作表发布目录。 */
     return (db: DatabaseSync, current: Run): string => saveResult(db, current, kind, name, args, material);

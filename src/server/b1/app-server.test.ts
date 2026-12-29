@@ -11,9 +11,10 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
+import { executionLimits } from "../../domain/b1/execution";
 import { respond } from "../../test/b1-responses";
-import { runAppServer } from "./app-server";
-import { runTurn, type AppServerTurn } from "./app-server-protocol";
+import { ImageInputError, providerBody, runAppServer, type AppServerOptions } from "./app-server";
+import { baseInstructions, MissingAnswerError, runTurn, type AppServerTurn } from "./app-server-protocol";
 
 /** 生成一个合成回合，所有外部回调只记录发生顺序和约定的业务字段。 */
 function turnOptions(controller: AbortController, trace: string[]): AppServerTurn {
@@ -105,6 +106,92 @@ it.each([null, undefined])("工具续答阶段为 %s 时，只在成功终态交
   },
 );
 
+/** 构造归属于当前回合的原生消息完成事件，允许负例覆盖线程和回合。 */
+function complete(item: object, threadId: string = "t", turnId: string = "r"): object {
+  return { method: "item/completed", params: { threadId, turnId, item } };
+}
+
+/** 按原生摘要视图重放成功终态，摘要通常只含最后一个消息编号。 */
+function terminal(...items: object[]): object {
+  return { method: "turn/completed", params: { threadId: "t", turn: { id: "r", status: "completed", items } } };
+}
+
+it.each([null, "final_answer"])("完整消息跨工具分段，终态只有末段 · %s",
+  /** 只有确认属于助理答复的完整片段应进入最终正文。重复回执同编号去重，无阶段时保持静默。 */
+  async (phase: string | null): Promise<void> => {
+    const trace: string[] = [], scope = { threadId: "t", turnId: "r" };
+    const first = { type: "agentMessage", id: "first", phase, text: "图 1 左红圆右蓝方，图 2 上绿三角下橙圆。" };
+    const second = { ...first, id: "second", text: "图形如上，营业额 1736 元。" };
+    const { result } = replay([
+      complete({ ...first, id: "plan", phase: "commentary", text: "正在对照图片。" }),
+      { method: "item/started", params: { ...scope, item: { ...first, text: "" } } },
+      { method: "item/agentMessage/delta", params: { ...scope, itemId: first.id, delta: first.text } },
+      complete(first), complete(first),
+      complete({ type: "reasoning", id: "hidden", text: ["内部推理"] }),
+      { id: 10, method: "item/tool/call", params: { ...scope, tool: "get_records", namespace: null, callId: "q", arguments: {} } },
+      complete({ type: "dynamicToolCall", id: "q", text: "不能进入正文的工具回执" }),
+      { method: "item/started", params: { ...scope, item: { ...second, text: "" } } },
+      { method: "item/agentMessage/delta", params: { ...scope, itemId: second.id, delta: second.text } },
+      complete(second), terminal(second, { type: "reasoning", id: "hidden" }),
+    ], trace);
+    await expect(result).resolves.toBe(first.text + "\n\n" + second.text);
+    expect(trace).toEqual(phase ? ["登记", "放行", "正文 " + first.text, "q get_records {}", "正文 \n\n" + second.text]
+      : ["登记", "放行", "q get_records {}"]);
+  },
+);
+
+it("明确终答优先，排除缺阶段的草稿、已完成的过程说明和推理",
+  /** 相同内容的不同编号保留原意，同一条完成消息从通知和终态到达只交付一次。 */
+  async (): Promise<void> => {
+    const one = { type: "agentMessage", id: "one", phase: "final_answer", text: "两天均为 17 笔。" };
+    const two = { ...one, id: "two" };
+    const { result } = replay([
+      { method: "item/started", params: { threadId: "t", turnId: "r", item: { ...one, id: "draft", phase: null, text: "尚未定稿" } } },
+      complete(one), complete(two), terminal(one, two, { ...one, id: "plan", phase: "commentary", text: "过程说明" }),
+    ], []);
+    await expect(result).resolves.toBe(one.text + "\n\n" + two.text);
+  },
+);
+
+it.each([
+  ["空摘要", [terminal()]],
+  ["只有过程消息", [terminal({ type: "agentMessage", id: "p", phase: "commentary", text: "处理中" })]],
+  ["阶段冲突", [complete({ type: "agentMessage", id: "a", phase: "commentary", text: "过程" }),
+    terminal({ type: "agentMessage", id: "a", phase: "final_answer", text: "过程" })]],
+  ["未分阶段的前文与明确终答混杂", [complete({ type: "agentMessage", id: "a", text: "图片观察" }),
+    terminal({ type: "agentMessage", id: "b", phase: "final_answer", text: "末段" })]],
+  ["明确终答后又有未分阶段的正文", [complete({ type: "agentMessage", id: "a", phase: "final_answer", text: "图片观察" }),
+    terminal({ type: "agentMessage", id: "b", text: "末段" })]],
+  ["未确认的多条摘要", [terminal({ type: "agentMessage", id: "a", text: "可能的草稿" },
+    { type: "agentMessage", id: "b", text: "末段" })]],
+  ["编号冲突", [complete({ type: "reasoning", id: "a", text: ["内部"] }),
+    terminal({ type: "agentMessage", id: "a", text: "内部" })]],
+  ["正文冲突", [complete({ type: "agentMessage", id: "a", text: "17" }),
+    terminal({ type: "agentMessage", id: "a", text: "71" })]],
+  ["增量无归属", [{ method: "item/agentMessage/delta", params: { threadId: "t", turnId: "r", itemId: "x", delta: "内部" } }]],
+  ["未核准的终答", [{ method: "item/started", params: { threadId: "t", turnId: "r",
+    item: { type: "agentMessage", id: "a", phase: "final_answer" } } },
+    terminal({ type: "agentMessage", id: "b", phase: "final_answer", text: "末段" })]],
+  ["只剩工具前消息", [complete({ type: "agentMessage", id: "a", text: "尚未完成" }),
+    { id: 10, method: "item/tool/call", params: { threadId: "t", turnId: "r", tool: "get_records", namespace: null, callId: "q", arguments: {} } },
+    terminal({ type: "agentMessage", id: "a", text: "尚未完成" })]],
+] satisfies [string, object[]][])("正文缺失或边界不明时不提交成功 · %s",
+  /** 不要求模型重发，不从其他正文、草稿、推理或工具内猜测最终答复。 */
+  async (_case: string, events: object[]): Promise<void> => {
+    const trace: string[] = [];
+    await expect(replay(events, trace).result).rejects.toBeInstanceOf(MissingAnswerError);
+    expect(trace.join(" ")).not.toContain("正文");
+  },
+);
+
+it.each([["t", "other"], ["other", "r"]])("拒绝其他线程或回合的完成通知 · %s / %s",
+  /** 完成通知与增量、终态使用同一回合的归属校验。 */
+  async (threadId: string, turnId: string): Promise<void> => {
+    await expect(replay([complete({ type: "agentMessage", id: "a", text: "跨轮" }, threadId, turnId)], []).result)
+      .rejects.toThrow("不属于当前回合");
+  },
+);
+
 it.each([
   ["命令审批", "item/commandExecution/requestApproval", "r", "get_records"],
   ["越权工具", "item/tool/call", "r", "unlisted"],
@@ -137,12 +224,108 @@ it.each([
   },
 );
 
+// 两个固定单像素图块，代理按授权内容逐字核对，不能仅凭格式或数量放行。
+const black = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+const white = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4//8/AAX+Av5Y8msOAAAAAElFTkSuQmCC";
+
+/** 按固定版原生程序的实际出站格式重放候选图块和工具续答。 */
+function packet(turn: AppServerTurn, images: string[], history: object[] = []): object {
+  const content: object[] = [{ type: "input_text", text: turn.prompt }];
+  for (const url of images) content.push({ type: "input_image", image_url: url, detail: "high" });
+  const tool = turn.tools[0];
+  return {
+    model: turn.model, stream: true, store: false, tool_choice: "auto", parallel_tool_calls: true,
+    tools: [{ type: "function", name: tool.name, description: tool.description, parameters: tool.inputSchema, strict: false }],
+    input: [
+      { type: "message", role: "developer", content: [{ type: "input_text", text: baseInstructions }] },
+      { type: "message", role: "developer", content: [{ type: "input_text", text: turn.instructions }] },
+      { type: "message", role: "user", content }, ...history,
+    ],
+  };
+}
+
+it("逐包核对图块数量、顺序、内容和类型，不允许在其他位置补图或夹带额外调用",
+  /** 即便是受信模板内的本轮工具，也不能以回执、过程消息或额外用户消息补入图片。 */
+  (): void => {
+    const images = [black, white];
+    const turn = { ...turnOptions(new AbortController(), []), images };
+    const call = { type: "function_call", name: "get_records", call_id: "c", arguments: "{}" };
+    const receipt = { type: "function_call_output", call_id: "c", output: "预约17笔" };
+    const injected = { type: "input_image", image_url: black, detail: "high" };
+    const followUp = packet(turn, images, [{ ...call, status: "completed" }, receipt]);
+    expect(providerBody(followUp, turn, 2).body).toContain("预约17笔");
+    for (const candidate of [[white, black], [black], [], [black, white, black], [black, black], [black, "https://example.org/2.jpg"]]) {
+      for (const sequence of [1, 2]) {
+        const raw = packet(turn, candidate, sequence === 1 ? [] : [call, receipt]);
+        expect(
+          /** 首包和续包都必须与同一有序图块清单匹配。 */
+          (): unknown => providerBody(raw, turn, sequence),
+        ).toThrow(ImageInputError);
+      }
+    }
+    for (const history of [
+      [call, { ...receipt, output: [injected] }],
+      [call, receipt, { type: "message", role: "assistant", content: [injected] }],
+      [call, receipt, { type: "message", role: "user", content: [injected] }],
+      [call, receipt, { type: "reasoning", summary: [], content: [injected] }],
+      [{ ...call, name: "unlisted" }, receipt], [{ ...call, status: "in_progress" }, receipt],
+      [receipt, call], [call], [call, receipt, receipt],
+    ]) {
+      expect(
+        /** 代理只接受已授权且对应同一编号的调用和纯文本回执。 */
+        (): unknown => providerBody(packet(turn, images, history), turn, 2),
+      ).toThrow();
+    }
+    expect(
+      /** 无图授权时拒绝任意图块。 */
+      (): unknown => providerBody(packet(turn, images), { ...turn, images: [] }, 1),
+    ).toThrow();
+    const remote = { ...turn, images: ["https://example.org/2.jpg"] };
+    expect(
+      /** 即使错误地给定远程地址作为授权清单，也不得让提供方发起任意下载。 */
+      (): unknown => providerBody(packet(remote, remote.images), remote, 1),
+    ).toThrow();
+  },
+);
+
+it("整包和图块分别按 UTF-8 字节计量，大图不能为文字或工具回执扩容",
+  /** 用超过原无图上限的图像验证独立预算，中文文本的字节数应与字符长度区别计算。 */
+  async (): Promise<void> => {
+    const images = ["data:image/jpeg;base64," + "A".repeat(executionLimits.requestBytes)];
+    const turn = { ...turnOptions(new AbortController(), []), images };
+    const result = providerBody(packet(turn, images), turn, 1);
+    expect(result.imageBytes).toBe(Buffer.byteLength(images[0]));
+    expect(result.bodyBytes).toBe(Buffer.byteLength(result.body));
+    expect(result.bodyBytes).toBeGreaterThan(executionLimits.requestBytes);
+    const big = { ...turn, prompt: "图".repeat(executionLimits.requestBytes / 2) };
+    expect(
+      /** 图片预算不能用于容纳额外的文字。 */
+      (): unknown => providerBody(packet(big, images), big, 1),
+    ).toThrow("大小上限");
+    const oversized = { ...turn, images: ["data:image/jpeg;base64," + "A".repeat(executionLimits.imageBytes)] };
+    expect(
+      /** 图像数据网址的前缀也占用图像预算。 */
+      (): unknown => providerBody(packet(oversized, oversized.images), oversized, 1),
+    ).toThrow(ImageInputError);
+    await expect(runAppServer({
+      ...oversized, binary: "/不存在的测试程序", baseUrl: "http://127.0.0.1", apiKey: "offline",
+      /** 超量图像必须在启动原生程序之前拒绝。 */
+      async beforeSend(): Promise<void> { throw new Error("不应发起请求"); },
+      /** 启动前失败不能产生送达登记。 */
+      async received(): Promise<void> { throw new Error("不应确认送达"); },
+    })).rejects.toBeInstanceOf(ImageInputError);
+  },
+);
+
 const binary = process.env.B1_CODEX_BINARY;
-it.skipIf(!binary).each(["完成", "登记失败", "工具取消", "模型取消", "重定向"])("隔离进程连接合成 Responses · %s",
+it.skipIf(!binary).each([
+  "完成", "登记失败", "工具取消", "模型取消", "重定向", "双图续答", "无阶段双图分段", "图像解码失败", "发送前撤权", "确认前撤权",
+])("隔离进程连接合成 Responses · %s",
   /** 用真实子进程核对出站内容、工具往返、取消或失败后没有新请求，临时套接字随运行销毁。 */
   async (scenario: string): Promise<void> => {
     if (!binary) throw new Error("未指定固定版本执行程序");
     const trace: string[] = [], requests: string[] = [];
+    const observation = "图一为黑色，图二为白色。";
     const controller = new AbortController(), turn = turnOptions(controller, trace);
     const dir = await mkdtemp(join(tmpdir(), "b1-sandbox-"));
     vi.stubEnv("TMPDIR", dir);
@@ -168,6 +351,8 @@ it.skipIf(!binary).each(["完成", "登记失败", "工具取消", "模型取消
               controller.abort();
             } else if (scenario === "重定向") {
               response.writeHead(307, { Location: "/elsewhere" }).end();
+            } else if (scenario === "无阶段双图分段") {
+              respond(response, requests.length === 1, "get_records", {}, "图形如上，本期预约17笔。", "c", "complete", observation);
             } else respond(response, requests.length === 1);
           },
         );
@@ -188,8 +373,54 @@ it.skipIf(!binary).each(["完成", "登记失败", "工具取消", "模型取消
           return { success: true, text: "等待追问" };
         };
       }
-      const result = runAppServer({ ...turn, binary, apiKey: "test-token", baseUrl: "http://127.0.0.1:" + address.port + "/v1" });
-      if (scenario === "完成") {
+      const options: AppServerOptions = { ...turn, binary, apiKey: "test-token", baseUrl: "http://127.0.0.1:" + address.port + "/v1" };
+      const bytes: number[] = [];
+      if (["双图续答", "无阶段双图分段", "图像解码失败", "发送前撤权", "确认前撤权"].includes(scenario)) {
+        options.images = [black, scenario === "图像解码失败" ? "data:image/png;base64,AAAA" : white];
+        options.beforeSend =
+          /** 每包授权只使用代理核准后的真实字节量，模拟续答前撤权。 */
+          async (packet: { sequence: number; imageBytes: number; bodyBytes: number }): Promise<void> => {
+            if (packet.imageBytes !== Buffer.byteLength(black + white)) throw new Error("图像计量不匹配");
+            trace.push("发送 " + packet.sequence);
+            if (scenario === "发送前撤权" && packet.sequence === 2) throw new Error("发送前撤权");
+            bytes.push(packet.bodyBytes);
+          };
+        options.received =
+          /** 提供方已收到请求，仍须复核送达结果能否发布到原生进程。 */
+          async (sequence: number): Promise<void> => {
+            trace.push("收到 " + sequence);
+            if (scenario === "确认前撤权") throw new Error("确认前撤权");
+          };
+      }
+      const result = runAppServer(options);
+      if (options.images) {
+        if (scenario === "图像解码失败") {
+          await expect(result).rejects.toBeInstanceOf(ImageInputError);
+          expect(requests).toEqual([]);
+          expect(trace.join(" ")).not.toMatch(/发送|收到|正文/);
+        } else if (scenario === "无阶段双图分段") {
+          await expect(result).resolves.toBe(observation + "\n\n图形如上，本期预约17笔。");
+          expect(requests).toHaveLength(2);
+          expect(requests[1]).toContain(observation);
+          expect(trace.join(" ")).not.toContain("正文");
+        } else if (scenario === "双图续答") {
+          await expect(result).resolves.toBe("本期预约17笔。");
+          expect(trace).toEqual(["登记", "发送 1", "请求", "收到 1", "c get_records {}", "用量 10/5",
+            "发送 2", "请求", "收到 2", "正文 本期预约17笔。", "用量 20/10"]);
+        } else {
+          await expect(result).rejects.toThrow(scenario);
+          expect(requests).toHaveLength(1);
+          expect(trace.at(-1)).toBe(scenario === "发送前撤权" ? "发送 2" : "收到 1");
+        }
+        for (const [index, body] of requests.entries()) {
+          expect(bytes[index]).toBe(Buffer.byteLength(body));
+          expect(JSON.parse(body).input[2].content).toEqual([
+            { type: "input_text", text: turn.prompt },
+            { type: "input_image", image_url: black, detail: "high" },
+            { type: "input_image", image_url: white, detail: "high" },
+          ]);
+        }
+      } else if (scenario === "完成") {
         await expect(result).resolves.toBe("本期预约17笔。");
         expect(requests).toHaveLength(2);
         expect(JSON.parse(requests[0])).toMatchObject({ model: turn.model, tools: [{ type: "function", name: "get_records" }] });

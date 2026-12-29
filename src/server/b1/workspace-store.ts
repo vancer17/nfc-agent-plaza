@@ -113,6 +113,15 @@ export function workspaceItemIn(db: DatabaseSync, owner: string, shop: string, c
   return toItem(db, shop, visibleRow(db, owner, shop, ctx, id), ctx);
 }
 
+/** 校验原件归属与可视范围，仅为当前会话可见的图片上传版本签发内容绑定。 */
+export function workspaceImageIn(db: DatabaseSync, owner: string, shop: string, sessionId: string, id: string): {
+  version: number; digest: string; mime: string;
+} {
+  const { version, digest, mime, kind } = visibleRow(db, owner, shop, { sessionId }, id);
+  if (kind !== "upload" || !mime.startsWith("image/")) throw new ShopError(422, "仅能授权本问选中的图片原件。");
+  return { version, digest, mime };
+}
+
 /** 由已授权的门店和会话复查实际版本，下载与工具读取共用相同的可见性条件。 */
 export function workspaceBytesIn(db: DatabaseSync, owner: string, shop: string, ctx: WorkspaceContext, id: string): Buffer {
   return readBytes(db, visibleRow(db, owner, shop, ctx, id));
