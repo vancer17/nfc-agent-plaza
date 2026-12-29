@@ -50,7 +50,10 @@ function valueOf(cell: ExcelJS.Cell): SheetCell {
   if (value === null || value === undefined) return null;
   if (value instanceof Date) {
     const iso = value.toISOString();
-    return iso.endsWith("T00:00:00.000Z") ? iso.slice(0, 10) : iso.slice(0, -1) + "+08:00";
+    // Excel 数值零点既可能是日期，也可能是精确到秒的时间戳。忽略引号、转义字符和地区标记中的字面量。
+    const format = (cell.numFmt ?? "").replace(/"[^"]*"|\\.|[_*].|\[(?![hms]+\])[^\]]*\]/gi, "");
+    const hasClock = /[hs]|\[m+\]|am\/pm/i.test(format);
+    return !hasClock && iso.endsWith("T00:00:00.000Z") ? iso.slice(0, 10) : iso.slice(0, -1) + "+08:00";
   }
   if (typeof value === "object") {
     if ("richText" in value || "hyperlink" in value) return cell.text;

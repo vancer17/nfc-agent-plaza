@@ -11,6 +11,7 @@ import ExcelJS from "exceljs";
 import { expect, it, vi } from "vitest";
 import { diagnosisWindows } from "@/domain/b1/evidence";
 import { aggregateDatasetSchema, comparePeriodsSchema, parseDatasets, queryDataset, readDatasetRows } from "./dataset";
+import { metricChanges } from "./dataset-schema";
 
 const windows = diagnosisWindows("lastWeek", new Date("2026-12-08T11:00:00Z"));
 const signal = new AbortController().signal;
@@ -73,7 +74,7 @@ it("只计算指定页，按汇总分子分母计算取消率，原始增量与�
         current: { start: "2026-11-30T00:00:00.000+08:00", end: "2026-12-07T00:00:00.000+08:00" },
       },
     });
-    expect(result.details?.[0]).toBe("总计　6/80（7.5%）→ 10/100（10%），变化 +2.5 个百分点");
+    expect(result.details?.[0]).toBe("总计　6/80（7.5%）→ 10/100（10%），变化 +2.5 个百分点，相对变化 +33.3333%");
     expect(result.summary).toContain("对比期2026年11月23日至2026年11月29日");
     expect(result.summary).toContain("本期2026年11月30日至2026年12月6日");
     expect(result.details).toHaveLength(3);
@@ -106,12 +107,89 @@ it("明细截断仍使用全量做总计，零分母、缺值及缺期均不补�
     const page = await csv("日期,渠道,预约数,取消数\n2026-11-23,SELECT 1,0,0\n2026-11-30,线上,10,2\n" +
       "2026-11-30,线下,5,1\n2026-11-30,线下,4,");
     expect(await queryDataset("compare_periods", { ...booking, limit: 1 }, page, windows, signal)).toMatchObject({
-      status: "unavailable", truncated: true, coverage: { missing: 1, groupCount: 3 },
-      data: { total: { previous: { value: null, denominator: 0 }, current: { numerator: 3, denominator: 15, value: 20 }, change: null },
+      status: "partial", truncated: true, coverage: { missing: 1, groupCount: 3 },
+      data: { total: { previous: { value: null, denominator: 0 }, current: { numerator: null, knownNumerator: 3, denominator: 19, value: null },
+        change: null, relativeChangePercent: null, numeratorChange: null, denominatorChange: 19 },
         groups: [{ group: { c2: "SELECT 1" }, current: null, change: null }] },
     });
     expect(await queryDataset("aggregate_dataset", { datasetId, metric: booking.metric, groupBy: ["c2"], limit: 1 }, page, windows, signal))
-      .toMatchObject({ status: "partial", data: { total: { value: 20 }, groups: [{ value: null }] } });
+      .toMatchObject({ status: "partial", data: { total: { value: null, missing: 1, knownNumerator: 3, denominator: 19 }, groups: [{ value: null }] } });
+  }, 20000,
+);
+
+it("仅因缺实收金额影响外卖组和总计，改成零元时正常比较",
+  /** 用两份只差一个单元格的账单核对总计、渠道和明细展示上限。 */
+  async (): Promise<void> => {
+    const rows = "日期,渠道,实收元\n2026-11-23,堂食,100\n2026-11-23,外卖,100\n2026-11-30,堂食,100\n2026-11-30,外卖,";
+    const args = { datasetId, periodField: "c1", metric: { kind: "sum", field: "c3" }, groupBy: ["c2"] };
+    const known = { group: { c2: "堂食" }, change: 0, relativeChangePercent: 0 };
+    expect(await queryDataset("compare_periods", args, await csv(rows), windows, signal)).toMatchObject({
+      status: "partial", coverage: { included: 3, missing: 1 },
+      data: {
+        total: { previous: { value: 200 }, current: { value: null, knownSubtotal: 100, missing: 1 }, change: null, relativeChangePercent: null },
+        groups: [known, { group: { c2: "外卖" }, current: { rows: 0, value: null, missing: 1 }, change: null, relativeChangePercent: null }],
+      },
+    });
+    expect(await queryDataset("compare_periods", { ...args, limit: 1 }, await csv(rows + "0"), windows, signal)).toMatchObject({
+      status: "partial", truncated: true, coverage: { included: 4, missing: 0 },
+      data: { total: { current: { value: 100 }, change: -100, relativeChangePercent: -50 }, groups: [known] },
+    });
+  }, 20000,
+);
+
+it("缺日期不擅自归期，缺去重键和分母不静默缩小指标范围",
+  /** 缺日期只影响可能归属的渠道。另一渠道的分母不完整时，独立的分子仍然可以核对。 */
+  async (): Promise<void> => {
+    const amounts = await csv("日期,渠道,金额,订单号\n2026-11-23,堂食,100,T1\n2026-11-30,堂食,90,T2\n,堂食,5,T3\n" +
+      "2026-11-23,外卖,100,T4\n2026-11-30,外卖,100,T5\n2026-11-30,团购,200,");
+    const args = { datasetId, periodField: "c1", groupBy: ["c2"], deduplicateBy: "c4", metric: { kind: "sum", field: "c3" } };
+    expect(await queryDataset("compare_periods", args, amounts, windows, signal)).toMatchObject({
+      status: "partial", coverage: { included: 4, missing: 2, undated: 1 },
+      data: { total: { previous: { value: null, knownSubtotal: 200 }, current: { value: null, knownSubtotal: 190 }, change: null },
+        groups: [{ previous: { value: null }, current: { value: null }, change: null }, { change: 0 }, { current: { value: null } }] },
+    });
+    const denominators = await csv("日期,渠道,预约,取消\n2026-11-23,店内,20,4\n2026-11-30,店内,10,1\n2026-11-30,店内,,2");
+    expect(await queryDataset("compare_periods", booking, denominators, windows, signal)).toMatchObject({
+      data: { total: { current: { numerator: 3, denominator: null, knownDenominator: 10, value: null },
+        change: null, relativeChangePercent: null, numeratorChange: -1, denominatorChange: null } },
+    });
+  }, 20000,
+);
+
+it("先按十进制汇总和比较，真实零与负基数保留差额",
+  /** 验证分币金额和科学测量值，不对所有单位强制按分截取。 */
+  async (): Promise<void> => {
+    const amounts = await csv("日期,实收元\n2026-11-23,10\n" + "2026-11-30,0.10\n".repeat(100));
+    const args = { datasetId, periodField: "c1", metric: { kind: "sum", field: "c2" } };
+    expect(await queryDataset("compare_periods", args, amounts, windows, signal)).toMatchObject({
+      status: "ready", data: { total: { previous: { value: 10 }, current: { value: 10 }, change: 0, relativeChangePercent: 0 } },
+    });
+    expect(metricChanges(0.1, 0.3)).toEqual({ change: 0.2, relativeChangePercent: 200 });
+    expect(metricChanges(10000.01, 10000.02).change).toBe(0.01);
+    expect(metricChanges(1e-19, 2e-19)).toEqual({ change: 1e-19, relativeChangePercent: 100 });
+    expect(metricChanges(0, 30)).toEqual({ change: 30, relativeChangePercent: null });
+    expect(metricChanges(-2, 5)).toEqual({ change: 7, relativeChangePercent: null });
+    expect(metricChanges(null, 5)).toEqual({ change: null, relativeChangePercent: null });
+  }, 20000,
+);
+
+it("Excel 零点按来源格式区分日期和时间戳",
+  /** 同一零点值分别使用日期及带时分秒的格式；后者仍允许按小时获取另一行实收。 */
+  async (): Promise<void> => {
+    const book = new ExcelJS.Workbook(), sheet = book.addWorksheet("实收");
+    const midnight = new Date("2026-12-01T00:00:00Z");
+    sheet.addRows([["时刻", "实收元", "日期"], [midnight, 100, midnight], [new Date("2026-12-01T08:30:00Z"), 80, midnight]]);
+    for (const cell of ["A2", "A3"]) sheet.getCell(cell).numFmt = "yyyy-mm-dd hh:mm:ss";
+    for (const cell of ["C2", "C3"]) sheet.getCell(cell).numFmt = 'yyyy-mm-dd "hours"';
+    const [{ payload }] = await parseDatasets("实收.xlsx", Buffer.from(await book.xlsx.writeBuffer()), signal);
+    if (!payload) throw new Error("未取得实收表");
+    expect((await readDatasetRows(payload, signal))[0]).toMatchObject({ 日期: "2026-12-01", 时刻: "2026-12-01T00:00:00.000+08:00" });
+    const args = { datasetId, periodField: "c1", metric: { kind: "sum", field: "c2" },
+      window: { start: "2026-12-01T08:00:00+08:00", end: "2026-12-01T09:00:00+08:00" } };
+    expect(await queryDataset("aggregate_dataset", args, payload, windows, signal))
+      .toMatchObject({ status: "ready", coverage: { granularity: "datetime" }, data: { total: { value: 80 } } });
+    expect(await queryDataset("aggregate_dataset", { ...args, periodField: "c3" }, payload, windows, signal))
+      .toMatchObject({ status: "unavailable", coverage: { granularity: "date" }, data: { total: null } });
   }, 20000,
 );
 
