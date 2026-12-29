@@ -59,8 +59,10 @@ def _private(path: Path) -> None:
         raise SystemExit(f"{path} 必须为部署用户独占的普通文件，权限 0600")
 
 
-def _profiles(data: dict[str, Any], requested: list[str]) -> list[str]:
-    """按现场站点选择局域网、设备发现、WSL 回环与经营诊断执行服务。"""
+def _profiles(data: dict[str, Any], requested: list[str], b1_path: Path) -> list[str]:
+    """按现场站点选择监控组件，仅从独立配置判断是否需要经营诊断执行服务。"""
+    if data.get("b1") or data.get("ai", {}).get("b1"):
+        raise SystemExit("请将 plaza.yaml 的 b1 和 ai.b1 移到同目录的 b1.yaml")
     site = parse_site(data["monitor"]["site"])
     profiles = set(requested)
     if site.lan_enabled:
@@ -74,7 +76,12 @@ def _profiles(data: dict[str, Any], requested: list[str]) -> list[str]:
         profiles.add("onvif")
     elif "onvif" in profiles:
         raise SystemExit("缺少启用的 monitor.site.onvif")
-    b1 = data.get("b1", {})
+    b1 = {}
+    if b1_path.exists() or b1_path.is_symlink():
+        _private(b1_path)
+        b1 = load_yaml(b1_path).get("b1", {})
+        if not isinstance(b1, dict):
+            raise SystemExit("b1.yaml 中的 b1 应为配置对象")
     if "execution" in b1:
         profiles.add("b1")
     elif "b1" in profiles:
@@ -124,7 +131,7 @@ def _publish(args: argparse.Namespace, config: Path, secrets: Path, state: Path,
     _private(doc)
     _private(secrets / "plaza.env")
     data = load_yaml(doc)
-    profiles = _profiles(data, args.profile)
+    profiles = _profiles(data, args.profile, doc.with_name("b1.yaml"))
     flags = [item for profile in profiles for item in ("--profile", profile)]
     command = ["docker", "compose", "--env-file", str(env), "-f", str(ROOT / "deploy/compose.yaml"), *flags]
     manifest = json.loads(_run(command + ["config", "--format", "json"], capture=True))

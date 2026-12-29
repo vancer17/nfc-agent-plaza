@@ -85,6 +85,7 @@ class MigrationTests(unittest.TestCase):
         self.env.write_text(
             "ALIBABA_API_KEY='fake+demo=1'\nDEMO_MERCHANT_OWNER=owner\nDEMO_CONTENT_OWNER=legacy\n"
             "A1_LLM_TIMEOUT_MS=6500\nMONITOR_GATEWAY_RTSP_PORT=21999\nB1_OSM_FALLBACK=0\n"
+            "B1_LLM_MODEL=fixture-model\n"
             f"B1_REME_SHOP_ID=shop2\nB1_HOST_DATA_FILE={self.single}\nB1_HOST_SHOP_ID=shop1\nB1_HOST_DATASOURCE_ID=one\n"
             f"B1_HOST_BINDINGS='{json.dumps(bindings)}'\nB1_HOST_SNAPSHOT_SOCKET=/run/plaza-b1-upload.sock\n"
         )
@@ -135,7 +136,11 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(values["security"]["demoMerchantOwner"], "owner")
         self.assertEqual(values["ai"]["a1"]["timeoutMs"], 6500)
         self.assertIs(values["maps"]["osmFallback"], False)
-        self.assertEqual(values["b1"], {"remePort": 2379, "remeShopId": "shop2"})
+        self.assertNotIn("b1", values)
+        self.assertNotIn("b1", values["ai"])
+        policy = yaml.safe_load((self.config / "config/b1.yaml").read_bytes())
+        self.assertEqual(policy["b1"], {"remeShopId": "shop2"})
+        self.assertEqual(policy["ai"], {"b1": {"model": "fixture-model"}})
         self.assertFalse((self.state / "b1-data").exists())
         self.assertFalse((self.state / "shop-data/b1").exists())
         self.assertFalse((self.state / "shop-data/monitor/config.json").exists())

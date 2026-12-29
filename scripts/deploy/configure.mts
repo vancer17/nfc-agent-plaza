@@ -1,17 +1,40 @@
 /** 部署入口。使用工作台同一份运行配置契约，按消费者派生受限文件，绝不输出原始配置。 */
 import {
-  closeSync, constants, existsSync, fchmodSync, fstatSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync,
+  closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import { loadB2Instructions } from "../../src/server/b2/instructions.ts";
-import { ZodError } from "zod";
-import { b1WorkerTokenSchema, getServerRuntimeConfig, readConfigFile } from "../../src/config/runtime.ts";
+import { parse as parseYaml } from "yaml";
+import { z, ZodError } from "zod";
+import { b1WorkerTokenSchema, getServerRuntimeConfig, plazaConfigFileSchema, readConfigFile } from "../../src/config/runtime.ts";
 import { readSecrets, requireSecret, externalKeys, webKeys } from "./secrets.mts";
 
 const output = process.env.PLAZA_GENERATED || "/var/lib/plaza/generated";
 const internal = process.env.PLAZA_PRIVATE_STATE || "/var/lib/plaza/private";
 const secrets = process.env.PLAZA_SECRET_ENV_FILE || "/run/secrets/plaza.env";
+
+/** 只允许经营诊断的专有字段。共用的图文识别模型 ai.b1Vision 仍由站点管理。 */
+const b1FileSchema = z.strictObject({
+  b1: plazaConfigFileSchema.shape.b1,
+  ai: plazaConfigFileSchema.shape.ai.unwrap().pick({ b1: true }).optional(),
+});
+
+/** 仅在发布时合成 Web 私有配置，监控服务始终读取未合并的站点文件。 */
+function webConfig(sitePath: string): ReturnType<typeof readConfigFile> {
+  const site = readConfigFile();
+  if (Object.keys(site.b1).length || Object.keys(site.ai.b1).length) {
+    throw new Error("请将 plaza.yaml 的 b1 和 ai.b1 移到同目录的 b1.yaml");
+  }
+  const path = join(dirname(sitePath), "b1.yaml");
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return site;
+  if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) || stat.size > 65536) {
+    throw new Error("b1.yaml 必须由部署用户独占，权限 0600，大小不超过 64 KiB");
+  }
+  const policy = b1FileSchema.parse(parseYaml(readFileSync(path, "utf8")));
+  return { ...site, b1: policy.b1, ai: { ...site.ai, ...policy.ai } };
+}
 
 /** 重复部署也收紧旧文件权限，检查和改权使用同一文件描述符，避免操作链接指向的其他文件。 */
 function emit(path: string, body: string): void {
@@ -103,7 +126,7 @@ async function checkAlibaba(key: string, baseUrl: string, models: Partial<Record
 /** 预检与正式渲染走同一条路径。检查模式不写文件，不创建账号或密钥。 */
 async function configure(): Promise<void> {
   if (!process.env.PLAZA_CONFIG_FILE) throw new Error("必须挂载 plaza.yaml");
-  const config = readConfigFile();
+  const config = webConfig(process.env.PLAZA_CONFIG_FILE);
   if (Object.keys(config.storage).length || config.monitor.privateConfigPath) {
     throw new Error("容器路径由 Compose 提供，请移除 storage 及 monitor.privateConfigPath");
   }
@@ -169,6 +192,7 @@ async function configure(): Promise<void> {
     if (name === "B1_WORKER_TOKEN" && !execution) continue;
     if (values[name]) web[name] = values[name];
   }
+  emit(join(output, "web.yaml"), JSON.stringify(config));
   emit(join(output, "web.env"), envBody(web));
   // 关闭执行服务时清空上次派生的文件，旧挂载随服务停止释放。
   const workerEnv = join(output, "b1-worker.env"), workerConfig = join(output, "b1-worker.json");

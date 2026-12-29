@@ -356,6 +356,11 @@ def _export(args: argparse.Namespace, legacy: Path, config: Path, state: Path, e
     settings = _config(args, env, legacy)
     secrets = config / "secrets"
     _monitor(legacy, settings["monitor"], secrets, state)
+    # 保留旧站点的问数模型和记忆归属，不把诊断专有字段写入监控读取的站点文件。
+    diagnosis = {"b1": settings.pop("b1", {})}
+    if "b1" in settings["ai"]:
+        diagnosis["ai"] = {"b1": settings["ai"].pop("b1")}
+    _write(config / "config/b1.yaml", yaml.safe_dump(diagnosis, sort_keys=False, allow_unicode=True).encode())
     _write(config / "config/plaza.yaml", (
         "# 从 systemd 导入的站点策略，供应商密钥保存在独立的 secrets/plaza.env。\n"
         + yaml.safe_dump(settings, sort_keys=False, allow_unicode=True)

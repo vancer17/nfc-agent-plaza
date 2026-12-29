@@ -7,6 +7,7 @@ import os
 import subprocess
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import yaml
 
@@ -64,18 +65,40 @@ class ComposeTests(unittest.TestCase):
     def test_execution_profile_follows_config(self) -> None:
         """使用真实站点配置核验执行服务的启停，避免手动 profile 暴露未配置的服务。"""
         config = yaml.safe_load((self.root / "deploy/config/plaza.example.yaml").read_text())
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        policy = Path(folder.name) / "b1.yaml"
         previous = os.environ.get("PLAZA_LAN_ADDRESS")
         try:
-            self.assertNotIn("b1", _profiles(config, []))
+            self.assertNotIn("b1", _profiles(config, [], policy))
             with self.assertRaisesRegex(SystemExit, "b1.execution"):
-                _profiles(config, ["b1"])
-            config["b1"]["execution"] = {"baseUrl": "https://example.org/v1", "model": "test"}
-            self.assertIn("b1", _profiles(config, []))
+                _profiles(config, ["b1"], policy)
+            policy.write_bytes((self.root / "deploy/config/b1.example.yaml").read_bytes())
+            policy.chmod(0o600)
+            self.assertNotIn("b1", _profiles(config, [], policy))
+            isolated = yaml.safe_load(policy.read_bytes())
+            isolated["b1"]["execution"] = {"baseUrl": "https://example.org/v1", "model": "test"}
+            policy.write_text(yaml.safe_dump(isolated))
+            self.assertIn("b1", _profiles(config, [], policy))
+            config["b1"] = isolated["b1"]
+            with self.assertRaisesRegex(SystemExit, "b1.yaml"):
+                _profiles(config, [], policy)
         finally:
             if previous is None:
                 os.environ.pop("PLAZA_LAN_ADDRESS", None)
             else:
                 os.environ["PLAZA_LAN_ADDRESS"] = previous
+
+    def test_monitor_never_mounts_web_config(self) -> None:
+        """监控仅能看到共享站点文件，工作台仅读合成后的专用文件。"""
+        services = yaml.safe_load((self.root / "deploy/compose.yaml").read_text())["services"]
+        for name in ("monitor-config", "monitor-gateway", "monitor-device-manager", "web"):
+            mounts = services[name]["volumes"]
+            config, = [item for item in mounts if item["target"].startswith("/etc/plaza/config")]
+            self.assertTrue(config["read_only"])
+            self.assertEqual(config["target"], "/etc/plaza/config/plaza.yaml")
+            expected = "/generated/web.yaml" if name == "web" else "/config/plaza.yaml"
+            self.assertTrue(config["source"].endswith(expected), name)
 
     def test_worker_isolation(self) -> None:
         """执行容器不挂载站点、业务卷和其他服务的凭据，不提升系统权限。"""

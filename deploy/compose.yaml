@@ -85,7 +85,8 @@ services:
     environment:
       PLAZA_CONFIG_FILE: /etc/plaza/config/plaza.yaml
     volumes:
-      - ${PLAZA_CONFIG_ROOT:-/etc/nfc-agent-plaza}/config/plaza.yaml:/etc/plaza/config/plaza.yaml:ro
+      # 仅校验任务同时读取站点配置和可选的 b1.yaml。
+      - ${PLAZA_CONFIG_ROOT:-/etc/nfc-agent-plaza}/config:/etc/plaza/config:ro
       - ${PLAZA_SECRETS_ROOT:-/etc/nfc-agent-plaza/secrets}/plaza.env:/run/secrets/plaza.env:ro
       - ${PLAZA_SECRETS_ROOT:-/etc/nfc-agent-plaza/secrets}/lianjing:/var/lib/plaza/private
       - ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/generated:/var/lib/plaza/generated
@@ -224,9 +225,12 @@ services:
       B1_REPORT_CHROMIUM: /usr/bin/chromium
     volumes:
       - type: bind
-        source: ${PLAZA_CONFIG_ROOT:-/etc/nfc-agent-plaza}/config/plaza.yaml
+        # 仅工作台使用合并配置。网关和设备管理器继续只读站点配置。
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/generated/web.yaml
         target: /etc/plaza/config/plaza.yaml
         read_only: true
+        bind:
+          create_host_path: false
       - type: bind
         source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/generated/web.env
         target: /run/secrets/plaza-web.env

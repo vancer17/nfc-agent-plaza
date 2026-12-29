@@ -24,6 +24,7 @@ class ConfigurationTests(unittest.TestCase):
         self.root = Path(__file__).resolve().parents[3]
         self.config = self.base / "plaza.yaml"
         self.config.write_bytes((self.root / "deploy/config/plaza.example.yaml").read_bytes())
+        self.b1 = self.base / "b1.yaml"
         self.secrets = self.base / "plaza.env"
         self.output = self.base / "generated"
         self.private = self.base / "private"
@@ -35,6 +36,11 @@ class ConfigurationTests(unittest.TestCase):
         """按实际挂载文件的格式提供测试输入，单行值不经过 shell。"""
         self.secrets.write_text(body, encoding="utf-8")
         self.secrets.chmod(0o600)
+
+    def write_b1(self, policy: dict) -> None:
+        """模拟仅供部署器读取的经营诊断文件。"""
+        self.b1.write_text(yaml.safe_dump(policy), encoding="utf-8")
+        self.b1.chmod(0o600)
 
     def configure(self, *flags: str, error: str | None = None, cwd: Path | None = None) -> str:
         """执行离线命令并检查退出码与脱敏诊断，不在断言失败时打印凭据全文。"""
@@ -83,7 +89,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assert_no_outputs()
         self.configure()
         self.assertEqual({p.name for p in self.output.iterdir()}, {
-            "web.env", "postgres.env", "lianjing-server.env", "lianjing-init.env",
+            "web.env", "web.yaml", "postgres.env", "lianjing-server.env", "lianjing-init.env",
             "lianjing-check.env", "lianjing.json",
         })
         for directory in (self.output, self.private):
@@ -144,10 +150,8 @@ class ConfigurationTests(unittest.TestCase):
     def test_execution_credentials_and_disable(self) -> None:
         """启用前检查独立凭据与受信端点，关闭后工作台和旧派生文件均不再留有调度授权。"""
         original = self.config.read_bytes()
-        config = yaml.safe_load(original)
         execution = {"baseUrl": "https://example.org/v1", "model": "probe"}
-        config["b1"]["execution"] = execution
-        self.config.write_text(yaml.safe_dump(config))
+        self.write_b1({"b1": {"execution": execution, "remePort": 2380}, "ai": {"b1": {"model": "report"}}})
         self.configure("--check", error="profile")
         self.configure("--check", "--b1", error="B1_WORKER_TOKEN")
         token = "d" * 64
@@ -166,30 +170,56 @@ class ConfigurationTests(unittest.TestCase):
         settings = self.output / "b1-worker.json"
         self.assertEqual(stat.S_IMODE(worker.stat().st_mode), 0o600)
         self.assertEqual(json.loads(settings.read_bytes()), {**execution, "concurrency": 2})
+        snapshot = self.output / "web.yaml"
+        rendered = yaml.safe_load(snapshot.read_bytes())
+        self.assertEqual(rendered["b1"]["execution"], json.loads(settings.read_bytes()))
+        self.assertEqual(rendered["b1"]["remePort"], 2380)
+        self.assertEqual(rendered["ai"]["b1"], {"model": "report"})
+        self.assertEqual(rendered["ai"]["b1Vision"], yaml.safe_load(original)["ai"]["b1Vision"])
+        self.assertEqual(self.config.read_bytes(), original)
         self.assertTrue(self.read_env(worker) == {
             "B1_WORKER_TOKEN": token, "B1_RESPONSES_API_KEY": "synthetic-private-execution",
         })
         web = self.read_env(self.output / "web.env")
         self.assertNotIn("B1_RESPONSES_API_KEY", web)
         self.assertTrue(web["B1_WORKER_TOKEN"] == token)
-        self.config.write_bytes(original)
+        self.b1.unlink()
         self.configure("--b1", error="profile")
         self.configure()
         self.assertEqual(worker.read_bytes(), b"")
         self.assertEqual(json.loads(settings.read_bytes()), {})
+        self.assertEqual(yaml.safe_load(snapshot.read_bytes())["b1"], {})
+        self.assertEqual(yaml.safe_load(snapshot.read_bytes())["ai"]["b1"], {})
         self.assertNotIn("B1_WORKER_TOKEN", self.read_env(self.output / "web.env"))
 
     def test_invalid_execution_policy(self) -> None:
         """非法模型根地址、越界并发和旧配置均在生成凭据前拒绝。"""
-        config = yaml.safe_load(self.config.read_bytes())
         valid = {"baseUrl": "https://example.org/v1", "model": "test"}
         for change in ({"baseUrl": "http://example.org/v1"}, {"model": " "}, {"concurrency": 5}, {"token": "bad"}):
-            config["b1"] = {"execution": {**valid, **change}}
-            self.config.write_text(yaml.safe_dump(config))
+            self.write_b1({"b1": {"execution": {**valid, **change}}})
             self.configure("--b1", error="b1.execution")
-        config["b1"] = {"hostUrl": "http://127.0.0.1"}
-        self.config.write_text(yaml.safe_dump(config))
+        self.write_b1({"b1": {"hostUrl": "http://127.0.0.1"}})
         self.configure(error="b1")
+        self.assert_no_outputs()
+
+    def test_b1_cannot_override_site(self) -> None:
+        """禁止跨业务覆盖、共享文件混入执行配置和读取不安全的独立文件。"""
+        for foreign in ({"monitor": {"gateway": {"rtspPort": 12345}}}, {"security": {}},
+                        {"ai": {"a1": {}}}, {"ai": {"b1Vision": {"model": "other"}}}):
+            with self.subTest(keys=list(foreign)):
+                self.write_b1(foreign)
+                self.configure(error="部署配置失败")
+        self.write_b1({"b1": {"remePort": 2379}})
+        self.b1.chmod(0o644)
+        self.configure(error="0600")
+        self.b1.unlink()
+        self.b1.symlink_to(self.config)
+        self.configure(error="0600")
+        self.b1.unlink()
+        site = yaml.safe_load(self.config.read_bytes())
+        site["b1"] = {"execution": {"baseUrl": "https://example.org/v1", "model": "probe"}}
+        self.config.write_text(yaml.safe_dump(site))
+        self.configure("--b1", error="b1.yaml")
         self.assert_no_outputs()
 
     def test_existing_requires_original_private_credentials(self) -> None:

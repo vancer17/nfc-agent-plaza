@@ -201,7 +201,7 @@ def main(argv: list[str] | None = None) -> None:
 
         values = _env_file(args.env_file.resolve())
         config = Path(values.get("PLAZA_CONFIG_ROOT", "/etc/nfc-agent-plaza"))
-        args.profile = _profiles(load_yaml(config / "config/plaza.yaml"), [])
+        args.profile = _profiles(load_yaml(config / "config/plaza.yaml"), [], config / "config/b1.yaml")
     for profile in args.profile:
         command.extend(["--profile", profile])
     services = json.loads(_compose(command, ["config", "--format", "json"]))["services"]

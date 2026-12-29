@@ -14,24 +14,12 @@ ai:
     videoBaseUrl: https://dashscope.aliyuncs.com
   # A2 剪辑意图；省略时沿用 A1。
   a2Edit: {}
-  # B1 独立报表问数，省略时沿用 A1。
-  b1: {}
   # A1 图文生成与资料识别共用的视觉模型。
   b1Vision:
     model: qwen3-vl-plus
   # B2 评价回复。
   b2:
     model: qwen-plus
-
-b1:
-  # 诊断问答按需启用。启用前须同时配置两项 B1 执行凭据。
-  # execution:
-  #   baseUrl: https://dashscope.aliyuncs.com/compatible-mode/v1
-  #   model: qwen3.5-plus
-  #   concurrency: 2
-  # 本地记忆服务仅对显式指定的原门店开放。
-  # remeShopId: <门店标识>
-  remePort: 2379
 
 maps:
   # 未配置国内地图密钥时是否允许 Photon 备用搜索。
