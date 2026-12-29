@@ -15,7 +15,7 @@ type Query = { next?: string | string[]; expired?: string };
 export default async function LoginPage({ searchParams }: { searchParams: Promise<Query> }) {
   const query = await searchParams;
   const next = loginDestination(query.next);
-  const { user, setup, canSetup } = getSessionInfo(await headers());
+  const { user, setup, canSetup, lanSetup } = getSessionInfo(await headers());
   if (user) redirect(next);
   return <div className="b-site">
     <header className="b-topbar">
@@ -25,7 +25,7 @@ export default async function LoginPage({ searchParams }: { searchParams: Promis
       </div>
     </header>
     <main className={styles.stage}>
-      <LoginForm setup={setup} canSetup={canSetup} next={next} expired={query.expired === "1"} />
+      <LoginForm setup={setup} canSetup={canSetup} lanSetup={lanSetup} next={next} expired={query.expired === "1"} />
     </main>
   </div>;
 }

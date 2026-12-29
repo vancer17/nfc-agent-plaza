@@ -1,5 +1,5 @@
 /** 经营者归属、配置升级、发布边界与自定义事实的回归验证。 */
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -21,6 +21,49 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllEnvs();
   rmSync(dir, { recursive: true, force: true });
+});
+
+const siteId = "00000000-1483-4790-9d7b-017e50fce555";
+
+/** 用独立站点配置验证首店预分配，测试不读取部署机上的文件。 */
+function configureSite(enabled: string, shopId = siteId) {
+  const config = join(dir, "site.yaml");
+  writeFileSync(config, JSON.stringify({ monitor: { site: { shopId } } }));
+  vi.stubEnv("PLAZA_CONFIG_FILE", config);
+  vi.stubEnv("PLAZA_BIND_FIRST_SHOP", enabled);
+}
+
+it("开启自动绑定后只有空库首店使用站点标识，删店后也不能再次认领", () => {
+  configureSite("1");
+  const input = { name: "首店", category: "other" };
+  const shop = createShop("owner", input);
+  expect(shop.merchant.id).toBe(siteId);
+  expect(shop.cards[0].merchantId).toBe(siteId);
+  expect(createShop("another", input).merchant.id).not.toBe(siteId);
+  withShopDb(db => db.exec("DELETE FROM b2_reply_preferences; DELETE FROM shop_points; DELETE FROM shops"));
+  expect(createShop("another", input).merchant.id).not.toBe(siteId);
+});
+
+it("默认不分配站点标识，已有其他经营者门店时启用也不会认领", () => {
+  configureSite("0");
+  const input = { name: "新店", category: "other" };
+  expect(createShop("first", input).merchant.id).not.toBe(siteId);
+  vi.stubEnv("PLAZA_BIND_FIRST_SHOP", "1");
+  expect(createShop("second", input).merchant.id).not.toBe(siteId);
+});
+
+it("站点标识无效时继续签发随机门店编号", () => {
+  configureSite("1", "invalid");
+  expect(createShop("owner", { name: "新店", category: "other" }).merchant.id).toMatch(/^[0-9a-f-]{36}$/);
+});
+
+it("建店事务失败不会提前占用首店绑定", () => {
+  configureSite("1");
+  const input = { name: "首店", category: "other" };
+  withShopDb(db => db.exec("CREATE TRIGGER reject_shop BEFORE INSERT ON shops BEGIN SELECT RAISE(ABORT,'reject'); END"));
+  expect(() => createShop("owner", input)).toThrow("reject");
+  withShopDb(db => db.exec("DROP TRIGGER reject_shop"));
+  expect(createShop("owner", input).merchant.id).toBe(siteId);
 });
 
 it("旧版整店保存不丢失已核对的分店，修改链接不再唤起旧分店", () => {

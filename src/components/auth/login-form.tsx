@@ -15,8 +15,8 @@ const descriptions = {
   recover: "重设密码后，其他设备将退出登录。",
 };
 
-export function LoginForm({ setup, canSetup, next, expired }: {
-  setup: boolean; canSetup: boolean; next: string; expired: boolean;
+export function LoginForm({ setup, canSetup, lanSetup, next, expired }: {
+  setup: boolean; canSetup: boolean; lanSetup?: boolean; next: string; expired: boolean;
 }) {
   const [mode, setMode] = useState<Mode>(setup ? "register" : "login");
   const [error, setError] = useState("");
@@ -48,6 +48,7 @@ export function LoginForm({ setup, canSetup, next, expired }: {
     try {
       const data = await authRequest<AuthResult>(mode, {
         username, password, remember: form.has("remember"),
+        ...(setup ? { setup: true } : {}),
         ...(mode === "register" ? { displayName: String(form.get("displayName")).trim() } : {}),
         ...(mode === "recover" ? { recoveryCode: String(form.get("recoveryCode")).trim() } : {}),
       });
@@ -67,13 +68,14 @@ export function LoginForm({ setup, canSetup, next, expired }: {
   if (setup && !canSetup) return <section className={styles.panel}>
     <MonitorCog className={styles.mark} size={28} aria-hidden />
     <h1>工作台尚未初始化</h1>
-    <p className={styles.help}>请先在部署 AI 超市的设备上，用本机地址打开登录页，创建首个账号并绑定已有门店。完成后，可在这台设备上登录。</p>
+    <p className={styles.help}>当前设备无法进行首次设置。请在部署设备上创建首个账号，完成后刷新此页登录。</p>
     <button className="b-button-secondary mt-5 w-full" type="button" onClick={() => window.location.reload()}>已完成初始化，刷新页面</button>
   </section>;
 
   return <section className={styles.panel}>
     <h1>{setup ? "创建首个账号" : titles[mode]}</h1>
-    <p className={styles.help}>{setup ? "已有门店、监控配置和历史客流数据将归入此账号。其他设备可使用同一账号登录。" : descriptions[mode]}</p>
+    <p className={styles.help}>{lanSetup ? "创建后，可在其他设备上使用同一账号登录。"
+      : setup ? "已有门店、监控配置和历史客流数据将归入此账号。其他设备可使用同一账号登录。" : descriptions[mode]}</p>
     {expired && mode === "login" && <p className={styles.notice} role="status">登录已失效，请重新登录。</p>}
     <form key={mode} method="post" className={styles.form} onSubmit={submit} aria-busy={busy}>
       {mode === "register" && <label className={styles.field}>显示名称
@@ -94,7 +96,7 @@ export function LoginForm({ setup, canSetup, next, expired }: {
       </div>
       {error && <p className={styles.error} role="alert">{error}</p>}
       <button type="submit" disabled={busy} className="b-button-primary">
-        {busy ? "正在提交…" : setup ? "创建账号并绑定门店" : actions[mode]}
+        {busy ? "正在提交…" : lanSetup ? "创建账号" : setup ? "创建账号并绑定门店" : actions[mode]}
       </button>
     </form>
     {!setup && <div className={styles.footer}>

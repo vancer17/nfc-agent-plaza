@@ -2,6 +2,8 @@
 import { initializeNewShopReplyPreferences } from "@/server/b2/preferences";
 import { randomInt, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
+import { getServerRuntimeConfig } from "@/config/runtime";
 import { transaction, withShopDb } from "./database";
 export { shopDataRoot, withShopDb } from "./database";
 import type { NfcCard } from "@/domain/a1/schema";
@@ -116,11 +118,23 @@ export function getShopStorefrontEntry(shopId: string): { shop: ShopConfig; card
   });
 }
 
+/** 首店与边缘站点的绑定须和建店共用写事务。标记独立保留，删店后不可重新认领。 */
+function allocateShopId(db: DatabaseSync): string {
+  const { bindFirstShop, siteShopId } = getServerRuntimeConfig().monitor;
+  if (!bindFirstShop || !siteShopId || !z.uuid().safeParse(siteShopId).success) return randomUUID();
+  db.exec(`CREATE TABLE IF NOT EXISTS monitor_first_shop (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1), shop_id TEXT NOT NULL)`);
+  const claimed = db.prepare(`INSERT INTO monitor_first_shop(singleton,shop_id)
+    SELECT 1,? WHERE NOT EXISTS(SELECT 1 FROM shops)
+    ON CONFLICT(singleton) DO NOTHING`).run(siteShopId);
+  return claimed.changes === 1 ? siteShopId : randomUUID();
+}
+
 /** 注册门店时只建立通用空配置和一个入口，项目与维度由经营者配置。 */
 export function createShop(owner: string, input: unknown): ShopConfig {
   const { name, category } = registerShopSchema.parse(input);
   return withShopDb((db) => transaction(db, () => {
-    const id = randomUUID();
+    const id = allocateShopId(db);
     const shop: ShopConfig = {
       merchant: { id, name, category, categoryLabel: SHOP_CATEGORIES[category], address: "", description: "", businessHours: "", reviewTargets: [] },
       status: "draft", enabledApps: [], a2SamplePack: null, version: 1, items: [], cards: [], facts: [], photos: [],
