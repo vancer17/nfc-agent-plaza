@@ -242,15 +242,24 @@ it("MCP 仅向本次尝试列出并执行工具，拒绝空令牌、旧凭证和
   /** 通过真实传输层检查目录和调用的授权边界。 */
   async (): Promise<void> => {
     /** 构造独立的无状态工具请求。 */
-    function call(access: string, method: string = "tools/list", headers: Record<string, string> = {}): Promise<Response> {
+    function call(access: string, method: string = "tools/list", headers: Record<string, string> = {},
+      name = "get_store_overview", args: object = {}): Promise<Response> {
       const params = method === "tools/list" ? {} :
-        { name: "get_store_overview", arguments: {}, _meta: { callId: crypto.randomUUID() } };
+        { name, arguments: args, _meta: { callId: crypto.randomUUID() } };
       return mcpPost(new Request("http://localhost/api/b1/store-tools", { method: "POST", headers: {
         "Content-Type": "application/json", Accept: "application/json, text/event-stream", [storeToolHeader]: access, ...headers,
       }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }));
     }
     const listing = await (await call(token)).json();
     expect(listing.result.tools).toEqual(expect.arrayContaining([expect.objectContaining({ name: "get_store_overview" })]));
+    const args = { unit: "元/单", calculation: { operation: "divide", numerator: 12000, denominator: 80 } };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const computed = await (await call(token, "tools/call", {}, "calculate_metrics", args)).json();
+      const receipt: unknown = JSON.parse(computed.result.content[0].text);
+      expect(receipt).toMatchObject({ value: 150, unit: "元/单" });
+      expect(receipt).not.toHaveProperty("resultId");
+      expect(receipt).not.toHaveProperty("sourceRefs");
+    }
     const overview = await (await call(token, "tools/call")).json();
     expect(JSON.parse(overview.result.content[0].text)).toMatchObject({ status: "ready" });
     for (const access of ["", "a".repeat(64), "run_" + "a".repeat(64)]) {

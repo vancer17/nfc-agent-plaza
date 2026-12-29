@@ -8,6 +8,7 @@ import { executionLimits } from "@/domain/b1/execution";
 import { workspaceMimes } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
 import { withShopDb } from "@/server/shops/store";
+import { calculateMetrics, calculationSchema } from "./calculate-metrics";
 import { contextSchema, hasSelectedTable } from "./chat-input";
 import { digest, finish, publish, writeChat, type Run } from "./chat-store";
 import { aggregateDatasetSchema, comparePeriodsSchema, describeDatasetSchema } from "./dataset";
@@ -68,6 +69,7 @@ export type RunTool = { name: string } & (
   | { kind: "describe_dataset"; input: z.infer<typeof describeDatasetSchema> }
   | { kind: "aggregate_dataset"; input: z.infer<typeof aggregateDatasetSchema> }
   | { kind: "compare_periods"; input: z.infer<typeof comparePeriodsSchema> }
+  | { kind: "calculate_metrics"; input: z.infer<typeof calculationSchema> }
   | { kind: "method"; input: z.infer<typeof methodSchema> }
   | { kind: "cite"; input: z.infer<typeof citeSchema> }
   | { kind: "proposal"; input: z.infer<typeof proposalSchema> }
@@ -117,6 +119,10 @@ async function compute(token: string, run: Run, tool: RunTool, signal: AbortSign
   if (kind === "cite") {
     /** 引用只记录实际已读来源，不触发读取。 */
     return (db: DatabaseSync, current: Run): string => citeSources(db, current, tool.input.ids);
+  }
+  if (kind === "calculate_metrics") {
+    /** 纯算术使用本轮调用缓存和预算，不建立门店快照或可供报告引用的资料记录。 */
+    return (): string => calculateMetrics(tool.input);
   }
   if (kind === "method") {
     const { method } = methodSchema.parse(tool.input);
@@ -235,7 +241,7 @@ export async function runTool(token: string, callId: unknown, tool: RunTool, sig
           );
           if (!card) throw new ShopError(410, "草案已失效。");
           text = JSON.stringify({ proposalId, status: card.status });
-        } else if (tool.kind !== "method") checkReceipt(db, run, text);
+        } else if (tool.kind !== "method" && tool.kind !== "calculate_metrics") checkReceipt(db, run, text);
         if (!prior) finishComputation(db, run, callId, "cached", text);
         return text;
       }

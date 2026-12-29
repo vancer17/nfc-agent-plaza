@@ -7,6 +7,7 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { executionLimits, storeToolHeader } from "@/domain/b1/execution";
+import { calculationSchema } from "@/server/b1/calculate-metrics";
 import { aggregateDatasetSchema, comparePeriodsSchema, describeDatasetSchema } from "@/server/b1/dataset";
 import { proposalSchema } from "@/server/b1/note-proposals";
 import { reportSchema } from "@/server/b1/report-generate";
@@ -57,6 +58,15 @@ export async function POST(request: Request): Promise<Response> {
     }
   }
 
+  if (scope.store || scope.tables) {
+    server.registerTool("calculate_metrics", {
+      description: "对店主给出的少量同口径数据求和、求差（本期减上期）、相除或比较两期。compareRatios 先分别相除再比较，如每单成交额。单位 % 时商乘 100，差额按百分点。未知数填 null。原始表格、缺测、去重优先用来源工具。本结果不作为报告来源。",
+      inputSchema: calculationSchema, annotations: { readOnlyHint: true },
+    },
+    /** 运算不接收文件、经营标识或可执行内容。 */
+    (input: z.infer<typeof calculationSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
+      reply(extra, { kind: "calculate_metrics", name: "指标计算", input }));
+  }
   if (scope.store) {
     server.registerTool("get_store_overview", {
       description: "查看授权门店、统计截止、工具默认区间与各店数据来源。按店列出截止前已保存的填报指标、口径和实际起止，不含数值。快照生成时间与统计截止时间可能不同。",
@@ -159,7 +169,7 @@ export async function POST(request: Request): Promise<Response> {
     (input: z.infer<typeof aggregateDatasetSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
       reply(extra, { kind: "aggregate_dataset", name: "工作表汇总", input }));
     server.registerTool("compare_periods", {
-      description: "按日期列对照两期，默认使用本轮北京时间窗口。保留两期分子、分母和分组数量变化，比率差为百分点。缺期或零分母不补零。",
+      description: "按日期列对照两期，默认使用本轮北京时间窗口。保留两期分子、分母和分组数量变化，比率差为百分点。relativeChangePercent 为相对变化率，基数非正时未知。missing 表示缺数，knownSubtotal 仅为已知小计，不能当作总额。",
       inputSchema: comparePeriodsSchema, annotations: { readOnlyHint: true },
     },
     /** 使用同一工作表和相同指标核对两期。 */
