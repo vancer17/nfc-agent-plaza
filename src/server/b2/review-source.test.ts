@@ -4,13 +4,14 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { readActivity, recordVisit } from "@/server/shops/activity";
 import { createShop, saveShop, withShopDb } from "@/server/shops/store";
 import { B2_PAGE_SIZE, type B2ImportRow } from "@/domain/b2/schema";
 import { reviewPlatformLinks, reviewPlatformWebUrl } from "@/lib/review-platforms";
 import {
-  beginB2Run, createB2Task, getB2GenerationContext, getB2Preferences, getB2Task, getB2Workspace, importB2Reviews,
+  beginB2Run, createB2Task, getB2GenerationContext, getB2Task, getB2Workspace, importB2Reviews,
   patchB2Task, reviewB2Tasks, saveB2Preferences,
 } from "./repository";
 import { claimB2Draft } from "./queue";
@@ -159,12 +160,13 @@ it("原视频的多条评论各自保留，拒绝跨平台、跨评价链接和�
   expect(getB2Workspace(owner, shopId).feedbacks.map(row => row.id)).not.toContain(review.feedbackId);
 });
 
-it("新增门店按 1–3 星和投诉规则入队，关闭范围取消未完成任务，扩大范围不补跑历史", () => {
+it("新增门店按 1–3 星和投诉规则入队，关闭范围取消未完成任务，扩大范围不补跑历史", /** 比较工作台偏好与实际入队范围。 */ (): void => {
   const shop = store(), shopId = shop.merchant.id;
-  const submit = (score: number, text: string) => recordVisit(shop.cards[0].cardId, randomUUID(), {
+  /** 逐条提交独立到访的评分与原评，触发真实入队判断。 */
+  const submit = (score: number, text: string): void => recordVisit(shop.cards[0].cardId, randomUUID(), {
     score, text, itemId: null, tagIds: [], contentKind: "original",
   });
-  expect(getB2Preferences(owner, shopId)).toMatchObject({ autoScores: [1, 2, 3], autoComplaints: true });
+  expect(getB2Workspace(owner, shopId).preferences).toMatchObject({ autoScores: [1, 2, 3], autoComplaints: true });
   for (const score of [1, 2, 3, 4, 5]) submit(score, "一次体验。");
   submit(5, "环境很好，不过建议改善排队。");
   expect(getB2Workspace(owner, shopId, 1, "pending", { status: "queued" }).total).toBe(4);
@@ -175,15 +177,21 @@ it("新增门店按 1–3 星和投诉规则入队，关闭范围取消未完成
   expect(getB2Workspace(owner, shopId, 1, "pending", { score: "4", status: "queued" }).total).toBe(0);
   submit(4, "再次到店。");
   expect(getB2Workspace(owner, shopId, 1, "pending", { score: "4", status: "queued" }).total).toBe(1);
-  expect(() => saveB2Preferences(owner, { ...settings, version: 1, autoScores: [] })).toThrow(/至少选择/);
+  expect(/** 开启自动起草时不能保存空范围。 */ (): void => {
+    saveB2Preferences(owner, { ...settings, version: 1, autoScores: [] });
+  }).toThrow(/至少选择/);
 });
 
-it("从未设置偏好的旧店和缺少范围的旧偏好继续只自动起草 1–2 星", () => {
+it("从未设置偏好的旧店和缺少范围的旧偏好继续只自动起草 1–2 星", /** 用历史偏好核对工作台默认值与自动起草。 */ (): void => {
   const shop = store(), shopId = shop.merchant.id;
-  withShopDb(db => db.prepare("DELETE FROM b2_reply_preferences WHERE shop=?").run(shopId));
-  expect(getB2Preferences(owner, shopId)).toMatchObject({ autoScores: [1, 2], autoComplaints: false });
-  withShopDb(db => db.prepare("INSERT INTO b2_reply_preferences(shop,owner,version,payload) VALUES(?,?,1,?)")
-    .run(shopId, owner, JSON.stringify({ autoDraft: true, voice: "克制" })));
+  withShopDb(/** 构造尚未创建偏好记录的旧店。 */ (db: DatabaseSync): void => {
+    db.prepare("DELETE FROM b2_reply_preferences WHERE shop=?").run(shopId);
+  });
+  expect(getB2Workspace(owner, shopId).preferences).toMatchObject({ autoScores: [1, 2], autoComplaints: false });
+  withShopDb(/** 写入未指定自动起草范围的历史格式。 */ (db: DatabaseSync): void => {
+    db.prepare("INSERT INTO b2_reply_preferences(shop,owner,version,payload) VALUES(?,?,1,?)")
+      .run(shopId, owner, JSON.stringify({ autoDraft: true, voice: "克制" }));
+  });
   recordVisit(shop.cards[0].cardId, randomUUID(), { score: 3, text: "投诉等位", itemId: null, tagIds: [] });
   expect(getB2Workspace(owner, shopId)).toMatchObject({ total: 1, tasks: [], preferences: { voice: "克制", autoScores: [1, 2] } });
   expect(getB2Workspace(owner, shopId, 1, "pending", { scope: "auto" })).toMatchObject({ total: 0, effectiveScores: [1, 2] });

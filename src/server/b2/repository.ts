@@ -53,7 +53,7 @@ export function ensureB2Tables(db: DatabaseSync): void {
 }
 
 /** 旧确认、复制及处理进度均不代替本次对回复稿的明确决策。 */
-export const B2_HISTORY = `(json_extract(t.payload,'$.manuallyRepliedAt') IS NOT NULL
+const B2_HISTORY = `(json_extract(t.payload,'$.manuallyRepliedAt') IS NOT NULL
   OR json_extract(t.payload,'$.decision') IS NOT NULL)`;
 
 /** 导航角标和偏好外待审核数共用同一就绪条件。需人工核实的草稿也要计入。 */
@@ -214,12 +214,6 @@ function preferencesFromDb(db: DatabaseSync, owner: string, shopId: string): B2P
 /** 每次导入整批提交，任意分店或编号冲突都不会留下半批记录。 */
 export function importB2Reviews(owner: string, shopId: string, rows: B2ImportRow[]): B2ImportResult {
   return withB2Db(db => transaction(db, () => saveImportedReviews(db, owner, shopId, rows)));
-}
-
-/** 单独查询偏好也必须先验证经营范围。 */
-export function getB2Preferences(owner: string, shopId: string): B2Preferences {
-  requireOwnedShop(owner, shopId);
-  return withB2Db(/** 读取已授权门店设置。 */ (db: DatabaseSync): B2Preferences => preferencesFromDb(db, owner, shopId));
 }
 
 /** 同一门店的偏好按版本保存，防止另一窗口静默覆盖。 */

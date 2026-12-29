@@ -588,7 +588,7 @@ it("运行日志分别保留起草、续答及审校用量，隐去原评、说�
     ];
     const { owner, cookie } = await scriptedMerchant(script);
     const shop = openB2Shop(owner);
-    const task = feedbackTask(owner, shop, secret + "原评");
+    const task = feedbackTask(owner, shop, secret + "原评，重复扣款了。");
     const info = vi.spyOn(console, "info");
     const warn = vi.spyOn(console, "warn");
     const sendRequest = globalThis.fetch;
@@ -614,7 +614,7 @@ it("运行日志分别保留起草、续答及审校用量，隐去原评、说�
       expect(info).toHaveBeenCalledOnce();
       const record = JSON.parse(z.string().parse(info.mock.calls[0][1]));
       expect(record).toMatchObject({
-        entry: "detail", outcome: "delivered", requestId: expect.any(String), runId: expect.any(String),
+        entry: "detail", outcome: "delivered", requiresVerification: true, requestId: expect.any(String), runId: expect.any(String),
         calls: [
           { phase: "draft", tools: ["getStoreReplyContext"], input: null, output: null, cached: null },
           { phase: "draft", tools: ["submitReply"], input: 31, output: 6, cached: 0 },
@@ -626,6 +626,7 @@ it("运行日志分别保留起草、续答及审校用量，隐去原评、说�
       expect(warn).toHaveBeenCalledOnce();
       const failure = JSON.parse(z.string().parse(warn.mock.calls[0][1]));
       expect(failure).toMatchObject({ outcome: "invalid_reply", calls: [{ phase: "draft", tools: ["invalid"] }] });
+      expect(failure).not.toHaveProperty("requiresVerification");
       expect(JSON.stringify([info.mock.calls, warn.mock.calls])).not.toContain(secret);
     } finally {
       vi.unstubAllGlobals();

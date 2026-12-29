@@ -1,7 +1,5 @@
 /** B2 使用 AI SDK 原生工具循环按需读取门店资料。只向独立审校传递本轮可核对的依据，不执行对外动作。 */
 import "server-only";
-import { readFile } from "node:fs/promises";
-import path from "node:path";
 import { createAlibaba } from "@ai-sdk/alibaba";
 import {
   APICallError, hasToolCall, InvalidResponseDataError, InvalidToolInputError, JSONParseError,
@@ -10,6 +8,7 @@ import {
 } from "ai";
 import { RequestError } from "@/server/request";
 import type { B2ServerConfig } from "./config";
+import { loadB2Instructions } from "./instructions";
 import { b2CandidateSchema, b2DeliverySchema, b2ReviewSubmissionSchema, type B2Delivery } from "./delivery";
 import {
   B2_EXAMPLE_LIMIT, B2_FEEDBACK_EXCERPT, B2_FEEDBACK_WINDOW, B2_STORE_ITEM_LIMIT,
@@ -74,17 +73,7 @@ function generationFailure(error: unknown): B2GenerationError {
 }
 
 /** 只在进程内复用静态中文指令，失败后允许下一次请求重新加载。 */
-let instructions: Promise<{ draft: string; review: string }> | undefined;
-
-/** 两个角色共享事实与权限边界，教学资料和商户数据均不进入指令缓存。 */
-async function loadInstructions(): Promise<{ draft: string; review: string }> {
-  const [draft, review, boundaries] = await Promise.all([
-    readFile(path.join(process.cwd(), "src/server/b2/review-reply/SKILL.md"), "utf8"),
-    readFile(path.join(process.cwd(), "src/server/b2/review-reply/reference/factual-review.md"), "utf8"),
-    readFile(path.join(process.cwd(), "src/server/b2/review-reply/reference/boundaries.md"), "utf8"),
-  ]);
-  return { draft: draft + "\n" + boundaries, review: review + "\n" + boundaries };
-}
+let instructions: ReturnType<typeof loadB2Instructions> | undefined;
 
 /** 只保留每次模型请求的阶段、工具和用量，未报告的计量值不填零。 */
 export interface B2ModelCall {
@@ -212,7 +201,7 @@ export async function generateB2Reply(
   try {
     controller.signal.throwIfAborted();
     if (!config.apiKey) throw new B2GenerationError("model_not_configured");
-    instructions ??= loadInstructions().catch(/** 部署资料暂不可读时不永久缓存失败。 */ (): never => {
+    instructions ??= loadB2Instructions().catch(/** 部署资料暂不可读时不永久缓存失败。 */ (): never => {
       instructions = undefined;
       throw new B2GenerationError("instructions_unavailable");
     });

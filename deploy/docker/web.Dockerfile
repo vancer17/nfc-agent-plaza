@@ -52,6 +52,8 @@ COPY --from=builder /app/src/server/b1/dataset-worker.ts /app/src/server/b1/data
 COPY --from=builder /app/src/server/monitor/display.ts ./src/server/monitor/
 COPY --from=builder /app/src/server/a1/review-writing ./src/server/a1/review-writing
 COPY --from=builder /app/src/server/b2/review-reply ./src/server/b2/review-reply
+# 配置预检直接使用生成器的指令读取入口，运行镜像保留上游来源及许可。
+COPY --from=builder /app/src/server/b2/instructions.ts ./src/server/b2/
 COPY --from=node-deps /usr/local/bin/node /usr/local/bin/node
 COPY --from=vision-deps /opt/b1-vision /opt/b1-vision
 RUN groupadd --gid 1000 plaza \
