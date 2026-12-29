@@ -1,7 +1,8 @@
-/** B2 新门店初始偏好与自动起草条件。只读旧数据时沿用原有范围。 */
+/** B2 新门店偏好、自动起草条件和影响当轮写作的设置。 */
 import "server-only";
 import type { DatabaseSync } from "node:sqlite";
-import { b2ContentFlag, EMPTY_B2_PREFERENCES, type B2Preferences, type B2Review } from "@/domain/b2/schema";
+import { b2ComplaintSignal, b2PreferencesInputSchema, EMPTY_B2_PREFERENCES, type B2Preferences, type B2Review } from "@/domain/b2/schema";
+import { B2_EXAMPLE_LIMIT } from "./context";
 
 /** 登记新门店与首次进入工作台都可能先初始化偏好表。 */
 export function ensurePreferenceTable(db: DatabaseSync): void {
@@ -16,16 +17,33 @@ export function initializeNewShopReplyPreferences(db: DatabaseSync, owner: strin
     .run(shopId, owner, JSON.stringify({ autoScores: [1, 2, 3], autoComplaints: true }));
 }
 
-/** 仅做自动排队和重点提示，不修改顾客星级或将提示视为已核实事件。 */
-export function needsAttention(text: string, draft = ""): boolean {
-  return !!b2ContentFlag(text, draft) || /投诉|差评|建议|希望.{0,8}(?:改|提升|加强|注意|缩短)|改进|有待|不满|不太好|失望|不好|不行|不推荐|不干净|不新鲜|太差|很差|太慢|有点慢|等.{0,6}(?:太久|太长|好久)|排队久|漏单|弄错/u.test(
-    text.normalize("NFKC").replace(/\s+/gu, ""),
-  );
+/** 队列只需要自动起草授权，不能借认领任务提前读取写作样例和联系方式。 */
+type AutoDraftScope = Pick<B2Preferences, "autoDraft" | "autoScores" | "autoComplaints">;
+
+/** 只投影本店授权条件，旧设置和未建立设置的门店沿用领域默认值。 */
+export function autoDraftScope(db: DatabaseSync, owner: string, shopId: string): AutoDraftScope {
+  const row = db.prepare(`SELECT json_extract(payload,'$.autoDraft') AS enabled,
+    json_extract(payload,'$.autoScores') AS scores, json_extract(payload,'$.autoComplaints') AS complaints
+    FROM b2_reply_preferences WHERE shop=? AND owner=?`).get(shopId, owner);
+  return {
+    autoDraft: Boolean(row?.enabled ?? EMPTY_B2_PREFERENCES.autoDraft),
+    autoScores: row?.scores == null ? EMPTY_B2_PREFERENCES.autoScores
+      : b2PreferencesInputSchema.shape.autoScores.parse(JSON.parse(String(row.scores))),
+    autoComplaints: Boolean(row?.complaints ?? EMPTY_B2_PREFERENCES.autoComplaints),
+  };
 }
 
-/** 只自动处理首次提交的店内反馈，导入记录即使在范围内也由经营者手动选择。 */
-export function autoDraftApplies(settings: B2Preferences, review: Pick<B2Review, "score" | "text">): boolean {
-  return !!settings.autoDraft && ((review.score !== null &&
-    (settings.autoScores ?? EMPTY_B2_PREFERENCES.autoScores!).includes(review.score)) ||
-    (!!settings.autoComplaints && needsAttention(review.text)));
+/** 首次店内反馈的入队与重领只使用门店授权的星级和原文投诉信号。 */
+export function autoDraftApplies(settings: AutoDraftScope, review: Pick<B2Review, "score" | "text">): boolean {
+  if (!settings.autoDraft || review.score === null) return false;
+  const scores = settings.autoScores ?? EMPTY_B2_PREFERENCES.autoScores;
+  return !!scores?.includes(review.score) || (!!settings.autoComplaints && b2ComplaintSignal(review.text));
+}
+
+/** 仅比较本轮可用的语气和指定样例。历史联系渠道和处置政策不影响任务。 */
+export function writingPreferences(preferences: B2Preferences): Pick<B2Preferences, "voice" | "examples"> {
+  return {
+    voice: preferences.voice,
+    examples: preferences.examples.slice(0, B2_EXAMPLE_LIMIT),
+  };
 }

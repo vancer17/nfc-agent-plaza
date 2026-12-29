@@ -4,7 +4,7 @@
 import { Copy, LoaderCircle, Star } from "lucide-react";
 import { useId, useState, type ReactElement } from "react";
 import {
-  b2BatchState, b2ContentFlag, b2ReviewFlag, b2Status,
+  b2ArchivedDraft, b2BatchState, b2ContentFlag, b2ReviewFlag, b2Status,
   type B2Review, type B2ReviewInput, type B2Task,
 } from "@/domain/b2/schema";
 import { copyText } from "@/lib/clipboard";
@@ -65,28 +65,36 @@ function CopyAdopted({ task, disabled, onCopied }: Pick<RowProps, "disabled" | "
   </>;
 }
 
+/** 复选框、全选和刷新保留相同范围。缺少当版审校记录的稿件仍可在行内逐条处理。 */
+export function canSelectFeedback(state: ReturnType<typeof b2BatchState>): boolean {
+  return state === "draft" || state === "adopt";
+}
+
 /** 需要核实、仍在生成、改写未成功的记录只能在详情里逐条处理。 */
 export function FeedbackRow(props: RowProps): ReactElement {
   const { review, task, index, history, batchMode, selected, disabled, onToggle, onOpen, onDecision, onDraft, onCopied } = props;
   const status = b2Status(task);
   const flag = history ? "" : task ? b2ReviewFlag(task) : b2ContentFlag(review.text);
   const eligibility = b2BatchState(review, task);
-  const blocked = eligibility === "blocked";
+  const selectable = canSelectFeedback(eligibility);
   const batch = !history && batchMode;
   const description = useId();
   const title = `第 ${index + 1} 条反馈`;
   const generating = status === "running" || status === "queued";
   const failed = status === "failed";
-  const draft = history ? (task?.repliedDraft || task?.decision?.draft || task?.draft) : task?.draft;
+  const draft = history && task ? b2ArchivedDraft(task) : task?.draft;
   const labels = {
-    pending: "待起草", ready: "待审核", queued: "等待起草", running: draft ? "正在改写" : "正在起草",
+    pending: batch && eligibility === "draft" ? "仅可批量起草" : "待起草",
+    ready: eligibility === "single" ? "当前稿未审校，请逐条处理" : "待审核",
+    queued: "等待起草", running: draft ? "正在改写" : "正在起草",
     failed: draft ? "改写失败，请单独重试" : "起草失败",
     adopted: "已采用", skipped: "无需回复", replied: "已人工回复",
   };
 
   /** 详情入口只出现一次，无任务时也可直接手写或单独起草。 */
   function actions(): ReactElement {
-    const detail = (label: string) => <button type="button" className={shared.secondary} disabled={disabled}
+    /** 同一行按状态提供一个说明当前用途的详情入口。 */
+    const detail = (label: string): ReactElement => <button type="button" className={shared.secondary} disabled={disabled}
       aria-haspopup="dialog" onClick={onOpen}>{label}</button>;
     if (history) return <>
       {status !== "replied" && <button type="button" className={shared.textButton} disabled={disabled}
@@ -96,12 +104,14 @@ export function FeedbackRow(props: RowProps): ReactElement {
         key={task.decision?.at} />}
     </>;
     if (flag) return detail("去核实");
-    if (blocked) return detail(failed ? "查看并重试" : "查看详情");
+    if (eligibility === "blocked") return detail(failed ? "查看并重试" : "查看详情");
     return <>
-      <button type="button" className={shared.secondary} disabled={disabled} onClick={() => onDecision("skip")}>无需回复</button>
-      {eligibility === "adopt" ? <>
+      <button type="button" className={shared.secondary} disabled={disabled}
+        onClick={/** 明确逐条跳过，未建任务的原评也可提交。 */ (): void => onDecision("skip")}>无需回复</button>
+      {eligibility !== "draft" ? <>
         {detail("编辑")}
-        <button type="button" className={shared.primary} disabled={disabled} onClick={() => onDecision("adopt")}>采用</button>
+        <button type="button" className={shared.primary} disabled={disabled}
+          onClick={/** 只采用当前展示的这一版。 */ (): void => onDecision("adopt")}>采用</button>
       </> : <>
         {detail("手写回复")}
         <button type="button" className={shared.primary} disabled={disabled} onClick={onDraft}>{failed ? "重新起草" : "起草回复"}</button>
@@ -110,10 +120,10 @@ export function FeedbackRow(props: RowProps): ReactElement {
   }
 
   return <article aria-label={title} className={styles.row} data-feedback-id={review.id}
-    data-batch={batch} data-selected={batch && selected && !blocked}>
+    data-batch={batch} data-selected={batch && selected && selectable}>
     {batch && <label className={shared.square}>
-      <input type="checkbox" disabled={disabled || blocked} checked={selected && !blocked} aria-label={"选择" + title}
-        aria-describedby={blocked ? description : undefined} onChange={onToggle} />
+      <input type="checkbox" disabled={disabled || !selectable} checked={selected && selectable} aria-label={"选择" + title}
+        aria-describedby={description} onChange={onToggle} />
     </label>}
     <div className={styles.body}>
       <div className={shared.meta}>

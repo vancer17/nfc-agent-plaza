@@ -10,7 +10,7 @@ import { createShop, saveShop, withShopDb } from "@/server/shops/store";
 import { B2_PAGE_SIZE, type B2ImportRow } from "@/domain/b2/schema";
 import { reviewPlatformLinks, reviewPlatformWebUrl } from "@/lib/review-platforms";
 import {
-  createB2Task, getB2GenerationContext, getB2Preferences, getB2Task, getB2Workspace, importB2Reviews,
+  beginB2Run, createB2Task, getB2GenerationContext, getB2Preferences, getB2Task, getB2Workspace, importB2Reviews,
   patchB2Task, reviewB2Tasks, saveB2Preferences,
 } from "./repository";
 import { claimB2Draft } from "./queue";
@@ -35,7 +35,8 @@ function store() {
   return saveShop(owner, draft.merchant.id, { ...draft, enabledApps: ["a1"], status: "active" });
 }
 
-it("没有到店记录也可导入平台评价，去重，起草并登记回复，不污染店内统计", () => {
+/** 只有取得有效租约的商家才能读取当前平台评价的起草资料。 */
+it("没有到店记录也可导入平台评价，去重，起草并登记回复，不污染店内统计", (): void => {
   const shop = store(), shopId = shop.merchant.id;
   const result = importB2Reviews(owner, shopId, [platform]);
   expect(result.added).toBe(1);
@@ -48,10 +49,16 @@ it("没有到店记录也可导入平台评价，去重，起草并登记回复�
   expect(claimB2Draft()).toBeNull();
   const pending = createB2Task(owner, { shopId, mode: "feedback", feedbackId: result.feedbackId });
   expect(pending.review).toMatchObject({ ...platform, sourceKind: "platform_review", sourceLabel: "大众点评" });
-  expect(getB2GenerationContext(owner, pending).relatedFeedback).toEqual([]);
-  const ready = patchB2Task(owner, pending.id, { revision: pending.revision, action: "save_draft", draft: "谢谢您的认可！" });
+  const running = beginB2Run(owner, pending.id, { action: "revise", revision: pending.revision, message: "比较店内其他反馈。" });
+  const context = getB2GenerationContext(owner, running);
+  expect(context.findRelatedFeedback).toBeUndefined();
+  expect(context.readExamples({ limit: 1 })).toEqual([]);
+  expect(/** 平台即使带商家原话也没有联系方式权限。 */ (): void => { context.readStore({ fields: ["profile", "contact"] }); }).toThrow(/无法查询/);
+  const forged = { limit: 1, platform: "meituan" };
+  expect(/** 不能在工具调用中指定其他平台。 */ (): void => { context.readExamples(forged); }).toThrow();
+  const ready = patchB2Task(owner, pending.id, { revision: running.revision, action: "save_draft", draft: "谢谢您的认可！" });
   expect(countReadyReplies(owner, { shop: shopId }, new Headers())).toBe(1);
-  const [adopted] = reviewB2Tasks(owner, { shopId, scope: "batch", action: "adopt",
+  const [adopted] = reviewB2Tasks(owner, { shopId, scope: "single", action: "adopt",
     items: [{ id: ready.id, revision: ready.revision, draftVersion: ready.draftVersion }] });
   expect(getB2Workspace(owner, shopId, 1, "history", { status: "adopted" }).total).toBe(1);
   patchB2Task(owner, adopted.id, { revision: adopted.revision, action: "mark_replied", draftVersion: adopted.draftVersion });
