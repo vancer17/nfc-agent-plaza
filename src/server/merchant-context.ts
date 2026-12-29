@@ -2,6 +2,7 @@
 import "server-only";
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { allowLanSetup } from "./auth/setup";
 import { RequestError } from "./request";
 import { withShopDb } from "./shops/database";
 
@@ -27,7 +28,7 @@ export function sessionHash(headers: Headers) {
   return token && digest(token);
 }
 
-/** 首个账号只能在本机创建。代理接入时同时核对原始主机和地址，禁止局域网访客抢先绑定历史门店。 */
+/** 仅回环直连可认领历史数据。核对原始主机和地址，禁止代理代为认领。 */
 export function localSetup(headers: Headers) {
   if (headers.get("x-plaza-local-peer") !== "1") return false;
   const host = headers.get("host") ?? "";
@@ -37,6 +38,12 @@ export function localSetup(headers: Headers) {
     && (!forwarded || forwarded === host) && !headers.has("forwarded")
     && addresses.every(value => value!.split(",").every(ip =>
       ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(ip.trim())));
+}
+
+/** 登录页和写事务共用开户范围，局域网账号不继承原门店或内容库。 */
+export function setupMethod(db: DatabaseSync, headers: Headers, writing: boolean): "local" | "lan" | null {
+  if (localSetup(headers)) return "local";
+  return allowLanSetup(db, headers, writing) ? "lan" : null;
 }
 
 /** 仅显式公开的三个字段可以用于顶栏、浏览器和账号 API。 */
@@ -65,7 +72,8 @@ export function getSessionInfo(headers: Headers) {
     const hash = sessionHash(headers);
     const context = hash && readContext(db, hash);
     const setup = !context && !db.prepare("SELECT 1 FROM users LIMIT 1").get();
-    return { user: context ? publicUser(context) : null, setup, canSetup: setup && localSetup(headers) };
+    const method = setup ? setupMethod(db, headers, false) : null;
+    return { user: context ? publicUser(context) : null, setup, canSetup: !!method, lanSetup: method === "lan" };
   });
 }
 

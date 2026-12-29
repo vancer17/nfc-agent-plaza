@@ -67,10 +67,16 @@ describe("经营端身份", () => {
     expect(screen.getByText("退出登录")).toBeEnabled();
   });
 
-  it("首次初始化只能在部署设备上操作，异地浏览器提示刷新", () => {
+  it("未获首次开户权限的浏览器只提示刷新", () => {
     render(<LoginForm {...login} setup />);
     expect(screen.getByText("工作台尚未初始化")).toBeInTheDocument();
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+  });
+
+  it("局域网空站直接显示创建账号，不提示认领已有门店", () => {
+    render(<LoginForm {...login} setup canSetup lanSetup />);
+    expect(screen.getByRole("button", { name: "创建账号" })).toBeEnabled();
+    expect(screen.queryByText(/已有门店/)).not.toBeInTheDocument();
   });
 
   it("登录失败保留表单，错误可读，不在地址中传递口令", async () => {
@@ -111,6 +117,7 @@ describe("经营端身份", () => {
     fireEvent.click(submit);
     expect(await screen.findByText("SAVE-ME")).toBeInTheDocument();
     expect(request.mock.calls[0][0]).toBe(mode === "recover" ? "/api/auth/recover" : "/api/auth/register");
+    expect(JSON.parse(request.mock.calls[0][1].body).setup).toBe(mode === "setup" ? true : undefined);
     const next = screen.getByRole("button", { name: "继续" });
     expect(next).toBeDisabled();
     fireEvent.click(screen.getByLabelText("我已保存恢复码"));

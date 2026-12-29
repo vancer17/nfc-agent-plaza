@@ -332,6 +332,7 @@ export function getServerRuntimeConfig() {
     },
     monitor: {
       privateConfigPath: monitorConfigPath,
+      bindFirstShop: env("PLAZA_BIND_FIRST_SHOP") === "1",
       siteShopId: typeof file.monitor.site?.shopId === "string" ? file.monitor.site.shopId : undefined,
       gatewayHost,
       gatewaySignalingPort: envPort("MONITOR_GATEWAY_SIGNALING_PORT", file.monitor.gateway.signalingPort),
@@ -350,6 +351,8 @@ export function getServerRuntimeConfig() {
         168,
       ),
       customerPublicOrigin: env("CUSTOMER_PUBLIC_ORIGIN") ?? file.security.customerPublicOrigin ?? "",
+      // 仅由 Web 部署显式启用，缺失或无效时继续只允许回环初始化。
+      lanSetupCidr: z.cidrv4().safeParse(env("PLAZA_LAN_SETUP_CIDR")).data,
     },
   } as const;
 }
