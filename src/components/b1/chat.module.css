@@ -122,6 +122,8 @@
 .composer { display:grid; grid-template-columns:auto minmax(0,1fr) auto auto; grid-template-areas:"add text scope send"; gap:5px; align-items:center; min-height:56px; overflow:hidden; padding:8px; border-radius:29px; border:1px solid #dce1ea; background:#fff; box-shadow:0 3px 14px #1726410f,0 1px 3px #17264109; }
 .composer:focus-within { border-color:#abbce4; box-shadow:0 2px 12px #2348c213; }
 .composerFields,.composer>.message { grid-area:text; min-height:0; min-width:0; overflow-y:auto; overscroll-behavior:contain; }
+/* 编辑区不能溢出首行覆盖操作键。过多附件和补充问题在此区域内滚动。 */
+.composerFields { max-height:100%; scrollbar-width:thin; }
 .message { display:block; width:100%; padding:0 3px; border:0; outline:0; height:24px; max-height:122px; resize:none; line-height:24px; font-size:16px; color:var(--ink); background:transparent; }
 .composer .message:focus-visible { outline:none; }
 .message::placeholder { color:#798291; }
@@ -225,4 +227,30 @@
   .welcome { padding-block:4px; }
   .welcome h2 { font-size:18px; }
   .starters,.disclaimer { display:none; }
+  .header { min-height:43px; padding-block:3px; }
+  .foot,.stage[data-empty=true] .foot { max-height:calc(100% - 40px); padding-block:3px 5px; }
+  .composer { padding:4px; gap:3px; }
+  .scopePicker { margin-block:0; }
+  .transcript { padding-block:0 7px; }
+  /* 横屏有足够宽度时并排摆放文件和资料范围，腾出下一行给问题。 */
+  @container (width >= 540px) {
+    .composerFields:has(> [role=group]):has(> .scopePicker) { display:grid; grid-template-columns:minmax(0,1fr) auto; grid-auto-rows:max-content; align-items:center; align-content:start; }
+    .composerFields > :not([role=group],.scopePicker) { grid-column:1/-1; }
+    .scopePicker { grid-column:2; grid-row:1; }
+  }
+}
+/* 高度尤其有限时将问题置于范围下方，只有普通文件提问使用这一紧凑排列。 */
+@media (max-height:375px) {
+  .header { padding-block:0; }
+  .foot,.stage[data-empty=true] .foot { max-height:calc(100% - 24px); padding-block:2px; }
+  .composerFields:has(> [role=group] + .scopePicker + .message) {
+    display:grid;
+    grid-template-columns:min(35%,12rem) minmax(0,1fr);
+    grid-auto-rows:max-content;
+    align-items:center;
+    align-content:start;
+  }
+  .composerFields:has(> [role=group] + .scopePicker + .message) > [role=group] { grid-row:1/3; }
+  .composerFields:has(> [role=group] + .scopePicker + .message) .scopePicker { grid-area:1/2; gap:0 8px; margin-inline:4px; }
+  .composerFields > [role=group] + .scopePicker + .message { grid-area:2/2; margin:2px 2px 0; width:calc(100% - 4px); }
 }
