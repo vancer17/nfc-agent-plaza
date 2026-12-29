@@ -22,7 +22,7 @@ vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
 
 const token = "b".repeat(64);
 const owner = createHash("sha256").update(token).digest("hex");
-const result = b2DeliverySchema.parse({ canDeliver: true, needsHuman: false, draft: "谢谢您分享这次体验。" });
+const result = b2DeliverySchema.parse({ needsHuman: false, draft: "谢谢您分享这次体验。" });
 let directory: string, shopId: string, cardId: string;
 
 beforeEach(() => {
@@ -100,7 +100,7 @@ it("批量起草覆盖所有星级及无评分平台评价，开关变化不取�
 });
 
 it("批次已生成的待核实稿计入就绪，仍需逐条人工审核",
-  /** 审校通过时，正文、核实要求与批次终态一起写入。 */
+  /** 成功交付时，正文、核实要求与批次终态一起写入。 */
   (): void => {
     const { batchId } = start([feedback()]);
     const claim = claimB2Draft();
@@ -124,14 +124,14 @@ it("批次终态写入失败时，正文、核实标记和租约必须一起回�
       db.exec(`CREATE TRIGGER reject_ready BEFORE UPDATE OF outcome ON b2_draft_batch_items
         WHEN NEW.outcome='ready' BEGIN SELECT RAISE(ABORT,'批次不可写'); END`);
     });
-    const reviewed = b2DeliverySchema.parse({ ...result, needsHuman: true });
-    expect(/** 批次失败必须传回调用方。 */ (): B2Task => finishB2Run(owner, claim.task.id, claim.runId, reviewed)).toThrow(/批次不可写/);
+    const delivered = b2DeliverySchema.parse({ ...result, needsHuman: true });
+    expect(/** 批次失败必须传回调用方。 */ (): B2Task => finishB2Run(owner, claim.task.id, claim.runId, delivered)).toThrow(/批次不可写/);
     expect(getB2Task(owner, claim.task.id)).toEqual(claim.task);
     expect(getB2BatchProgress(owner, { shopId, batchId })).toMatchObject({ total: 1, running: 1, ready: 0 });
   });
 
-it("无稿和手写稿只能明确逐条跳过，旧请求、伪造审校和多项单条请求均不能绕过",
-  /** 通过批次 HTTP 入口区分单条与批量意图，撤销时允许处理没有审校依据的旧决定。 */
+it("无稿和手写稿只能明确逐条跳过，旧请求、伪造生成记录和多项单条请求均不能绕过",
+  /** 通过批次 HTTP 入口区分单条与批量意图，撤销时允许处理没有生成依据的旧决定。 */
   async (): Promise<void> => {
     saveB2Preferences(owner, { shopId, voice: "", examples: [], version: 0, autoDraft: false });
     const fresh = feedback(), other = feedback(), risk = feedback(5, "扣了两次钱");
@@ -160,8 +160,8 @@ it("无稿和手写稿只能明确逐条跳过，旧请求、伪造审校和多�
     const saved = patchB2Task(owner, prior.id, { action: "save_draft", revision: prior.revision, draft: "已写好的回复。" });
     expect(b2BatchState(saved.review, saved)).toBe("single");
     const item = snapshot(saved);
-    const reviewedDraft = { revision: saved.revision, draftVersion: saved.draftVersion, fields: [] };
-    expect((await skip([{ ...item, task: { ...item.task, reviewedDraft } }])).status).toBe(422);
+    const generatedDraft = { revision: saved.revision, draftVersion: saved.draftVersion, fields: [] };
+    expect((await skip([{ ...item, task: { ...item.task, generatedDraft } }])).status).toBe(422);
     expect((await skip([item])).status).toBe(409);
     expect((await skip([snapshot(prior)], "single")).status).toBe(409);
     expect(/** 已有手写稿不能用批量起草覆盖。 */ (): void => { start([fresh, item]); }).toThrow(/重新选择/);
@@ -181,19 +181,19 @@ it("无稿和手写稿只能明确逐条跳过，旧请求、伪造审校和多�
     expect(claimB2Draft()).toBeNull();
   });
 
-it("已审校稿允许批量跳过，夹入无稿或已编辑稿时整批回滚",
-  /** 从实际队列领取并交付，模拟旧页面在审校完成前选择，及另一窗口在选中后改稿。 */
+it("有当版生成记录的稿件允许批量跳过，夹入无稿或已编辑稿时整批回滚",
+  /** 从实际队列领取并交付，模拟旧页面在生成完成前选择，及另一窗口在选中后改稿。 */
   (): void => {
     const fresh = feedback();
     const { tasks } = start([feedback(), feedback()]);
-    const reviewed: B2Task[] = [];
+    const delivered: B2Task[] = [];
     for (const task of tasks) {
       const claim = claimB2Draft();
       if (!claim || claim.task.id !== task.id) throw new Error("未取得本批次的起草运行。");
-      reviewed.push(finishB2Run(owner, task.id, claim.runId, result));
+      delivered.push(finishB2Run(owner, task.id, claim.runId, result));
     }
-    const [first, second] = reviewed;
-    const command = { shopId, action: "skip", scope: "batch", items: reviewed.map(snapshot) };
+    const [first, second] = delivered;
+    const command = { shopId, action: "skip", scope: "batch", items: delivered.map(snapshot) };
     expect(/** 不能把最初选中的排队任务直接转成新稿决定。 */ (): void => {
       applyB2Batch(owner, { ...command, items: tasks.map(snapshot) });
     }).toThrow(/已有更新/);
@@ -209,7 +209,7 @@ it("已审校稿允许批量跳过，夹入无稿或已编辑稿时整批回滚"
     const [restored, other] = reviewB2Tasks(owner, { shopId, scope: "batch", action: "reopen", items: skipped.map(versions) });
     const edited = patchB2Task(owner, second.id, { action: "save_draft", revision: other.revision, draft: "手动更新。" });
     for (const last of [other, edited]) {
-      expect(/** 旧页面缺少范围时仍按批量处理，过期快照和已失效的审校资格都不能放行。 */ (): void => {
+      expect(/** 旧页面缺少范围时仍按批量处理，过期快照和已失效的批量资格都不能放行。 */ (): void => {
         applyB2Batch(owner, { shopId, action: "skip", items: [snapshot(restored), snapshot(last)] });
       }).toThrow(expect.objectContaining({ status: 409 }));
       expect(getB2Task(owner, restored.id)).toEqual(restored);

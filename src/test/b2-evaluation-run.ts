@@ -154,7 +154,7 @@ export async function openJournal(
     async start(index: number): Promise<SavedCase | undefined> {
       if (index < metrics.length) return metrics[index];
       if (index !== metrics.length || !cases[index]) throw new Error("评测必须按冻结清单逐项恢复。");
-      checkAllowance(plan, spent, maxSteps + 1);
+      checkAllowance(plan, spent, maxSteps);
       try {
         await writeFile(claim, String(index), { flag: "wx", mode: 0o600 });
       } catch (error) {
@@ -168,7 +168,7 @@ export async function openJournal(
       }
       return undefined;
     },
-    /** 保存完整结果后释放占用标记，故障和拒稿也计入已发出的请求次数。 */
+    /** 保存完整结果后释放占用标记，故障和无法成稿也计入已发出的请求次数。 */
     async finish(row: SavedCase): Promise<void> {
       const result = savedCase.parse(row);
       if (!isDeepStrictEqual(trial.parse(result), cases[metrics.length])) throw new Error("本题不能替换其他评测结果。");

@@ -16,8 +16,6 @@ export const B2_EXAMPLE_LIMIT = 4;
 export const B2_STORE_ITEM_LIMIT = 12;
 /** 一次比较只查看当前原评以外最近的有评分店内记录。 */
 export const B2_FEEDBACK_WINDOW = 30;
-/** 每条命中的原文只取有限片段，按 SQLite 字符位置计算。 */
-export const B2_FEEDBACK_EXCERPT = 120;
 /** 预留原评、原稿、商家输入和各项事实的完整空间，长对话只使用剩余字节。 */
 const MATERIAL_BYTES = 96 * 1024;
 /** 与已有讨论上限一致，本轮输入也计入。 */
@@ -55,26 +53,19 @@ export type ReplyExample = {
 /** 相关反馈只提供有限的短词检索，不能空查或要求返回全量。 */
 export const feedbackQuerySchema = z.strictObject({
   terms: terms.min(1).describe("字面匹配任一短词，每条记录只计一次。"),
-  limit: z.number().int().min(1).max(5).describe("只限制返回的片段数。"),
 });
 /** 从同店反馈检索契约派生的仓储参数。 */
 export type FeedbackQuery = z.infer<typeof feedbackQuerySchema>;
 
-/** 一次同店查询的独立快照，计数单位为反馈记录，片段只用于起草。 */
+/** 同店反馈只返回记录数，其他顾客的原话留在数据库。 */
 export interface FeedbackResult {
   /** 排除当前原评后实际查看的记录数。 */
   scanned: number;
   /** 至少命中一个短词的记录数。 */
   matched: number;
-  /** 实际返回的片段数。 */
-  returned: number;
-  /** 命中但未返回的记录是否存在。 */
-  hasMore: boolean;
-  /** 任意一端省略原文时标为截断。 */
-  excerpts: { text: string; truncated: boolean }[];
 }
 
-/** 起草与审校共用事件依据。商家原话、快捷操作和旧稿各自独立。 */
+/** 本次回复的事件依据。商家原话、快捷操作和旧稿各自独立。 */
 export interface B2ReplyMaterials {
   review: Pick<B2Review, "sourceKind" | "sourceLabel" | "text" | "score" | "itemName" | "contentKind">;
   facts: { verifiedFacts?: string; completedActions?: string };
@@ -106,7 +97,7 @@ export interface B2GenerationInput {
   findRelatedFeedback?: (query: FeedbackQuery) => FeedbackResult;
 }
 
-/** 核对来源和本轮原话引用，按同一个快照为两阶段提供最小材料。 */
+/** 核对来源和本轮原话引用，从当前任务投影最小写作材料。 */
 export function replyMaterials(
   task: B2Task, preferences: Pick<B2ReplyMaterials, "voice" | "hasMerchantExamples">,
 ): B2ReplyMaterials {

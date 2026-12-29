@@ -66,15 +66,15 @@ async function createTask(request: APIRequestContext, shopId: string, feedbackId
   return (await response.json()).task;
 }
 
-/** 经详情请求、回环供应商和正式审校写回准备可批量决定的任务。 */
-async function reviewedReply(request: APIRequestContext, task: B2Task): Promise<B2Task> {
+/** 经详情请求、回环供应商和正式写回准备可批量决定的任务。 */
+async function generatedReply(request: APIRequestContext, task: B2Task): Promise<B2Task> {
   const response = await request.post("/api/b2/tasks/" + task.id + "/messages", {
     data: { action: "draft", revision: task.revision },
   });
   expect(response.status(), await response.text()).toBe(200);
-  const { task: reviewed }: { task: B2Task } = await response.json();
-  expect(reviewed.reviewedDraft).toMatchObject({ draftVersion: reviewed.draftVersion, revision: reviewed.revision });
-  return reviewed;
+  const { task: delivered }: { task: B2Task } = await response.json();
+  expect(delivered.generatedDraft).toMatchObject({ draftVersion: delivered.draftVersion, revision: delivered.revision });
+  return delivered;
 }
 
 async function currentTask(request: APIRequestContext, taskId: string): Promise<B2Task> {
@@ -512,14 +512,14 @@ test("上一条反馈迟到的改写结果不会覆盖当前已切换的任务",
 });
 
 test("长列表刷新保留可见评价，翻页清空勾选，末页移出后回到有效页",
-  /** 使用已审校的两页真实任务验证刷新、翻页及批量撤销。 */
+  /** 使用已生成的两页真实任务验证刷新、翻页及批量撤销。 */
   async ({ page }: { page: Page }): Promise<void> => {
   const shop = await createShop(page.request);
   const shopId = shop.merchant.id;
   for (let index = 0; index < 21; index++) {
     const { feedbackId } = await addFeedback(page.request, shop, 2, "等了很久才上菜，第 " + index + " 份反馈。");
     const task = await createTask(page.request, shopId, feedbackId);
-    await reviewedReply(page.request, task);
+    await generatedReply(page.request, task);
   }
   await page.goto("/agents/review-reply?shop=" + shopId);
   const all = page.getByRole("checkbox", { name: "全选本页可批量处理的反馈" });
@@ -685,7 +685,7 @@ test("默认跟随非连续星级偏好，范围外草稿可达，手动多选�
 });
 
 test("列表按优先级排列，行内审核检测旧版本，撤销和历史复制保留实际回复状态",
-  /** 逐条处理未审校的手写稿和无稿原评，核对冲突、撤销与历史快照。 */
+  /** 逐条处理手写稿和无稿原评，核对冲突、撤销与历史快照。 */
   async ({ page, context }: { page: Page; context: BrowserContext }, info: TestInfo): Promise<void> => {
   const shop = await createShop(page.request);
   const id = shop.merchant.id;
@@ -705,7 +705,7 @@ test("列表按优先级排列，行内审核检测旧版本，撤销和历史�
   await expect(rows.last()).toContainText(pending.text);
   await expect(rows.getByRole("button", { name: /更多操作|查看回复/ })).toHaveCount(0);
   await expect(rows.getByRole("checkbox")).toHaveCount(0);
-  await expect(row).toContainText("当前稿未审校");
+  await expect(row).toContainText("当前稿需逐条处理");
   await page.screenshot({ path: info.outputPath("inline-review.png"), fullPage: true, scale: "css" });
   await page.getByRole("button", { name: "批量处理", exact: true }).click();
   await expect(row.getByRole("checkbox")).toBeDisabled();
@@ -774,7 +774,7 @@ test("星级和无评分可与时间组合筛选，批量起草保留原稿，�
   const shopId = shop.merchant.id;
   const { feedbackId } = await addFeedback(page.request, shop, 3, "今天上菜等了四十分钟。");
   const task = await createTask(page.request, shopId, feedbackId);
-  const reviewed = await reviewedReply(page.request, task);
+  const delivered = await generatedReply(page.request, task);
   await addFeedback(page.request, shop, 5, "排队等了很久，店员很耐心。");
   await addFeedback(page.request, shop, 5, "整体满意，发现好像重复扣款。");
   const imported = await page.request.post("/api/b2/import?shop=" + shopId, { data: {
@@ -829,7 +829,7 @@ test("星级和无评分可与时间组合筛选，批量起草保留原稿，�
   await selectAll.check();
   await button("批量起草 (2)").click();
   await expect(page.getByText("已生成 2 条草稿", { exact: true })).toBeVisible({ timeout: 20_000 });
-  await expect(three).toContainText(reviewed.draft);
+  await expect(three).toContainText(delivered.draft);
   await expect(three.getByRole("checkbox")).toBeChecked();
   for (const row of [five, note]) {
     await expect(row.getByRole("checkbox")).not.toBeChecked();
@@ -846,11 +846,11 @@ test("星级和无评分可与时间组合筛选，批量起草保留原稿，�
   // 第二个页面修改已选正文。旧页面整批失败后只保留另一条仍有效的勾选。
   await five.getByRole("checkbox").check();
   const peer = await page.context().newPage();
-  await peer.goto("/agents/review-reply?shop=" + shopId + "&task=" + reviewed.id);
+  await peer.goto("/agents/review-reply?shop=" + shopId + "&task=" + delivered.id);
   const editor = peer.getByRole("textbox", { name: "回复草稿", exact: true });
   const edited = "上菜让您等了四十分钟，实在抱歉。";
-  await expect(editor).toHaveValue(reviewed.draft);
-  await Promise.all([expectDraftSave(peer, reviewed.id, edited), editor.fill(edited)]);
+  await expect(editor).toHaveValue(delivered.draft);
+  await Promise.all([expectDraftSave(peer, delivered.id, edited), editor.fill(edited)]);
   await peer.close();
   const conflict = page.waitForResponse(/** 旧勾选不能覆盖手写稿。 */ (response: Response): boolean =>
     response.url().endsWith("/api/b2/review"));

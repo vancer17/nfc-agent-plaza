@@ -11,7 +11,7 @@ import {
   recordB2Failure, saveTask, stopRun, storedTask, touch,
 } from "./repository";
 
-/** 多实例共享上限，单店至多一条同时执行。每次领取包含一次起草与独立审校。 */
+/** 多实例共享上限，单店至多一条同时执行。每次领取至多启动一次写作工具循环。 */
 const maxConcurrent = 2;
 const maxAttempts = 3;
 

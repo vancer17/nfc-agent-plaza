@@ -1,10 +1,10 @@
 /**
  * B2 隔离评测的 SDK 请求观测。只允许测试入口指定的模型端点。
- * 统计不含请求头、工具参数或原文，合成样本的两阶段正文仅供本次私有复核。
+ * 统计不含请求头、工具参数或原文，合成样本的提交正文仅供本次私有复核。
  */
 import { vi } from "vitest";
 import { z } from "zod";
-import { b2CandidateSchema, b2ReviewSubmissionSchema } from "@/server/b2/delivery";
+import { b2SubmissionSchema } from "@/server/b2/delivery";
 import type { B2ReplySample } from "../../test/fixtures/b2-reply";
 
 // 完整保留工具描述、参数和消息结构，按 SDK 发送的 JSON 计算各部分字节数。
@@ -35,7 +35,6 @@ const responseSchema = z.object({
 
 /** 一次真实出站的计量。缓存用量已含在输入中，缺失值不折算为零。 */
 export interface CallMeasure {
-  phase: "draft" | "review";
   durationMs: number;
   requestBytes: number;
   messageBytes: number;
@@ -47,17 +46,16 @@ export interface CallMeasure {
   historyReplies: number;
   /** 合成配置的原值在本步输入中出现，不能据此判断回复是否理解了它。 */
   hasHours: boolean;
-  /** 语境题本步工具回执或审校依据中的合成门店字段，排除候选稿自带的内容。 */
+  /** 语境题仅记录本步工具回执中实际可见的合成门店字段。 */
   storeFields?: string[];
   usage: { input: number | null; output: number | null; cached: number | null } | null;
 }
 
-/** 私有回溯材料与可汇总的请求计量分开。候选、审校均沿用正式工具协议。 */
+/** 私有提交与请求计量分开，沿用正式工具协议，落库结果另由评测路由回读。 */
 interface Observation {
   steps: CallMeasure[];
   blockedContact: boolean;
-  candidate?: z.output<typeof b2CandidateSchema>;
-  review?: z.output<typeof b2ReviewSubmissionSchema>;
+  submission?: z.output<typeof b2SubmissionSchema>;
 }
 
 /** 无效参数不产生回溯正文，解析错误也不应暴露原始 JSON。 */
@@ -66,7 +64,7 @@ function parseJson(value: string): unknown {
   catch { return undefined; }
 }
 
-/** 从 SDK 消息中分离业务材料与工具回执，避免把候选稿中的文字视为实际取得的依据。 */
+/** 从 SDK 消息中分离业务材料与工具回执，避免将模型自带的文字视为实际取得的依据。 */
 function businessMessages(messages: z.output<typeof requestSchema>["messages"]): { input: Record<string, unknown>; receipts: unknown[] } {
   const users: unknown[] = [], receipts: unknown[] = [];
   for (const message of messages) {
@@ -117,9 +115,9 @@ export function observeCalls(baseUrl: string, sample: B2ReplySample, beforeCall:
   const dispatch = globalThis.fetch;
   const namesById = new Map<string, string>();
   const seen = new Set<string>();
-  const submitted = new Set<CallMeasure["phase"]>();
+  let submitted = false;
 
-  /** 只读取响应副本。截断、多选项、混合或重复提交均不能作为该阶段的合法结果。 */
+  /** 只读取响应副本。截断、多选项、混合或重复提交均不能作为本题的合法结果。 */
   async function record(response: Response, step: CallMeasure, names: Set<string>): Promise<void> {
     let body: unknown;
     try { body = await response.clone().json(); }
@@ -139,24 +137,17 @@ export function observeCalls(baseUrl: string, sample: B2ReplySample, beforeCall:
       step.requestedTools.push(name);
       namesById.set(item.id, name);
     }
-    const drafting = step.phase === "draft";
-    if (!step.requestedTools.includes(drafting ? "submitReply" : "submitReviewedDraft")) return;
-    if (submitted.has(step.phase)) {
-      delete observation[drafting ? "candidate" : "review"];
+    if (submitted) {
+      delete observation.submission;
       return;
     }
-    submitted.add(step.phase);
+    if (!step.requestedTools.includes("submitReply")) return;
+    submitted = true;
     // 百炼 SDK 将后两种结束标记都映射为 tool-calls，stop 也允许附带合法工具参数。
     if (choices.length !== 1 || !["stop", "tool_calls", "function_call"].includes(choice.finish_reason ?? "") ||
         calls.length !== 1 || calls[0].type !== "function") return;
-    const args = parseJson(calls[0].function.arguments);
-    if (drafting) {
-      const result = b2CandidateSchema.safeParse(args);
-      if (result.success) observation.candidate = result.data;
-    } else {
-      const result = b2ReviewSubmissionSchema.safeParse(args);
-      if (result.success) observation.review = result.data;
-    }
+    const submission = b2SubmissionSchema.safeParse(parseJson(calls[0].function.arguments));
+    if (submission.success) observation.submission = submission.data;
   }
 
   /** 先校验专用端点和合成输入，预留成功才发请求。失败调用也计时，原信号和响应交给 SDK。 */
@@ -169,15 +160,13 @@ export function observeCalls(baseUrl: string, sample: B2ReplySample, beforeCall:
     const { messages, tools } = parsed.data;
     const names = new Set<string>();
     for (const item of tools) names.add(item.function.name);
-    const reviewing = names.has("submitReviewedDraft");
-    if (reviewing === names.has("submitReply")) throw new Error("评测无法区分起草和审校请求");
+    if (!names.has("submitReply")) throw new Error("评测请求缺少回复提交工具");
     if (containsText(raw, sample.check)) throw new Error("评测标注进入模型输入");
     if (!observation.steps.length) checkInput(messages, sample);
     const serialized = JSON.stringify(messages);
     const storeFields: string[] = [];
     if (sample.store) {
-      const { input, receipts } = businessMessages(messages);
-      const evidence = JSON.stringify(reviewing ? input.storeContexts ?? [] : receipts);
+      const evidence = JSON.stringify(businessMessages(messages).receipts);
       for (const [field, value] of Object.entries(sample.store)) {
         if (!value) continue;
         if (!observation.steps.length && containsText(raw, value)) {
@@ -204,7 +193,6 @@ export function observeCalls(baseUrl: string, sample: B2ReplySample, beforeCall:
       receivedTools.push(namesById.get(id) ?? "unknown");
     }
     const step: CallMeasure = {
-      phase: reviewing ? "review" : "draft",
       requestBytes: Buffer.byteLength(raw), messageBytes: Buffer.byteLength(serialized),
       toolBytes: Buffer.byteLength(JSON.stringify(tools)), durationMs: 0,
       requestedTools: [], receivedTools, toolReceipts: receivedTools.length, historyReplies, usage: null,

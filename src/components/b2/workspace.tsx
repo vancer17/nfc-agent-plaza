@@ -126,7 +126,7 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
   const eligible = history ? [] : rows.filter(/** 排除只能逐条处理的稿件。 */ (row: QueueRow): boolean => canSelectFeedback(row.state));
   const checked = eligible.filter(/** 只处理所见版本。 */ (row: QueueRow): boolean => matches(selected, row.item));
   const toDraft = checked.filter(/** 无稿项只参与起草。 */ (row: QueueRow): boolean => row.state === "draft");
-  const toReview = checked.flatMap(/** 采用与跳过使用相同的已审校集合。 */ (row: QueueRow): B2ReviewInput["items"] =>
+  const toReview = checked.flatMap(/** 批量采用与跳过共用同一组可处理稿件。 */ (row: QueueRow): B2ReviewInput["items"] =>
     row.state === "adopt" && row.item.task ? [row.item.task] : []);
   const checkAll = checked.length > 0 && checked.length === eligible.length;
   const blocked = busy || refreshing;

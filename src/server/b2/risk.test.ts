@@ -89,7 +89,7 @@ it("五星安全感不触发自动起草，实际投诉、星级范围和重点�
 );
 
 it("重点筛选与批量资格复核使用同一核实依据，普通跨字段稿可采用",
-  /** 先确认未建任务的敏感原评也要单独核实，再验证已审校的承诺稿使整批回滚。 */
+  /** 先确认未建任务的敏感原评也要单独核实，再验证有生成记录的承诺稿使整批回滚。 */
   async (): Promise<void> => {
     const shop = await openShop();
     const shopId = shop.merchant.id;
@@ -99,16 +99,16 @@ it("重点筛选与批量资格复核使用同一核实依据，普通跨字段�
       applyB2Batch(owner, { shopId, action: "skip", scope: "single", items: [{ feedbackId: sensitive }] });
     }).toThrow(/单独处理/);
 
-    /** 两份稿件都通过审校，隔离验证本地原评与正文的风险信号。 */
-    function reviewed(text: string, draft: string): B2Task {
+    /** 两份稿件都成功交付，隔离验证本地原评与正文的风险信号。 */
+    function generated(text: string, draft: string): B2Task {
       const task = createB2Task(owner, { shopId, mode: "feedback", feedbackId: submit(shop, text) });
       const running = beginB2Run(owner, task.id, { revision: task.revision, action: "draft" });
       if (!running.run) throw new Error("未取得起草凭证。");
-      const result = b2DeliverySchema.parse({ canDeliver: true, needsHuman: false, draft });
+      const result = b2DeliverySchema.parse({ needsHuman: false, draft });
       return finishB2Run(owner, task.id, running.run.id, result);
     }
-    const risky = reviewed("座位少", "我们保 证下次一定有位置。");
-    const normal = reviewed("很好吃", "出餐速度我们还会继续改进。");
+    const risky = generated("座位少", "我们保 证下次一定有位置。");
+    const normal = generated("很好吃", "出餐速度我们还会继续改进。");
     expect(b2TaskRisk(risky)).toBe("commitment");
     const attention = getB2Workspace(owner, shopId, 1, "pending", { priority: "attention" });
     expect(attention).toMatchObject({ total: 2, tasks: [{ id: risky.id }] });

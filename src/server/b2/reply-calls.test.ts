@@ -5,7 +5,7 @@ import { generateText, tool } from "ai";
 import { afterEach, expect, it, vi } from "vitest";
 import { observeCalls } from "@/test/b2-evaluation-calls";
 import type { B2ReplySample } from "../../../test/fixtures/b2-reply";
-import { b2CandidateSchema } from "./delivery";
+import { b2SubmissionSchema } from "./delivery";
 
 const base = "https://b2.example.invalid/v1";
 const endpoint = base + "/chat/completions";
@@ -13,18 +13,17 @@ const sample = {
   id: "synthetic", group: "观测", text: "菜品合口味。", score: 5, check: "内部评测\n标注", needsHuman: false,
   history: [{ text: "旧评价", reply: "历史回复专属标记" }],
 } satisfies B2ReplySample;
-const candidate = { draft: "谢谢喜欢！", message: "合成说明" };
-const review = { canDeliver: false, needsHuman: true, draft: null };
+const submission = { draft: "谢谢喜欢！", message: "合成说明", needsHuman: false };
 
 /** 复现 SDK 的消息和工具目录，可在续答中重复携带上一步的回执。 */
-function request(reviewing: boolean = false, receipt: boolean = false, text: string = sample.text): Request {
-  const tools = reviewing ? ["submitReviewedDraft"] : ["getReplyExamples", "submitReply"];
+function request(receipt: boolean = false, text: string = sample.text): Request {
+  const tools = ["getReplyExamples", "submitReply"];
   const messages: object[] = [{ role: "user", content: [{ type: "text", text }] }];
   if (receipt) messages.push({ role: "tool", tool_call_id: "prior", content: "历史回复专属标记" });
   return new Request(endpoint, {
     method: "POST", headers: { authorization: "fixture-secret" },
     body: JSON.stringify({ messages, tools: tools.map(
-      /** 本阶段对模型公开的工具名。 */ (name: string): object => ({ function: { name } }),
+      /** 向本次请求公开的工具名。 */ (name: string): object => ({ function: { name } }),
     ) }),
   });
 }
@@ -44,14 +43,13 @@ function reply(calls: object[], reason: string = "tool_calls"): Response {
 
 afterEach(/** 每题单独装配观测器，避免复用上一题回执或预算。 */ (): void => { vi.unstubAllGlobals(); });
 
-it("预留后按原响应交付，只在私有结果保留候选与明确拒稿，跨步去重并区分工具请求和回填",
+it("预留后按原响应交付，只在私有结果保留直接提交，跨步去重并区分工具请求和回填",
   /** 观测器必须保留 SDK 看到的原始内容和缓存计量，统计不含工具值或评测正文。 */
   async (): Promise<void> => {
     const first = reply([call("getReplyExamples", { limit: 1 }, "prior")]);
     const dispatch = vi.fn<typeof fetch>().mockResolvedValueOnce(first)
       .mockResolvedValueOnce(reply([call("getReplyExamples", { limit: 2 })]))
-      .mockResolvedValueOnce(reply([call("submitReply", candidate)]))
-      .mockResolvedValueOnce(reply([call("submitReviewedDraft", review)]));
+      .mockResolvedValueOnce(reply([call("submitReply", submission)]));
     vi.stubGlobal("fetch", dispatch);
     const reserve = vi.fn<() => void>();
     const observed = observeCalls(base + "/", sample, reserve);
@@ -59,70 +57,65 @@ it("预留后按原响应交付，只在私有结果保留候选与明确拒稿�
     expect(response).toBe(first);
     expect(response.bodyUsed).toBe(false);
     expect(await response.json()).toHaveProperty("choices");
-    await fetch(request(false, true));
-    await fetch(request(false, true));
+    await fetch(request(true));
     await fetch(request(true));
     expect(reserve).toHaveBeenCalledBefore(dispatch);
-    expect(reserve).toHaveBeenCalledTimes(4);
+    expect(reserve).toHaveBeenCalledTimes(3);
     expect(dispatch.mock.calls[0][1]?.redirect).toBe("error");
-    expect(observed.candidate).toEqual(candidate);
-    expect(observed.review).toEqual(review);
+    expect(observed.submission).toEqual(submission);
     expect(observed.steps).toMatchObject([
-      { phase: "draft", requestedTools: ["getReplyExamples"], usage: { input: 22, output: 0, cached: 5 } },
+      { requestedTools: ["getReplyExamples"], usage: { input: 22, output: 0, cached: 5 } },
       { receivedTools: ["getReplyExamples"], toolReceipts: 1, historyReplies: 1 },
       { receivedTools: [], toolReceipts: 0, requestedTools: ["submitReply"] },
-      { phase: "review", requestedTools: ["submitReviewedDraft"] },
     ]);
     expect(JSON.stringify(observed.steps)).not.toMatch(/历史回复专属标记|fixture-secret|谢谢喜欢|合成说明|菜品合口味/);
   });
 
 it.each(["stop", "tool_calls", "function_call"])("完整提交的结束标记 %s 与百炼 SDK 解析一致",
-  /** 仅替换 HTTP 发送，验证观测器和 SDK 读取同一条候选。 */
+  /** 仅替换 HTTP 发送，验证观测器和 SDK 读取同一条提交。 */
   async (reason: string): Promise<void> => {
-    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(reply([call("submitReply", candidate)], reason)));
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(reply([call("submitReply", submission)], reason)));
     const observed = observeCalls(base, sample, vi.fn());
     const provider = createAlibaba({ baseURL: base, apiKey: "fixture" });
     const result = await generateText({
       model: provider("test-b2"), prompt: sample.text, maxRetries: 0, toolChoice: "required",
-      tools: { submitReply: tool({ inputSchema: b2CandidateSchema }) },
+      tools: { submitReply: tool({ inputSchema: b2SubmissionSchema }) },
     });
     expect(["stop", "tool-calls"]).toContain(result.finishReason);
-    expect(result.toolCalls).toMatchObject([{ toolName: "submitReply", input: candidate }]);
-    expect(observed.candidate).toEqual(candidate);
+    expect(result.toolCalls).toMatchObject([{ toolName: "submitReply", input: submission }]);
+    expect(observed.submission).toEqual(submission);
   });
 
 it.each([
   ["损坏参数", [call("submitReply", "{")], "tool_calls"],
-  ["额外字段", [call("submitReply", { ...candidate, needsHuman: false })], "tool_calls"],
-  ["重复提交", [call("submitReply", candidate), call("submitReply", candidate)], "tool_calls"],
-  ["混合调用", [call("submitReply", candidate), call("getReplyExamples", { limit: 1 })], "tool_calls"],
-  ["输出截断", [call("submitReply", candidate)], "length"],
-] as const)("%s时只保留用量，不采信候选",
+  ["缺少核实标记", [call("submitReply", { draft: submission.draft })], "tool_calls"],
+  ["额外字段", [call("submitReply", { ...submission, send: true })], "tool_calls"],
+  ["重复提交", [call("submitReply", submission), call("submitReply", submission)], "tool_calls"],
+  ["混合调用", [call("submitReply", submission), call("getReplyExamples", { limit: 1 })], "tool_calls"],
+  ["输出截断", [call("submitReply", submission)], "length"],
+] as const)("%s时只保留用量，不采信提交",
   /** 响应可正常解析也必须验证是唯一完整的提交。 */
   async (_case: string, calls: readonly object[], reason: string): Promise<void> => {
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(reply([...calls], reason)));
     const observed = observeCalls(base, sample, vi.fn());
     await fetch(request());
-    expect(observed.candidate).toBeUndefined();
+    expect(observed.submission).toBeUndefined();
     expect(observed.steps[0].usage?.input).toBe(22);
   });
 
-it("重复阶段与矛盾审校不提供回溯正文，无法解析的上游响应仍原样返回",
+it("跨步重复提交不提供回溯正文，无法解析的上游响应仍原样返回",
   /** 不能从连续提交中任选一条，也不能把观测器的异常替换成供应商异常。 */
   async (): Promise<void> => {
-    const dispatch = vi.fn<typeof fetch>().mockResolvedValueOnce(reply([call("submitReply", candidate)]))
-      .mockResolvedValueOnce(reply([call("submitReply", candidate)]))
-      .mockResolvedValueOnce(reply([call("submitReviewedDraft", { ...review, draft: "拒绝却有正文" })]))
+    const dispatch = vi.fn<typeof fetch>().mockResolvedValueOnce(reply([call("submitReply", submission)]))
+      .mockResolvedValueOnce(reply([call("submitReply", submission)]))
       .mockResolvedValueOnce(new Response("损坏响应"));
     vi.stubGlobal("fetch", dispatch);
     const observed = observeCalls(base, sample, vi.fn());
     await fetch(request());
     await fetch(request());
-    await fetch(request(true));
-    expect(observed.candidate).toBeUndefined();
-    expect(observed.review).toBeUndefined();
-    expect(await (await fetch(request(true))).text()).toBe("损坏响应");
-    expect(observed.steps[3].usage).toBeNull();
+    expect(observed.submission).toBeUndefined();
+    expect(await (await fetch(request())).text()).toBe("损坏响应");
+    expect(observed.steps[2].usage).toBeNull();
   });
 
 it("预留前拦截其他端点、评测标注和预填的门店资料，额度耗尽不发请求",
@@ -134,10 +127,10 @@ it("预留前拦截其他端点、评测标注和预填的门店资料，额度�
     const store = { name: "合成店名", address: "合成地址", description: "合成简介" };
     const observed = observeCalls(base, { ...sample, store }, reserve);
     await expect(fetch(endpoint + "?other=1", { method: "POST" })).rejects.toThrow();
-    await expect(fetch(request(false, false, JSON.stringify(sample)))).rejects.toThrow("评测标注");
+    await expect(fetch(request(false, JSON.stringify(sample)))).rejects.toThrow("评测标注");
     const review = { text: sample.text };
-    await expect(fetch(request(false, false, JSON.stringify({ review, store })))).rejects.toThrow("首轮输入");
-    await expect(fetch(request(false, false, JSON.stringify({ review })))).rejects.toThrow("额度耗尽");
+    await expect(fetch(request(false, JSON.stringify({ review, store })))).rejects.toThrow("首轮输入");
+    await expect(fetch(request(false, JSON.stringify({ review })))).rejects.toThrow("额度耗尽");
     expect(reserve).toHaveBeenCalledOnce();
     expect(dispatch).not.toHaveBeenCalled();
     expect(observed.steps).toEqual([]);
@@ -151,7 +144,7 @@ it("店内和平台请求即使明确索取渠道也在出站前拦截存量配�
       const dispatch = vi.fn<typeof fetch>();
       vi.stubGlobal("fetch", dispatch);
       const observed = observeCalls(base, { ...sample, platform, message, contact }, vi.fn());
-      await expect(fetch(request(false, false, sample.text + message + contact))).rejects.toThrow("未获本轮授权");
+      await expect(fetch(request(false, sample.text + message + contact))).rejects.toThrow("未获本轮授权");
       expect(dispatch).not.toHaveBeenCalled();
       expect(observed).toMatchObject({ blockedContact: true, steps: [] });
     }
@@ -169,5 +162,5 @@ it("出站前取消不占预算，派发后断连保留一次用量未知的调�
     await expect(fetch(request())).rejects.toBe(error);
     expect(reserve).toHaveBeenCalledOnce();
     expect(dispatch).toHaveBeenCalledOnce();
-    expect(observed.steps).toMatchObject([{ phase: "draft", usage: null, requestedTools: [] }]);
+    expect(observed.steps).toMatchObject([{ usage: null, requestedTools: [] }]);
   });

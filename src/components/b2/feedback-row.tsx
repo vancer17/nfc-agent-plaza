@@ -65,7 +65,7 @@ function CopyAdopted({ task, disabled, onCopied }: Pick<RowProps, "disabled" | "
   </>;
 }
 
-/** 复选框、全选和刷新保留相同范围。缺少当版审校记录的稿件仍可在行内逐条处理。 */
+/** 复选框、全选和刷新保留相同范围。缺少当版生成记录的稿件仍可在行内逐条处理。 */
 export function canSelectFeedback(state: ReturnType<typeof b2BatchState>): boolean {
   return state === "draft" || state === "adopt";
 }
@@ -85,7 +85,7 @@ export function FeedbackRow(props: RowProps): ReactElement {
   const draft = history && task ? b2ArchivedDraft(task) : task?.draft;
   const labels = {
     pending: batch && eligibility === "draft" ? "仅可批量起草" : "待起草",
-    ready: eligibility === "single" ? "当前稿未审校，请逐条处理" : "待审核",
+    ready: eligibility === "single" ? "当前稿需逐条处理" : "待审核",
     queued: "等待起草", running: draft ? "正在改写" : "正在起草",
     failed: draft ? "改写失败，请单独重试" : "起草失败",
     adopted: "已采用", skipped: "无需回复", replied: "已人工回复",

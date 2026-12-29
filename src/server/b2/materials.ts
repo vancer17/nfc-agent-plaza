@@ -1,13 +1,13 @@
 /**
  * B2 单轮写作资料查询。调用方在同一 SQLite 快照中先核验运行与经营者，
- * 门店、原评和平台均来自该任务，查询仅返回所选公开字段、样例或有限的反馈片段。
+ * 门店、原评和平台均来自该任务，查询仅返回所选公开字段、样例或反馈命中数。
  */
 import "server-only";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { EMPTY_B2_PREFERENCES, type B2Task } from "@/domain/b2/schema";
 import { ShopError } from "@/server/shops/http";
 import {
-  B2_FEEDBACK_EXCERPT, B2_FEEDBACK_WINDOW, B2_STORE_ITEM_LIMIT, examplesQuerySchema, feedbackQuerySchema,
+  B2_FEEDBACK_WINDOW, B2_STORE_ITEM_LIMIT, examplesQuerySchema, feedbackQuerySchema,
   type B2ReplyMaterials, type ExamplesQuery, type FeedbackQuery, type FeedbackResult, type ReplyExample,
   type StoreContext, type StoreQuery,
 } from "./context";
@@ -48,7 +48,7 @@ export function storeVersion(db: DatabaseSync, owner: string, shopId: string): n
 /** 只有工具查询和门店更新事务中的配置列允许拼入 SQL。 */
 type ConfigColumn = "config" | "OLD.config" | "NEW.config";
 
-/** 对同一份公开字段投影做读取和变更判断，照片、点位及评价项更新不撤销审校。 */
+/** 对同一份公开字段投影做读取和变更判断，照片、点位及评价项更新不撤销生成记录。 */
 function profile(config: ConfigColumn): string {
   return `json_extract(${config},'$.merchant.name','$.merchant.categoryLabel','$.merchant.description','$.merchant.address')`;
 }
@@ -67,16 +67,22 @@ function publicItems(config: ConfigColumn): string {
 /** 项目工具及变更判断共用的公开列。 */
 const itemColumns = "json_extract(i.value,'$.name') AS name, json_extract(i.value,'$.description') AS description";
 
-/** 门店写入与撤销对应审校依据必须同事务完成。仅扫描本店实际使用过配置的稿件，保留决定和核实标记。 */
-export function ensureStoreReviewGuard(db: DatabaseSync): void {
-  db.exec(`CREATE INDEX IF NOT EXISTS b2_store_reviews ON b2_reply_tasks(owner,shop)
-      WHERE json_array_length(payload,'$.reviewedDraft.fields')>0;
-    CREATE TRIGGER IF NOT EXISTS b2_store_review_change AFTER UPDATE OF config ON shops BEGIN
+/** 与门店写入同事务撤销已变更的生成依据，旧审校字段只在尚未改写的存量任务上有效。 */
+export function ensureStoreDraftGuard(db: DatabaseSync): void {
+  // 使用新名称让已有库安装新规则。回退时旧触发器仍可工作，先失效的记录不会重复推进版本。
+  // 旧程序重新生成时会保留未知的新字段。过期记录不得撤销后来那版稿件的说明和资格。
+  const record = "CASE WHEN json_type(payload,'$.generatedDraft') IS NULL THEN '$.reviewedDraft' ELSE '$.generatedDraft' END";
+  const fields = `(${record}) || '.fields'`;
+  const used = `json_array_length(payload,${fields})>0`;
+  db.exec(`CREATE INDEX IF NOT EXISTS b2_store_drafts ON b2_reply_tasks(owner,shop) WHERE ${used};
+    CREATE TRIGGER IF NOT EXISTS b2_store_draft_change AFTER UPDATE OF config ON shops BEGIN
       UPDATE b2_reply_tasks SET updated=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
-        payload=json_set(payload,'$.reviewedDraft',NULL,'$.replyNote','',
+        payload=json_set(json_remove(payload,'$.reviewedDraft'),'$.generatedDraft',NULL,'$.replyNote','',
           '$.revision',json_extract(payload,'$.revision')+1,'$.updatedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now'))
-      WHERE owner=NEW.owner AND shop=NEW.id AND json_array_length(payload,'$.reviewedDraft.fields')>0
-        AND EXISTS (SELECT 1 FROM json_each(payload,'$.reviewedDraft.fields') WHERE value IN (
+      WHERE owner=NEW.owner AND shop=NEW.id AND ${used}
+        AND json_extract(payload,(${record}) || '.revision')=json_extract(payload,'$.revision')
+        AND json_extract(payload,(${record}) || '.draftVersion')=json_extract(payload,'$.draftVersion')
+        AND EXISTS (SELECT 1 FROM json_each(payload,${fields}) WHERE value IN (
           SELECT 'profile' WHERE ${profile("OLD.config")} IS NOT ${profile("NEW.config")}
           UNION ALL SELECT 'hours' WHERE ${hours("OLD.config")} IS NOT ${hours("NEW.config")}
           UNION ALL SELECT 'items' WHERE ${publicItems("OLD.config")} IS NOT ${publicItems("NEW.config")}
@@ -141,27 +147,17 @@ export function replyExamples(db: DatabaseSync, owner: string, task: B2Task, inp
 
 /** 同一快照中先限定其他有评分的店内反馈，再统计字面命中。计数仅描述本次查询。 */
 export function relatedFeedback(db: DatabaseSync, task: B2Task, input: FeedbackQuery): FeedbackResult {
-  const { terms, limit } = feedbackQuerySchema.parse(input);
-  // visit 是原反馈主键。每行只取最早命中位置，多词命中不重复计数，同文的不同反馈各保留一次。
-  // 左连接保证零命中也有统计行。只把首个匹配词前四十字起的有限片段带出数据库。
-  const rows = db.prepare(`WITH recent AS (
-    SELECT json_extract(payload,'$.text') AS body, json_extract(payload,'$.submitted') AS submitted, rowid AS ordinal
-    FROM store_feedback WHERE shop=:shop AND visit<>:current AND json_extract(payload,'$.score') IN (1,2,3,4,5)
-    ORDER BY submitted DESC,ordinal DESC LIMIT :window
-  ), matches AS MATERIALIZED (
-    SELECT body,submitted,ordinal, (SELECT min(nullif(instr(lower(body),lower(value)),0)) FROM json_each(:terms)) AS hit FROM recent
-  ), excerpts AS (
-    SELECT body,submitted,ordinal,max(1,hit-40) AS firstChar FROM matches WHERE hit IS NOT NULL
-  ) SELECT scanned,matched,substr(body,firstChar,:size) AS excerpt,firstChar>1 OR length(body)>:size AS truncated
-    FROM (SELECT count(*) AS scanned,count(hit) AS matched FROM matches)
-    LEFT JOIN excerpts ON 1 ORDER BY submitted DESC,ordinal DESC LIMIT :limit`).all({
+  const { terms } = feedbackQuerySchema.parse(input);
+  // 多词匹配同一条只计一次。其他顾客的原文只参与库内匹配，不进入工具回执。
+  const row = db.prepare(`WITH recent AS (
+    SELECT json_extract(payload,'$.text') AS body FROM store_feedback
+    WHERE shop=:shop AND visit<>:current AND json_extract(payload,'$.score') IN (1,2,3,4,5)
+    ORDER BY json_extract(payload,'$.submitted') DESC,rowid DESC LIMIT :window
+  ) SELECT count(*) AS scanned, count(*) FILTER (
+    WHERE EXISTS (SELECT 1 FROM json_each(:terms) WHERE instr(lower(body),lower(value))>0)
+  ) AS matched FROM recent`).get({
     shop: task.shopId, current: task.review.id, window: B2_FEEDBACK_WINDOW, terms: JSON.stringify(terms),
-    size: B2_FEEDBACK_EXCERPT, limit,
   });
-  const scanned = Number(rows[0].scanned), matched = Number(rows[0].matched);
-  const excerpts: FeedbackResult["excerpts"] = [];
-  for (const row of rows) {
-    if (row.excerpt !== null) excerpts.push({ text: text(row.excerpt), truncated: Boolean(row.truncated) });
-  }
-  return { scanned, matched, returned: excerpts.length, hasMore: matched > excerpts.length, excerpts };
+  if (typeof row?.scanned !== "number" || typeof row.matched !== "number") throw new Error("店内反馈统计不可用。");
+  return { scanned: row.scanned, matched: row.matched };
 }

@@ -14,12 +14,12 @@ import type { ShopConfig } from "@/domain/shops";
 import { saveShop, withShopDb } from "@/server/shops/store";
 import { openB2Shop } from "@/test/b2-baseline";
 import { createTask, visit } from "@/test/b2-evaluation-cases";
-import { B2_FEEDBACK_EXCERPT, B2_FEEDBACK_WINDOW, B2_STORE_ITEM_LIMIT } from "./context";
+import { B2_FEEDBACK_WINDOW, B2_STORE_ITEM_LIMIT } from "./context";
 import { b2DeliverySchema } from "./delivery";
 import { beginB2Run, finishB2Run, getB2GenerationContext, getB2Task, patchB2Task, reviewB2Tasks } from "./repository";
 
 const owner = "materials-owner";
-const delivery = b2DeliverySchema.parse({ canDeliver: true, needsHuman: false, draft: "谢谢您分享这次的感受。" });
+const delivery = b2DeliverySchema.parse({ needsHuman: false, draft: "谢谢您分享这次的感受。" });
 
 beforeEach(/** 每例独占门店库，不读取部署配置。 */ (): (() => void) => {
   const directory = mkdtempSync(join(tmpdir(), "b2-materials-"));
@@ -53,27 +53,26 @@ it("排除本条、异店、平台和缺评分的记录，按原反馈计数，�
     const { task, context } = start(shop);
     const find = context.findRelatedFeedback;
     if (!find) throw new Error("未取得店内反馈查询权限");
-    expect(find({ terms: ["出餐"], limit: 5 })).toEqual({ scanned: 0, matched: 0, returned: 0, hasMore: false, excerpts: [] });
+    expect(find({ terms: ["出餐"] })).toEqual({ scanned: 0, matched: 0 });
 
     const negative = "这回出餐不慢。", delayed = "催了两次，等了四十分钟才上菜。";
     visit(shop, negative, 4);
     visit(shop, delayed, 4);
     visit(shop, delayed, 4);
-    expect(find({ terms: ["出餐慢", "%"], limit: 5 })).toEqual({ scanned: 3, matched: 0, returned: 0, hasMore: false, excerpts: [] });
-    expect(find({ terms: ["出餐"], limit: 1 })).toEqual({
-      scanned: 3, matched: 1, returned: 1, hasMore: false, excerpts: [{ text: negative, truncated: false }],
+    expect(find({ terms: ["出餐慢", "%"] })).toEqual({ scanned: 3, matched: 0 });
+    expect(find({ terms: ["出餐"] })).toEqual({
+      scanned: 3, matched: 1,
     });
-    const snapshot = find({ terms: ["上菜", "催了", "催了", "出餐"], limit: 2 });
+    const snapshot = find({ terms: ["上菜", "催了", "催了", "出餐"] });
     visit(shop, "第三条催了两次。", 4);
     expect(snapshot).toEqual({
-      scanned: 3, matched: 3, returned: 2, hasMore: true,
-      excerpts: [{ text: delayed, truncated: false }, { text: delayed, truncated: false }],
+      scanned: 3, matched: 3,
     });
     expect(finishB2Run(owner, task.id, context.runId, delivery, context.verifyStore).draft).toBe(delivery.draft);
   },
 );
 
-it("检索窗口在短词匹配前确定，结果上限只限制返回片段",
+it("检索窗口在短词匹配前确定，统计范围不受命中率影响",
   /** 旧反馈即使精确命中也不扩大近期范围。最新原评须在限定窗口前排除。 */
   (): void => {
     const shop = openB2Shop(owner);
@@ -81,39 +80,25 @@ it("检索窗口在短词匹配前确定，结果上限只限制返回片段",
     for (let index = 1; index <= B2_FEEDBACK_WINDOW; index++) visit(shop, "出餐记录 " + index, 4);
     const find = start(shop).context.findRelatedFeedback;
     if (!find) throw new Error("未取得店内反馈查询权限");
-    expect(find({ terms: ["旧记录"], limit: 5 })).toEqual({
-      scanned: B2_FEEDBACK_WINDOW, matched: 0, returned: 0, hasMore: false, excerpts: [],
+    expect(find({ terms: ["旧记录"] })).toEqual({
+      scanned: B2_FEEDBACK_WINDOW, matched: 0,
     });
-    expect(find({ terms: ["出餐"], limit: 1 })).toEqual({
-      scanned: B2_FEEDBACK_WINDOW, matched: B2_FEEDBACK_WINDOW, returned: 1, hasMore: true,
-      excerpts: [{ text: "出餐记录 " + B2_FEEDBACK_WINDOW, truncated: false }],
+    expect(find({ terms: ["出餐"] })).toEqual({
+      scanned: B2_FEEDBACK_WINDOW, matched: B2_FEEDBACK_WINDOW,
     });
   },
 );
 
-it("片段即使仅省略开头也标记截断，完整短文与恰好到上限的文本保持原样",
-  /** 按 SQLite 字符位置检查两端省略和补充平面字符，不按 UTF-16 长度推断截断。 */
+it("多处命中同一反馈仍只计一次，其他顾客的原文不进入回执",
+  /** 统计结果仅含两个计数。拒绝要求返回旧版片段或替换范围的额外参数。 */
   (): void => {
     const shop = openB2Shop(owner);
-    const exact = "茶" + "🍵".repeat(B2_FEEDBACK_EXCERPT - 1);
-    const left = "前".repeat(B2_FEEDBACK_EXCERPT), right = "后".repeat(B2_FEEDBACK_EXCERPT);
-    visit(shop, exact, 4);
-    visit(shop, "茶" + right, 4);
-    visit(shop, left + "茶", 4);
-    visit(shop, left + "茶" + right, 4);
+    visit(shop, "私人备注🍵" + "前".repeat(200) + "茶茶", 4);
     const find = start(shop).context.findRelatedFeedback;
     if (!find) throw new Error("未取得店内反馈查询权限");
-    const result = find({ terms: ["茶"], limit: 4 });
-    expect(result).toMatchObject({ scanned: 4, matched: 4, returned: 4, hasMore: false });
-    const [both, prefix, suffix, full] = result.excerpts;
-    expect(both.truncated).toBe(true);
-    expect(both.text).toContain("前茶后");
-    expect(both.text).toHaveLength(B2_FEEDBACK_EXCERPT);
-    expect(prefix.truncated).toBe(true);
-    expect(prefix.text.endsWith("茶")).toBe(true);
-    expect(prefix.text.length).toBeLessThan(B2_FEEDBACK_EXCERPT);
-    expect(suffix).toEqual({ text: "茶" + right.slice(1), truncated: true });
-    expect(full).toEqual({ text: exact, truncated: false });
+    expect(find({ terms: ["茶", "🍵"] })).toEqual({ scanned: 1, matched: 1 });
+    const legacy = { terms: ["茶"], limit: 1 };
+    expect(/** 仓储拒绝过时的工具参数。 */ (): void => { find(legacy); }).toThrow();
   },
 );
 
@@ -149,12 +134,12 @@ it("项目余量按筛选条件计算，首次出现额外命中即使前页未�
   },
 );
 
-it("交付后只撤销使用过已变更配置组的本店审校依据，旧勾选不能提交",
+it("交付后只撤销使用过已变更配置组的本店生成依据，旧勾选不能提交",
   /** 在真实门店保存事务里分别改变门店介绍、营业时间和项目，检查决定、正文和核实要求。 */
   (): void => {
     let shop = openB2Shop(owner);
     const shopId = shop.merchant.id;
-    /** 通过受控审校交付，保存使用的配置组，不落库模型检索词。 */
+    /** 通过受控工具交付，保存使用的配置组，不落库模型检索词。 */
     function deliver(store: ShopConfig, fields: B2StoreField[], needsHuman: boolean = false): B2Task {
       const { task, context } = start(store);
       for (const field of fields) context.readStore({ fields: [field] });
@@ -166,7 +151,12 @@ it("交付后只撤销使用过已变更配置组的本店审校依据，旧勾�
     const items = deliver(shop, ["items"]);
     const direct = deliver(shop, []);
     const other = deliver(openB2Shop(owner, "分店"), ["profile", "hours", "items"]);
-    expect(hours.reviewedDraft?.fields).toEqual(["hours"]);
+    const legacy = deliver(shop, ["hours"]);
+    withShopDb(/** 将仍未写回的新任务还原为仅有旧审校字段的存量行。 */ (db: DatabaseSync): void => {
+      db.prepare(`UPDATE b2_reply_tasks SET payload=json_remove(
+        json_set(payload,'$.reviewedDraft',json_extract(payload,'$.generatedDraft')),'$.generatedDraft') WHERE id=?`).run(legacy.id);
+    });
+    expect(hours.generatedDraft?.fields).toEqual(["hours"]);
     const copied = patchB2Task(owner, hours.id, { action: "copied", draftVersion: hours.draftVersion, revision: hours.revision });
     const selection = { shopId, scope: "batch", action: "adopt", items: [
       { id: copied.id, draftVersion: copied.draftVersion, revision: copied.revision },
@@ -175,22 +165,46 @@ it("交付后只撤销使用过已变更配置组的本店审校依据，旧勾�
       { id: profile.id, draftVersion: profile.draftVersion, revision: profile.revision },
     ] });
     shop = saveShop(owner, shopId, { ...shop, merchant: { ...shop.merchant, description: "新介绍" } });
-    expect(getB2Task(owner, profile.id)).toMatchObject({ decision: adopted.decision, reviewedDraft: null });
+    expect(getB2Task(owner, profile.id)).toMatchObject({ decision: adopted.decision, generatedDraft: null });
     expect(getB2Task(owner, hours.id)).toEqual(copied);
+    expect(getB2Task(owner, legacy.id)).toEqual(legacy);
     expect(getB2Task(owner, multi.id)).toEqual(multi);
     shop = saveShop(owner, shopId, { ...shop, merchant: { ...shop.merchant, businessHours: "每天 8 点至 15 点" } });
+    expect(getB2Task(owner, legacy.id)).toMatchObject({ draft: legacy.draft, generatedDraft: null, revision: legacy.revision + 1 });
     const changed = getB2Task(owner, hours.id);
-    expect(changed).toMatchObject({ reviewedDraft: null, draft: hours.draft, draftVersion: hours.draftVersion, copiedAt: copied.copiedAt });
+    expect(changed).toMatchObject({ generatedDraft: null, draft: hours.draft, draftVersion: hours.draftVersion, copiedAt: copied.copiedAt });
     expect(changed.revision).toBe(copied.revision + 1);
     expect(b2CanBatch(changed)).toBe(false);
     expect(/** 旧页面持有的版本已失效。 */ (): B2Task[] => reviewB2Tasks(owner, selection)).toThrow(/更新/);
-    expect(getB2Task(owner, multi.id)).toMatchObject({ reviewedDraft: null, analysis: { needsHuman: true } });
+    expect(getB2Task(owner, multi.id)).toMatchObject({ generatedDraft: null, analysis: { needsHuman: true } });
     expect(getB2Task(owner, items.id)).toEqual(items);
     saveShop(owner, shopId, { ...shop, items: [...shop.items, {
       id: randomUUID(), merchantId: shopId, name: "茶饮", description: "无糖", type: "custom",
     }] });
-    expect(getB2Task(owner, items.id).reviewedDraft).toBeNull();
+    expect(getB2Task(owner, items.id).generatedDraft).toBeNull();
     expect(getB2Task(owner, direct.id)).toEqual(direct);
     expect(getB2Task(owner, other.id)).toEqual(other);
+  },
+);
+
+it("回退版本重新生成后修改地址，旧的地址查询不能撤销后来只查营业时间的稿件",
+  /** 旧程序保留未知字段。模拟它完成新请求后两个版本的依据共存，验证配置更新不会误删说明。 */
+  (): void => {
+    const shop = openB2Shop(owner);
+    const { task, context } = start(shop);
+    context.readStore({ fields: ["profile"] });
+    const first = finishB2Run(owner, task.id, context.runId, delivery, context.verifyStore);
+    const revision = first.revision + 2;
+    const note = "已按当前营业时间回复。";
+    withShopDb(/** 同文重新生成时正文版本不变，旧程序只签发自己的记录。 */ (db: DatabaseSync): void => {
+      db.prepare(`UPDATE b2_reply_tasks SET payload=json_set(payload,'$.replyNote',?,'$.revision',?,
+        '$.reviewedDraft',json(?)) WHERE id=?`).run(note, revision, JSON.stringify({
+        revision, draftVersion: first.draftVersion, fields: ["hours"],
+      }), first.id);
+    });
+    saveShop(owner, shop.merchant.id, { ...shop, merchant: { ...shop.merchant, address: "新址十七号" } });
+    const latest = getB2Task(owner, first.id);
+    expect(latest).toMatchObject({ revision, replyNote: note, draft: first.draft, generatedDraft: null });
+    expect(b2CanBatch(latest)).toBe(false);
   },
 );
