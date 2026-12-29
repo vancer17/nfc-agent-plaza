@@ -3,8 +3,6 @@ import { z } from "zod";
 
 /** 单轮工具的独立凭证头，不接受执行票据。 */
 export const storeToolHeader = "X-B1-Store-Access";
-/** 暂停本轮并把待答事项交给工作台的业务工具。 */
-export const clarificationTool = "ask_clarification";
 
 /** 硬上限同时约束执行进程和业务服务，避免断联后无限占用资源。 */
 export const executionLimits = {

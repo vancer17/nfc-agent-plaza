@@ -59,6 +59,7 @@ function businessTurn(options: { file?: string; group?: string } = {}): { sessio
   const scope = chatContext(req, options.group ? undefined : shop);
   const { sessionId, runId } = acceptChatRun({
     processorId: fixtureProcessorId(), message: "周末施工影响东门通行。", workspaceFileIds: options.file ? [options.file] : [],
+    evidenceScope: options.file ? "selectedFiles" : "store",
   }, scope, randomUUID());
   const turnId = writeChat(
     /** 已完成轮次的展示问题和范围被篡改后，不能用于扩大授权或改写原话。 */

@@ -16,7 +16,7 @@ import { runLimits } from "./run-resources";
 import { projectReport } from "./run-report";
 import { queueNoteCapture } from "./notes";
 import { saveResult } from "./run-results";
-import { effectiveInput, previewImageNotice, submissionSchema } from "./chat-input";
+import { effectiveInput, previewStatus, submissionSchema } from "./chat-input";
 import {
   append, bindContextFile, chatSchema, clientView, digest, expireRun, finish, publish, readRun, writeChat, type Run,
 } from "./chat-store";
@@ -40,7 +40,7 @@ export function acceptChatRun(
 ): ClientRun {
   if (!requestId || !z.uuid().safeParse(requestId).success) throw new ShopError(422, "请提供有效的本轮提交标识。");
   const parsed = submissionSchema.safeParse(raw);
-  if (!parsed.success) throw new ShopError(422, "请核对本轮问题、资料和追问选项。");
+  if (!parsed.success) throw new ShopError(422, "请核对本轮问题、资料范围和图片授权。");
   const input = parsed.data, { owner, scope, shopIds } = context;
   const hash = digest(JSON.stringify(input));
   return writeChat(
@@ -69,7 +69,8 @@ export function acceptChatRun(
         if ((input.period && input.period !== current.period) || (asOf && asOf !== current.as_of)) {
           throw new ShopError(409, "统计周期或截止时间已变更，请新建会话。");
         }
-        if (current.pending) pending = clarificationSchema.parse(JSON.parse(String(current.pending)));
+        // 普通新问不消费旧追问，也不继承其附件、授权或目标。仅兼容升级前已打开页面的显式答复。
+        if (input.clarificationId && current.pending) pending = clarificationSchema.parse(JSON.parse(String(current.pending)));
       } else {
         db.prepare(`INSERT INTO b1_sessions(id,owner,scope,shops,period,as_of,title,updated_at,status)
           VALUES(?,?,?,?,?,?,?,?,'running')`).run(session, owner, scope, JSON.stringify(shopIds),
@@ -79,14 +80,18 @@ export function acceptChatRun(
       const id = randomUUID(), turn = randomUUID();
       if (input.draftId) bindWorkspaceDraftIn(db, owner, scope, input.draftId, session, effective.files, input.sessionId);
       const selected = effective.files.length ? bindRunFiles(db, owner, scope, session, turn, effective.files) : [];
-      if (input.attachmentsOnly && !input.imageFileIds && selected.every(
-        /** 只有预览而没有提问或其他材料时，在受理前保留原草稿供经营者重新选择。 */
-        (file: typeof selected[number]): boolean => file.mime.startsWith("image/"),
-      )) throw new ShopError(422, "所选图片仅供预览，请允许本问分析图片或补充文字。");
-      if (input.imageFileIds) {
+      // 只展开本次逐项鉴权并绑定的版本。整批许可不入库，后续轮次不能复用。
+      const pictures = [];
+      for (const file of selected) if (file.mime.startsWith("image/")) pictures.push(file.id);
+      const allowedImages = input.imageConsent === "allSelected" ? pictures : input.imageFileIds;
+      if (allowedImages && !allowedImages.length) throw new ShopError(422, "本次选中的文件中没有可授权的图片。");
+      if (input.attachmentsOnly && !allowedImages && pictures.length === selected.length) {
+        throw new ShopError(422, "所选图片仅供预览，请允许本问分析图片或补充文字。");
+      }
+      if (allowedImages) {
         effective.images = [];
         let position = 0;
-        for (const fileId of input.imageFileIds) {
+        for (const fileId of allowedImages) {
           const next = effective.files.indexOf(fileId) + 1;
           if (next <= position) throw new ShopError(422, "请按本问文件顺序授权图片，不能重复或另选版本。");
           position = next;
@@ -117,18 +122,22 @@ export function acceptChatRun(
         });
       }
       if (selected.length) {
+        const previewNotice = previewStatus + "可在原消息点“重新选择图片”，再选择允许本问分析的图片，无需重新上传。";
         for (const file of selected) {
           bindContextFile(db, run, file.id, file.version);
-          const image = file.mime.startsWith("image/"), allowed = input.imageFileIds?.includes(file.id);
+          const image = file.mime.startsWith("image/"), allowed = allowedImages?.includes(file.id);
           publish(db, run, { type: "source", source: {
             id: file.id, fileId: file.id, fileName: file.title, version: file.version, name: "所选资料",
             stage: "provided", imageStatus: image ? (allowed ? "allowed" : "preview") : undefined,
-            summary: image ? (allowed ? "已允许本问分析，尚未发送。" : previewImageNotice)
+            summary: image ? (allowed ? "已允许本问分析，尚未发送。" : previewNotice)
               : "已选入本轮，尚未读取内容。",
           } });
         }
       }
-      publish(db, run, { type: "progress", kind: "stage", text: "已收到问题，等待执行诊断" });
+      const range = effective.evidenceScope === "store" ? "同时使用门店资料" : "仅用选中文件";
+      const consent = pictures.length ? `，已授权 ${allowedImages?.length ?? 0}/${pictures.length} 张图片` : "";
+      publish(db, run, { type: "progress", kind: "stage",
+        text: selected.length ? `本问${range}${consent}` : "已收到问题，等待执行诊断" });
       return clientView(run);
     },
   );
@@ -182,6 +191,13 @@ export async function stopBeforeHistoryDeletion(owner: string, scope: string, se
 /** 重放保留原始事件顺序和正文。提案可能已确认或失效，报告格式也可能在另一台设备上恢复。 */
 function replayPayload(db: DatabaseSync, runId: string, payload: string): string {
   const event: ChatEvent = JSON.parse(payload);
+  if (event.type === "clarification") {
+    // 原位替换历史终帧，断线续传仍有连续序号及终态，不重新开启待答表单。
+    return JSON.stringify({
+      type: "error", code: "clarification_retired", text: "旧版追问已结束，可直接输入新问题。",
+      partialText: event.text, turnId: event.turnId, report: event.report ? projectReport(db, runId) : undefined,
+    } satisfies ChatEvent);
+  }
   if (event.type === "noteProposal") {
     for (const proposal of refreshProposals(db, runId)) {
       if (proposal.id === event.proposal.id) return JSON.stringify({ type: event.type, proposal });

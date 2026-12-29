@@ -21,13 +21,14 @@ import { DELETE } from "@/app/api/merchant/shops/[id]/diagnosis/chat/runs/[runId
 import { GET as eventsGET } from "@/app/api/merchant/shops/[id]/diagnosis/chat/runs/[runId]/events/route";
 import { clientRunSchema, clarificationSchema, type Clarification, type ClientRun } from "@/domain/b1/chat";
 import {
-  clarificationTool, executionLimits, imageResponseSchema, jobSchema, storeToolHeader,
+  executionLimits, imageResponseSchema, jobSchema, storeToolHeader,
   type ExecutionRequest, type Job, type RunReport,
 } from "@/domain/b1/execution";
 import { createShop, withShopDb } from "@/server/shops/store";
 import * as shopHttp from "@/server/shops/http";
 import { shareWorkspaceItem, getWorkspaceAttachments, getWorkspaceItem, insertWorkspaceNote, workspaceSchema, saveWorkspaceUpload } from "./workspace-store";
 import { deleteHistory, historyDetail } from "./history";
+import { seedLegacyWaiting } from "./legacy-waiting.fixture";
 import { findRun } from "./chat-runs";
 import { claimJob } from "./chat-execution";
 import { diagnosisCapabilities } from "./capabilities";
@@ -380,6 +381,8 @@ it("跨店只读经营查询固定本轮快照，门店增减后目录、调用�
     const run = clientRunSchema.parse(await (await submitGroup(req(path, "POST", question))).json());
     const job = await claim();
     expect(job.instructions).not.toContain(asOf);
+    expect(job.prompt).not.toContain("本店概况");
+    expect(await tool(job.access)).not.toContain("ask_clarification");
     expect(job.instructions).not.toContain(question.message);
     expect(JSON.parse(job.prompt)).toMatchObject({ 问题: question.message, 已跳过: false, 统计截止: "2026-05-20T12:00:00.000+08:00" });
     await report(job, 1, started);
@@ -411,23 +414,77 @@ const ask = {
   ],
 };
 
+it("单店诊断主动取得最小门店概况，误调旧工具不会结束任务或产生追问",
+  /** 核对精确字段、真实 MCP 目录与错误回执，随后仍能核对门店并正常完成。 */
+  async (): Promise<void> => {
+    withShopDb(
+      /** 用不应随概况发送的地址检查字段边界。 */
+      (db: DatabaseSync): void => {
+        db.prepare(`UPDATE shops SET config=json_set(config, '$.merchant.businessHours','07:00-20:00',
+          '$.merchant.description','商务住宿', '$.merchant.address','测试地址不可带入') WHERE id=?`).run(shop);
+      },
+    );
+    const run = await accept({ message: "现在我的门店环境是这种的，有没有改善的方法" });
+    const job = await claim();
+    expect(JSON.parse(job.prompt).本店概况).toEqual({
+      店名: "一店样本", 经营品类: "酒店", 营业时间: "07:00-20:00", 简介: "商务住宿",
+    });
+    expect(job.prompt).not.toContain("测试地址不可带入");
+    await report(job, 1, started);
+    expect(await tool(job.access)).not.toMatch(/ask_clarification|request_user_input/);
+    expect(await tool(job.access, "ask_clarification", ask)).toMatch(/not found|unknown tool/i);
+    expect(await tool(job.access, "get_store_overview")).toContain("一店样本");
+    await report(job, 2, done);
+    const stream = await (await eventsGET(req("/"), params(run.runId))).text();
+    expect(stream).toContain('"type":"done"');
+    expect(stream).not.toMatch(/clarification|waiting/);
+    expect(historyDetail(owner, shop, run.sessionId).status).toBe("done");
+  },
+);
+
 /** 从当前历史恢复一项已持久化的多题追问。 */
 async function waiting(input: object): Promise<{ run: ClientRun; pending: Clarification }> {
   const run = await accept(input), job = await claim();
   await report(job, 1, started);
-  expect(await tool(job.access, clarificationTool, ask)).toContain("等待经营者");
+  seedLegacyWaiting(job.runId, ask);
   expect(await tool(job.access)).toBe("已撤权");
   await report(job, 2, done, 403);
   const detail = historyDetail(owner, shop, run.sessionId);
-  expect(detail.status).toBe("waiting");
+  expect(detail.status).toBe("interrupted");
+  expect(detail.turns.at(-1)?.responded).toBe(true);
   const pending = clarificationSchema.parse(detail.turns.at(-1)?.clarification);
-  expect((await (await eventsGET(req("/"), params(run.runId))).text())).toContain(pending.id);
+  const stream = await (await eventsGET(req("/"), params(run.runId))).text();
+  expect(stream).toContain('"code":"clarification_retired"');
+  expect(stream).not.toContain('"type":"clarification"');
+  expect(stream).not.toContain(pending.id);
   return { run, pending };
 }
 
-it("带文件只答第二题，保持题目和选项归属，不继承上一轮经营数据或未选文件",
-  /** 从门店范围收窄到本轮文件，拒绝错题、复用、跨会话和过度授权。 */
+it("旧追问未到期也可在原会话直接发问，不继承旧图片、问题和授权",
+  /** 旧轮保持只读，接收新轮后过时的答复不能再消费。 */
   async (): Promise<void> => {
+    const draftId = randomUUID(), id = await uploadPicture(draftId, "red");
+    const { run, pending } = await waiting({ draftId, message: "门口摆设", workspaceFileIds: [id], imageFileIds: [id] });
+    const next = await accept({ sessionId: run.sessionId, message: "午市客流如何" });
+    expect(next.workspaceFileIds).toEqual([]);
+    const job = await claim();
+    expect(job.images).toBeUndefined();
+    expect(job.prompt).not.toMatch(/门口摆设|54321/);
+    expect(JSON.parse(job.prompt).本店概况).toEqual({ 店名: "一店样本", 经营品类: "酒店" });
+    await report(job, 1, started);
+    await report(job, 2, done);
+    const detail = historyDetail(owner, shop, run.sessionId);
+    expect(detail).toMatchObject({ status: "done", turns: [
+      { responded: true, clarification: { id: pending.id } }, { question: "午市客流如何", answer: done.text },
+    ] });
+    const late = { sessionId: run.sessionId, clarificationId: pending.id, skip: true, message: "跳过" };
+    expect((await POST(req("/", "POST", late), { params: Promise.resolve({ id: shop }) })).status).toBe(409);
+  },
+);
+
+it.each([undefined, "selectedFiles"])("旧追问补件的范围为 %s 时只答第二题，不继承上一轮经营数据或未选文件",
+  /** 从门店范围收窄到本轮文件，拒绝错题、复用、跨会话和过度授权。 */
+  async (evidenceScope: string | undefined): Promise<void> => {
     const { run, pending } = await waiting({ message: "旧门店秘密值86753" });
     const sessionId = run.sessionId;
     const file = await saveWorkspaceUpload(owner, shop, { sessionId },
@@ -435,7 +492,7 @@ it("带文件只答第二题，保持题目和选项归属，不继承上一轮�
     const hidden = await saveWorkspaceUpload(owner, shop, { sessionId },
       new File(["会员专属"], "未选.csv", { type: "text/csv" }), "session", randomUUID());
     const input = { sessionId, message: "只看午市", clarificationId: pending.id, confirmedGoal: "统计预约数",
-      workspaceFileIds: [file.id], evidenceScope: "selectedFiles", attachmentsOnly: false };
+      workspaceFileIds: [file.id], evidenceScope, attachmentsOnly: false };
     const response = { questionId: pending.questionIds[1], text: "只看午市", choiceIds: [] };
     const ctx = { params: Promise.resolve({ id: shop }) };
     for (const extra of [{ responses: [response, response] }, { responses: [{ ...response, choiceIds: pending.choiceIds[0] }] },
@@ -445,19 +502,20 @@ it("带文件只答第二题，保持题目和选项归属，不继承上一轮�
     }
     const submission = { ...input, responses: [response] };
     const continued = await accept(submission);
+    expect(continued.evidenceScope).toBe("selectedFiles");
     expect(await accept(submission, continued.requestId)).toEqual(continued);
     const job = await claim();
     expect(job.instructions).not.toMatch(/86753|54321|本期预约\.csv|只看午市/);
     expect(job.prompt).toContain("本期预约.csv");
     expect(JSON.parse(job.prompt).问题).toBe("统计预约数");
-    expect(job.prompt).not.toMatch(/86753|54321|未选.csv|会员专属/);
+    expect(job.prompt).not.toMatch(/86753|54321|未选.csv|会员专属|本店概况|一店样本/);
     expect(JSON.parse(job.prompt).已回答).toEqual([
       { position: 1, choices: [], text: "" },
       { position: 2, choices: [], text: "只看午市" },
     ]);
     const tools = await tool(job.access);
     expect(tools).toContain("open_workspace_file");
-    expect(tools).not.toMatch(/get_store_overview|get_business_records/);
+    expect(tools).not.toMatch(/get_store_overview|get_business_records|ask_clarification/);
     await report(job, 1, started);
     expect(await tool(job.access, "open_workspace_file", { id: hidden.id })).toContain("请选择");
     const catalog = await tool(job.access, "open_workspace_file", { id: file.id });
@@ -488,7 +546,7 @@ it("草稿版本与追问同时绑定，跳过保留原问题和选中文件且�
     const draftId = randomUUID();
     const file = await saveWorkspaceUpload(owner, shop, { draftId },
       new File(["a,b\n1,2\n"], "现场记录.csv", { type: "text/csv" }), "session", randomUUID());
-    const { run, pending } = await waiting({ message: "只看预约表", draftId, workspaceFileIds: [file.id] });
+    const { run, pending } = await waiting({ message: "只看预约表", draftId, workspaceFileIds: [file.id], evidenceScope: "selectedFiles" });
     const sessionId = run.sessionId;
     expect(run.evidenceScope).toBe("selectedFiles");
     expect(getWorkspaceItem(owner, shop, { sessionId }, file.id).id).toBe(file.id);
@@ -498,7 +556,7 @@ it("草稿版本与追问同时绑定，跳过保留原问题和选中文件且�
     expect((await POST(req("/", "POST", { ...next, message: "跳过", skip: false }), ctx)).status).toBe(422);
     const empty = { ...next, skip: false, workspaceFileIds: [file.id], responses: [] };
     expect((await POST(req("/", "POST", empty), ctx)).status).toBe(422);
-    expect((await accept(next)).workspaceFileIds).toEqual([file.id]);
+    expect(await accept(next)).toMatchObject({ workspaceFileIds: [file.id], evidenceScope: "selectedFiles" });
     const job = await claim();
     expect(JSON.parse(job.prompt)).toMatchObject({ 问题: "只看预约表", 本轮补充: next.message, 已跳过: true });
     expect(job.prompt).toContain(ask.questions[0].question);
@@ -564,7 +622,7 @@ it("仅附件通过真实 MCP 核对第二页取消率，复用同轮结果并�
     const file = await saveWorkspaceUpload(owner, shop, { draftId },
       new File([await book.xlsx.writeBuffer()], "预约.xlsx"), "session", randomUUID());
     seedNote({ noteId: randomUUID(), title: "预约秘密", revision: 1, markdown: "892317" });
-    const run = await accept({ draftId, message: "比较两周取消率", workspaceFileIds: [file.id],
+    const run = await accept({ draftId, message: "比较两周取消率", workspaceFileIds: [file.id], evidenceScope: "selectedFiles",
       period: "lastWeek", asOf: "2026-12-08T04:00:00.000Z" });
     const job = await claim();
     expect(await tool(job.access)).not.toMatch(/get_store_overview|investigate_store_area|inspect_field_photo|propose_operating_note/);
@@ -695,7 +753,7 @@ it("仅附件通过真实 MCP 核对第二页取消率，复用同轮结果并�
     expect((await repair(req("/", "POST", { sessionId, turnId }), ctx)).status).toBe(200);
     expect(await (await download("html")).text()).toBe(html);
     expect(shareWorkspaceItem(owner, shop, { sessionId }, htmlId).scope).toBe("shop");
-    await accept({ sessionId: run.sessionId, message: "再看这份资料", workspaceFileIds: [file.id] });
+    await accept({ sessionId: run.sessionId, message: "再看这份资料", workspaceFileIds: [file.id], evidenceScope: "selectedFiles" });
     const fresh = await claim();
     expect(fresh.prompt).not.toContain(resultId);
     await report(fresh, 1, started);
@@ -1018,9 +1076,9 @@ it.each(["stopped", "failed", "waiting"])("报告交付后进入 %s 仍能回看
       await report(job, 2, { kind: "done", text: " " }, 422);
       await report(job, 2, { kind: "failed", reason: "runtime" });
     } else {
-      expect(await tool(job.access, clarificationTool, ask)).toContain("等待经营者");
+      seedLegacyWaiting(job.runId, ask);
     }
-    expect(findRun(owner, shop, "session", sessionId)).toMatchObject({ status: state, turnId });
+    expect(findRun(owner, shop, "session", sessionId)).toMatchObject({ status: state === "waiting" ? "failed" : state, turnId });
     const [turn] = historyDetail(owner, shop, sessionId).turns;
     expect(turn).toMatchObject({ turnId, report: { artifactId: reportId, summary, html: true } });
     const stream = await (await eventsGET(req("/"), params(runId))).text();
@@ -1028,7 +1086,8 @@ it.each(["stopped", "failed", "waiting"])("报告交付后进入 %s 仍能回看
     expect(stream).not.toMatch(/"type":"(answer|done)"/);
     if (state === "waiting") {
       expect(turn.answer).toBe(ask.title);
-      expect(stream).toContain('"type":"clarification"');
+      expect(stream).toContain('"code":"clarification_retired"');
+      expect(stream).not.toContain('"type":"clarification"');
     } else {
       expect(turn.answer).toBe(state === "stopped" ? partial : "");
       expect(turn.errorCode).toBe(state === "stopped" ? "user_stopped" : "runtime");
@@ -1075,15 +1134,18 @@ it("前两版历史报告补件均恢复原件，保留原登记摘要及回答"
   },
 );
 
-it("主模型接收方在受理和领取时复核，变更端点不允许已提交资料发往新地址",
+it.each([false, true])("主模型接收方在受理和领取时复核，变更端点不允许已提交资料发往新地址，整批授权 %s",
   /** 保持域名和模型不变，只修改处理路径。旧请求键仍可查到原回执，新的派发不能复用旧确认。 */
-  async (): Promise<void> => {
+  async (allSelected: boolean): Promise<void> => {
     vi.stubEnv("B1_RESPONSES_MODEL", "fixture-model");
     vi.stubEnv("B1_RESPONSES_URL", "https://fixture.test/first");
     const processorId = diagnosisCapabilities(shop).processor?.id;
-    const question = { message: "分析授权的本店资料", processorId };
+    const draftId = randomUUID();
+    const question = { message: "分析授权的本店资料", processorId, ...(allSelected ? {
+      draftId, workspaceFileIds: [await uploadPicture(draftId, "red")], imageConsent: "allSelected",
+    } : {}) };
     const ctx = { params: Promise.resolve({ id: shop }) };
-    expect((await POST(req("/", "POST", { message: question.message, processorId: undefined }), ctx)).status).toBe(422);
+    expect((await POST(req("/", "POST", { ...question, processorId: undefined }), ctx)).status).toBe(422);
     const admitted = await accept(question);
     vi.stubEnv("B1_RESPONSES_URL", "https://fixture.test/second");
     expect(await accept(question, admitted.requestId)).toEqual(admitted);
@@ -1093,9 +1155,9 @@ it("主模型接收方在受理和领取时复核，变更端点不允许已提�
   },
 );
 
-it.each(["store", "selectedFiles"])("图片在 %s 范围内仅供预览，旧授权、口头请求和缓存均不能打开识别",
+it.each([undefined, "store", "selectedFiles"])("图片在 %s 范围内仅供预览，旧授权、口头请求和缓存均不能打开识别",
   /** 即使站点有其他业务的视觉配置和旧识别结果，也不能通过资料、评价或照片工具读取图片内容。 */
-  async (evidenceScope: string): Promise<void> => {
+  async (evidenceScope: string | undefined): Promise<void> => {
     vi.stubEnv("B1_VISION_API_KEY", "other-service");
     const draftId = randomUUID();
     const file = await saveWorkspaceUpload(owner, shop, { draftId }, new File(["仅本人可见"], "原件.jpg"), "session", randomUUID());
@@ -1112,6 +1174,10 @@ it.each(["store", "selectedFiles"])("图片在 %s 范围内仅供预览，旧授
     );
     const run = await accept(body);
     const job = await claim();
+    expect(run.evidenceScope).toBe(evidenceScope ?? "store");
+    expect(run.imageFileIds).toBeUndefined();
+    expect(job.images).toBeUndefined();
+    expect(JSON.parse(job.prompt).未附画面的图片.文件序号).toEqual([1]);
     expect(job.prompt).toContain("原件.jpg");
     expect(job.prompt).not.toMatch(/仅本人可见|历史缓存/);
     expect(await tool(job.access)).not.toContain("inspect_field_photo");
@@ -1122,8 +1188,10 @@ it.each(["store", "selectedFiles"])("图片在 %s 范围内仅供预览，旧授
     expect(await tool(job.access, "read_review_samples", args)).not.toMatch(/仅本人可见|历史缓存/);
     expect(await tool(job.access, "cite_sources", { ids: [file.id] })).toContain("只能引用");
     await report(job, 2, done);
-    expect(historyDetail(owner, shop, run.sessionId).turns[0].sources).toMatchObject([
-      { fileId: file.id, stage: "provided", summary: expect.stringContaining("仅供预览") },
+    const turn = historyDetail(owner, shop, run.sessionId).turns[0];
+    expect(turn.progress).toContainEqual({ kind: "stage", text: expect.stringContaining("0/1 张图片") });
+    expect(turn.sources).toMatchObject([
+      { fileId: file.id, stage: "provided", imageStatus: "preview", summary: expect.stringContaining("仅供预览") },
     ]);
   },
 );
@@ -1167,7 +1235,8 @@ type Sending = Extract<RunReport, { kind: "sending" }>;
 async function pictureTask(): Promise<{ run: ClientRun; job: Job; command: ImageRequest }> {
   const draftId = randomUUID(), id = await uploadPicture(draftId, "red");
   const preview = await uploadPicture(draftId, "blue");
-  const run = await accept({ draftId, message: "看一下布局。", workspaceFileIds: [id, preview], imageFileIds: [id] });
+  const run = await accept({ draftId, message: "看一下布局。", workspaceFileIds: [id, preview], imageFileIds: [id],
+    evidenceScope: "selectedFiles" });
   const job = await claim();
   const { runId, attempt, ticket } = job;
   return { run, job, command: { op: "image", runId, attempt, ticket, image: { id, position: 1, version: 1 } } };
@@ -1184,6 +1253,89 @@ async function imagePacket(command: ImageRequest): Promise<Sending> {
   const imageBytes = Buffer.byteLength(content.url);
   return { kind: "sending", sequence: 1, bodyBytes: imageBytes + 100, imageBytes, images: [{ ...command.image, digest }] };
 }
+
+it.each([undefined, "selectedFiles"])("本问全部图片只覆盖所选清单内的图片，与资料范围 %s 相互独立",
+  /** 对照混排清单、实际图块与回执，检查草稿中未勾选的图片和后续提问都不会继承许可。 */
+  async (evidenceScope: string | undefined): Promise<void> => {
+    const draftId = randomUUID(), ctx = { params: Promise.resolve({ id: shop }) };
+    const red = await uploadPicture(draftId, "red"), blue = await uploadPicture(draftId, "blue");
+    const omitted = await uploadPicture(draftId, "green");
+    const sheet = await saveWorkspaceUpload(owner, shop, { draftId }, new File(["金额\n36"], "流水.csv"), "session", randomUUID());
+    const body = { draftId, message: "看看环境和流水", evidenceScope, workspaceFileIds: [blue, sheet.id, red], imageConsent: "allSelected" };
+    const run = await accept(body);
+    expect(run).toMatchObject({ evidenceScope: evidenceScope ?? "store", imageFileIds: [blue, red] });
+    expect(await accept(body, run.requestId)).toEqual(run);
+    expect((await POST(req("/", "POST", { ...body, imageConsent: undefined }, run.requestId), ctx)).status).toBe(409);
+    const { sessionId } = run, job = await claim();
+    const images = [{ id: blue, version: 1, position: 1 }, { id: red, version: 1, position: 3 }];
+    expect(job.images).toEqual(images);
+    expect(job.prompt).not.toContain(omitted);
+    expect(JSON.parse(job.prompt).选中文件).toMatchObject([{ id: blue }, { id: sheet.id }, { id: red }]);
+    expect(JSON.parse(job.prompt)).not.toHaveProperty("未附画面的图片");
+    const tools = await tool(job.access);
+    if (evidenceScope === "selectedFiles") {
+      expect(job.prompt).not.toMatch(/本店概况|一店样本|统计截止/);
+      expect(tools).not.toMatch(/get_store_overview|get_business_records/);
+    } else {
+      expect(JSON.parse(job.prompt).本店概况).toMatchObject({ 店名: "一店样本", 经营品类: "酒店" });
+      expect(tools).toContain("get_store_overview");
+    }
+    const { progress, sources } = historyDetail(owner, shop, sessionId).turns[0];
+    const scope = evidenceScope === "selectedFiles" ? "仅用选中文件" : "同时使用门店资料";
+    expect(progress).toContainEqual({ kind: "stage", text: expect.stringContaining(scope + "，已授权 2/2 张图片") });
+    expect(sources).toMatchObject([
+      { fileId: blue, imageStatus: "allowed" }, { fileId: sheet.id }, { fileId: red, imageStatus: "allowed" },
+    ]);
+    expect(sources?.[1].imageStatus).toBeUndefined();
+    const { runId, attempt, ticket } = job;
+    const packet: Sending = { kind: "sending", sequence: 1, bodyBytes: 100, imageBytes: 0, images: [] };
+    for (const image of images) {
+      const part = await imagePacket({ op: "image", runId, attempt, ticket, image });
+      packet.images.push(...part.images);
+      packet.imageBytes += part.imageBytes;
+      packet.bodyBytes += part.imageBytes;
+    }
+    await report(job, 1, started);
+    await report(job, 2, packet);
+    await report(job, 3, { kind: "received", sequence: 1 });
+    await report(job, 4, { kind: "settled", sequence: 1, responseBytes: 100 });
+    await report(job, 5, done);
+    expect(historyDetail(owner, shop, sessionId).turns[0].sources).toMatchObject([
+      { fileId: blue, imageStatus: "sent" }, { fileId: sheet.id }, { fileId: red, imageStatus: "sent" },
+    ]);
+    const next = await accept({ sessionId, message: "继续看看", workspaceFileIds: [red] });
+    expect(next.evidenceScope).toBe("store");
+    expect(next.imageFileIds).toBeUndefined();
+    const retry = await claim();
+    expect(retry.images).toBeUndefined();
+    expect(historyDetail(owner, shop, sessionId).turns[1].sources).toMatchObject([{ fileId: red, imageStatus: "preview" }]);
+    await report(retry, 1, started);
+    await report(retry, 2, done);
+  },
+);
+
+it("整批授权拒绝空清单、非图清单、跨店和混用许可，旧会话也不能隐式授权历史图片",
+  /** 拒绝后仍可提交同一草稿。即使旧追问继承文件目录，授权也必须重新指定清单。 */
+  async (): Promise<void> => {
+    const draftId = randomUUID(), ctx = { params: Promise.resolve({ id: shop }) };
+    const id = await uploadPicture(draftId, "blue");
+    const other = createShop(owner, { name: "其他门店", category: "hotel" }).merchant.id;
+    const foreign = await uploadPicture(draftId, "red", other);
+    const text = await saveWorkspaceUpload(owner, shop, { draftId }, new File(["文字"], "资料.txt"), "session", randomUUID());
+    const request = { draftId, message: "本问分析图片", imageConsent: "allSelected", workspaceFileIds: [id] };
+    for (const extra of [
+      { workspaceFileIds: undefined }, { workspaceFileIds: [] }, { workspaceFileIds: [text.id] }, { workspaceFileIds: [id, id] },
+      { imageFileIds: [id] }, { imageConsent: true }, { imageConsent: "all" },
+    ]) expect((await POST(req("/", "POST", { ...request, ...extra }), ctx)).status).toBe(422);
+    expect((await POST(req("/", "POST", { ...request, workspaceFileIds: [id, foreign] }), ctx)).status).toBe(404);
+    const { run, pending } = await waiting({ ...request, attachmentsOnly: true, evidenceScope: "selectedFiles" });
+    const reply = { sessionId: run.sessionId, clarificationId: pending.id, message: "继续", imageConsent: "allSelected" };
+    expect((await POST(req("/", "POST", reply), ctx)).status).toBe(422);
+    const next = await accept({ ...reply, workspaceFileIds: [id] });
+    expect(next).toMatchObject({ evidenceScope: "selectedFiles", imageFileIds: [id] });
+    expect((await claim()).images).toEqual([{ id, position: 1, version: 1 }]);
+  },
+);
 
 it("领取前校正方向并移除元数据，拒绝伪装格式、动画及超长边，不改变原件",
   /** 在同一轮中核验经过解码的实际图块及逐项失败记录，原件仍由资料库独立保存。 */
@@ -1339,7 +1491,7 @@ it.each(["跳过", "继续答复"])("%s 可以保留原件目录，不能沿用�
     await report(job, 4, { kind: "settled", sequence: 1, responseBytes: 100 });
     const citation = { ids: [command.image.id] };
     expect(JSON.parse(await tool(job.access, "cite_sources", citation))).toEqual({ confirmed: 1, added: 1 });
-    expect(await tool(job.access, clarificationTool, ask)).toContain("等待经营者");
+    seedLegacyWaiting(job.runId, ask);
     const question = clarificationSchema.parse(historyDetail(owner, shop, sessionId).turns[0].clarification);
     expect(findRun(owner, shop, "session", sessionId)?.imageFileIds).toBeUndefined();
     const answer = mode === "跳过" ? { skip: true } : {
@@ -1368,7 +1520,8 @@ it("最终清单决定续答文件顺序、容量和删除，拒绝后的草稿�
     const draft = randomUUID();
     const first = await saveWorkspaceUpload(owner, shop, { draftId: draft },
       new File(["原文件"], "1.txt"), "session", randomUUID());
-    const { run, pending } = await waiting({ message: "按顺序核对文件", draftId: draft, workspaceFileIds: [first.id] });
+    const { run, pending } = await waiting({ message: "按顺序核对文件", draftId: draft, workspaceFileIds: [first.id],
+      evidenceScope: "selectedFiles" });
     const { sessionId } = run, draftId = randomUUID();
     const files = [first.id];
     for (let i = 2; i <= 9; i++) {
@@ -1395,7 +1548,7 @@ it("最终清单决定续答文件顺序、容量和删除，拒绝后的草稿�
       (id: string): { id: string } => ({ id }),
     ));
     await report(job, 1, started);
-    expect(await tool(job.access, clarificationTool, ask)).toContain("等待经营者");
+    seedLegacyWaiting(job.runId, ask);
     const next = clarificationSchema.parse(historyDetail(owner, shop, sessionId).turns.at(-1)?.clarification);
     const reply = { sessionId, message: "只看第二份", confirmedGoal: "只看第二份", clarificationId: next.id,
       workspaceFileIds: [files[1]], evidenceScope: "selectedFiles" };

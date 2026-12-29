@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { chatEventSchema, sourceStage, type ChatSource, clientRunSchema, evidenceScopeSchema, type ChatEvent, type Clarification, type ClientRun } from "@/domain/b1/chat";
+import { chatEventSchema, sourceStage, type ChatSource, clientRunSchema, evidenceScopeSchema, type ChatEvent, type ClientRun } from "@/domain/b1/chat";
 import { executionLimits } from "@/domain/b1/execution";
 import type { HistoryExchange } from "@/domain/b1/history";
 import { withShopDb } from "@/server/shops/store";
@@ -169,7 +169,7 @@ export function clientView(run: Run): ClientRun {
   const turn = exchange(run);
   const { original, images } = recoveryGoal.parse(JSON.parse(run.input));
   return clientRunSchema.parse({
-    runId: run.id, sessionId: run.session, requestId: run.request_id, status: run.status, createdAt: run.created_at,
+    runId: run.id, sessionId: run.session, requestId: run.request_id, status: run.status === "waiting" ? "failed" : run.status, createdAt: run.created_at,
     question: turn.question, original, evidenceScope: evidenceScopeSchema.parse(turn.evidenceScope),
     supplement: turn.supplement, skipped: turn.skipped, attachmentsOnly: turn.attachmentsOnly, workspaceFileIds: turn.workspaceFileIds ?? [],
     imageFileIds: ["accepted", "running", "stopping"].includes(run.status) ? images?.map(
@@ -181,7 +181,7 @@ export function clientView(run: Run): ClientRun {
 }
 
 /** 已授权的业务事件按运行内连续序号发布，协议序号不混入业务数据。 */
-export function append(db: DatabaseSync, run: string, event: ChatEvent): number {
+export function append(db: DatabaseSync, run: string, event: Exclude<ChatEvent, { type: "clarification" }>): number {
   const row = db.prepare(`INSERT INTO b1_run_events(run,seq,payload)
     SELECT ?,coalesce(max(seq),0)+1,? FROM b1_run_events WHERE run=? RETURNING seq`)
     .get(run, JSON.stringify(chatEventSchema.parse(event)), run);
@@ -211,14 +211,13 @@ export function publish(db: DatabaseSync, run: Run, event: Extract<ChatEvent, { 
   }
 }
 
-/** 终态只能由业务事务提交一次，追问是本次运行的终点。 */
+/** 新运行只能提交回答、失败或停止，历史追问只读。 */
 type Outcome =
-  | { status: "waiting"; text: string; question: Clarification }
   | { status: "done"; text: string }
   | { status: "failed"; text: string; code: string }
   | { status: "stopped" };
 
-/** 原子写入终态、可见答案和待答事项，并使两种凭证立即失效。 */
+/** 原子写入终态、可见答案，并使两种凭证立即失效。 */
 export function finish(db: DatabaseSync, run: Run, outcome: Outcome): void {
   const visible = liveExchange(db, run);
   const now = new Date();
@@ -230,10 +229,6 @@ export function finish(db: DatabaseSync, run: Run, outcome: Outcome): void {
     visible.turnId = run.turn_id;
     append(db, run.id, { type: "answer", text: visible.answer, turnId: run.turn_id });
     append(db, run.id, { type: "done", text: visible.answer, turnId: run.turn_id, report: visible.report });
-  } else if (outcome.status === "waiting") {
-    visible.answer = outcome.text;
-    visible.clarification = outcome.question;
-    append(db, run.id, { type: "clarification", ...delivery, text: outcome.text, ...outcome.question });
   } else {
     visible.error = outcome.status === "stopped" ? "已停止本轮诊断。" : outcome.text;
     visible.errorCode = outcome.status === "stopped" ? "user_stopped" : outcome.code;
@@ -243,9 +238,8 @@ export function finish(db: DatabaseSync, run: Run, outcome: Outcome): void {
     WHERE id=? AND attempt=? AND status IN ('accepted','running','stopping')`)
     .run(outcome.status, JSON.stringify(visible), run.id, run.attempt);
   if (!result.changes) throw new ShopError(409, "本轮运行已结束。");
-  db.prepare("UPDATE b1_sessions SET status=?,updated_at=?,pending=? WHERE id=?").run(
-    outcome.status === "done" || outcome.status === "waiting" ? outcome.status : "interrupted", now.toISOString(),
-    outcome.status === "waiting" ? JSON.stringify(outcome.question) : null, run.session,
+  db.prepare("UPDATE b1_sessions SET status=?,updated_at=?,pending=NULL WHERE id=?").run(
+    outcome.status === "done" ? "done" : "interrupted", now.toISOString(), run.session,
   );
   db.prepare("DELETE FROM b1_run_context_files WHERE run=?").run(run.id);
   db.prepare("DELETE FROM b1_active_sources WHERE run=?").run(run.id);

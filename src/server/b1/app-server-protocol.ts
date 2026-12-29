@@ -258,6 +258,14 @@ export async function runTurn(
       if (error !== undefined) throw new Error("经营分析进程拒绝了运行请求");
       if (!method && id !== undefined && id !== expected) throw new Error("经营分析进程返回了未知请求的回执");
       if (method && id !== undefined) {
+        if (method === "item/tool/requestUserInput") {
+          // 当前回合的输入请求直接拒绝，既不转发问题也不代答。仍允许原生进程继续返回诊断。
+          const request = owned.safeParse(params);
+          if (request.success && belongs(request.data)) {
+            send({ id, error: { code: -32601, message: "本轮不支持向经营者提问，请根据现有资料继续作答。" } });
+            continue;
+          }
+        }
         const request = toolCall.safeParse(params);
         if (method !== "item/tool/call" || !request.success || !belongs(request.data) ||
             calls.has(request.data.callId) ||

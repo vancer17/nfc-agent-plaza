@@ -13,6 +13,7 @@ import { groupPageScope } from "./group-scope";
 import { deleteHistory, historyDetail } from "./history";
 import { listOperatingNotes, readOperatingNote, recallOperatingNoteFiles } from "./notes";
 import { proposalSchema } from "./note-proposals";
+import { seedLegacyWaiting } from "./legacy-waiting.fixture";
 import { runTool } from "./run-tools";
 import { getWorkspaceAttachments } from "./workspace-store";
 
@@ -215,11 +216,9 @@ it("追问的模型选项不能当作经营者原话，确认前还要重查持�
   /** 使用实际提问和补充消息，展示文字包含选项与自由文本，只有本轮手输部分可作为提案来源。 */
   async (): Promise<void> => {
     const first = startField(shop, { message: "帮我核对门口通行情况" });
-    await runTool(first.access, randomUUID(), { kind: "ask", name: "核对",
-      input: { title: "请核对施工范围", questions: [{ question: "哪一侧入口？", choices: ["东门", "西门"], multiSelect: false }] },
-    }, AbortSignal.timeout(4000));
-    const pending = historyDetail(fieldOwner, shop, first.sessionId).turns[0].clarification;
-    if (!pending) throw new Error("缺少待答事项。");
+    const pending = seedLegacyWaiting(first.runId, { title: "请核对施工范围", questions: [
+      { question: "哪一侧入口？", choices: ["东门", "西门"], multiSelect: false },
+    ] });
     const text = "施工从周三开始";
     const reply = startField(shop, { sessionId: first.sessionId, clarificationId: pending.id, message: "东门 · " + text,
       responses: [{ questionId: pending.questionIds[0], choiceIds: [pending.choiceIds[0][0]], text }] });

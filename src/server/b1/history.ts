@@ -34,7 +34,7 @@ export const historyAction = z.enum([
 type Entry = {
   id: string; kind: HistoryItem["kind"]; title: string; file_name: string | null;
   period: B1Period; as_of: string; updated_at: string; status: HistoryStatus;
-  pending_id: string | null; expires_at: string | null; pinned_at: string | null; archived_at: string | null;
+  expires_at: string | null; pinned_at: string | null; archived_at: string | null;
   title_state: string | null; requested_ms: number | null;
 };
 type WorkbookInput = NonNullable<HistoryDetail["workbook"]> & {
@@ -43,22 +43,21 @@ type WorkbookInput = NonNullable<HistoryDetail["workbook"]> & {
 
 const management = "g.pinned_at,g.archived_at,g.title_state,g.requested_ms";
 const sessions = `SELECT s.id,'diagnosis' AS kind,coalesce(g.display_title,s.title) AS title,NULL AS file_name,
-  s.period,s.as_of,s.updated_at,s.status,json_extract(s.pending,'$.id') AS pending_id,
-  json_extract(s.pending,'$.expiresAt') AS expires_at,${management}
+  s.period,s.as_of,s.updated_at,s.status,json_extract(s.pending,'$.expiresAt') AS expires_at,${management}
   FROM b1_sessions s LEFT JOIN b1_session_management g ON g.session=s.id
   WHERE s.owner=? AND s.scope=? AND g.deleted_at IS NULL`;
 const workbooks = `SELECT w.id,'workbook' AS kind,coalesce(g.display_title,w.title) AS title,
   json_extract(nullif(w.payload,''),'$.fileName') AS file_name,w.period,w.as_of,w.updated_at,
-  'done' AS status,NULL AS pending_id,NULL AS expires_at,${management}
+  'done' AS status,NULL AS expires_at,${management}
   FROM b1_workbook_history w LEFT JOIN b1_session_management g ON g.session=w.id
   WHERE w.owner=? AND w.shop=? AND g.deleted_at IS NULL`;
 
-/** 按当前追问截止时间与命名状态投影目录行，置顶和归档不改变原会话的活动时间。 */
+/** 旧待答轮按中断展示，已超时的保留原状态，不改写历史。 */
 function item(row: Entry): HistoryItem {
   const expired = row.status === "waiting" && row.expires_at && Date.parse(row.expires_at) <= Date.now();
   return {
     id: row.id, kind: row.kind, title: row.title, period: row.period, asOf: row.as_of, updatedAt: row.updated_at,
-    status: expired ? "expired" : row.status,
+    status: expired ? "expired" : row.status === "waiting" ? "interrupted" : row.status,
     ...(row.file_name ? { fileName: row.file_name } : {}),
     ...(row.pinned_at ? { pinnedAt: row.pinned_at } : {}),
     ...(row.archived_at ? { archivedAt: row.archived_at } : {}),
@@ -155,7 +154,7 @@ export function saveWorkbookHistory(input: WorkbookInput): HistoryDetail {
   return historyDetail(owner, shop, id);
 }
 
-/** 读取业务运行的商户可见记录，按提交顺序标记追问是否仍待回答。 */
+/** 读取商户可见的业务记录，按提交顺序展示历史正文与已结束的旧追问。 */
 export function historyDetail(owner: string, scope: string, id: string): HistoryDetail {
   if (!z.uuid().safeParse(id).success) throw new ShopError(400, "经营会话链接格式无效。");
   return withShopDb(
@@ -171,12 +170,12 @@ export function historyDetail(owner: string, scope: string, id: string): History
           ? liveExchange(db, readRun(db, String(stored.id))) : JSON.parse(String(stored.visible));
         if (turn.noteProposals) turn.noteProposals = refreshProposals(db, String(stored.id));
         if (turn.report) turn.report = projectReport(db, String(stored.id));
-        if (turn.clarification) {
-          turn.responded = detail.status !== "waiting" || turn.clarification.id !== row.pending_id;
-        }
+        // 旧题目仅作历史展示，任何轮次都不能重新挂起输入框。
+        if (turn.clarification) turn.responded = true;
         detail.turns.push(turn);
       }
       if (detail.status === "expired") detail.notice = "原追问已经超时，可以从这段记录重新提问。";
+      else if (row.status === "waiting") detail.notice = "旧版追问已结束，可直接输入新问题。";
       return detail;
     },
   );

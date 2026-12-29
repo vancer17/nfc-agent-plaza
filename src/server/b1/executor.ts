@@ -10,11 +10,11 @@ import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import type { getB1WorkerConfig } from "../../config/runtime.ts";
 import {
-  clarificationTool, controlSchema, executionLimits, imageResponseSchema, jobSchema, reportSchema, storeToolHeader,
+  controlSchema, executionLimits, imageResponseSchema, jobSchema, reportSchema, storeToolHeader,
   type Control, type ExecutionRequest, type Job, type RunReport,
 } from "../../domain/b1/execution.ts";
 import { MissingAnswerError, type ToolReply } from "./app-server-protocol.ts";
-import { ImageInputError, ProviderError, runAppServer } from "./app-server.ts";
+import { ImageInputError, isUserInputTool, ProviderError, runAppServer } from "./app-server.ts";
 
 /** 仅包含执行服务所需的已校验配置。 */
 type WorkerConfig = ReturnType<typeof getB1WorkerConfig> & {
@@ -112,7 +112,7 @@ async function prepareInput(config: WorkerConfig, job: Job, signal: AbortSignal)
   return prepared;
 }
 
-/** 持有单轮租约运行受控工具和模型。仅在进程退出后提交终态，等待追问或失租则停止回传。 */
+/** 持有单轮租约运行受控工具和模型。仅在进程退出后提交终态，失租则停止回传。 */
 export async function executeJob(config: WorkerConfig, job: Job, shutdown: AbortSignal): Promise<void> {
   const { runId, attempt, ticket } = job;
   const lease = { runId, attempt, ticket };
@@ -195,6 +195,7 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
     if (listed.nextCursor) throw new Error("本轮经营工具目录不完整");
     const tools = [];
     for (const { name, description, inputSchema } of listed.tools) {
+      if (isUserInputTool(name)) continue;
       if (!description) throw new Error("经营工具缺少说明");
       tools.push({ name, description, inputSchema });
     }
@@ -223,7 +224,7 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
         pending += text;
         if (pending.length >= 128 || Date.now() - lastSent >= 100) await flush();
       },
-      /** 仅转发受控清单中的调用，业务 MCP 自行校验参数和权限。追问已落库时不再启动下一次模型请求。 */
+      /** 仅转发受控清单中的调用，业务 MCP 自行校验参数和权限。 */
       call: async (callId: string, name: string, args: unknown): Promise<ToolReply> => {
         const input = z.record(z.string(), z.unknown()).safeParse(args);
         if (!input.success) return { success: false, text: "请使用对象形式的工具参数。" };
@@ -240,7 +241,6 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
         }
         const block = receipt.content[0];
         if (block?.type !== "text" || receipt.content.length !== 1) throw new Error("经营工具回执格式无效");
-        if (name === clarificationTool && !receipt.isError) apply({ state: "closed" });
         if (Buffer.byteLength(block.text) > executionLimits.receiptBytes) return { success: false, text: "本次结果过大，请缩小查询范围。" };
         return { success: !receipt.isError, text: block.text, resourceHint: control.resourceHint };
       },

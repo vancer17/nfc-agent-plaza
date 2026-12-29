@@ -8,7 +8,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DELETE, GET, PATCH } from "@/app/api/merchant/shops/[id]/diagnosis/chat/history/route";
 import { DELETE as removeGroup, GET as getGroup, PATCH as changeGroup } from "@/app/api/merchant/diagnosis/chat/history/route";
-import { createClarification } from "./chat-input";
+import { seedLegacyWaiting } from "./legacy-waiting.fixture";
 import { fixtureProcessorId } from "@/test/b1-processor";
 import { acceptChatRun } from "./chat-runs";
 import { createShop, withShopDb } from "@/server/shops/store";
@@ -75,30 +75,27 @@ function sessionFixture(options: { group?: string[]; waiting?: boolean; active?:
   const context = chatContext(request, options.group ? undefined : shop);
   vi.stubEnv("B1_WORKER_TOKEN", randomBytes(32).toString("hex"));
   const first = acceptChatRun({ processorId: fixtureProcessorId(), message: "订单下降了吗？", asOf }, context, randomUUID());
-  const question = createClarification({ title: "请补充", questions: [
+  const question = seedLegacyWaiting(first.runId, { title: "请补充", questions: [
     { question: "哪个时段？", choices: ["午市"], multiSelect: false },
   ] });
   writeChat(
-    /** 首轮产生真实业务追问，原生内部标识不得随可见历史返回。 */
+    /** 首轮包含旧版追问，原生内部标识不得随可见历史返回。 */
     (db: DatabaseSync): void => {
       db.prepare("UPDATE b1_runs SET thread='内部线程' WHERE id=?").run(first.runId);
-      finish(db, readRun(db, first.runId), { status: "waiting", question, text: "请补充" });
     },
   );
   const next = acceptChatRun({
     processorId: fixtureProcessorId(), sessionId: first.sessionId, message: "看午市", clarificationId: question.id,
     responses: [{ questionId: question.questionIds[0], choiceIds: question.choiceIds[0], text: "" }],
   }, context, randomUUID());
-  if (!options.active) writeChat(
-    /** 第二轮可以产生新追问或落下最终答案。 */
+  if (options.waiting) {
+    seedLegacyWaiting(next.runId, { title: "确认口径", questions: [
+      { question: "按哪种口径？", choices: ["堂食"], multiSelect: false },
+    ] });
+  } else if (!options.active) writeChat(
+    /** 已完成的第二轮使用正常的终态事务。 */
     (db: DatabaseSync): void => {
-      const run = readRun(db, next.runId);
-      if (options.waiting) {
-        const pending = createClarification({ title: "确认口径", questions: [
-          { question: "按哪种口径？", choices: ["堂食"], multiSelect: false },
-        ] });
-        finish(db, run, { status: "waiting", question: pending, text: "确认口径" });
-      } else finish(db, run, { status: "done", text: "午市少了 3 单。" });
+      finish(db, readRun(db, next.runId), { status: "done", text: "午市少了 3 单。" });
     },
   );
   vi.stubEnv("B1_WORKER_TOKEN", "");
@@ -113,14 +110,14 @@ function workbookInput(): Parameters<typeof saveWorkbookHistory>[0] {
   };
 }
 
-it("按业务轮次序号恢复追问，只有当前未过期的问题可继续回答",
+it("按业务轮次恢复旧追问，未过期和过期的问题都只读展示",
   /** 不启动执行进程，验证已答、待答和过期状态。 */
   async (): Promise<void> => {
     const { id } = sessionFixture({ waiting: true });
     const detail = await (await request("GET", "?sessionId=" + id)).json();
-    expect(detail).toMatchObject({ session: { status: "waiting", turns: [
+    expect(detail).toMatchObject({ session: { status: "interrupted", turns: [
       { question: "订单下降了吗？", responded: true },
-      { question: "看午市", responded: false, clarification: { questionIds: [expect.any(String)], choiceIds: [[expect.any(String)]] } },
+      { question: "看午市", responded: true, clarification: { questionIds: [expect.any(String)], choiceIds: [[expect.any(String)]] } },
     ] } });
     expect(JSON.stringify(detail)).not.toContain("内部线程");
     vi.spyOn(Date, "now").mockReturnValue(Date.parse(detail.session.turns[1].clarification.expiresAt) + 1);

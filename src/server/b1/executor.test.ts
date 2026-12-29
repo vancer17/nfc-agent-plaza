@@ -18,7 +18,7 @@ import { expect, it, vi } from "vitest";
 import { z } from "zod";
 import { POST as execute } from "@/app/api/internal/b1/execution/route";
 import { POST as tools } from "@/app/api/b1/store-tools/route";
-import { clarificationTool, executionRequest, storeToolHeader } from "@/domain/b1/execution";
+import { executionRequest, storeToolHeader } from "@/domain/b1/execution";
 import { createShop, withShopDb } from "@/server/shops/store";
 import { respond } from "@/test/b1-responses";
 import { acceptChatRun, findRun, runEvents, stopChatRun } from "./chat-runs";
@@ -38,9 +38,9 @@ const asOf = "2025-01-08T03:04:00.000Z";
 
 it.skipIf(!binary).each([
   "工具请求过大", "长文末尾续读", "长文末尾停止", "仅发第二张", "图文查数与报告", "报告后空答复", "工具续答前撤回", "部分图像损坏", "唯一图片损坏",
-  "回执丢失", "仅选文件", "接收方不符", "追问", "追问后主动关流", "追问前断流", "主动停止", "停止后迟到", "租约失效", "服务退出",
+  "回执丢失", "仅选文件", "接收方不符", "已撤追问", "原生反问", "追问前断流", "主动停止", "停止后迟到", "租约失效", "服务退出",
 ])("真实工作进程、沙箱和业务路由 · %s",
-  /** 对照数据库中的填报、工具授权和持久化事件，验证重传、等待与运行中停止都能收尾。 */
+  /** 对照数据库中的填报、工具授权和持久化事件，验证重传、拒绝交互与运行中停止都能收尾。 */
   async (scenario: string): Promise<void> => {
     if (!binary) throw new Error("需提供隔离进程的程序路径");
     const dir = await mkdtemp(join(tmpdir(), "b1-executor-"));
@@ -50,8 +50,9 @@ it.skipIf(!binary).each([
     let started: string | undefined, retried = false, access = "", ticket = "", runId = "", shop = "", calls = 0;
     const dispatched = Promise.withResolvers<void>(), disconnected = Promise.withResolvers<void>();
     const available = Promise.withResolvers<void>();
-    let attempt: number | undefined, waitingConfirmed = false;
-    const answer = "本期营业额为 1736 元。需要继续核对上期吗？";
+    let attempt: number | undefined;
+    const interactive = scenario === "已撤追问" || scenario === "原生反问";
+    const answer = "本期填报营业额为 1736 元，暂无法确认退款口径。";
     const draftId = randomUUID();
     let orders = "";
     const workspaceFileIds: string[] = [];
@@ -157,17 +158,14 @@ it.skipIf(!binary).each([
             );
           }
           dispatched.resolve();
-        } else if (scenario === "追问" || scenario === "追问后主动关流" || scenario === "追问前断流") {
-          const stream = scenario === "追问前断流" ? "dropBeforeCall" : scenario === "追问后主动关流" ? "holdAfterCall" : "complete";
-          if (scenario === "追问后主动关流") {
-            response.once("close",
-              /** 仅在同一次尝试已提交等待且上游仍未写完时，记录工作进程主动关闭连接。 */
-              (): void => { if (waitingConfirmed && !response.writableFinished) disconnected.resolve(); },
-            );
-          }
-          respond(response, true, clarificationTool, {
-            title: "需要核对营业额口径", questions: [{ question: "填报时扣除了退款吗？", choices: [], multiSelect: false }],
-          }, undefined, "c", stream);
+        } else if (interactive || scenario === "追问前断流") {
+          if (requests.length === 1) {
+            const name = scenario === "原生反问" ? "request_user_input" : "ask_clarification";
+            respond(response, true, name, { questions: [{ question: "填报时扣除了退款吗？" }] }, undefined, "ask",
+              interactive ? "complete" : "dropBeforeCall");
+          } else if (requests.length === 2) {
+            respond(response, true, "get_business_records");
+          } else respond(response, false, undefined, {}, answer);
         } else if (scenario === "停止后迟到" && requests.length === 2) {
           // 工具已经返回，第二次模型请求仍在途。先提交停止，再让上游发回完整正文。
           expect(stopChatRun(owner, shop, runId).status).toBe("stopping");
@@ -218,18 +216,8 @@ it.skipIf(!binary).each([
         if (!access || headers.has("authorization") || body.includes(token) || (ticket && body.includes(ticket))) {
           throw new Error("经营凭证隔离失败");
         }
-        const called = body.includes('"tools/call"');
-        if (called) calls++;
+        if (body.includes('"tools/call"')) calls++;
         reply = await tools(request);
-        if (scenario === "追问后主动关流" && called && reply.ok) {
-          waitingConfirmed = withShopDb(
-            /** 在返回工具回执前读取已提交的状态，排除其他轮次或旧租约的等待事件。 */
-            (db: DatabaseSync): boolean => {
-              const current = readRun(db, runId);
-              return current.attempt === attempt && current.status === "waiting";
-            },
-          );
-        }
       } else throw new Error("发现非预期的出站请求");
       response.writeHead(reply.status, Object.fromEntries(reply.headers));
       response.end(Buffer.from(await reply.arrayBuffer()));
@@ -287,6 +275,7 @@ it.skipIf(!binary).each([
       }
       const run = acceptChatRun({ message: reading ? "请检查巡店记录最后一段。" : combined ? "看看两张图片，核对本期营业额并做一份报告。"
         : pictured ? "请分析图片。" : "请核对本期填报的营业额", asOf, processorId,
+        ...(scenario === "仅选文件" ? { evidenceScope: "selectedFiles" } : {}),
         ...(pictured ? { imageFileIds: second ? workspaceFileIds.slice(1) : workspaceFileIds,
           evidenceScope: combined || withdraw ? "store" : "selectedFiles", attachmentsOnly: broken } : {}),
         ...(workspaceFileIds.length ? { draftId, workspaceFileIds } : {}) },
@@ -319,9 +308,8 @@ it.skipIf(!binary).each([
           worker.kill("SIGTERM");
         }
         events = await runEvents(owner, shop, runId, 0, AbortSignal.timeout(paced ? 200000 : 12000)).text();
-        if (scenario === "追问后主动关流") {
-          const closed = Promise.all([disconnected.promise, available.promise]);
-          expect(await Promise.race([closed, delay(4000, "超时", { ref: false })])).not.toBe("超时");
+        if (interactive) {
+          expect(await Promise.race([available.promise, delay(4000, "超时", { ref: false })])).not.toBe("超时");
         } else if (scenario === "主动停止" || scenario === "租约失效" || scenario === "服务退出") {
           const closed = await Promise.race([disconnected.promise, delay(4000, "超时", { ref: false })]);
           expect(closed).toBeUndefined();
@@ -336,6 +324,7 @@ it.skipIf(!binary).each([
         expect(status, output).toBe(0);
       }
       expect(failures).toEqual([]);
+      for (const body of requests) expect(JSON.stringify(JSON.parse(body).tools)).not.toMatch(/ask_clarification|request_user_input/);
       expect(await readdir(scratch)).toEqual(mounted ? ["b1-heartbeat"] : []);
       expect(events).not.toMatch(/处理中|run_[a-f0-9]{64}|client_metadata|tool_hash/);
       const stored = findRun(owner, shop, "request_id", requestId);
@@ -459,15 +448,18 @@ it.skipIf(!binary).each([
         expect(stored?.status).toBe("failed");
         expect(reports).toEqual(["failed"]);
         expect(events).toContain("processor_changed");
-      } else if (scenario === "追问" || scenario === "追问后主动关流") {
-        expect(requests).toHaveLength(1);
+      } else if (interactive) {
+        expect(requests).toHaveLength(3);
         expect(calls).toBe(1);
-        expect(stored?.status).toBe("waiting");
-        expect(events).toContain("填报时扣除了退款吗？");
-        expect(events.match(/"type":"clarification"/g)).toHaveLength(1);
-        expect(events).not.toMatch(/"type":"(error|answer|done)"/);
-        expect(reports).not.toContain("done");
-        expect(reports).not.toContain("failed");
+        expect(JSON.parse(requests[1]).input.at(-1)).toMatchObject({
+          type: "function_call_output", call_id: "ask",
+          output: scenario === "原生反问" ? "unsupported call: request_user_input" : "unsupported call: ask_clarification",
+        });
+        expect(requests[2]).toContain("1736");
+        expect(stored?.status).toBe("done");
+        expect(events).not.toMatch(/填报时扣除了退款吗|"type":"(error|clarification)"/);
+        expect(events).toContain('"type":"done","text":"' + answer + '"');
+        expect(reports.at(-1)).toBe("done");
       } else if (scenario === "追问前断流") {
         expect(requests).toHaveLength(1);
         expect(calls).toBe(0);

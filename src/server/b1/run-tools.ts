@@ -8,7 +8,7 @@ import { executionLimits } from "@/domain/b1/execution";
 import { workspaceMimes } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
 import { withShopDb } from "@/server/shops/store";
-import { askSchema, contextSchema, createClarification, hasSelectedTable } from "./chat-input";
+import { contextSchema, hasSelectedTable } from "./chat-input";
 import { digest, finish, publish, writeChat, type Run } from "./chat-store";
 import { aggregateDatasetSchema, comparePeriodsSchema, describeDatasetSchema } from "./dataset";
 import { datasetDefaults, datasetResultSchema } from "./dataset-schema";
@@ -42,7 +42,6 @@ interface ToolScope {
   store: boolean;
   single: boolean;
   tables: boolean;
-  skip: boolean;
   proposals: boolean;
 }
 
@@ -56,7 +55,7 @@ export function toolScope(token: string): ToolScope {
       const input = contextSchema.parse(JSON.parse(run.input));
       const store = input.evidenceScope === "store", single = !isGroupScope(run.scope);
       const tables = single && (store || hasSelectedTable(runFiles(db, run.owner, run.scope, run.session, run.turn_id)));
-      return { store, single, tables, skip: input.skip, proposals: store && single && !input.skip && !input.attachmentsOnly };
+      return { store, single, tables, proposals: store && single && !input.skip && !input.attachmentsOnly };
     },
   );
 }
@@ -71,7 +70,6 @@ export type RunTool = { name: string } & (
   | { kind: "compare_periods"; input: z.infer<typeof comparePeriodsSchema> }
   | { kind: "method"; input: z.infer<typeof methodSchema> }
   | { kind: "cite"; input: z.infer<typeof citeSchema> }
-  | { kind: "ask"; input: z.infer<typeof askSchema> }
   | { kind: "proposal"; input: z.infer<typeof proposalSchema> }
   | { kind: "report"; input: ReportInput }
   | FieldTool
@@ -107,7 +105,6 @@ type Commit = (db: DatabaseSync, run: Run) => string;
 async function compute(token: string, run: Run, tool: RunTool, signal: AbortSignal): Promise<Commit> {
   const { kind, name } = tool;
   const args = parameters(run, tool);
-  if (kind === "ask") throw new ShopError(409, "追问已结束本轮。");
   if (kind === "report") return prepareReport(token, tool.input, signal);
   if (kind === "proposal") {
     /** 草案与可见卡片同事务发布，提交决定始终由商户登录入口处理。 */
@@ -215,18 +212,10 @@ export async function runTool(token: string, callId: unknown, tool: RunTool, sig
       const hash = digest(JSON.stringify([run.attempt, analysisRevision, operation, parameters(run, tool)]));
       const prior = db.prepare("SELECT digest,result FROM b1_run_tools WHERE run=? AND call_id=?").get(run.id, callId);
       if (prior && (hash !== prior.digest || !prior.result)) throw new ShopError(409, "本次工具调用标识已使用。");
-      if (tool.kind === "ask" && !checkContextFiles(db, run)) return new ShopError(403, "本轮资料已失效。");
       if (!prior) {
         const bytes = Buffer.byteLength(JSON.stringify(tool.input));
         if (bytes > executionLimits.toolInputBytes) throw new ShopError(413, "单次工具参数过大，请分批提交。");
         if (!reserveComputation(db, run, callId, operation, bytes)) return exhausted(db, run);
-      }
-      if (tool.kind === "ask") {
-        if (contextSchema.parse(JSON.parse(run.input)).skip) throw new ShopError(403, "经营者已跳过追问。");
-        const text = "问题已提交，等待经营者补充。";
-        finishComputation(db, run, callId, "completed", text);
-        finish(db, run, { status: "waiting", question: createClarification(tool.input), text: tool.input.title });
-        return text;
       }
       const cached = prior ?? (tool.kind !== "search" && tool.kind !== "cite" ?
         db.prepare("SELECT result FROM b1_run_tools WHERE run=? AND digest=? AND (result IS NULL OR result!='') LIMIT 1")

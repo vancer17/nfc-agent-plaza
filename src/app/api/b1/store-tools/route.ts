@@ -6,8 +6,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { clarificationTool, executionLimits, storeToolHeader } from "@/domain/b1/execution";
-import { askSchema } from "@/server/b1/chat-input";
+import { executionLimits, storeToolHeader } from "@/domain/b1/execution";
 import { aggregateDatasetSchema, comparePeriodsSchema, describeDatasetSchema } from "@/server/b1/dataset";
 import { proposalSchema } from "@/server/b1/note-proposals";
 import { reportSchema } from "@/server/b1/report-generate";
@@ -213,15 +212,6 @@ export async function POST(request: Request): Promise<Response> {
   /** 引用由真实读取和计算记录验证。 */
   (input: z.infer<typeof citeSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
     reply(extra, { kind: "cite", name: "回答依据", input }));
-  if (!scope.skip) {
-    server.registerTool(clarificationTool, {
-      description: "暂停本轮并等待经营者补充。适用于授权资料无法核实、缺失后无法可靠完成当前请求的关键信息。",
-      inputSchema: askSchema,
-    },
-    /** 追问成功即结束本轮，不能长时间占用原生线程。 */
-    (input: z.infer<typeof askSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
-      reply(extra, { kind: "ask", name: "经营追问", input }));
-  }
 
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined, enableJsonResponse: true, maxRequestBodySize: executionLimits.toolInputBytes,

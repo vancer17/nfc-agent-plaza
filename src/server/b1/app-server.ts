@@ -15,6 +15,11 @@ import { baseInstructions, ProviderError, runTurn, type AppServerTurn } from "./
 
 export { ProviderError };
 
+/** 已撤销的业务追问和原生用户输入均不得提供给模型，原生进程会直接拒绝误调用。 */
+export function isUserInputTool(name: string): boolean {
+  return name === "ask_clarification" || name === "request_user_input";
+}
+
 /** 由执行进程装配的原生程序、模型目标和当轮授权上下文。 */
 export interface AppServerOptions extends AppServerTurn {
   binary: string;
@@ -107,18 +112,23 @@ export function providerBody(
     }
     imageBytes += Buffer.byteLength(block.image_url);
   }
-  const pending = new Map<string, string>(), completed = new Map<string, string>();
+  const pending = new Map<string, { name: string; arguments: string }>(), completed = new Map<string, string>();
   for (const entry of history) {
     if (entry.type === "function_call") {
-      if (!allowed.has(entry.name) || pending.has(entry.call_id) || completed.has(entry.call_id)) {
+      if ((!allowed.has(entry.name) && !isUserInputTool(entry.name)) || pending.has(entry.call_id) || completed.has(entry.call_id)) {
         throw new Error("模型续答包含未授权的工具");
       }
-      pending.set(entry.call_id, JSON.stringify([entry.name, entry.arguments]));
+      pending.set(entry.call_id, entry);
     } else if (entry.type === "function_call_output") {
       const operation = pending.get(entry.call_id);
       if (!operation) throw new Error("模型续答包含未知工具回执");
+      // 0.180.0 隔离模式对未注册的交互调用只返回这条失败回执。保留配对历史供模型自行续答，拒绝任何代答内容。
+      if (isUserInputTool(operation.name) && entry.output !== "unsupported call: " + operation.name) {
+        throw new Error("模型续答包含未授权的交互回执");
+      }
       pending.delete(entry.call_id);
-      const hash = createHash("sha256").update(operation).update(JSON.stringify(entry.output)).digest("hex");
+      const hash = createHash("sha256").update(JSON.stringify([operation.name, operation.arguments]))
+        .update(JSON.stringify(entry.output)).digest("hex");
       completed.set(entry.call_id, hash);
     }
   }

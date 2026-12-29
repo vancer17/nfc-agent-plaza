@@ -17,7 +17,7 @@ export const proposalSchema = z.strictObject({
   title: noteProposalSchema.shape.title.describe("给商户确认的简短笔记标题。"),
   body: noteProposalSchema.shape.body.describe("给商户确认的新版本全文，原样保留事实、不确定性与相对时间。"),
   target: z.strictObject({ fileId: z.uuid(), revision: z.int().positive() })
-    .optional().describe("只在更正时填写本轮已打开的最新笔记文件编号和版本号。不能确定目标时先询问经营者。"),
+    .optional().describe("只在更正时填写本轮已打开的最新笔记文件编号和版本号。不能确定更正目标时跳过提案，继续诊断。"),
 });
 
 /** 只存工具签发的内容和操作结果，删除会话同步撤销草案，已经发布的门店版本独立保留。 */

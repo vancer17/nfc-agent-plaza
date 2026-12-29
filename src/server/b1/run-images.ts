@@ -8,7 +8,7 @@ import { executionLimits, type ExecutionRequest, type RunReport, type imageRespo
 import { workspaceAttachmentLimit } from "@/domain/b1/workspace";
 import { withShopDb } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
-import { contextSchema, previewImageNotice } from "./chat-input";
+import { contextSchema, previewStatus } from "./chat-input";
 import { digest, readSource, publish, readRun, writeChat, type Run } from "./chat-store";
 import { currentScope } from "./group-scope";
 import { imageMimeFromBytes } from "./image-mime";
@@ -75,7 +75,7 @@ export function imageReceipt(db: DatabaseSync, run: Run, id: string): string {
     });
   }
   const selected = contextSchema.parse(JSON.parse(run.input)).files.includes(id);
-  throw new ShopError(415, "图片不通过此工具读取。" + (selected ? previewImageNotice : "该图未选入本问。"));
+  throw new ShopError(415, "图片不通过此工具读取。" + (selected ? previewStatus : "该图未选入本问。"));
 }
 
 /** 只更新原文件的可见投递状态。是否引用仍由独立的引用事务决定。 */
