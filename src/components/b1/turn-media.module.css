@@ -1,6 +1,9 @@
+/* B1 草稿版本、消息附件和照片预览，资料范围由会话输入框控制。 */
 .inputFiles{max-width:100%;min-width:0;color:#566981;font-size:.8rem}
 .historyStrip,.tray{display:flex;align-items:center;gap:7px;max-width:100%;min-width:0;overflow-x:auto;scrollbar-width:thin;overscroll-behavior-x:contain}
 .historyStrip{width:max-content;padding:2px}
+.reselect{display:block;margin-left:auto;padding:.3rem .15rem;color:#315d99;font-size:.8rem}
+.reselect:hover,.reselect:focus-visible{text-decoration:underline}
 .thumb,.draftThumb{display:grid;place-items:center;flex:none;position:relative;overflow:hidden;padding:0;border:1px solid #d3dde8;border-radius:9px;background:#f1f4f7;color:#5c6c7d;cursor:zoom-in}
 .thumb{width:62px;height:62px}
 .thumb img,.draftThumb img{display:block;width:100%;height:100%;min-width:0;min-height:0;object-fit:cover}
@@ -12,6 +15,7 @@
 .draftItem{display:inline-flex;align-items:center;position:relative;flex:none;max-width:100%;padding:4px 5px 2px 0}
 .draftThumb{width:56px;height:56px}
 .draftFile{height:42px;padding-right:20px;font-size:.79rem}
+.version{position:absolute;bottom:0;left:2px;padding:0 4px;border-radius:4px;background:#edf3fa;color:#3a5574;font-size:.66rem;line-height:1.3;pointer-events:none}
 .remove{position:absolute;right:0;top:0;width:22px;height:22px;display:grid;place-items:center;padding:0;border:1px solid #bac7d6;background:#fff;color:#34495f;border-radius:50%;box-shadow:0 1px 3px #17335320}
 .remove::before{content:"";position:absolute;inset:-2px}
 .uploadMark,.retryUpload{position:absolute;bottom:2px;left:0;display:inline-flex;align-items:center;gap:2px;padding:3px 4px;border-radius:5px;background:#eff4fa;color:#36567a;line-height:1}

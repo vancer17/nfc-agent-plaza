@@ -8,7 +8,9 @@ from dotenv import dotenv_values
 
 root = Path(__file__).resolve().parents[2]
 config = {**dotenv_values(root / ".env.local"), **os.environ}
-shop = config.get("B1_REME_SHOP_ID") or config["B1_HOST_SHOP_ID"]
+shop = config.get("B1_REME_SHOP_ID")
+if not shop:
+    raise SystemExit("请显式配置 B1_REME_SHOP_ID 所属门店")
 data = Path(config.get("SHOP_DATA_DIR") or root / ".shop-data").resolve()
 workspace = data / "reme" / hashlib.sha256(shop.encode()).hexdigest()
 workspace.mkdir(parents=True, exist_ok=True, mode=0o700)

@@ -1,4 +1,6 @@
 /** 供应商适配契约。经纬度均用 GCJ-02，第三方原始响应不进入会话。 */
+import { AsyncLocalStorage } from "node:async_hooks";
+import { boundedBody } from "@/server/request";
 import type { B1MapPlace, B1MapPoint, B1MapRoute, B1PlaceDetail } from "@/domain/b1/map-investigation";
 import { haversine } from "../../../../third-party/site-selection/geo";
 
@@ -40,7 +42,15 @@ export function point(lngValue: unknown, latValue: unknown): Coordinates | undef
   if (lng === undefined || lat === undefined || Math.abs(lng) > 180 || Math.abs(lat) > 90) return;
   return { lng, lat };
 }
+/** 仅本次经营诊断调用的传输钩子。并发工具之间隔离，计量方无法读取地图密钥或坐标。 */
+export const mapTransfer = new AsyncLocalStorage<(sent: number, limit: number) => (received: number) => void>();
+/** 单个地图 JSON 的解码后上限，包括无长度或压缩传输。 */
+const responseLimit = 2 * 1024 * 1024;
+
+/** 每个真实出站动作单独预留，未获得完整响应时保留待核对状态。 */
 export async function getJson(url: URL, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  signal?.throwIfAborted();
+  const settle = mapTransfer.getStore()?.(Buffer.byteLength(url.href), responseLimit);
   const timeout = AbortSignal.timeout(8200);
   const response = await fetch(url, {
     cache: "no-store",
@@ -51,8 +61,22 @@ export async function getJson(url: URL, signal?: AbortSignal): Promise<Record<st
       "User-Agent": "NFC-Agent-Plaza-B1/1.0 (merchant map investigation)",
     },
   });
-  if (!response.ok) throw new Error("地图服务暂时未能响应");
-  return object(await response.json());
+  if (!settle) {
+    if (!response.ok) throw new Error("地图服务暂时未能响应");
+    return object(await response.json());
+  }
+  if (!response.body) {
+    settle(0);
+    throw new Error("地图服务没有返回内容");
+  }
+  try {
+    const body = await boundedBody(response, responseLimit);
+    settle(body.length);
+    if (!response.ok) throw new Error("地图服务暂时未能响应");
+    return object(JSON.parse(body.toString("utf8")));
+  } finally {
+    if (!response.bodyUsed) await response.body?.cancel();
+  }
 }
 export function buildUrl(base: string, args: Record<string, string>): URL {
   const url = new URL(base);

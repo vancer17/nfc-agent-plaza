@@ -1,14 +1,20 @@
 /** 部署与 Node 启动共用的私有文件契约。值为原始单行文本，不执行命令或变量替换。 */
 import { lstatSync, readFileSync } from "node:fs";
 
-/** 外部运维输入。仅收集目前有真实业务消费者的凭据。 */
-export const externalKeys = [
+/** 执行进程只接收服务身份和专属模型密钥。 */
+export const workerKeys = ["B1_WORKER_TOKEN", "B1_RESPONSES_API_KEY"];
+
+/** 工作台业务使用的外部凭据。 */
+const businessKeys = [
   "ALIBABA_API_KEY", "B1_BAIDU_MAP_AK", "B1_AMAP_WEB_KEY", "B1_TENCENT_MAP_KEY",
-  "QWENPAW_DATA_API_TOKEN", "B1_VISION_API_KEY", "B2_LLM_API_KEY",
+  "B1_VISION_API_KEY", "B2_LLM_API_KEY",
 ];
 
-/** Web 只获准读取普通服务账号，初始化和数据库口令禁止进入工作台进程。 */
-export const webKeys = [...externalKeys, "A2_LIANJING_USERNAME", "A2_LIANJING_PASSWORD"];
+/** 运维输入只允许已有业务消费者的字段。 */
+export const externalKeys = [...businessKeys, ...workerKeys];
+
+/** 工作台可访问调度身份与普通账号，不能读取执行模型、初始化或数据库口令。 */
+export const webKeys = [...businessKeys, "B1_WORKER_TOKEN", "A2_LIANJING_USERNAME", "A2_LIANJING_PASSWORD"];
 
 /** 根据调用者的字段清单解析单行秘密。对外只报告位置，避免泄露错误行中的值。 */
 export function readSecrets(file: string, allowed: readonly string[]): Record<string, string> {

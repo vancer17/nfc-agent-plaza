@@ -1,100 +1,102 @@
-import {randomUUID} from "node:crypto";
-import {expect,test} from "./fixtures";
+/** B1 业务会话的附件、来源和报告。浏览器模拟授权回执，实际存储权限另由服务端集成测试核验。 */
+import { randomUUID } from "node:crypto";
+import type { WorkspaceItem } from "../src/domain/b1/workspace";
+import { expect, test, type Page, type Route } from "./fixtures";
 
-test("历史原图使用缩略图和行内引用；回答中的图片与文件链接保持 Markdown 位置",async({page})=>{
-  test.setTimeout(100_000);
-  await page.setViewportSize({width:390,height:844});
-  const created=await page.request.post("/api/merchant/shops",{data:{name:"图片验收-"+randomUUID(),category:"restaurant"}});
-  expect(created.status()).toBe(201);
-  const shop=(await created.json()).shop.merchant.id,sessionId=randomUUID(),asOf=new Date().toISOString();
-  const endpoint="/api/merchant/shops/"+shop+"/diagnosis/workspace";
-  function item(title:string,kind:string,mime:string){
-    const id=randomUUID(),base=endpoint+"?"+new URLSearchParams({sessionId,id});
-    return {id,title,kind,mime,size:12288,url:base+"&format=preview",downloadUrl:base+"&format=download"};
-  }
-  const inputs=[1,2,3,4].map(n=>item("店面_0"+n+".jpg","upload","image/jpeg"));
-  const inputLinks=inputs.map(file=>({path:"uploads/"+file.id+".jpg",item:file}));
-  const inputLabels=["门头","酒水架","就餐区","卡座"];
-  const inlineText="照片原件在"+inputLinks.map((r,i)=>"["+inputLabels[i]+"](#artifact:"+r.path+")").join("、")+"。请对照现场。";
-  const labels=["图1 门头现状定位","图2 门头改造版式示意","图3 就餐区伞饰与灯光","图4 前场杂物与卡座","店面装修问题清单"];
-  const paths=[...inputs.map((_,i)=>"data/processed/示意图/装修改造示意图_0"+(i+1)+".png"),"data/processed/店面装修问题清单.csv"];
-  const links=paths.map((path,i)=>({path,item:i<3?item(path.split("/").at(-1)!,"process","image/png"):null}));
-  const index=item("图片索引.csv","result","text/csv");
-  links.push({path:"exports/图片索引.csv",item:index});
-  const gap=(path:string)=>({path,reason:"本轮原生目录未登记此路径"});
-  const manifest=()=>({captured:true,links,gaps:links.filter(link=>!link.item).map(link=>gap(link.path))});
-  const answer="## 示意图\n\n"+labels.slice(0,4).map((label,i)=>"- "+(i===2?"!":"")+"["+label+"](#artifact:"+paths[i]+")").join("\n")
-    +"\n\n["+labels[4]+"](#artifact:"+paths[4]+")\n\n## 交付清单\n\n[图片索引](#artifact:exports/图片索引.csv)";
-  const meta={id:sessionId,title:"门店装修诊断",period:"week",asOf,updatedAt:asOf,kind:"diagnosis",status:"done"};
-  await page.route("**/diagnosis/chat/history**",route=>{
-    const detail=new URL(route.request().url()).searchParams.has("sessionId");
-    return route.fulfill({json:detail?{session:{...meta,turns:[
-      {question:"请看看门店",answer:inlineText,turnId:"source-photos",progress:[],workspaceFileIds:inputs.map(i=>i.id)},
-      {question:"给一些改造示意",answer,turnId:"result-photos",progress:[]}]}}:{sessions:[meta]}});
-  });
-  await page.route("**/diagnosis/chat/report?**",route=>route.fulfill({json:{report:null}}));
-  const retried:string[]=[];
-  await page.route("**/diagnosis/workspace**",route=>{
-    const q=new URL(route.request().url()).searchParams;
-    if(route.request().method()==="PATCH"){
-      const path=route.request().postDataJSON().path;retried.push(path);
-      if(path===paths[3])links[3].item=item("装修改造示意图_04.png","process","image/png");
-      return route.fulfill({json:manifest()});
+test("无模型时仍可回看业务附件、原件与报告，旧续传键与正文路径不发起请求",
+  /** 用隔离商户的历史回执核验手机和桌面上的原图浏览、选择来源、报告预览和刷新。 */
+  async ({ page }: { page: Page }): Promise<void> => {
+    test.setTimeout(100_000);
+    const created = await page.request.post("/api/merchant/shops", { data: { name: "南街门店-" + randomUUID().slice(0, 4), category: "restaurant" } });
+    expect(created.status()).toBe(201);
+    const shop: string = (await created.json()).shop.merchant.id;
+    const sessionId = randomUUID(), turnId = randomUUID(), asOf = new Date().toISOString();
+    const base = "/api/merchant/shops/" + shop + "/diagnosis";
+    const files: Pick<WorkspaceItem, "id" | "title" | "kind" | "mime" | "url" | "downloadUrl">[] = [];
+    for (let i = 1; i <= 4; i++) {
+      const id = randomUUID(), url = base + "/workspace?" + new URLSearchParams({ sessionId, id });
+      files.push({ id, title: "店面_0" + i + ".png", kind: "upload", mime: "image/png",
+        url: url + "&format=preview", downloadUrl: url + "&format=download" });
     }
-    if(q.get("format")==="preview"&&q.get("id")===index.id)return route.fulfill({contentType:"text/plain; charset=utf-8",body:"照片名称,拍摄位置\n店面_01,门头"});
-    if(q.get("format")==="preview")return route.fulfill({contentType:"image/png",
-      body:Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAwAAAAJCAIAAACJ2loDAAAAGElEQVR4nGOUnLqMgRBgIqhiVBEDAwMDAMQgAWYKFMahAAAAAElFTkSuQmCC","base64")});
-    if(q.get("view")==="input-files")return route.fulfill({json:{items:inputs}});
-    if(q.get("view")==="turn-media")return route.fulfill({json:q.get("turnId")==="source-photos"?{captured:true,links:inputLinks,gaps:[]}:manifest()});
-    return route.fulfill({json:{items:[]}});
-  });
-  await page.goto("/agents/operation-diagnosis?"+new URLSearchParams({shop,sessionId,asOf,period:"week"}));
-  const original=page.getByLabel("本条消息的附件"),source=page.locator("#b1-turn-source-photos"),final=page.locator("#b1-turn-result-photos");
-  const thumb=original.locator("button[data-photo]");
-  await expect(thumb).toHaveCount(4);
-  const geometry=await original.evaluate(el=>{const tiles=Array.from(el.querySelectorAll("button[data-photo]")).map(x=>x.getBoundingClientRect());
-    return {first:tiles[0].width,lastTop:tiles.at(-1)!.top,firstTop:tiles[0].top,bottom:el.getBoundingClientRect().bottom};});
-  expect(geometry.first).toBeLessThanOrEqual(66);expect(geometry.lastTop).toBeCloseTo(geometry.firstTop,0);
-  const bubble=await source.getByText("请看看门店",{exact:true}).boundingBox();
-  expect(bubble!.y).toBeGreaterThanOrEqual(geometry.bottom-1);
-  const text=source.locator("p").filter({hasText:"照片原件在"});
-  await expect(text).toHaveText("照片原件在门头、酒水架、就餐区、卡座。请对照现场。");
-  await expect(text.locator("img")).toHaveCount(0);
-  const dialog=page.getByRole("dialog",{name:"图片查看器"});
-  await thumb.first().click();
-  await expect(dialog.getByText("用户原图 · 1 / 4")).toBeVisible();
-  await dialog.getByRole("button",{name:"下一张"}).click();
-  await expect(dialog.getByRole("img",{name:"店面_02.jpg"})).toBeVisible();
-  await dialog.getByRole("button",{name:"放大图片"}).click();
-  await expect(dialog.getByRole("button",{name:"适应屏幕"})).toHaveAttribute("aria-pressed","true");
-  await page.keyboard.press("Escape");
-  const sourceRef=text.getByRole("button",{name:"查看原图：就餐区"});
-  await sourceRef.click();
-  await expect(dialog.getByRole("link",{name:"下载图片"})).toHaveAttribute("href",inputs[2].downloadUrl);
-  await page.keyboard.press("Escape");
-  await expect(sourceRef).toBeFocused();
-  await expect(final.getByRole("figure",{name:"回答展示图"})).toHaveCount(0);
-  await expect(final.locator("ul > li")).toHaveCount(4);
-  const current=final.getByRole("button",{name:"查看图片："+labels[1]});
-  await current.click();
-  await expect(dialog.getByRole("link",{name:"下载图片"})).toHaveAttribute("href",links[1].item!.downloadUrl);
-  await page.keyboard.press("ArrowRight");
-  await expect(dialog.getByRole("link",{name:"下载图片"})).toHaveAttribute("href",links[2].item!.downloadUrl);
-  await page.keyboard.press("Escape");
-  await final.getByRole("button",{name:"重新核对 "+labels[4]}).click();
-  await expect.poll(()=>retried).toEqual([paths[4]]);
-  await final.getByRole("button",{name:"重新核对 "+labels[3]}).click();
-  await expect.poll(()=>retried).toEqual([paths[4],paths[3]]);
-  await expect(final.getByRole("button",{name:"查看图片："+labels[3]})).toBeVisible();
-  const delivery=final.getByRole("link",{name:"图片索引",exact:true});
-  await expect(delivery).toHaveAttribute("href",index.url);await delivery.click();
-  const preview=page.getByRole("dialog",{name:"文件预览"});
-  await expect(preview.frameLocator("iframe").locator("body")).toContainText("店面_01,门头");
-  await expect(preview.getByRole("link",{name:"下载 图片索引.csv"})).toHaveAttribute("href",index.downloadUrl);
-  await preview.getByRole("button",{name:"关闭文件预览"}).click();
-  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);
-  await page.reload();
-  await expect(thumb).toHaveCount(4);
-  await expect(final.locator("ul > li")).toHaveCount(4);
-  await expect(final.getByRole("button",{name:"查看图片："+labels[3]})).toBeVisible();
-});
+    const meta = { id: sessionId, title: "门店现场分析", period: "week", asOf, updatedAt: asOf, kind: "diagnosis", status: "done" };
+    const turn = {
+      runId: randomUUID(), turnId, requestId: randomUUID(), evidenceScope: "store", question: "请看一下门头照片。", progress: [],
+      workspaceFileIds: files.map(
+        /** 本轮只绑定经营者实际选择的文件。 */
+        (file: { id: string }): string => file.id,
+      ),
+      answer: "请核对入口招牌。参考[历史图片](#artifact:uploads/store.png)。",
+      report: { title: "门店现场报告", html: true, excel: false, version: 1, artifactId: randomUUID() },
+      sources: [{ id: files[0].id, fileId: files[0].id, name: "入口照片", summary: "已核对商家上传的门头原图。",
+        stage: "cited", fileName: files[0].title, version: 1 }],
+    };
+    const retired = "b1:run:v1:" + shop + ":" + sessionId;
+    await page.addInitScript(
+      /** 始终只能恢复业务编号，不能执行旧协议的待提交正文。 */
+      (key: string): void => sessionStorage.setItem(key, JSON.stringify({ requestId: "old", payload: "请再次发送" })), retired,
+    );
+    const unexpected: string[] = [];
+    await page.route("**/diagnosis/**",
+      /** 只提供会话、上传附件及指定轮次的报告，记录任何意外提交或旧目录访问。 */
+      async (route: Route): Promise<void> => {
+        const request = route.request(), url = new URL(request.url()), query = url.searchParams;
+        if (request.method() === "GET") {
+          if (url.pathname === base + "/chat/history") {
+            return route.fulfill({ json: query.has("sessionId") ? { session: { ...meta, turns: [turn] } } : { sessions: [meta] } });
+          }
+          if (url.pathname === base + "/workspace" && query.get("sessionId") === sessionId) {
+            if (query.get("view") === "input-files") return route.fulfill({ json: { items: files } });
+            if (query.get("format") === "preview" && turn.workspaceFileIds.includes(query.get("id") ?? "")) {
+              return route.fulfill({ contentType: "image/png",
+                body: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAwAAAAJCAIAAACJ2loDAAAAGElEQVR4nGOUnLqMgRBgIqhiVBEDAwMDAMQgAWYKFMahAAAAAElFTkSuQmCC", "base64") });
+            }
+          }
+          if (url.pathname === base + "/chat/report" && query.get("sessionId") === sessionId &&
+              query.get("turnId") === turnId && query.get("format") === "html") {
+            return route.fulfill({ contentType: "text/html; charset=utf-8", body: "<h1>门店现场报告</h1><p>请核对入口招牌。</p>" });
+          }
+        }
+        unexpected.push(request.method() + " " + url.pathname);
+        return route.abort();
+      },
+    );
+    await page.goto("/agents/operation-diagnosis?" + new URLSearchParams({ shop, sessionId, asOf, period: "week" }));
+    const original = page.getByLabel("本条消息的附件"), thumb = original.locator("button[data-photo]");
+    await expect(thumb).toHaveCount(4);
+    if (process.env.PLAYWRIGHT_EXTERNAL_SERVER !== "1") {
+      await expect(page.getByRole("textbox", { name: "想分析的经营问题" })).toBeDisabled();
+    }
+    const first = await thumb.first().boundingBox(), last = await thumb.last().boundingBox();
+    expect(first?.width).toBeLessThanOrEqual(66);
+    expect(last?.y).toBeCloseTo(first?.y ?? -1, 0);
+    await expect(page.getByText("历史图片", { exact: true })).toBeVisible();
+    await expect(page.getByRole("link", { name: "历史图片" })).toHaveCount(0);
+    await thumb.first().click();
+    const dialog = page.getByRole("dialog", { name: "图片查看器" });
+    await expect(dialog.getByText("用户原图 · 1 / 4")).toBeVisible();
+    await dialog.getByRole("button", { name: "下一张" }).click();
+    await expect(dialog.getByRole("img", { name: files[1].title })).toBeVisible();
+    await dialog.getByRole("button", { name: "放大图片" }).click();
+    await expect(dialog.getByRole("button", { name: "适应屏幕" })).toHaveAttribute("aria-pressed", "true");
+    await page.keyboard.press("ArrowRight");
+    await expect(dialog.getByRole("link", { name: "下载图片" })).toHaveAttribute("href", files[2].downloadUrl);
+    await page.keyboard.press("Escape");
+    await expect(thumb.first()).toBeFocused();
+    await page.getByText("查看本轮依据（1）").click();
+    await expect(page.getByRole("link", { name: "预览原件" })).toHaveAttribute("href", files[0].url);
+    await expect(page.getByRole("link", { name: "下载原件" })).toHaveAttribute("href", files[0].downloadUrl);
+    await page.getByRole("button", { name: "查看图文报告：门店现场报告" }).click();
+    await expect(page.frameLocator("iframe[title='门店现场报告']").getByRole("heading")).toHaveText("门店现场报告");
+    expect(await page.evaluate(
+      /** 手机和桌面均不能横向撑破视口。 */
+      (): boolean => document.documentElement.scrollWidth <= window.innerWidth,
+    )).toBe(true);
+    await page.reload();
+    await expect(thumb).toHaveCount(4);
+    expect(await page.evaluate(
+      /** 刷新不重放实验会话的请求。 */
+      (key: string): string | null => sessionStorage.getItem(key), retired,
+    )).toBeNull();
+    expect(unexpected).toEqual([]);
+  },
+);

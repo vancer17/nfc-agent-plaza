@@ -3,8 +3,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { B2GenerationResult, B2Task } from "@/domain/b2/schema";
+import { afterEach, beforeEach, expect, it, vi, type Mock } from "vitest";
+import type { B2Task } from "@/domain/b2/schema";
 import { GET as workspace } from "@/app/api/b2/workspace/route";
 import { POST as create } from "@/app/api/b2/tasks/route";
 import { POST as review } from "@/app/api/b2/review/route";
@@ -14,12 +14,15 @@ import { PUT as preferences } from "@/app/api/b2/preferences/route";
 import { recordVisit } from "@/server/shops/activity";
 import { reviewReady } from "../../../test/fixtures/review";
 
-import { createShop, saveShop } from "@/server/shops/store";
+import { createShop, requireOwnedShop, saveShop } from "@/server/shops/store";
 import { RequestError } from "@/server/request";
+import type { B2GenerationInput } from "./context";
+import { b2DeliverySchema, type B2Delivery } from "./delivery";
+import { B2GenerationError, type generateB2Reply } from "./generate";
 
 vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
 
-const generate = vi.hoisted(() => vi.fn());
+const generate = vi.hoisted(/** 保留真实生成器的输入和返回契约。 */ (): Mock<typeof generateB2Reply> => vi.fn<typeof generateB2Reply>());
 vi.mock("@/server/b2/generate", async original => ({
   ...(await original<typeof import("@/server/b2/generate")>()), generateB2Reply: generate,
 }));
@@ -38,12 +41,10 @@ function request(path: string, body?: unknown, headers: HeadersInit = { cookie }
   });
 }
 
-const output: B2GenerationResult = {
-  message: "已根据原文起草；等待原因尚未核实。",
+const output = b2DeliverySchema.parse({
+  canDeliver: true, needsHuman: false,
   draft: "很抱歉让您等了这么久，也谢谢您对菜品口味的认可。",
-  analysis: { summary: "口味认可与等待投诉。", topics: [], usedSources: ["顾客原文"], missingFacts: ["等待原因"], suggestedActions: [], needsHuman: false },
-  questions: [],
-};
+});
 
 beforeEach(async () => {
   vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
@@ -76,37 +77,76 @@ it("工作区、详情及偏好接口返回无缓存经营数据，新设备仍�
   expect(await saved.json()).toMatchObject({ preferences: { version: 1, voice: "自然" } });
 });
 
-it("跨站、范围外任务与损坏输入在模型调用前拒绝", async () => {
-  const body = { revision: task.revision, message: "起草回复" };
+it("跨站、范围外任务与损坏输入在模型调用前拒绝", /** 非法组合不得受理或修改已存任务。 */ async (): Promise<void> => {
+  const body = { action: "revise", revision: task.revision, message: "起草回复" };
   expect((await send(request("/tasks/" + task.id + "/messages", body, { cookie, origin: "https://other.test" }), context())).status).toBe(403);
   vi.stubEnv("DEMO_MERCHANT_OWNER", "outside-demo");
   expect((await send(request("/tasks/" + task.id + "/messages", body, {}), context())).status).toBe(404);
   expect((await send(request("/tasks/" + task.id + "/messages", body, { cookie: "shop_manager=" + "b".repeat(64) }), context())).status).toBe(404);
   vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
-  expect((await send(request("/tasks/" + task.id + "/messages", { ...body, unauthorized: true }), context())).status).toBe(422);
+  const path = "/tasks/" + task.id + "/messages";
+  for (const invalid of [
+    { ...body, unauthorized: true }, { ...body, action: "draft" }, { ...body, shortcut: "shorten" },
+    { ...body, action: "retry", requestId: randomUUID() }, { ...body, messageId: randomUUID() },
+    { ...body, message: " " }, { ...body, message: "评".repeat(4001) },
+  ]) {
+    const rejected = await send(request(path, invalid), context());
+    expect(rejected.status).toBe(422);
+    expect(await rejected.json()).not.toHaveProperty("task");
+  }
+  const shortcut = { action: "revise", shortcut: "rephrase", revision: task.revision };
+  expect((await send(request(path, shortcut), context())).status).toBe(409);
+  expect((await (await detail(request("/tasks/" + task.id), context())).json()).task).toEqual(task);
   expect(generate).not.toHaveBeenCalled();
 });
 
-it("模型调用期间用户消息已可恢复，并发请求不会重复运行；完成结果可重新读取", async () => {
-  let started!: () => void;
-  const entered = new Promise<void>(resolve => { started = resolve; });
-  let complete!: (result: B2GenerationResult) => void;
-  generate.mockImplementationOnce(() => { started(); return new Promise<B2GenerationResult>(resolve => { complete = resolve; }); });
+it("升级前的起草按钮不写入消息，旧重试不能猜测请求，新商家原话即使相同也保留",
+  /** 仅在 HTTP 入口兼容旧客户端，仓储和回执使用统一的请求契约。 */
+  async (): Promise<void> => {
+    const path = "/tasks/" + task.id + "/messages";
+    const message = "请根据这条评价直接写一段自然、可使用的商家回复。已有信息足够回应的部分先完整写好，不需要补充原因或处理记录。";
+    generate.mockRejectedValueOnce(new RequestError(503, "请稍后重试。"));
+    const first = await send(request(path, { revision: task.revision, message }), context());
+    const { task: failed }: { task: B2Task } = await first.json();
+    expect(failed.request?.action).toBe("draft");
+    expect(failed.messages).toMatchObject([{ role: "assistant", kind: "error" }]);
+    const legacyRetry = "请重试上一条尚未完成的回复请求，沿用已有资料和当前草稿。";
+    expect((await send(request(path, { revision: failed.revision, message: legacyRetry }), context())).status).toBe(422);
+    generate.mockRejectedValueOnce(new B2GenerationError("cancelled"));
+    const next = await send(request(path, { action: "revise", revision: failed.revision, message }), context());
+    expect(next.status).toBe(499);
+    expect(await next.json()).toMatchObject({ task: {
+      request: null, run: null, runError: null,
+      messages: [{ role: "assistant" }, { role: "user", source: "merchant", content: message }],
+    } });
+    expect(generate).toHaveBeenCalledTimes(2);
+  });
+
+it("模型调用期间用户消息已可恢复，并发请求不会重复运行，完成结果可重新读取", /** 核对调用边界和成功回执。 */ async (): Promise<void> => {
+  const entered = Promise.withResolvers<void>();
+  const complete = Promise.withResolvers<B2Delivery>();
+  generate.mockImplementationOnce(/** 暂停交付以检验并发归属。 */ (): Promise<B2Delivery> => {
+    entered.resolve();
+    return complete.promise;
+  });
   const pending = send(request("/tasks/" + task.id + "/messages", { revision: task.revision, message: "帮我回复，不要套话。" }), context());
-  await entered;
+  await entered.promise;
   const running: B2Task = (await (await detail(request("/tasks/" + task.id), context())).json()).task;
   expect(running.run).not.toBeNull();
   expect(running.messages[0].content).toBe("帮我回复，不要套话。");
   expect((await send(request("/tasks/" + task.id + "/messages", { revision: running.revision, message: "重复请求" }), context())).status).toBe(409);
-  complete(output);
+  complete.resolve(output);
   const response = await pending;
   expect(response.status).toBe(200);
   const finished: B2Task = (await response.json()).task;
-  expect(finished).toMatchObject({ run: null, draft: output.draft, draftVersion: 1, approvedVersion: null });
+  expect(finished).toMatchObject({ run: null, draft: output.draft, draftVersion: 1, approvedVersion: null, analysis: null, questions: [], replyNote: "" });
   expect(generate).toHaveBeenCalledTimes(1);
-  const input = generate.mock.calls[0][0];
-  expect(input.shop.merchant.id).toBe(shopId);
-  expect(input.task.messages).toHaveLength(1);
+  const input: B2GenerationInput = generate.mock.calls[0][0];
+  expect(input).not.toHaveProperty("shop");
+  expect(input).not.toHaveProperty("task");
+  expect(input).not.toHaveProperty("verifyStore");
+  expect(input.materials.merchantConversation).toMatchObject({ currentInput: "帮我回复，不要套话。", history: [] });
+  expect(/** 已交付不能继续查询。 */ (): void => { input.readStore({ fields: ["hours"] }); }).toThrow(/更新/);
   expect((await (await detail(request("/tasks/" + task.id), context())).json()).task.draft).toBe(output.draft);
   const copied = await patch(request("/tasks/" + task.id, { action: "copied", revision: finished.revision, draftVersion: finished.draftVersion }), context());
   expect(copied.status).toBe(200);
@@ -128,24 +168,54 @@ it("失败接口保留用户补充和已有草稿，原始供应商异常不会�
   expect(body.task.run).toBeNull();
 });
 
-it("可展示的超时状态保持准确HTTP码，取消后的结果不覆盖人工编辑", async () => {
+it("营业时间在审校结束后变化，最终提交仍拒绝基于旧时间的回复",
+  /** 模拟生成器已完成最后一次检查，另一连接恰在写回前修改本轮使用的资料。 */
+  async (): Promise<void> => {
+    const store = requireOwnedShop(owner, shopId);
+    generate.mockImplementationOnce(
+      /** 通过实际上下文查询，将变更放在末次检查和正式写回之间。 */
+      async (input: B2GenerationInput): Promise<B2Delivery> => {
+        input.readStore({ fields: ["hours"] });
+        expect(input.isActive()).toBe(true);
+        saveShop(owner, shopId, { ...store, merchant: { ...store.merchant, businessHours: "全天营业" } });
+        return output;
+      },
+    );
+    const response = await send(request("/tasks/" + task.id + "/messages", { action: "draft", revision: task.revision }), context());
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      task: { draft: "", draftVersion: 0, run: null, request: { action: "draft" }, runError: expect.stringContaining("门店资料") },
+    });
+  });
+
+it("超时返回原请求，重试时拒绝过期和重复提交，迟到结果不覆盖人工编辑", /** 暂停模型调用以核验真实在途版本。 */ async (): Promise<void> => {
+  const path = "/tasks/" + task.id + "/messages";
   generate.mockRejectedValueOnce(new RequestError(504, "本次生成超时，请重试。"));
-  const failed = await send(request("/tasks/" + task.id + "/messages", { revision: task.revision, message: "生成回复。" }), context());
+  const failed = await send(request(path, { action: "draft", revision: task.revision }), context());
   expect(failed.status).toBe(504);
-  task = (await failed.json()).task as B2Task;
-  let started!: () => void;
-  const entered = new Promise<void>(resolve => { started = resolve; });
-  let complete!: (result: B2GenerationResult) => void;
-  generate.mockImplementationOnce(() => { started(); return new Promise<B2GenerationResult>(resolve => { complete = resolve; }); });
-  const pending = send(request("/tasks/" + task.id + "/messages", { revision: task.revision, message: "再试一次。" }), context());
-  await entered;
+  const { task: previous }: { task: B2Task } = await failed.json();
+  const retry = { action: "retry", revision: previous.revision, requestId: previous.request?.id };
+  expect((await send(request(path, { ...retry, revision: task.revision }), context())).status).toBe(409);
+  const entered = Promise.withResolvers<void>();
+  const complete = Promise.withResolvers<B2Delivery>();
+  generate.mockImplementationOnce(/** 等人工编辑后才交付。 */ (): Promise<B2Delivery> => {
+    entered.resolve();
+    return complete.promise;
+  });
+  const pending = send(request(path, retry), context());
+  await entered.promise;
   const running: B2Task = (await (await detail(request("/tasks/" + task.id), context())).json()).task;
+  expect(running.request).toEqual(previous.request);
+  expect((await send(request(path, { ...retry, revision: running.revision }), context())).status).toBe(409);
   const edited = await patch(request("/tasks/" + task.id, { action: "save_draft", revision: running.revision, draft: "商家的最新编辑。" }), context());
   expect(edited.status).toBe(200);
-  complete(output);
+  complete.resolve(output);
   const late = await pending;
   expect(late.status).toBe(409);
-  expect((await late.json()).task.draft).toBe("商家的最新编辑。");
+  const { task: current }: { task: B2Task } = await late.json();
+  expect(current).toMatchObject({ draft: "商家的最新编辑。", request: null, run: null });
+  expect((await send(request(path, { ...retry, revision: current.revision }), context())).status).toBe(409);
+  expect(generate).toHaveBeenCalledTimes(2);
 });
 
 it("真实接口拒绝场景预演、旧确认写入和无效分页，不生成虚构任务",
@@ -163,10 +233,12 @@ it("真实接口拒绝场景预演、旧确认写入和无效分页，不生成�
     expect(generate).not.toHaveBeenCalled();
   });
 
-it("审核接口核验经营范围、请求来源与两种版本，撤销后保留完整稿件且不会发起生成",
-  /** 真实审核在服务端分流至历史页，审核决定不构成回复或解决。 */ async (): Promise<void> => {
-    const saved = await patch(request("/tasks/" + task.id,
-      { action: "save_draft", revision: task.revision, draft: "抱歉让您久等了。" }), context());
+it("审核接口按来源与版本复核，手写稿可逐条采用但不能伪造批量资格",
+  /** 不接受客户端声明的审校版本。逐条决定、进入历史和撤销都不触发生成。 */ async (): Promise<void> => {
+    const edit = { action: "save_draft", revision: task.revision, draft: "抱歉让您久等了。" };
+    const reviewedDraft = { revision: task.revision + 1, draftVersion: 1, fields: [] };
+    expect((await patch(request("/tasks/" + task.id, { ...edit, reviewedDraft }), context())).status).toBe(422);
+    const saved = await patch(request("/tasks/" + task.id, edit), context());
     const { task: current }: { task: B2Task } = await saved.json();
     const item = { id: current.id, revision: current.revision, draftVersion: current.draftVersion };
     const body = { shopId, action: "adopt", scope: "batch", items: [item] };
@@ -177,13 +249,18 @@ it("审核接口核验经营范围、请求来源与两种版本，撤销后保�
     vi.stubEnv("DEMO_MERCHANT_OWNER", "unrelated");
     expect((await review(request("/review", body))).status).toBe(404);
     vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
-    const accepted = await review(request("/review", body));
+    const forged = { ...item, reviewedDraft: { revision: item.revision, draftVersion: item.draftVersion, fields: [] } };
+    expect((await review(request("/review", { ...body, items: [forged] }))).status).toBe(422);
+    expect((await review(request("/review", body))).status).toBe(409);
+    expect((await review(request("/review", { ...body, action: "skip" }))).status).toBe(409);
+    const single = { ...body, scope: "single" };
+    const accepted = await review(request("/review", single));
     expect(accepted.status).toBe(200);
     expect(accepted.headers.get("cache-control")).toContain("no-store");
     const { tasks }: { tasks: B2Task[] } = await accepted.json();
     expect(tasks).toMatchObject([{ decision: { kind: "adopt", draft: current.draft, draftVersion: current.draftVersion },
       handlingStatus: "pending", manuallyRepliedAt: null, automation: null }]);
-    expect((await review(request("/review", body))).status).toBe(409);
+    expect((await review(request("/review", single))).status).toBe(409);
     expect(await (await workspace(request("/workspace?shop=" + shopId + "&tab=pending"))).json()).toMatchObject({
       feedbacks: [], tasks: [], total: 0, historyCount: 1, pendingCount: 0,
     });

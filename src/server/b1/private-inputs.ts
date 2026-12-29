@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { withShopDb } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
 import type { B1Input, B1SavedWindow, B1View } from "@/domain/b1/diagnosis";
-import type { B1Evidence } from "@/domain/b1/evidence";
+import { beijingOffsetMs, type B1Evidence } from "@/domain/b1/evidence";
 
 function prepare(db: DatabaseSync): void {
   db.exec(`CREATE TABLE IF NOT EXISTS b1_inputs (
@@ -64,40 +64,15 @@ export function saveB1Input(evidence: B1Evidence, input: B1Input): B1Input {
 
 /** 模型调用才占用 B1 演示预算，上海自然日内原子计次。 */
 export function reserveB1Generation(): boolean {
-  const day = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
-  return withShopDb(db => {
-    db.exec("CREATE TABLE IF NOT EXISTS b1_model_usage (day TEXT PRIMARY KEY, used INTEGER NOT NULL)");
-    return Number(db.prepare(`INSERT INTO b1_model_usage(day,used) VALUES(?,1)
-      ON CONFLICT(day) DO UPDATE SET used=used+1 WHERE used<200`).run(day).changes) === 1;
-  });
+  return withShopDb(reserveGenerationIn);
 }
 
-export interface PendingB1Question {
-  callId: string;
-  topic: "staffing" | "cash" | "location";
-  text: string;
-  reason: string;
-}
-
-/** 保存模型实际发出的非执行型工具调用，响应跨 HTTP 请求时可关联到同一授权门店和时间窗。 */
-export function rememberB1Question(evidence: B1Evidence, question: PendingB1Question) {
-  withShopDb(db => {
-    db.exec(`CREATE TABLE IF NOT EXISTS b1_questions (id TEXT PRIMARY KEY, shop TEXT NOT NULL REFERENCES shops(id),
-      window TEXT NOT NULL, data TEXT NOT NULL, created INTEGER NOT NULL)`);
-    db.prepare("DELETE FROM b1_questions WHERE created < ?").run(Date.now() - 7 * 86400_000);
-    db.prepare("INSERT INTO b1_questions(id,shop,window,data,created) VALUES(?,?,?,?,?)")
-      .run(question.callId, evidence.shopId, windowKey(evidence), JSON.stringify(question), Date.now());
-  });
-}
-
-export function readB1Question(evidence: B1Evidence, callId: string): PendingB1Question {
-  return withShopDb(db => {
-    const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='b1_questions'").get();
-    const row = exists && db.prepare("SELECT data FROM b1_questions WHERE id=? AND shop=? AND window=? AND created>=?")
-      .get(callId, evidence.shopId, windowKey(evidence), Date.now() - 7 * 86400_000);
-    if (!row) throw new ShopError(409,"此追问对应的门店或周期已更改，请重新开始诊断。");
-    return JSON.parse(String(row.data)) as PendingB1Question;
-  });
+/** 在当前写事务内占用一次同库模型预算，派发检查点失败时一并回滚。 */
+export function reserveGenerationIn(db: DatabaseSync): boolean {
+  const day = new Date(Date.now() + beijingOffsetMs).toISOString().slice(0, 10);
+  db.exec("CREATE TABLE IF NOT EXISTS b1_model_usage (day TEXT PRIMARY KEY, used INTEGER NOT NULL)");
+  return Number(db.prepare(`INSERT INTO b1_model_usage(day,used) VALUES(?,1)
+    ON CONFLICT(day) DO UPDATE SET used=used+1 WHERE used<200`).run(day).changes) === 1;
 }
 
 /** 清除保存的店址和坐标，只保留版本戳，防止旧标签页误删后来重新登记的地址。 */

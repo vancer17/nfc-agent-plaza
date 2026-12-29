@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import unittest
@@ -23,6 +24,7 @@ class ConfigurationTests(unittest.TestCase):
         self.root = Path(__file__).resolve().parents[3]
         self.config = self.base / "plaza.yaml"
         self.config.write_bytes((self.root / "deploy/config/plaza.example.yaml").read_bytes())
+        self.b1 = self.base / "b1.yaml"
         self.secrets = self.base / "plaza.env"
         self.output = self.base / "generated"
         self.private = self.base / "private"
@@ -35,12 +37,18 @@ class ConfigurationTests(unittest.TestCase):
         self.secrets.write_text(body, encoding="utf-8")
         self.secrets.chmod(0o600)
 
-    def configure(self, *flags: str, error: str | None = None) -> None:
+    def write_b1(self, policy: dict) -> None:
+        """模拟仅供部署器读取的经营诊断文件。"""
+        self.b1.write_text(yaml.safe_dump(policy), encoding="utf-8")
+        self.b1.chmod(0o600)
+
+    def configure(self, *flags: str, error: str | None = None, cwd: Path | None = None) -> str:
         """执行离线命令并检查退出码与脱敏诊断，不在断言失败时打印凭据全文。"""
-        self.assertNotIn("--online", flags)
+        # 只有注入离线目录替身才允许演练联机路径，禁止发送测试凭据。
+        preload = ["--import", str(self.base / "catalog.mjs")] if "--online" in flags else []
         result = subprocess.run(
-            ["node", "scripts/deploy/configure.mts", *flags],
-            cwd=self.root,
+            ["node", *preload, str(self.root / "scripts/deploy/configure.mts"), *flags],
+            cwd=cwd or self.root,
             env={
                 "PATH": os.environ["PATH"],
                 "HOME": str(self.base),
@@ -61,6 +69,7 @@ class ConfigurationTests(unittest.TestCase):
         else:
             self.assertEqual(result.returncode, 1)
             self.assertIn(error, result.stderr)
+        return logs
 
     def read_env(self, path: Path) -> dict[str, str]:
         """按原始单行格式读取实际产物，重复字段不能被字典静默覆盖。"""
@@ -80,7 +89,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assert_no_outputs()
         self.configure()
         self.assertEqual({p.name for p in self.output.iterdir()}, {
-            "web.env", "postgres.env", "lianjing-server.env", "lianjing-init.env",
+            "web.env", "web.yaml", "postgres.env", "lianjing-server.env", "lianjing-init.env",
             "lianjing-check.env", "lianjing.json",
         })
         for directory in (self.output, self.private):
@@ -108,7 +117,7 @@ class ConfigurationTests(unittest.TestCase):
         """核验数据库、工作台、连镜初始化和普通账号检查分别收到的字段与凭据。"""
         marker = self.base / "shell-was-executed"
         token = f"synthetic-private-token=$(touch {marker})#literal"
-        self.write_secrets(f"ALIBABA_API_KEY={self.key}\nQWENPAW_DATA_API_TOKEN={token}\n")
+        self.write_secrets(f"ALIBABA_API_KEY={self.key}\nB1_TENCENT_MAP_KEY={token}\n")
         self.configure()
         self.assertFalse(marker.exists())
         stored = self.read_env(self.credentials)
@@ -119,7 +128,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assertTrue(app["A2_LIANJING_USERNAME"])
         self.assertTrue(app["A2_LIANJING_PASSWORD"] == stored["A2_LIANJING_PASSWORD"])
         web = self.read_env(self.output / "web.env")
-        self.assertTrue(web == {**app, "ALIBABA_API_KEY": self.key, "QWENPAW_DATA_API_TOKEN": token})
+        self.assertTrue(web == {**app, "ALIBABA_API_KEY": self.key, "B1_TENCENT_MAP_KEY": token})
         init = self.read_env(self.output / "lianjing-init.env")
         admin = init.pop("A2_LIANJING_ADMIN_USERNAME")
         self.assertTrue(admin and admin != app["A2_LIANJING_USERNAME"])
@@ -137,6 +146,81 @@ class ConfigurationTests(unittest.TestCase):
         models = (self.output / "lianjing.json").read_text(encoding="utf-8")
         self.assertTrue(json.loads(models)["videoModel"])
         self.assertFalse(any(value in models for value in (*stored.values(), self.key, token)))
+
+    def test_execution_credentials_and_disable(self) -> None:
+        """启用前检查独立凭据与受信端点，关闭后工作台和旧派生文件均不再留有调度授权。"""
+        original = self.config.read_bytes()
+        execution = {"baseUrl": "https://example.org/v1", "model": "probe"}
+        self.write_b1({"b1": {"execution": execution, "remePort": 2380}, "ai": {"b1": {"model": "report"}}})
+        self.configure("--check", error="profile")
+        self.configure("--check", "--b1", error="B1_WORKER_TOKEN")
+        token = "d" * 64
+        base = f"ALIBABA_API_KEY={self.key}\nB1_WORKER_TOKEN={token}\n"
+        self.write_secrets(base)
+        self.configure("--b1", error="B1_RESPONSES_API_KEY")
+        self.write_secrets(base + f"B1_RESPONSES_API_KEY={token}\n")
+        self.configure("--b1", error="独立生成")
+        self.write_secrets(base + f"B1_RESPONSES_API_KEY={self.key}\n")
+        self.configure("--b1", error="百炼地址")
+        self.write_secrets(base + "B1_RESPONSES_API_KEY=synthetic-private-execution\n")
+        self.configure("--check", "--b1")
+        self.assert_no_outputs()
+        self.configure("--b1")
+        worker = self.output / "b1-worker.env"
+        settings = self.output / "b1-worker.json"
+        self.assertEqual(stat.S_IMODE(worker.stat().st_mode), 0o600)
+        self.assertEqual(json.loads(settings.read_bytes()), {**execution, "concurrency": 2})
+        snapshot = self.output / "web.yaml"
+        rendered = yaml.safe_load(snapshot.read_bytes())
+        self.assertEqual(rendered["b1"]["execution"], json.loads(settings.read_bytes()))
+        self.assertEqual(rendered["b1"]["remePort"], 2380)
+        self.assertEqual(rendered["ai"]["b1"], {"model": "report"})
+        self.assertEqual(rendered["ai"]["b1Vision"], yaml.safe_load(original)["ai"]["b1Vision"])
+        self.assertEqual(self.config.read_bytes(), original)
+        self.assertTrue(self.read_env(worker) == {
+            "B1_WORKER_TOKEN": token, "B1_RESPONSES_API_KEY": "synthetic-private-execution",
+        })
+        web = self.read_env(self.output / "web.env")
+        self.assertNotIn("B1_RESPONSES_API_KEY", web)
+        self.assertTrue(web["B1_WORKER_TOKEN"] == token)
+        self.b1.unlink()
+        self.configure("--b1", error="profile")
+        self.configure()
+        self.assertEqual(worker.read_bytes(), b"")
+        self.assertEqual(json.loads(settings.read_bytes()), {})
+        self.assertEqual(yaml.safe_load(snapshot.read_bytes())["b1"], {})
+        self.assertEqual(yaml.safe_load(snapshot.read_bytes())["ai"]["b1"], {})
+        self.assertNotIn("B1_WORKER_TOKEN", self.read_env(self.output / "web.env"))
+
+    def test_invalid_execution_policy(self) -> None:
+        """非法模型根地址、越界并发和旧配置均在生成凭据前拒绝。"""
+        valid = {"baseUrl": "https://example.org/v1", "model": "test"}
+        for change in ({"baseUrl": "http://example.org/v1"}, {"model": " "}, {"concurrency": 5}, {"token": "bad"}):
+            self.write_b1({"b1": {"execution": {**valid, **change}}})
+            self.configure("--b1", error="b1.execution")
+        self.write_b1({"b1": {"hostUrl": "http://127.0.0.1"}})
+        self.configure(error="b1")
+        self.assert_no_outputs()
+
+    def test_b1_cannot_override_site(self) -> None:
+        """禁止跨业务覆盖、共享文件混入执行配置和读取不安全的独立文件。"""
+        for foreign in ({"monitor": {"gateway": {"rtspPort": 12345}}}, {"security": {}},
+                        {"ai": {"a1": {}}}, {"ai": {"b1Vision": {"model": "other"}}}):
+            with self.subTest(keys=list(foreign)):
+                self.write_b1(foreign)
+                self.configure(error="部署配置失败")
+        self.write_b1({"b1": {"remePort": 2379}})
+        self.b1.chmod(0o644)
+        self.configure(error="0600")
+        self.b1.unlink()
+        self.b1.symlink_to(self.config)
+        self.configure(error="0600")
+        self.b1.unlink()
+        site = yaml.safe_load(self.config.read_bytes())
+        site["b1"] = {"execution": {"baseUrl": "https://example.org/v1", "model": "probe"}}
+        self.config.write_text(yaml.safe_dump(site))
+        self.configure("--b1", error="b1.yaml")
+        self.assert_no_outputs()
 
     def test_existing_requires_original_private_credentials(self) -> None:
         """已有库不允许新建内部口令，损坏或权限过宽的旧凭据也不能自动修复或覆盖。"""
@@ -264,3 +348,61 @@ class ConfigurationTests(unittest.TestCase):
                 self.write_secrets(f"ALIBABA_API_KEY={self.key}\n{field}=synthetic-private-different\n")
                 self.configure("--check")
                 self.assert_no_outputs()
+
+    def test_b2_incomplete_instructions(self) -> None:
+        """替换临时镜像中的真实文件，逐项验证指令缺失或空白都不能部署或生成配置。"""
+        image = self.base / "image"
+        a1 = Path("src/server/a1/review-writing")
+        b2 = Path("src/server/b2/review-reply")
+        shutil.copytree(self.root / a1, image / a1)
+        shutil.copytree(self.root / b2, image / b2)
+        self.configure("--check", cwd=image)
+        for guide in ("SKILL.md", "reference/boundaries.md", "reference/factual-review.md"):
+            with self.subTest(guide=guide):
+                file = image / b2 / guide
+                file.unlink()
+                self.configure("--check", cwd=image, error="无法读取 B2")
+                file.write_text("  \n", encoding="utf-8")
+                self.configure(cwd=image, error="B2 评价回复指引为空")
+                shutil.copyfile(self.root / b2 / guide, file)
+                self.assert_no_outputs()
+
+    def test_b2_model_catalog(self) -> None:
+        """共享连接只查一次，独立百炼密钥单独核验，其他端点不擅自发起目录请求。"""
+        (self.base / "catalog.mjs").write_text("""
+/** 离线目录只接受一次共享凭据请求，绝不访问实际供应商。 */
+let shared = false;
+/**
+ * @param {string} url 目录地址
+ * @param {RequestInit} options 校验是否禁止重定向和使用了对应的合成凭据
+ * @returns {Promise<Response>} 与调用方授权相符的模型列表
+ */
+globalThis.fetch = async function catalog(url, options) {
+  if (url !== "https://dashscope.aliyuncs.com/compatible-mode/v1/models" || options.redirect !== "error") {
+    throw new Error("未授权目录请求");
+  }
+  const key = new Headers(options.headers).get("authorization");
+  if (key === "Bearer synthetic-private-bailian" && !shared) {
+    shared = true;
+    return Response.json({data: [{id: "qwen-plus"}]});
+  }
+  if (key === "Bearer synthetic-private-b2") return Response.json({data: [{id: "review-model"}]});
+  throw new Error("目录凭据不符");
+};
+""", encoding="utf-8")
+        config = yaml.safe_load(self.config.read_text(encoding="utf-8"))
+        self.assertIn("B2 已通过鉴权", self.configure("--check", "--online"))
+        config["ai"]["b2"]["model"] = "review-model"
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+        self.configure("--check", "--online", error="未找到 B2 模型")
+        self.write_secrets(f"ALIBABA_API_KEY={self.key}\nB2_LLM_API_KEY=your-key\n")
+        self.configure("--check", error="未配置有效的 B2_LLM_API_KEY")
+        self.write_secrets(f"ALIBABA_API_KEY={self.key}\nB2_LLM_API_KEY=synthetic-private-b2\n")
+        self.assertIn("B2 已通过鉴权", self.configure("--check", "--online"))
+        config["ai"]["b2"]["baseUrl"] = "https://provider.invalid/v1"
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+        self.assertIn("未查询模型目录", self.configure("--check", "--online"))
+        config["ai"]["b2"]["baseUrl"] += "?token=synthetic-private"
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+        self.configure("--check", error="B2 服务地址")
+        self.assert_no_outputs()

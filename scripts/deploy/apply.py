@@ -59,8 +59,10 @@ def _private(path: Path) -> None:
         raise SystemExit(f"{path} 必须为部署用户独占的普通文件，权限 0600")
 
 
-def _profiles(data: dict[str, Any], requested: list[str]) -> list[str]:
-    """按现场站点选择局域网、设备发现、WSL 回环与远端经营资料服务。"""
+def _profiles(data: dict[str, Any], requested: list[str], b1_path: Path) -> list[str]:
+    """按现场站点选择监控组件，仅从独立配置判断是否需要经营诊断执行服务。"""
+    if data.get("b1") or data.get("ai", {}).get("b1"):
+        raise SystemExit("请将 plaza.yaml 的 b1 和 ai.b1 移到同目录的 b1.yaml")
     site = parse_site(data["monitor"]["site"])
     profiles = set(requested)
     if site.lan_enabled:
@@ -74,15 +76,27 @@ def _profiles(data: dict[str, Any], requested: list[str]) -> list[str]:
         profiles.add("onvif")
     elif "onvif" in profiles:
         raise SystemExit("缺少启用的 monitor.site.onvif")
-    b1 = data.get("b1", {})
-    if b1.get("sshConfig") or b1.get("snapshot"):
+    b1 = {}
+    if b1_path.exists() or b1_path.is_symlink():
+        _private(b1_path)
+        b1 = load_yaml(b1_path).get("b1", {})
+        if not isinstance(b1, dict):
+            raise SystemExit("b1.yaml 中的 b1 应为配置对象")
+    if "execution" in b1:
         profiles.add("b1")
+    elif "b1" in profiles:
+        raise SystemExit("启用 b1 需要 b1.execution")
     return sorted(profiles)
 
 
 def _signature(spec: dict[str, Any], name: str, data: dict[str, Any]) -> str:
     """只对服务实际消费的挂载文件取摘要。目录里的业务数据库、日志和缓存不触发更新。"""
     digest = hashlib.sha256()
+    if name in {"web", "b1-worker"}:
+        digest.update(spec["image"].encode())
+    if name == "b1-worker":
+        for policy in ("b1-worker-seccomp.json", "b1-worker.apparmor"):
+            digest.update((ROOT / "deploy/config" / policy).read_bytes())
     for mount in spec.get("volumes", []):
         if mount["type"] != "bind":
             continue
@@ -100,7 +114,7 @@ def _signature(spec: dict[str, Any], name: str, data: dict[str, Any]) -> str:
 def _prepare(state: Path, secrets: Path) -> None:
     """创建明确的可写卷并提示可选资源缺失，避免将空挂载误判为已安装。"""
     folders = [state / name for name in ("runtime", "generated", "shop-data", "shop-data/monitor",
-               "a2-data", "b1-data", "models/monitor", "cache/web", "a2-occ", "a2-cutout", "b1-run",
+               "a2-data", "models/monitor", "cache/web", "a2-occ", "a2-cutout",
                "lianjing/postgres", "lianjing/storage")]
     for folder in [state, *folders, secrets / "lianjing", secrets / "monitor/state", secrets / "monitor/devices"]:
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -117,11 +131,8 @@ def _publish(args: argparse.Namespace, config: Path, secrets: Path, state: Path,
     _private(doc)
     _private(secrets / "plaza.env")
     data = load_yaml(doc)
-    profiles = _profiles(data, args.profile)
+    profiles = _profiles(data, args.profile, doc.with_name("b1.yaml"))
     flags = [item for profile in profiles for item in ("--profile", profile)]
-    if "b1" in profiles:
-        for name in ("identity", "known_hosts"):
-            _private(secrets / "b1" / name)
     command = ["docker", "compose", "--env-file", str(env), "-f", str(ROOT / "deploy/compose.yaml"), *flags]
     manifest = json.loads(_run(command + ["config", "--format", "json"], capture=True))
     specs = manifest["services"]
@@ -133,10 +144,21 @@ def _publish(args: argparse.Namespace, config: Path, secrets: Path, state: Path,
         arch = _run(["docker", "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", image], capture=True)
         if arch.strip() != "linux/amd64":
             raise SystemExit(f"镜像架构不匹配 {image}")
+    if "b1-worker" in selected:
+        worker = specs["b1-worker"]
+        # 与正式启动相同的用户及隔离策略。预检不挂载现场凭据和数据，不访问供应商。
+        _run(["docker", "run", "--rm", "--pull", "never", "--network", "none", "--user", worker["user"],
+              "--read-only", "--cap-drop", "ALL", "--pids-limit", str(worker["pids_limit"]),
+              "--tmpfs", worker["tmpfs"][0], "--security-opt", "no-new-privileges",
+              "--security-opt", "apparmor=plaza-b1-worker",
+              "--security-opt", f"seccomp={ROOT}/deploy/config/b1-worker-seccomp.json", worker["image"], "--probe"], 45)
     # 在回环监听器启动前核对端口归属，旧栈在线时只允许迁移预演。
     running = set(_run(command + ["ps", "--services", "--status", "running"], capture=True).splitlines())
     if not args.check:
         from scripts.monitor.ports import MonitorPorts
+
+        if running.intersection({"b1-tunnel", "b1-snapshot"}):
+            raise SystemExit("请使用原发布清单停止旧 B1 隧道和快照服务，保留回滚配置")
 
         ports = MonitorPorts.from_monitor(data["monitor"])
         site = parse_site(data["monitor"]["site"])
@@ -203,10 +225,16 @@ def _publish(args: argparse.Namespace, config: Path, secrets: Path, state: Path,
         available = set(_run(command + ["--profile", "*", "config", "--services"], capture=True).splitlines())
         if targets := sorted(removed.intersection(available)):
             _run(command + ["--profile", "*", "stop", *targets])
-    start(["monitor-device-manager", "monitor-relay", "monitor-capture", "b1-tunnel", "b1-snapshot", "monitor-lan-rtsp"])
+    start(["monitor-device-manager", "monitor-relay", "monitor-capture", "monitor-lan-rtsp"])
     start(["monitor-encoder", "monitor-gateway", "monitor-onvif", "monitor-rtsp-loopback"])
     start(["monitor-vision"])
+    # 轮换协议、凭据或关闭服务时先停领，防止旧执行器领取新版本任务。
+    if "b1-worker" in running and "b1-worker" in selected and (
+        previous.get("b1-worker") != signatures["b1-worker"] or previous.get("web") != signatures["web"]
+    ):
+        _run(command + ["stop", "b1-worker"])
     start(["web"])
+    start(["b1-worker"])
     _run([sys.executable, "scripts/deploy/verify.py", "--env-file", str(env), *flags, "--timeout", "90"])
     tmp = marker.with_suffix(".tmp")
     tmp.write_text(json.dumps(signatures, sort_keys=True), encoding="utf-8")

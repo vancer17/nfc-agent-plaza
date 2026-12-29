@@ -8,7 +8,7 @@ import {ArrowLeft,ArrowUpRight,ChevronRight,ChartNoAxesColumn,ClipboardList,Mess
 import type {FieldEvidence} from "@/domain/b1/history";
 import {TrafficEvidencePanel} from "./traffic-evidence";
 import {FieldEvidenceList} from "./field-evidence";
-import type {B1MeasureInput,B1Row,B1View} from "@/domain/b1/diagnosis";
+import type {B1View} from "@/domain/b1/diagnosis";
 import type {B1Window} from "@/domain/b1/evidence";
 import {evidencePeriods,evidenceSources} from "@/domain/b1/evidence-sources";
 import panel from "./evidence-panel.module.css";
@@ -108,19 +108,5 @@ export function EvidencePanel({view,windowInfo,fieldEvidence=[],focus,initialSou
             {link.label}<ArrowUpRight size={14}/></Link>)}</div></details>}
       </>}
     </>}
-  </section>;
-}
-
-const numeric = new Intl.NumberFormat("zh-CN",{maximumFractionDigits:2});
-export function MeasuredTable({rows,input,onEdit,disabled}:{rows:B1Row[];input:B1MeasureInput;onEdit():void;disabled:boolean}) {
-  const format=(value:number|null)=>value===null?"—":(input.estimated?"约 ":"")+numeric.format(value);
-  return <section className={styles.measured} id={"b1-"+input.kind}>
-    <div className={styles.tableHead}><div><h3>{input.kind==="staffing"?"订单与人力投入":"现金收付明细"}</h3>
-      <p>{input.scope} · {input.estimated?"商家估算":"按经营者记录填报"}</p></div>
-      <button type="button" className={styles.textButton} disabled={disabled} onClick={onEdit}>更正数据</button></div>
-    <table><thead><tr><th>指标</th><th>上期同期</th><th>本期</th><th>变化量</th></tr></thead>
-      <tbody>{rows.map(row=><tr key={row.label}><th scope="row">{row.label}<small>{row.unit}</small></th>
-        <td>{format(row.previous)}</td><td>{format(row.current)}</td>
-        <td>{row.current===null||row.previous===null?"—":format(Math.round((row.current-row.previous)*100)/100)}</td></tr>)}</tbody></table>
   </section>;
 }

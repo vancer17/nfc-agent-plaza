@@ -85,7 +85,8 @@ services:
     environment:
       PLAZA_CONFIG_FILE: /etc/plaza/config/plaza.yaml
     volumes:
-      - ${PLAZA_CONFIG_ROOT:-/etc/nfc-agent-plaza}/config/plaza.yaml:/etc/plaza/config/plaza.yaml:ro
+      # 仅校验任务同时读取站点配置和可选的 b1.yaml。
+      - ${PLAZA_CONFIG_ROOT:-/etc/nfc-agent-plaza}/config:/etc/plaza/config:ro
       - ${PLAZA_SECRETS_ROOT:-/etc/nfc-agent-plaza/secrets}/plaza.env:/run/secrets/plaza.env:ro
       - ${PLAZA_SECRETS_ROOT:-/etc/nfc-agent-plaza/secrets}/lianjing:/var/lib/plaza/private
       - ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/generated:/var/lib/plaza/generated
@@ -222,12 +223,14 @@ services:
       A2_CUTOUT_RUNTIME: /opt/a2-cutout
       A2_OCC_CHROMIUM: /usr/bin/chromium
       B1_REPORT_CHROMIUM: /usr/bin/chromium
-      B1_VISION_PYTHON: /opt/b1-vision/bin/python
     volumes:
       - type: bind
-        source: ${PLAZA_CONFIG_ROOT:-/etc/nfc-agent-plaza}/config/plaza.yaml
+        # 仅工作台使用合并配置。网关和设备管理器继续只读站点配置。
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/generated/web.yaml
         target: /etc/plaza/config/plaza.yaml
         read_only: true
+        bind:
+          create_host_path: false
       - type: bind
         source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/generated/web.env
         target: /run/secrets/plaza-web.env
@@ -238,9 +241,6 @@ services:
       - type: bind
         source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/a2-data
         target: /var/lib/plaza/a2-data
-      - type: bind
-        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/b1-data
-        target: /var/lib/plaza/b1-data
       - type: bind
         source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/runtime/data/monitor
         target: /var/lib/plaza/runtime/data/monitor
@@ -256,9 +256,6 @@ services:
         source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/a2-cutout
         target: /opt/a2-cutout
         read_only: true
-      - type: bind
-        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/b1-run
-        target: /run/plaza-b1
     depends_on:
       lianjing-init:
         condition: service_completed_successfully
@@ -469,58 +466,55 @@ services:
       retries: 4
       start_period: 5s
 
-  # B1 外联隧道按现场需要启用；身份文件和主机指纹均为只读挂载。
-  b1-tunnel:
-    image: ${PLAZA_REGISTRY:?请设置 PLAZA_REGISTRY}/plaza-tunnel:${PLAZA_IMAGE_TAG:?请设置 PLAZA_IMAGE_TAG}
+  # 执行进程经回环访问工作台。原生子进程另有独立网络和只读文件视图。
+  b1-worker:
+    image: ${PLAZA_REGISTRY:?请设置 PLAZA_REGISTRY}/plaza-b1-worker:${PLAZA_WEB_IMAGE_TAG:-${PLAZA_IMAGE_TAG:?请设置 PLAZA_IMAGE_TAG}}
     profiles: [b1]
     network_mode: host
+    dns: [*resolver]
     restart: unless-stopped
+    stop_grace_period: 30s
     user: "${PLAZA_UID:-1000}:${PLAZA_GID:-1000}"
     read_only: true
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=32m
-      - /home/plaza:rw,noexec,nosuid,size=32m
+      - /tmp:rw,noexec,nosuid,size=256m
+    cap_drop: [ALL]
+    # 为四个并发执行槽设置容器总量保护，独立于模型单次调用与回合进度。
+    cpus: 4.0
+    mem_limit: 2g
+    pids_limit: 512
     security_opt:
       - no-new-privileges:true
-    cap_drop:
-      - ALL
+      # 允许无特权用户命名空间中的 bubblewrap 建立隔离挂载，未列出的系统调用默认拒绝。
+      - seccomp=./config/b1-worker-seccomp.json
+      # 启用了 AppArmor 的主机须先加载随版本发布的同名策略。
+      - apparmor=plaza-b1-worker
     logging: *default-logging
-    command: ["ssh", "-F", "/etc/plaza/b1/ssh_config", "-NT", "b1-host"]
+    environment:
+      TZ: ${PLAZA_TZ:-Asia/Shanghai}
+      B1_EXECUTION_URL: http://127.0.0.1:3189
+      B1_WORKER_CONFIG_FILE: /etc/plaza/b1-worker.json
+      PLAZA_SECRET_ENV_FILE: /run/secrets/b1-worker.env
     volumes:
       - type: bind
-        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/generated/ssh_config
-        target: /etc/plaza/b1/ssh_config
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/generated/b1-worker.env
+        target: /run/secrets/b1-worker.env
         read_only: true
+        bind: { create_host_path: false }
       - type: bind
-        source: ${PLAZA_SECRETS_ROOT:-/etc/nfc-agent-plaza/secrets}/b1/identity
-        target: /run/secrets/b1-tunnel-identity
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/generated/b1-worker.json
+        target: /etc/plaza/b1-worker.json
         read_only: true
-      - type: bind
-        source: ${PLAZA_SECRETS_ROOT:-/etc/nfc-agent-plaza/secrets}/b1/known_hosts
-        target: /run/secrets/b1-known-hosts
-        read_only: true
-
-  # 替代原 systemd socket：为每次 B1 快照同步建立一次 SSH，限定并发和 28 秒超时。
-  b1-snapshot:
-    <<: *monitor-service
-    profiles: [b1]
-    command: ["python", "-B", "/app/scripts/b1-host-policy/local_upload_proxy.py", "--config", "/etc/plaza/b1/snapshot.yaml"]
-    volumes:
-      - type: bind
-        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/generated/snapshot.yaml
-        target: /etc/plaza/b1/snapshot.yaml
-        read_only: true
-      - type: bind
-        source: ${PLAZA_SECRETS_ROOT:-/etc/nfc-agent-plaza/secrets}/b1/identity
-        target: /run/secrets/b1-tunnel-identity
-        read_only: true
-      - type: bind
-        source: ${PLAZA_SECRETS_ROOT:-/etc/nfc-agent-plaza/secrets}/b1/known_hosts
-        target: /run/secrets/b1-known-hosts
-        read_only: true
-      - type: bind
-        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/b1-run
-        target: /run/plaza-b1
+        bind: { create_host_path: false }
+    depends_on:
+      web:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "process.exit(Date.now() - require('node:fs').statSync('/tmp/b1-heartbeat').mtimeMs < 30000 ? 0 : 1)"]
+      interval: 10s
+      timeout: 4s
+      retries: 3
+      start_period: 30s
 
   # WSL 镜像网络无法访问自身局域网地址时，才启用此回环转发 profile。
   monitor-rtsp-loopback:

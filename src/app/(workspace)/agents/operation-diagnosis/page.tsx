@@ -3,6 +3,7 @@ import { headers } from "next/headers";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Store } from "lucide-react";
+import type { ReactElement } from "react";
 import { resolveShopScope } from "@/domain/shop-scope";
 import { requireWorkspace } from "@/server/auth/page";
 import { listOwnedShops } from "@/server/shops/store";
@@ -17,7 +18,8 @@ export const dynamic = "force-dynamic";
 
 interface PageQuery { shop?: string|string[]; scope?:string|string[]; period?: string; asOf?: string }
 
-export default async function Page({searchParams}: {searchParams: Promise<PageQuery>}) {
+/** 解析查询和经营者身份，在授权范围内渲染工作台并提供主模型公开信息。 */
+export default async function Page({searchParams}: {searchParams: Promise<PageQuery>}): Promise<ReactElement> {
   const query = await searchParams;
   const requestHeaders = await headers();
   const { owner } = requireWorkspace(requestHeaders, "/agents/operation-diagnosis", query);
@@ -36,8 +38,8 @@ export default async function Page({searchParams}: {searchParams: Promise<PageQu
   const period = query.period === "lastWeek" ? "lastWeek" : "week";
   const initialAsOf = typeof query.asOf==="string" && query.asOf || new Date().toISOString();
   if (scope.type==="all") {
-    const {clientKey,chatEnabled}=groupPageScope(owner,shops);
-    return <B1Workspace key={"all:"+clientKey} allScopeKey={clientKey} chatEnabled={chatEnabled}
+    const {clientKey,chatEnabled,processor}=groupPageScope(owner,shops);
+    return <B1Workspace key={"all:"+clientKey} allScopeKey={clientKey} chatEnabled={chatEnabled} processor={processor}
       shops={shops} period={period} initialAsOf={initialAsOf}/>;
   }
   const selected = shops.find(shop=>shop.id===scope.shopId);

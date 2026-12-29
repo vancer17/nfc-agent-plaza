@@ -193,7 +193,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.dev:
         command.extend(["-f", str(_ROOT / "deploy/compose.dev.yaml")])
     if not args.profile and not args.dev:
-        # 独立验收与发布入口共享同一选型，防止现场漏验 LAN、回环或经营隧道。
+        # 独立验收与发布入口共享同一选型，防止现场漏验 LAN、回环或经营诊断执行服务。
         if __package__:
             from .apply import _env_file, _profiles, load_yaml
         else:
@@ -201,7 +201,7 @@ def main(argv: list[str] | None = None) -> None:
 
         values = _env_file(args.env_file.resolve())
         config = Path(values.get("PLAZA_CONFIG_ROOT", "/etc/nfc-agent-plaza"))
-        args.profile = _profiles(load_yaml(config / "config/plaza.yaml"), [])
+        args.profile = _profiles(load_yaml(config / "config/plaza.yaml"), [], config / "config/b1.yaml")
     for profile in args.profile:
         command.extend(["--profile", profile])
     services = json.loads(_compose(command, ["config", "--format", "json"]))["services"]
@@ -209,6 +209,8 @@ def main(argv: list[str] | None = None) -> None:
     selected = set(args.services) if args.services else CORE | {
         name for name, spec in services.items() if spec.get("restart") != "no"
     }
+    if not args.services and "b1" in args.profile:
+        selected.add("b1-worker")
     if any(not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name) for name in selected):
         raise VerificationError("服务名称无效")
     deadline = time.monotonic() + args.timeout

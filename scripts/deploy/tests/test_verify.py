@@ -36,7 +36,7 @@ class VerifyTests(unittest.TestCase):
 
     def test_explicit_service_ignores_unselected_profiles(self) -> None:
         """局部发布不因其他 profile 缺失而失败，Compose 查询保留同一组 profile。"""
-        services = {"web": {}, "b1-tunnel": {}}
+        services = {"web": {}, "b1-worker": {}}
         with patch.object(verify, "_compose", side_effect=[
             json.dumps({"services": services}), json.dumps({"Service": "web", "State": "running"}),
         ]) as command, redirect_stdout(io.StringIO()):

@@ -20,7 +20,7 @@ export function savedTree(db: DatabaseSync, owner: string, shop: string): Monito
   return row ? archive.parse(JSON.parse(String(row.payload))) : { version: 0, groups: [], devices: [] };
 }
 
-/** 编号只在初次登记时分配。工作台可登记新设备，诊断和 Host 只读，旧库按相同顺序回退。 */
+/** 编号只在初次登记时分配。工作台可登记新设备，诊断页面和经营快照只读，旧库按相同顺序回退。 */
 export function cameraNames(
   db: DatabaseSync, owner: string, shop: string, ids: string[], tree: MonitorTree, register = false,
 ) {

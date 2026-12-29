@@ -1,9 +1,11 @@
 /** 门店资料浏览、会话引用与经营笔记；权限和产物版本由服务端确定。 */
 "use client";
 
-import {useEffect,useRef,useState} from "react";
+import {useCallback,useEffect,useRef,useState,type ChangeEvent,type ReactElement} from "react";
 import {ArrowLeft,Check,ChevronRight,Database,Download,FileChartColumn,FileSpreadsheet,FileText,FolderOpen,ImageIcon,NotebookPen,Paperclip,Search,Upload} from "lucide-react";
-import type {WorkspaceItem} from "@/domain/b1/workspace";
+import { CaptureSetting } from "./operating-note";
+import type { NoteSource, OperatingNote as Note } from "@/domain/b1/operating-note";
+import {workspaceAttachmentLimit,type WorkspaceItem,type WorkspaceScope} from "@/domain/b1/workspace";
 import {FieldEvidenceList} from "./field-evidence";
 import {acceptedFiles,uploadWorkspaceFile} from "./workspace-upload";
 import {requestUuid,toFileRef,type FileRef,type SpaceRequest} from "./space-context";
@@ -12,16 +14,20 @@ import styles from "./file-space.module.css";
 const labels={upload:"上传文件",note:"经营笔记",result:"分析成果",process:"过程文件"} as const;
 type Category=keyof typeof labels;
 type Scope="all"|"session"|"shop";
-type NoteSource={text:string;at:string|null;sessionId:string|null;turnId:string|null};
-type Note={sources?:NoteSource[];id:string;title:string;body:string;revision:number;sourceText?:string;sourceSessionId?:string;sourceTurnId?:string;workspaceFileId?:string};
 type Choice=(items:FileRef[])=>void;
+/** 首次选择时分配上传编号，手动重试不换文件或保存范围。 */
+interface Upload { file: File; requestId: string }
 const time=new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"});
 function modified(timestamp:string){
   const date=new Date(timestamp);return Number.isNaN(date.valueOf())?"":time.format(date);
 }
 function size(bytes:number){return bytes<1024?bytes+" B":bytes<1024*1024?Math.ceil(bytes/1024)+" KB":(bytes/(1024*1024)).toFixed(1)+" MB";}
-function locationQuery(request:SpaceRequest){
-  return new URLSearchParams(request.sessionId?{sessionId:request.sessionId}:request.draftId?{draftId:request.draftId}:{});
+/** 同一会话可能存在尚未提交的草稿，目录与共享操作均使用完整定位。 */
+function locationQuery(request: SpaceRequest): URLSearchParams {
+  const params = new URLSearchParams();
+  if (request.sessionId) params.set("sessionId", request.sessionId);
+  if (request.draftId) params.set("draftId", request.draftId);
+  return params;
 }
 async function json<T>(url:string,options?:RequestInit):Promise<T>{
   const response=await fetch(url,{cache:"no-store",...options});
@@ -57,30 +63,57 @@ function TextPreview({item}:{item:WorkspaceItem}){
   },[item.url]);
   return error?<p role="alert">{error}</p>:<pre className={styles.textPreview}>{text||"正在读取预览…"}{item.size>65536&&"\n…（仅预览前 64 KB）"}</pre>;
 }
-function noteMsgLink(note:Pick<Note,"sourceSessionId"|"sourceTurnId">){
-  if(!note.sourceSessionId||typeof window==="undefined")return null;
-  const url=new URL(window.location.href);url.searchParams.set("sessionId",note.sourceSessionId);url.searchParams.delete("draft");
-  url.hash=note.sourceTurnId?"b1-turn-"+encodeURIComponent(note.sourceTurnId):"";return url.pathname+url.search+url.hash;
+/** 失效的会话只保留原话，不从旧地址或文件路径猜测跳转目标。 */
+function noteMsgLink(source?: NoteSource): string | undefined {
+  if (!source?.sessionId || !source.turnId || typeof window === "undefined") return;
+  const url = new URL(window.location.href);
+  url.searchParams.set("sessionId", source.sessionId);
+  url.searchParams.delete("draft");
+  url.hash = "b1-turn-" + encodeURIComponent(source.turnId);
+  return url.pathname + url.search + url.hash;
 }
-function NotePreview({endpoint,item}:{endpoint:string;item:WorkspaceItem}){
-  const [note,setNote]=useState<Note|null>(null),[error,setError]=useState(""),[retry,setRetry]=useState(0);
-  useEffect(()=>{
-    if(!item.sourceNoteId)return;
-    const controller=new AbortController();
-    const params=new URLSearchParams({id:item.sourceNoteId,revision:String(item.version)});
-    json<{note:Note}>(endpoint+"/notes?"+params,{signal:controller.signal}).then(result=>{
-      if(!controller.signal.aborted){setError("");setNote(result.note);}
-    }).catch(e=>{if(!controller.signal.aborted)setError(reason(e));});
-    return ()=>controller.abort();
-  },[endpoint,item.sourceNoteId,item.version,retry]);
-  if(error)return <p className={styles.error} role="alert">{error} <button type="button" onClick={()=>{setError("");setRetry(n=>n+1);}}>重试预览</button></p>;
-  if(!note)return <p role="status">正在读取笔记…</p>;
-  const sources=note.sources?.length?note.sources:note.sourceText?[{text:note.sourceText,at:null,sessionId:note.sourceSessionId,turnId:note.sourceTurnId}]:[];
-  return <section className={styles.notePreview}><p>{note.body}</p>{!!sources.length&&<details><summary>查看来源原话（{sources.length}）</summary>
-    {sources.map((source,index)=>{
-      const link=noteMsgLink({sourceSessionId:source.sessionId||undefined,sourceTurnId:source.turnId||undefined});
-      return <blockquote key={index}>{source.text}<small>{source.at&&modified(source.at)} {link&&<a href={link} target="_blank" rel="noreferrer">打开来源会话</a>}</small></blockquote>;
-    })}</details>}</section>;
+
+/** 在资料空间按笔记的已发布版本查阅正文和经当前权限核实的原话。 */
+function NotePreview({ endpoint, item }: { endpoint: string; item: WorkspaceItem }): ReactElement {
+  const [note, setNote] = useState<Note>();
+  const [error, setError] = useState(""), [retry, setRetry] = useState(0);
+  useEffect(
+    /** 切换笔记或版本时取消原查询，避免旧来源覆盖新结果。 */
+    (): void | (() => void) => {
+      if (!item.sourceNoteId) return;
+      const controller = new AbortController();
+      const params = new URLSearchParams({ id: item.sourceNoteId, revision: String(item.version) });
+      /** 读取笔记和来源，只展示实际存在的会话入口。 */
+      async function read(): Promise<void> {
+        try {
+          const result = await json<{ note: Note }>(endpoint + "/notes?" + params, { signal: controller.signal });
+          if (!controller.signal.aborted) setNote(result.note);
+        } catch (error) {
+          if (!controller.signal.aborted) setError(reason(error));
+        }
+      }
+      void read();
+      /** 离开资料时终止读取。 */
+      return (): void => controller.abort();
+    }, [endpoint, item.sourceNoteId, item.version, retry],
+  );
+  if (error) return <p className={styles.error} role="alert">{error} <button type="button" onClick={
+    /** 对同一版本重新读取。 */
+    (): void => { setError(""); setRetry(retry + 1); }
+  }>重试预览</button></p>;
+  if (!note) return <p role="status">正在读取笔记…</p>;
+  return <section className={styles.notePreview}><p>{note.body}</p>
+    {!!note.sources.length && <details><summary>查看来源原话（{note.sources.length}）</summary>
+      {note.sources.map(
+        /** 来源消息可见时才附会话链接，原话始终按保存版本呈现。 */
+        (source: NoteSource, index: number): ReactElement => {
+          const link = noteMsgLink(source);
+          return <blockquote key={index}>{source.text}<small>{source.at && modified(source.at)} {link &&
+            <a href={link} target="_blank" rel="noreferrer">打开来源会话</a>}</small></blockquote>;
+        },
+      )}
+    </details>}
+  </section>;
 }
 interface NoteOperation {input:string;id:string}
 function savedNoteOperation(key:string):NoteOperation|null{
@@ -93,7 +126,8 @@ function savedNoteOperation(key:string):NoteOperation|null{
 function storeNoteOperation(key:string,value:NoteOperation|null){
   try{if(value)sessionStorage.setItem(key,JSON.stringify(value));else sessionStorage.removeItem(key);}catch{/* 无标签页存储时在当前面板重试。 */}
 }
-function NoteEditor({endpoint,request,noteId,onDone,onBack}:{endpoint:string;request:SpaceRequest;noteId?:string|null;onDone:()=>void;onBack?:()=>void}){
+/** 手工维护的笔记仅跳往当前版本最新一条可核验的来源。 */
+function NoteEditor({endpoint,request,noteId,onDone,onBack}:{endpoint:string;request:SpaceRequest;noteId?:string|null;onDone:()=>void;onBack?:()=>void}): ReactElement {
   const key="b1:note-submit:"+endpoint+":"+(noteId||request.turnId&&request.sessionId+":"+request.turnId||"manual");
   const [initial]=useState(()=>savedNoteOperation(key));
   const [note,setNote]=useState<Note|null>(null),[content,setContent]=useState<string>(()=>initial?JSON.parse(initial.input).text||"":""),[error,setError]=useState("");
@@ -126,7 +160,7 @@ function NoteEditor({endpoint,request,noteId,onDone,onBack}:{endpoint:string;req
       onDone();
     }catch(e){setError(reason(e));}finally{saving.current=false;setBusy(false);}
   }
-  const link=note&&noteMsgLink(note);
+  const link = noteMsgLink(note?.sources.at(-1));
   return <section className={styles.note}>
     {onBack&&<button type="button" className={styles.back} onClick={onBack}><ArrowLeft size={15}/>返回资料</button>}
     {request.mode==="note"&&request.question?<><h3>将这条消息整理为经营笔记</h3><blockquote>{request.question}</blockquote><p>保存后可在本店其他会话中引用。</p></>:
@@ -141,86 +175,122 @@ function NoteEditor({endpoint,request,noteId,onDone,onBack}:{endpoint:string;req
       {busy?"正在整理笔记…":note?"保存更正":"保存到本店"}</button>
   </section>;
 }
-export function FileSpace({endpoint,request,onClose,attach,onOpenEvidence}:{endpoint:string;request:SpaceRequest;onClose:()=>void;attach?:Choice;onOpenEvidence?:()=>void}){
+/** 当前门店的文件浏览、选入与笔记维护，按服务端回执更新状态。 */
+export function FileSpace({endpoint,request,onClose,attach,onOpenEvidence}:{
+  endpoint:string;request:SpaceRequest;onClose:()=>void;attach?:Choice;onOpenEvidence?:()=>void;
+}):ReactElement{
   const picking=request.mode==="pick",sources=request.mode==="sources";
   const [scope,setScope]=useState<Scope>("all"),[category,setCategory]=useState<Category|"all">("all");
-  const [query,setQuery]=useState(""),[items,setItems]=useState<WorkspaceItem[]>([]),[sourceIds,setSourceIds]=useState<string[]>([]);
-  const [inputIds,setInputIds]=useState<string[]>([]),[openedIds,setOpenedIds]=useState<string[]>([]),[recalledIds,setRecalledIds]=useState<string[]>([]);
+  const [query,setQuery]=useState(""),[items,setItems]=useState<WorkspaceItem[]>([]);
   const [selected,setSelected]=useState<FileRef[]>(request.selected||[]),[detail,setDetail]=useState<WorkspaceItem|null>(null);
   const [noteEdit,setNoteEdit]=useState<string|null|undefined>(request.mode==="note"?null:undefined);
   const [busy,setBusy]=useState(""),[error,setError]=useState(""),[notice,setNotice]=useState("");
   const [loading,setLoading]=useState(true),[revision,setRevision]=useState(0);
   const [retryAction,setRetryAction]=useState<(()=>void)|null>(null);
-  const [referenceNames,setReferenceNames]=useState<Record<string,string>>({});
-  const [autoCapture,setAutoCapture]=useState<boolean|null>(null),[captureNotice,setCaptureNotice]=useState(""),[readNotice,setReadNotice]=useState("");
-  const input=useRef<HTMLInputElement>(null),uploadIds=useRef(new WeakMap<File,string>()),failedFiles=useRef<File[]>([]);
+  const input = useRef<HTMLInputElement>(null);
+  const activeUpload = useRef<AbortController | null>(null);
+  useEffect(
+    /** 离开该资料范围时停止未完成的传输和后续排队上传。 */
+    (): (() => void) => {
+      /** 页面已卸载时不再向新草稿交付任何引用。 */
+      return (): void => activeUpload.current?.abort();
+    }, [],
+  );
   const loc=locationQuery(request).toString(),base=endpoint+"/workspace";
-  useEffect(()=>{
-    if(request.mode==="note"||(sources&&!request.turnId))return;
-    const controller=new AbortController();
-    const params=new URLSearchParams(loc);params.set("scope",sources?"all":scope);
-    if(query.trim()&&!sources)params.set("q",query.trim());
-    if(sources&&request.turnId)params.set("turnId",request.turnId);
-    const delay=window.setTimeout(()=>{
-      json<{items:WorkspaceItem[];sourceIds?:string[];inputIds?:string[];openedIds?:string[];recalledIds?:string[];notice?:string}>(base+"?"+params,{signal:controller.signal}).then(body=>{
-        if(!controller.signal.aborted){setItems(body.items);setReadNotice(body.notice||"");setSourceIds(body.sourceIds||[]);setInputIds(body.inputIds||[]);setOpenedIds(body.openedIds||[]);setRecalledIds(body.recalledIds||[]);setLoading(false);
-          if(sources){
-            const ids=[...new Set([...(body.sourceIds||[]),...(body.inputIds||[]),...(body.openedIds||[]),...(body.recalledIds||[])])];
-            void Promise.all(ids.map(async id=>{
-              const lookup=new URLSearchParams(loc);lookup.set("id",id);
-              const via=body.items.find(item=>item.sourceIds.includes(id))?.id;if(via)lookup.set("via",via);
-              const meta=await json<{item:WorkspaceItem}>(base+"?"+lookup,{signal:controller.signal}).catch(()=>null);
-              const item=meta?.item;
-              return [id,item?item.title+(item.kind==="note"?" · v"+item.version:""):""] as const;
-            })).then(entries=>{if(!controller.signal.aborted)setReferenceNames(Object.fromEntries(entries));});
-          }}
-      }).catch(e=>{if(!controller.signal.aborted){setError(reason(e));setLoading(false);}});
-    },query?140:0);
-    return ()=>{clearTimeout(delay);controller.abort();};
-  },[base,loc,scope,query,revision,request.mode,sources,request.turnId]);
-  useEffect(()=>{
-    if(!request.sessionId||category!=="note"||picking)return;
-    const controller=new AbortController();
-    json<{autoCapture:boolean;captureNotice?:string}>(endpoint+"/notes?"+new URLSearchParams({sessionId:request.sessionId}),{signal:controller.signal}).then(body=>{
-      if(!controller.signal.aborted){setAutoCapture(body.autoCapture);setCaptureNotice(body.captureNotice||"");}
-    }).catch(e=>{if(!controller.signal.aborted)setError(reason(e));});
-    return ()=>controller.abort();
-  },[endpoint,request.sessionId,category,picking,revision]);
-  useEffect(()=>{
-    if(category!=="note"||!captureNotice.includes("正在"))return;
-    const timer=window.setTimeout(()=>setRevision(n=>n+1),5000);return ()=>window.clearTimeout(timer);
-  },[category,captureNotice,revision]);
-  const refresh=()=>{setLoading(true);setRevision(n=>n+1);};
-  async function toggleCapture(){
-    if(!request.sessionId||autoCapture===null)return;
-    setBusy("正在更新…");setError("");setRetryAction(null);
-    try{
-      const result=await json<{autoCapture:boolean}>(endpoint+"/notes",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({sessionId:request.sessionId,autoCapture:!autoCapture})});
-      setAutoCapture(result.autoCapture);
-    }catch(e){setError(reason(e));setRetryAction(()=>toggleCapture);}finally{setBusy("");}
+  useEffect(
+    /** 文件列表只用于浏览或选入资料。现场证据已在业务轮次中，不再逐个查找文件摘要。 */
+    (): void | (() => void) => {
+      if (request.mode !== "browse" && request.mode !== "pick") return;
+      const controller = new AbortController();
+      const params = new URLSearchParams(loc);
+      params.set("scope", scope);
+      if (query.trim()) params.set("q", query.trim());
+      /** 只接受当前目录查询结果，失败时保留手动重试。 */
+      async function list(): Promise<void> {
+        try {
+          const { items } = await json<{ items: WorkspaceItem[] }>(base + "?" + params, { signal: controller.signal });
+          if (!controller.signal.aborted) setItems(items);
+        } catch (error) {
+          if (!controller.signal.aborted) { setRetryAction(null); setError(reason(error)); }
+        } finally {
+          if (!controller.signal.aborted) setLoading(false);
+        }
+      }
+      const delay = window.setTimeout(
+        /** 输入检索条件时合并短时间内的连续请求。 */
+        (): void => void list(), query ? 140 : 0,
+      );
+      /** 切换筛选范围或关闭面板时撤销原读取。 */
+      return (): void => { clearTimeout(delay); controller.abort(); };
+    }, [base, loc, scope, query, revision, request.mode],
+  );
+  const refresh = useCallback(
+    /** 文件操作或笔记整理完成后更新列表。 */
+    (): void => {
+      setLoading(true);
+      setRevision(
+        /** 让当前目录查询失效。 */
+        (value: number): number => value + 1,
+      );
+    }, [],
+  );
+  /** 切换本次选定的文件版本，保留实际选择顺序。 */
+  function toggle(item:FileRef): void {
+    if (activeUpload.current) return;
+    setNotice("");setError("");setRetryAction(null);
+    const remaining = selected.filter(
+      /** 同名不同版本的文件可以分别选中。 */
+      (file: FileRef): boolean => file.id !== item.id,
+    );
+    if (remaining.length !== selected.length) setSelected(remaining);
+    else if(selected.length < workspaceAttachmentLimit)setSelected([...selected,toFileRef(item)]);
+    else setError("每次最多可添加 " + workspaceAttachmentLimit + " 份资料。");
   }
-  function toggle(item:FileRef){
-    setNotice("");setError("");
-    if(selected.some(x=>x.id===item.id))setSelected(selected.filter(x=>x.id!==item.id));
-    else if(selected.length<8)setSelected([...selected,toFileRef(item)]);
-    else setError("每次最多可添加 8 份资料。");
-  }
-  async function upload(files:File[]){
-    if(!files.length)return;
-    if(picking&&files.length+selected.length>8){setError("每次最多可添加 8 份资料。");return;}
-    const scopeToSave=scope==="shop"?"shop":"session";
-    const newly:FileRef[]=[],failed:File[]=[];
-    setError("");setRetryAction(null);setNotice("");
-    for(const [i,file] of files.entries()){
-      setBusy("上传中 "+(i+1)+"/"+files.length+" · "+file.name);
-      let id=uploadIds.current.get(file);if(!id){id=requestUuid();uploadIds.current.set(file,id);}
-      try{newly.push(await uploadWorkspaceFile(base,request,file,id,scopeToSave));}
-      catch(e){failed.push(file);setError(file.name+" · "+reason(e));}
+  /** 选入消息只暂存到草稿。资料空间的上传按钮明确显示保留目标。 */
+  async function upload(files: Upload[], scopeToSave: WorkspaceScope): Promise<void> {
+    if (!files.length || activeUpload.current) return;
+    setRetryAction(null);
+    if (picking && files.length + selected.length > workspaceAttachmentLimit) {
+      setError("每次最多可添加 " + workspaceAttachmentLimit + " 份资料。");
+      return;
     }
-    failedFiles.current=failed;setBusy("");
+    const controller = new AbortController();
+    activeUpload.current = controller;
+    const newly: FileRef[] = [], failed: Upload[] = [];
+    setError("");setNotice("");
+    for (const [i, item] of files.entries()) {
+      const { file, requestId } = item;
+      setBusy("上传中 "+(i+1)+"/"+files.length+" · "+file.name);
+      try {
+        newly.push(await uploadWorkspaceFile(base, request, file, requestId, scopeToSave, controller.signal, picking ? "draft" : "retain"));
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        failed.push(item);
+        setError(file.name + " · " + reason(error));
+      }
+      if (controller.signal.aborted) return;
+    }
+    activeUpload.current = null;
+    setBusy("");
+    if (failed.length) setRetryAction(
+      /** 仅本批未确认的文件可以使用本次确定的目标重试。 */
+      (): (() => void) => {
+        /** 复用首次请求的编号与保存意图，不按当前浏览目录改写。 */
+        return (): void => void upload(failed, scopeToSave);
+      },
+    );
     if(newly.length){
-      if(picking)setSelected(old=>[...old,...newly.filter(item=>!old.some(x=>x.id===item.id))]);
-      setNotice("已上传 "+newly.length+" 份资料");setCategory("all");setQuery("");refresh();
+      if (picking) setSelected(
+        /** 上传重试不应重复插入同一版本。 */
+        (old: FileRef[]): FileRef[] => {
+          const refs = new Map<string, FileRef>();
+          for (const file of [...old, ...newly]) refs.set(file.id, file);
+          return [...refs.values()];
+        },
+      );
+      setNotice((picking ? "已暂存 " : "已保存 ") + newly.length + " 份资料");
+      if (picking) setScope("all");
+      setCategory("all");setQuery("");refresh();
     }
   }
   async function promote(item:WorkspaceItem){
@@ -243,8 +313,10 @@ export function FileSpace({endpoint,request,onClose,attach,onOpenEvidence}:{endp
   if(noteEdit!==undefined)return <NoteEditor key={noteEdit||"new"} endpoint={endpoint} request={request} noteId={noteEdit} onDone={noteDone}
     onBack={request.mode==="note"?undefined:()=>setNoteEdit(undefined)}/>;
   const status=<>{busy&&<p role="status" className={styles.caption}>{busy}</p>}{notice&&<p role="status" className={styles.notice}><Check size={14}/>{notice}</p>}
-    {readNotice&&<p className={styles.caption} role="status">{readNotice} <button type="button" onClick={refresh}>重新读取</button></p>}
-    {error&&<p role="alert" className={styles.error}>{error} <button type="button" disabled={!!busy} onClick={()=>{setError("");if(retryAction)retryAction();else if(failedFiles.current.length)void upload(failedFiles.current);else refresh();}}>重试</button></p>}</>;
+    {error&&<p role="alert" className={styles.error}>{error} <button type="button" disabled={!!busy} onClick={
+      /** 上传及共享操作只恢复原操作，目录错误则仅刷新列表。 */
+      (): void => { setError(""); if (retryAction) retryAction(); else refresh(); }
+    }>重试</button></p>}</>;
   if(request.mode==="note")return <div className={styles.space}>{status}<button className={styles.secondary} onClick={onClose}>返回对话</button></div>;
   if(detail){
     return <div className={styles.space}><button type="button" className={styles.back} onClick={()=>{setDetail(null);setError("");setNotice("");}}><ArrowLeft size={16}/>返回列表</button>
@@ -263,47 +335,51 @@ export function FileSpace({endpoint,request,onClose,attach,onOpenEvidence}:{endp
       {detail.sourceIds.length>0&&<section><h4>关联依据</h4>{detail.sourceIds.map((id,i)=><button className={styles.sourceLink} key={id} onClick={()=>void openSource(id,detail.id)}>{items.find(x=>x.id===id)?.title||"查看依据 "+(i+1)} <ChevronRight size={13}/></button>)}</section>}{status}
     </div>;
   }
-  if(sources){
-    const turnFiles=request.turnId?items.filter(x=>x.turnId===request.turnId):[];
-    const references=[...new Set([...sourceIds,...turnFiles.filter(x=>x.kind==="result").flatMap(x=>x.sourceIds)])];
-    const memory=recalledIds.filter(id=>!references.includes(id));
-    const read=openedIds.filter(id=>!references.includes(id)&&!memory.includes(id));
-    const inputs=inputIds.filter(id=>!references.includes(id)&&!memory.includes(id)&&!read.includes(id));
-    function sourceList(title:string,ids:string[]){
-      return ids.length>0&&<section><h3>{title}</h3>{ids.map((id,i)=><button key={id} className={styles.sourceLink}
-        onClick={()=>void openSource(id,turnFiles.find(x=>x.sourceIds.includes(id))?.id)}>{referenceNames[id]||items.find(x=>x.id===id)?.title||"查看资料 "+(i+1)} <ChevronRight size={14}/></button>)}</section>;
-    }
-    return <div className={styles.space}>{status}{!!request.fieldEvidence?.length&&<FieldEvidenceList items={request.fieldEvidence}/>}
-      {sourceList("引用资料",references)}
-      {sourceList("本轮检索的经营笔记",memory)}
-      {sourceList("工具已读取",read)}
-      {sourceList("本轮提供的资料",inputs)}
-      {turnFiles.length>0&&<section><h3>本轮文件</h3>{turnFiles.map(item=><FileRow key={item.id} item={item} onClick={()=>setDetail(item)}/>)}</section>}
-      {loading&&request.turnId?<p role="status">正在读取本轮依据…</p>:!references.length&&!inputIds.length&&!openedIds.length&&!recalledIds.length&&!turnFiles.length&&!request.fieldEvidence?.length&&!error&&!readNotice&&<p className={styles.empty}>这条回答没有可打开的依据文件。</p>}
-    </div>;
-  }
+  if (sources) return <div className={styles.space}>
+    <FieldEvidenceList items={request.fieldEvidence ?? []}/>
+  </div>;
   const visible=items.filter(item=>category==="all"?item.kind!=="process"||!!query:item.kind===category);
   const hiddenProcess=category==="all"&&!query?items.filter(item=>item.kind==="process"):[];
   return <div className={styles.space}>
-    <div className={styles.scopes} aria-label="资料范围">{([["all","最近"],["session","本次会话"],["shop","当前门店"]] as const).map(([value,label])=>
-      <button type="button" key={value} aria-pressed={scope===value} onClick={()=>{if(scope!==value){setScope(value);setLoading(true);setError("");setNotice("");}}}>{label}</button>)}</div>
+    <div className={styles.scopes} aria-label="资料范围">{([["all","最近"],["session","本次会话"],["shop","当前门店"]] as const).map(
+      /** 各目录入口显示当前范围，保存中禁止改变上传目的地。 */
+      ([value,label]: readonly [Scope, string]): ReactElement =>
+      <button type="button" key={value} aria-pressed={scope===value} disabled={!!busy} onClick={
+        /** 主动切换范围不沿用前一范围未确认的写入。 */
+        (): void => {
+          if (scope !== value) { setScope(value); setLoading(true); setError(""); setNotice(""); setRetryAction(null); }
+        }
+      }>{label}</button>)}</div>
     <label className={styles.search}><Search size={16}/><input type="search" aria-label="搜索资料空间" value={query} onChange={e=>setQuery(e.target.value)} placeholder="搜索资料空间"/></label>
-    <div className={styles.buttons}><button type="button" disabled={!!busy} className={styles.upload} onClick={()=>input.current?.click()}><Upload size={16}/>上传文件</button>
+    <div className={styles.buttons}><button type="button" disabled={!!busy} className={styles.upload} onClick={
+      /** 显式选择本地文件，不更改当前入口的保留方式。 */
+      (): void => input.current?.click()
+    }><Upload size={16}/>
+      {picking ? "上传并选中" : scope === "shop" ? "上传并保存到门店" : "上传并保留在会话"}</button>
       {!picking&&<button type="button" className={styles.secondary} onClick={()=>setNoteEdit(null)}><NotebookPen size={15}/>新建笔记</button>}
       {onOpenEvidence&&<button type="button" disabled={!!busy} className={styles.secondary} onClick={onOpenEvidence}><Database size={15}/>经营依据</button>}</div>
-    <input type="file" hidden multiple ref={input} accept={acceptedFiles} aria-label="选择上传的资料文件" onChange={e=>{const files=Array.from(e.target.files||[]);e.target.value="";void upload(files);}}/>
+    <input type="file" hidden multiple ref={input} accept={acceptedFiles} aria-label="选择上传的资料文件" onChange={
+      /** 只有浏览模式显式选择保存到门店时才创建共享件。 */
+      (event: ChangeEvent<HTMLInputElement>): void => {
+        const files = Array.from(event.target.files ?? [],
+          /** 同名原件也按独立操作核对。 */
+          (file: File): Upload => ({ file, requestId: requestUuid() }),
+        );
+        event.target.value = "";
+        void upload(files, !picking && scope === "shop" ? "shop" : "session");
+      }
+    }/>
     <div className={styles.filters} aria-label="文件用途">{(["all","upload","note","result","process"] as const).map(k=>
       <button key={k} type="button" aria-pressed={category===k} onClick={()=>{setCategory(k);setNotice("");}}>{k==="all"?"全部":labels[k]}</button>)}</div>
-    {category==="note"&&request.sessionId&&!picking&&autoCapture!==null&&<label className={styles.capture}>
-      <input type="checkbox" checked={autoCapture} disabled={!!busy} onChange={()=>void toggleCapture()}/>自动将本会话的经营信息整理为门店笔记</label>}
-    {category==="note"&&captureNotice&&<p className={styles.caption} role="status">{captureNotice}</p>}
+    {category==="note" && request.sessionId && !picking &&
+      <CaptureSetting endpoint={endpoint} sessionId={request.sessionId} onSettled={refresh}/>}
     {status}
     {loading?<p className={styles.empty} role="status">正在读取资料…</p>:visible.length?
       <div className={styles.list}>{visible.map(item=><FileRow key={item.id} item={item} checked={picking?selected.some(x=>x.id===item.id):undefined}
         onClick={()=>picking?toggle(item):setDetail(item)}/>)}</div>:!error&&!hiddenProcess.length&&<div className={styles.empty}><FolderOpen size={30}/><strong>{query?"没有匹配的资料":"暂无"+(category==="all"?"资料":labels[category])}</strong></div>}
     {!loading&&hiddenProcess.length>0&&<details className={styles.process}><summary>过程文件（{hiddenProcess.length}）</summary>{hiddenProcess.map(item=>
       <FileRow key={item.id} item={item} checked={picking?selected.some(x=>x.id===item.id):undefined} onClick={()=>picking?toggle(item):setDetail(item)}/>)}</details>}
-    {picking&&<footer className={styles.footer}><span>已选 {selected.length}/8</span><button type="button" disabled={!!busy} className={styles.primary}
+    {picking&&<footer className={styles.footer}><span>已选 {selected.length}/{workspaceAttachmentLimit}</span><button type="button" disabled={!!busy} className={styles.primary}
       onClick={()=>{request.onChoose?.(selected);onClose();}}><Check size={15}/>添加到消息</button></footer>}
   </div>;
 }

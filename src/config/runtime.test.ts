@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { getA2LianjingConfig, getServerRuntimeConfig, resetRuntimeConfigCache } from "./runtime";
+import { getA2LianjingConfig, getB1WorkerConfig, getServerRuntimeConfig, resetRuntimeConfigCache } from "./runtime";
 
 let directory = "";
 afterEach(() => {
@@ -70,3 +70,62 @@ it("连镜凭据从私有 env 文件读取，项目环境变量优先且缺凭�
   vi.stubEnv("A2_LIANJING_PASSWORD", "");
   expect(getA2LianjingConfig()).toMatchObject({ username: "env-user", password: "file-pass" });
 });
+
+it("经营诊断执行服务只读取专用凭证，拒绝携带凭据的地址、明文外站及越界并发",
+  /** 隔离检查服务和模型两端配置，缺少模型凭据时不能沿用其他业务的密钥。 */
+  (): void => {
+    vi.stubEnv("B1_WORKER_TOKEN", "x".repeat(48));
+    vi.stubEnv("B1_EXECUTION_URL", "http://127.0.0.1:3000");
+    vi.stubEnv("B1_CODEX_BINARY", "/opt/codex");
+    vi.stubEnv("B1_WORKER_CONCURRENCY", "2");
+    vi.stubEnv("B1_RESPONSES_URL", "https://response.example.test/v1/");
+    vi.stubEnv("B1_RESPONSES_MODEL", "fixture-model");
+    vi.stubEnv("B1_RESPONSES_API_KEY", undefined);
+    vi.stubEnv("ALIBABA_API_KEY", "unrelated-service");
+    expect(getB1WorkerConfig).toThrow();
+    vi.stubEnv("B1_RESPONSES_API_KEY", "dedicated");
+    const config = getB1WorkerConfig();
+    expect(config).toMatchObject({ apiKey: "dedicated", baseUrl: "https://response.example.test/v1", concurrency: 2 });
+    for (const [key, invalid] of [
+      ["B1_EXECUTION_URL", "https://work.example.test/path"],
+      ["B1_EXECUTION_URL", "http://example.test"],
+      ["B1_RESPONSES_URL", "https://token@response.example.test"],
+      ["B1_RESPONSES_URL", "https://response.example.test/?key=value"],
+      ["B1_WORKER_TOKEN", "short"],
+      ["B1_CODEX_BINARY", "./codex"],
+      ["B1_WORKER_CONCURRENCY", "5"],
+    ]) {
+      const prior = process.env[key];
+      vi.stubEnv(key, invalid);
+      expect(getB1WorkerConfig).toThrow();
+      vi.stubEnv(key, prior);
+    }
+  },
+);
+
+it("挂载配置同时约束页面公开信息和实际执行地址，本地开发变量不能覆盖已挂载的处理方",
+  /** 模拟工作台的 YAML 和独立执行进程的专用文件，核对接收方变更与密钥轮换的影响。 */
+  (): void => {
+    const execution = { baseUrl: "https://model.example.test/tenant/v1/", model: "shop-model" };
+    const path = configFile(JSON.stringify({ b1: { execution } }));
+    const workerPath = join(dirname(path), "worker.json");
+    writeFileSync(workerPath, JSON.stringify(execution));
+    vi.stubEnv("B1_WORKER_CONFIG_FILE", workerPath);
+    vi.stubEnv("B1_EXECUTION_URL", "http://127.0.0.1:3000");
+    vi.stubEnv("B1_CODEX_BINARY", "/opt/codex");
+    vi.stubEnv("B1_WORKER_TOKEN", "a".repeat(48));
+    vi.stubEnv("B1_RESPONSES_URL", "https://other.example.test");
+    vi.stubEnv("B1_RESPONSES_MODEL", "other-model");
+    vi.stubEnv("B1_RESPONSES_API_KEY", undefined);
+    const processor = getServerRuntimeConfig().b1.processor;
+    expect(processor?.label).toBe("shop-model · model.example.test");
+    vi.stubEnv("B1_RESPONSES_API_KEY", "fixture");
+    expect(getB1WorkerConfig()).toMatchObject({
+      baseUrl: "https://model.example.test/tenant/v1", model: "shop-model", processorId: processor?.id,
+    });
+    vi.stubEnv("B1_RESPONSES_API_KEY", "rotated");
+    expect(getB1WorkerConfig().processorId).toBe(processor?.id);
+    writeFileSync(workerPath, JSON.stringify({ ...execution, model: "another" }));
+    expect(getB1WorkerConfig().processorId).not.toBe(processor?.id);
+  },
+);

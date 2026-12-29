@@ -24,3 +24,7 @@
   .trigger { min-height:2.5rem; }
 }
 @media(max-width:399px){ .toolsRow { gap:0 .22rem; } .trigger { font-size:.73rem; padding:.25rem; } }
+@container(max-width:420px) {
+  .toolsRow .trigger { padding-inline:.2rem; }
+  .toolsRow .trigger svg { display:none; }
+}

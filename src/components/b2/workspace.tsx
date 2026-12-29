@@ -5,13 +5,13 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, type ReactElement } from "react";
 import { Inbox, LoaderCircle, Plus, RefreshCw, Settings2, Store } from "lucide-react";
 import {
-  B2_PAGE_SIZE, b2BatchState, b2Status, type B2BatchItem, type B2BatchProgress, type B2Filters,
-  type B2ReviewInput, type B2ShopOption, type B2Task, type B2Workspace as WorkspaceData,
+  B2_PAGE_SIZE, b2BatchState, b2Status, type B2BatchInput, type B2BatchItem, type B2BatchProgress, type B2Filters,
+  type B2Review, type B2ReviewInput, type B2ShopOption, type B2Task, type B2Workspace as WorkspaceData,
 } from "@/domain/b2/schema";
 import { MerchantPageHeader } from "@/components/merchant-dashboard/page-header";
 import { b2Request } from "./api";
 import { PreferencesDialog } from "./preferences-dialog";
-import { FeedbackRow } from "./feedback-row";
+import { canSelectFeedback, FeedbackRow } from "./feedback-row";
 import { TaskEditor } from "./task-editor";
 import { B2ImportDialog } from "./import-dialog";
 import { ReviewFilters } from "./filters";
@@ -31,7 +31,13 @@ interface WorkspaceProps {
 /** 两个分页队列共用同一审核接口。 */
 type Tab = "pending" | "history";
 const FOLLOW: B2Filters = { scope: "auto" };
-type QueueRow = ReturnType<typeof pageItems>[number];
+/** 本页展示的原评及其可选任务和操作依据，提交只取版本信息。 */
+interface QueueRow {
+  review: B2Review;
+  task?: B2Task;
+  item: B2BatchItem;
+  state: ReturnType<typeof b2BatchState>;
+}
 /** 短期保留本次审核回执。撤销使用服务器返回的版本，不能覆盖其他人的后续修改。 */
 interface Receipt {
   message: string;
@@ -45,13 +51,15 @@ function version({ id, revision, draftVersion }: B2Task): B2ReviewInput["items"]
 }
 
 /** 以原评而非任务作为选择键。没有回复任务时也允许主动起草或跳过。 */
-function pageItems(data?: WorkspaceData) {
-  const tasks = new Map(data?.tasks.map(task => [task.review.id, task]));
-  return data?.feedbacks.map(review => {
+function pageItems(data?: WorkspaceData): QueueRow[] {
+  if (!data) return [];
+  const tasks = new Map<string, B2Task>();
+  for (const task of data.tasks) tasks.set(task.review.id, task);
+  return data.feedbacks.map(/** 对尚无任务的反馈也按原评判断资格。 */ (review: B2Review): QueueRow => {
     const task = tasks.get(review.id);
     const item: B2BatchItem = { feedbackId: review.id, task: task && version(task) };
     return { review, task, item, state: b2BatchState(review, task) };
-  }) ?? [];
+  });
 }
 
 /** 新起草的草稿必须重新核对，不能沿用原来尚无任务或正在编辑旧稿时的选择。 */
@@ -115,10 +123,11 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
   const pages = Math.max(1, Math.ceil((data?.total ?? 0) / B2_PAGE_SIZE));
   const history = tab === "history";
   const rows = pageItems(data);
-  const eligible = history ? [] : rows.filter(row => row.state !== "blocked");
-  const checked = eligible.filter(row => matches(selected, row.item));
-  const toDraft = checked.filter(row => row.state === "draft");
-  const toAdopt = checked.flatMap(row => row.state === "adopt" && row.task ? [version(row.task)] : []);
+  const eligible = history ? [] : rows.filter(/** 排除只能逐条处理的稿件。 */ (row: QueueRow): boolean => canSelectFeedback(row.state));
+  const checked = eligible.filter(/** 只处理所见版本。 */ (row: QueueRow): boolean => matches(selected, row.item));
+  const toDraft = checked.filter(/** 无稿项只参与起草。 */ (row: QueueRow): boolean => row.state === "draft");
+  const toReview = checked.flatMap(/** 采用与跳过使用相同的已审校集合。 */ (row: QueueRow): B2ReviewInput["items"] =>
+    row.state === "adopt" && row.item.task ? [row.item.task] : []);
   const checkAll = checked.length > 0 && checked.length === eligible.length;
   const blocked = busy || refreshing;
   const loading = !data && refreshing;
@@ -140,13 +149,16 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
       const last = Math.max(1, Math.ceil(result.total / B2_PAGE_SIZE));
       if (result.page > last && !controller.signal.aborted) result = await getPage(last);
       if (controller.signal.aborted || !live.current) return;
-      setSelected(/** 翻页由显式导航清空，后台仅剔除已失效的勾选。 */ (previous) => {
-        const kept = new Map<string, B2BatchItem>();
-        for (const { state, item } of pageItems(result)) {
-          if (state !== "blocked" && matches(previous, item)) kept.set(item.feedbackId, item);
-        }
-        return kept;
-      });
+      setSelected(
+        /** 翻页由显式导航清空，刷新仅剔除版本或资格失效的勾选。 */
+        (previous: Map<string, B2BatchItem>): Map<string, B2BatchItem> => {
+          const kept = new Map<string, B2BatchItem>();
+          for (const { state, item } of pageItems(result)) {
+            if (canSelectFeedback(state) && matches(previous, item)) kept.set(item.feedbackId, item);
+          }
+          return kept;
+        },
+      );
       sync(result.activeBatches ?? [], controller.signal);
       if (target === "pending" && next.scope !== "outside" && !next.importId) {
         pendingView.current = { filters: next, page: result.page };
@@ -285,17 +297,21 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
     }
   }
 
-  /** 采用和撤销沿用原审核接口，跳过与起草按反馈编号处理尚无回复任务的记录。 */
+  /** 批量决定和撤销走版本审核。行内跳过和起草按反馈编号提交，兼容尚无任务的原评。 */
   async function batch(action: B2ReviewInput["action"] | "draft" | "cancel", progress?: B2BatchProgress, row?: QueueRow): Promise<void> {
     if (blocked || (row && action !== "reopen" && row.state === "blocked")) return;
     request.current?.abort();
     setBusy(true);
     setError("");
     try {
-      if (action === "adopt" || action === "reopen") {
-        const selection = row?.task ? { scope: "single" as const, items: [version(row.task)] }
-          : action === "reopen" ? receipt?.undo : { scope: "batch" as const, items: toAdopt };
-        if (selection?.items.length) await submit(action, selection);
+      if (action === "adopt" || action === "reopen" || (action === "skip" && !row)) {
+        if (row) {
+          if (row.item.task) await submit(action, { scope: "single", items: [row.item.task] });
+        } else if (action === "reopen") {
+          if (receipt?.undo) await submit(action, receipt.undo);
+        } else if (toReview.length) {
+          await submit(action, { scope: "batch", items: toReview });
+        }
         return;
       }
       if (action === "cancel") {
@@ -305,16 +321,19 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
         if (!live.current) return;
         remember(result.progress);
       } else {
-        const items = row ? [row.item] : progress ? progress.retryItems : (action === "draft" ? toDraft : checked).map(entry => entry.item);
+        const items = row ? [row.item] : progress ? progress.retryItems :
+          toDraft.map(/** 新起草只带原评及页面已展示的任务版本。 */ (entry: QueueRow): B2BatchItem => entry.item);
         if (!items?.length) return;
+        const body: B2BatchInput = action === "skip" ? { shopId: shop.id, action, scope: "single", items }
+          : { shopId: shop.id, action, items };
         const result = await b2Request<{ tasks: B2Task[]; progress?: B2BatchProgress }>("/api/b2/batch", {
-          method: "POST", body: JSON.stringify({ shopId: shop.id, action, items }),
+          method: "POST", body: JSON.stringify(body),
         });
         if (!live.current) return;
         uncheck(result.tasks);
         if (action === "skip") {
           setReceipt({ message: `已将 ${result.tasks.length} 条标为无需回复。`,
-            undo: { scope: row ? "single" : "batch", items: result.tasks.map(version) } });
+            undo: { scope: "single", items: result.tasks.map(version) } });
         } else if (result.progress) {
           if (progress) forget(progress.batchId);
           if (row) trackInline(result.progress.batchId);
@@ -340,6 +359,15 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
     const next = new Map(selected);
     if (matches(next, item)) next.delete(item.feedbackId);
     else next.set(item.feedbackId, item);
+    setSelected(next);
+  }
+
+  /** 全选只保留当前页可操作行的版本，再次点击时清空本页选择。 */
+  function toggleAll(): void {
+    const next = new Map<string, B2BatchItem>();
+    if (!checkAll) {
+      for (const { item } of eligible) next.set(item.feedbackId, item);
+    }
     setSelected(next);
   }
 
@@ -389,10 +417,11 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
             onClose={() => forget(progress.batchId)} />)}
       </div>}
       <div className={styles.reviewActions}>
-        {batchMode && !history && <SelectionToolbar disabled={blocked} checked={checked.length} eligible={eligible.length}
-          ready={toAdopt.length} drafts={toDraft.length} retry={toDraft.every(row => row.task?.runError)}
-          onToggle={() => setSelected(checkAll ? new Map() : new Map(eligible.map(({ item }) => [item.feedbackId, item])))}
-          onAction={action => void batch(action)} />}
+        {batchMode && !history && <SelectionToolbar disabled={blocked} eligible={eligible.length}
+          ready={toReview.length} drafts={toDraft.length}
+          retry={toDraft.every(/** 仅起草项全部失败时标为重试。 */ (row: QueueRow): boolean => Boolean(row.task?.runError))}
+          onToggle={toggleAll}
+          onAction={/** 按动作分别提交可处理项。 */ (action: Parameters<typeof batch>[0]): void => { void batch(action); }} />}
         {receipt && <div className={styles.receipt}><span role="status">{receipt.message}</span>
           {receipt.undo && <button type="button" className={styles.textButton} disabled={blocked}
             onClick={() => void batch("reopen")}>撤销</button>}
@@ -402,12 +431,13 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
         {(error || loadError) && <div className={styles.notice + " " + styles.error} role="alert">{error || loadError}</div>}
       </div>
       {loading ? <div className={styles.empty} role="status"><LoaderCircle size={20} className={styles.spinner} />正在读取反馈…</div> :
-        rows.map((row, index) =>
+        rows.map(/** 行内操作只提交这一条，批量勾选使用相同版本。 */ (row: QueueRow, index: number): ReactElement =>
           <FeedbackRow key={row.review.id} review={row.review} index={index} task={row.task} history={history}
-            batchMode={batchMode} selected={!history && row.state !== "blocked" && matches(selected, row.item)}
-            disabled={blocked} onToggle={() => toggle(row.item)} onCopied={updateRow}
-            onDraft={() => void batch("draft", undefined, row)} onDecision={action => void batch(action, undefined, row)}
-            onOpen={() => void open(row.task?.id, row.review.id)} />)}
+            batchMode={batchMode} selected={!history && matches(selected, row.item)}
+            disabled={blocked} onToggle={/** 切换所见版本。 */ (): void => toggle(row.item)} onCopied={updateRow}
+            onDraft={/** 只为本条起草。 */ (): void => { void batch("draft", undefined, row); }}
+            onDecision={/** 单条决定或移回待处理。 */ (action: B2ReviewInput["action"]): void => { void batch(action, undefined, row); }}
+            onOpen={/** 打开或建立当前反馈详情。 */ (): void => { void open(row.task?.id, row.review.id); }} />)}
       {data && !data.feedbacks.length && !error && !loadError && <div className={styles.empty}>
         <Inbox size={24} aria-hidden="true" />
         {filters.importId ? "本次导入的评价已处理完毕" : filters.scope === "outside" ? "其他星级暂无待审核回复"

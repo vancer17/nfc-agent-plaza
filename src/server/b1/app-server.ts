@@ -1,0 +1,391 @@
+/**
+ * B1 执行进程的单轮隔离边界。Linux 沙箱只有程序、运行库和本轮模型套接字。
+ * 服务凭证保留在外层，外层校验实际出站内容并在回合结束、失败或取消时回收全部资源。
+ */
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, realpath, rm, stat } from "node:fs/promises";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { z } from "zod";
+import { executionLimits, type RunReport } from "../../domain/b1/execution.ts";
+import { baseInstructions, ProviderError, runTurn, type AppServerTurn } from "./app-server-protocol.ts";
+
+export { ProviderError };
+
+/** 已撤销的业务追问和原生用户输入均不得提供给模型，原生进程会直接拒绝误调用。 */
+export function isUserInputTool(name: string): boolean {
+  return name === "ask_clarification" || name === "request_user_input";
+}
+
+/** 由执行进程装配的原生程序、模型目标和当轮授权上下文。 */
+export interface AppServerOptions extends AppServerTurn {
+  binary: string;
+  baseUrl: string;
+  apiKey: string;
+  /** 对通过校验的每个实际出站包复核当轮授权并登记发送尝试。 */
+  beforeSend(packet: Omit<Extract<RunReport, { kind: "sending" }>, "kind" | "images">): Promise<void>;
+  /** 上游接受该包并返回事件流后登记送达，然后才向原生进程开放结果。 */
+  received(sequence: number): Promise<void>;
+  /** 完整终帧在交给原生线程前单独结算。只有上游明确提供用量时才填入数字。 */
+  settled(packet: Omit<Extract<RunReport, { kind: "settled" }>, "kind">): Promise<void>;
+}
+
+/** 图像被原生进程省略、替换或无法按授权清单发送。由执行进程映射为可恢复的图像错误。 */
+export class ImageInputError extends Error {
+  /** 固定错误不含文件、数据网址或原始请求内容。 */
+  constructor() {
+    super("模型请求中的图片与本轮授权不符或超过图片大小上限");
+    this.name = "ImageInputError";
+  }
+}
+
+const text = z.strictObject({ type: z.literal("input_text"), text: z.string() });
+const image = z.strictObject({ type: z.literal("input_image"), image_url: z.string(), detail: z.literal("high") });
+const message = z.strictObject({ type: z.literal("message"), id: z.string().optional(),
+  role: z.literal("developer"), content: z.tuple([text]) });
+const question = message.extend({ role: z.literal("user"), content: z.tuple([text], image) });
+const continuation = z.discriminatedUnion("type", [
+  message.extend({
+    role: z.literal("assistant"), status: z.literal("completed").optional(),
+    phase: z.enum(["commentary", "final_answer"]).nullish(),
+    content: z.array(z.strictObject({ type: z.literal("output_text"), text: z.string() })),
+  }),
+  z.strictObject({
+    type: z.literal("function_call"), id: z.string().optional(), call_id: z.string().min(1),
+    name: z.string(), arguments: z.string(), status: z.literal("completed").optional(),
+  }),
+  z.strictObject({
+    type: z.literal("function_call_output"), id: z.string().optional(), call_id: z.string().min(1),
+    output: z.union([z.string(), z.array(text)]),
+  }),
+  z.strictObject({
+    type: z.literal("reasoning"), id: z.string().optional(), encrypted_content: z.string().nullish(),
+    summary: z.array(z.strictObject({ type: z.literal("summary_text"), text: z.string() })),
+    content: z.array(z.strictObject({ type: z.literal("reasoning_text"), text: z.string() })).nullish(),
+  }),
+]);
+const requestSchema = z.object({
+  model: z.string(), stream: z.literal(true), store: z.literal(false),
+  input: z.tuple([message, message, question], continuation),
+  tools: z.array(z.strictObject({ type: z.literal("function"), name: z.string(), description: z.string(),
+    strict: z.literal(false), parameters: z.record(z.string(), z.unknown()) })),
+  tool_choice: z.literal("auto"), parallel_tool_calls: z.boolean(),
+  reasoning: z.strictObject({ summary: z.literal("auto") }).optional(), include: z.array(z.literal("reasoning.encrypted_content")).optional(),
+});
+
+/** 逐包核对受信的图文清单及续答工具，剔除本地元数据后按实际序列化结果计量。 */
+export function providerBody(
+  raw: unknown, options: AppServerTurn, previous?: ReadonlyMap<string, string>,
+): { body: string; imageBytes: number; bodyBytes: number; completed: ReadonlyMap<string, string> } {
+  const parsed = requestSchema.safeParse(raw);
+  const expected = options.images ?? [];
+  if (!parsed.success) {
+    // 0.180.0 可能把无法解码的图块替换成输入文本。用协议位置归因，不按占位文字猜测。
+    for (const { path } of parsed.error.issues) {
+      if (expected.length && path[0] === "input" && path[1] === 2 && path[2] === "content") throw new ImageInputError();
+    }
+    if (previous) throw new ProviderError("context_changed");
+    throw new Error("经营分析模型或请求类型与本轮不符");
+  }
+  if (parsed.data.model !== options.model) throw new Error("经营分析模型与本轮不符");
+  const { input, tools } = parsed.data;
+  const allowed = new Map<string, string>();
+  for (const tool of options.tools) allowed.set(tool.name, tool.description);
+  const supplied = new Set<string>();
+  for (const tool of tools) {
+    if (allowed.get(tool.name) !== tool.description || supplied.has(tool.name)) throw new Error("模型请求包含未授权的工具");
+    supplied.add(tool.name);
+  }
+  if (supplied.size !== options.tools.length) throw new Error("模型请求缺少本轮工具");
+  const [base, instructions, user, ...history] = input;
+  const [prompt, ...images] = user.content;
+  if (base.content[0].text !== baseInstructions || instructions.content[0].text !== options.instructions ||
+      prompt.text !== options.prompt) throw new Error("模型请求包含非本轮上下文");
+  if (images.length !== expected.length) throw new ImageInputError();
+  let imageBytes = 0;
+  for (const [index, block] of images.entries()) {
+    if (block.image_url !== expected[index] || !/^data:image\/(?:jpeg|png);base64,[A-Za-z0-9+/]+={0,2}$/.test(block.image_url)) {
+      throw new ImageInputError();
+    }
+    imageBytes += Buffer.byteLength(block.image_url);
+  }
+  const pending = new Map<string, { name: string; arguments: string }>(), completed = new Map<string, string>();
+  for (const entry of history) {
+    if (entry.type === "function_call") {
+      if ((!allowed.has(entry.name) && !isUserInputTool(entry.name)) || pending.has(entry.call_id) || completed.has(entry.call_id)) {
+        throw new Error("模型续答包含未授权的工具");
+      }
+      pending.set(entry.call_id, entry);
+    } else if (entry.type === "function_call_output") {
+      const operation = pending.get(entry.call_id);
+      if (!operation) throw new Error("模型续答包含未知工具回执");
+      // 0.180.0 隔离模式对未注册的交互调用只返回这条失败回执。保留配对历史供模型自行续答，拒绝任何代答内容。
+      if (isUserInputTool(operation.name) && entry.output !== "unsupported call: " + operation.name) {
+        throw new Error("模型续答包含未授权的交互回执");
+      }
+      pending.delete(entry.call_id);
+      const hash = createHash("sha256").update(JSON.stringify([operation.name, operation.arguments]))
+        .update(JSON.stringify(entry.output)).digest("hex");
+      completed.set(entry.call_id, hash);
+    }
+  }
+  // 可省略过程说明。压缩后必须仍能核实先前的工具、参数和回执，编号相同不能替换内容。
+  if (pending.size || (previous ? previous.size >= completed.size : history.length)) throw new ProviderError("context_changed");
+  if (previous) for (const [id, hash] of previous) {
+    if (completed.get(id) !== hash) throw new ProviderError("context_changed");
+  }
+  // 输出预算由代理强制写入，与工作台的出站预留使用同一上限。
+  const body = JSON.stringify({ ...parsed.data, max_output_tokens: executionLimits.maxOutputTokens });
+  const bodyBytes = Buffer.byteLength(body);
+  if (imageBytes > executionLimits.imageBytes) throw new ImageInputError();
+  if (bodyBytes - imageBytes > executionLimits.requestBytes) throw new ProviderError("payload_too_large");
+  return { body, bodyBytes, imageBytes, completed };
+}
+
+/** 按启动前核准的最大包长限制沙箱入站读取量，无图时沿用文本上限。 */
+async function readPacket(request: IncomingMessage, budget: number): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  for await (const chunk of request) {
+    if (!Buffer.isBuffer(chunk) || (bytes += chunk.length) > budget) throw new ProviderError("payload_too_large");
+    chunks.push(chunk);
+  }
+  try { return JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+  catch { throw new Error("模型请求格式无效"); }
+}
+
+const frameSchema = z.object({ type: z.string(), response: z.unknown().optional() });
+const responseMeta = z.object({
+  id: z.string().min(1), status: z.string(), usage: z.unknown().optional(),
+  incomplete_details: z.object({ reason: z.string() }).nullish(),
+});
+const tokenPair = z.object({ input_tokens: z.int().nonnegative(), output_tokens: z.int().nonnegative() });
+
+/** 只从完整 SSE 帧识别提供方协议事件。注释心跳不构成终态，不从回答正文推测用量。 */
+function parseFrame(frame: string): z.infer<typeof frameSchema> | undefined {
+  const data: string[] = [];
+  for (const line of frame.split(/\r?\n/)) {
+    if (line.startsWith("data:")) data.push(line.slice(5));
+  }
+  if (!data.length) return;
+  try { return frameSchema.parse(JSON.parse(data.join("\n"))); }
+  catch { throw new ProviderError("upstream_interrupted"); }
+}
+
+/** 按原始字节限制单包响应，完整帧逐个流向本机。结算以提供方终帧为准，缺失时保留待核对的预留。 */
+export async function* responseFrames(
+  body: ReadableStream<Uint8Array>, sequence: number, settled: AppServerOptions["settled"], signal: AbortSignal,
+): AsyncGenerator<string, void> {
+  const reader = body.getReader(), decoder = new TextDecoder("utf-8", { fatal: true });
+  const boundary = /\r?\n\r?\n/g;
+  let pending = "", tail = "", responseBytes = 0, id: string | undefined;
+  try {
+    while (!signal.aborted) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      responseBytes += value.byteLength;
+      if (responseBytes > executionLimits.responseBytes) throw new ProviderError("payload_too_large");
+      // 最长分隔符为两个 CRLF。仅用末三字符与新分片匹配，避免逐包复制或扫描长事件。
+      const chunk = tail + decoder.decode(value, { stream: true });
+      let offset = 0;
+      while (boundary.test(chunk)) {
+        signal.throwIfAborted();
+        const frame = pending + chunk.slice(offset, boundary.lastIndex);
+        pending = "";
+        offset = boundary.lastIndex;
+        const event = parseFrame(frame);
+        if (event?.type === "response.created") {
+          const start = responseMeta.safeParse(event.response);
+          if (id || !start.success) throw new ProviderError("upstream_interrupted");
+          id = start.data.id;
+        } else if (event?.type === "response.completed" || event?.type === "response.incomplete" || event?.type === "response.failed") {
+          const terminal = responseMeta.safeParse(event.response).data;
+          if (!terminal || (id && terminal.id !== id) || event.type !== "response." + terminal.status) {
+            throw new ProviderError("upstream_interrupted");
+          }
+          const usage = tokenPair.safeParse(terminal.usage);
+          await settled({
+            sequence, responseBytes, input: usage.data?.input_tokens, output: usage.data?.output_tokens,
+          });
+          signal.throwIfAborted();
+          if (terminal.status !== "completed") {
+            throw new ProviderError(terminal.incomplete_details?.reason === "max_output_tokens"
+              ? "payload_too_large" : "upstream_interrupted");
+          }
+          yield frame;
+          return;
+        } else if (event?.type === "error") {
+          throw new ProviderError("upstream_interrupted");
+        }
+        yield frame;
+      }
+      const split = Math.max(offset, chunk.length - 3);
+      pending += chunk.slice(offset, split);
+      tail = chunk.slice(split);
+    }
+    throw new ProviderError("upstream_interrupted");
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+/** 在独立文件与网络命名空间启动唯一的 stdio 子进程，内部回环只连本轮 Unix 套接字。 */
+function launch(binary: string, socket: string): ChildProcessWithoutNullStreams {
+  return spawn("/usr/bin/bwrap", [
+    "--unshare-all", "--die-with-parent", "--new-session",
+    // 原生程序只需通过 readlink 定位自身。沙箱仅提供固定路径，不挂载 procfs 或暴露父进程信息。
+    "--symlink", "/bin/codex", "/proc/self/exe", "--dev", "/dev", "--tmpfs", "/tmp",
+    "--ro-bind", "/usr/lib", "/usr/lib", "--symlink", "usr/lib", "/lib",
+    "--ro-bind-try", "/usr/lib64", "/usr/lib64", "--symlink", "usr/lib64", "/lib64",
+    "--ro-bind", "/bin/sh", "/bin/sh", "--ro-bind", "/usr/bin/systemd-socket-activate", "/bin/listen",
+    "--ro-bind", binary, "/bin/codex", "--ro-bind", socket, "/provider.sock",
+    "--dir", "/home/runner/.codex", "--dir", "/work", "--chdir", "/work",
+    "--", "/bin/sh", "-ec",
+    '/bin/listen -l 127.0.0.1:8080 /usr/lib/systemd/systemd-socket-proxyd /provider.sock </dev/null >&2 & exec /bin/codex app-server --listen stdio:// "$@"',
+    "b1", "-c", 'model_provider="plaza"',
+    "-c", 'model_providers.plaza={name="plaza",base_url="http://127.0.0.1:8080/v1",wire_api="responses",request_max_retries=0,stream_max_retries=0}',
+    "-c", 'approval_policy="never"', "-c", 'sandbox_mode="read-only"',
+    "-c", 'web_search="disabled"', "-c", "analytics.enabled=false", "-c", "check_for_update_on_startup=false",
+  ], {
+    env: { NODE_ENV: "production", PATH: "/bin", HOME: "/home/runner", CODEX_HOME: "/home/runner/.codex", LANG: "C.UTF-8" },
+    timeout: executionLimits.lifetimeMs, killSignal: "SIGKILL",
+  });
+}
+
+/** 运行一次隔离的经营诊断。启动回执落库前阻止模型访问，只有终态确认且清理完成才交付纯文本。 */
+export async function runAppServer(options: AppServerOptions): Promise<string> {
+  options.signal.throwIfAborted();
+  // 在原生进程接触图块之前拒绝超量输入，整包实际计量仍在代理完成。
+  let budget = executionLimits.requestBytes;
+  for (const url of options.images ?? []) budget += Buffer.byteLength(url);
+  if (budget > executionLimits.requestBytes + executionLimits.imageBytes) throw new ImageInputError();
+  // 地址与可执行路径由 getB1WorkerConfig 验证，不使用沙箱请求指定的主机和端口。
+  const target = options.baseUrl + "/responses";
+  const binary = await realpath(options.binary);
+  if (!(await stat(binary)).isFile()) throw new Error("经营分析程序必须是普通文件");
+  const stop = new AbortController();
+  const signal = AbortSignal.any([options.signal, stop.signal, AbortSignal.timeout(executionLimits.lifetimeMs)]);
+  const ready = Promise.withResolvers<void>();
+  const transfers = new Set<Promise<void>>();
+  let sequence = 0;
+  let previous: ReadonlyMap<string, string> | undefined;
+
+  /** 只转发到执行进程指定的 Responses 地址，禁止沿用沙箱请求头、跨站重定向或后台重试。 */
+  async function forward(request: IncomingMessage, response: ServerResponse, sequence: number): Promise<void> {
+    const raw = await readPacket(request, budget);
+    const { body, bodyBytes, imageBytes, completed } = providerBody(raw, options, previous);
+    await ready.promise;
+    signal.throwIfAborted();
+    if (response.destroyed) return;
+    const disconnected = new AbortController();
+    response.once("close",
+      /** 沙箱主动断开时立即取消尚未结束的上游调用。 */
+      (): void => disconnected.abort(),
+    );
+    await options.beforeSend({ sequence, bodyBytes, imageBytes });
+    const timeout = AbortSignal.timeout(executionLimits.upstreamMs);
+    const upstreamSignal = AbortSignal.any([disconnected.signal, signal, timeout]);
+    upstreamSignal.throwIfAborted();
+    previous = completed;
+    try {
+      const upstream = await fetch(target, {
+        method: "POST", body, redirect: "error", signal: upstreamSignal,
+        headers: { Authorization: "Bearer " + options.apiKey, "Content-Type": "application/json" },
+      }).catch(
+        /** 网络异常可能带有上游地址和凭据，仅区分超时与未确认。 */
+        (): never => { throw new ProviderError(timeout.aborted ? "upstream_timeout" : "upstream_interrupted"); },
+      );
+      if (upstream.status === 413) throw new ProviderError("payload_too_large");
+      if (upstream.status === 408 || upstream.status === 504) throw new ProviderError("upstream_timeout");
+      if (upstream.status !== 200 || !upstream.body || upstream.headers.get("content-type")?.split(";")[0].trim() !== "text/event-stream") {
+        throw new ProviderError("upstream_interrupted");
+      }
+      upstreamSignal.throwIfAborted();
+      await options.received(sequence);
+      try {
+        upstreamSignal.throwIfAborted();
+        response.writeHead(200, { "Content-Type": "text/event-stream" });
+        for await (const frame of responseFrames(upstream.body, sequence, options.settled, upstreamSignal)) {
+          if (!response.write(frame)) await once(response, "drain", { signal: upstreamSignal });
+        }
+        response.end();
+      } catch (error) {
+        if (error instanceof ProviderError) throw error;
+        throw new ProviderError(timeout.aborted ? "upstream_timeout" : "upstream_interrupted");
+      }
+    } finally {
+      // 已收到终帧或传输异常时，关闭可能仍在等待网络数据的连接，不再读取尾随内容。
+      disconnected.abort();
+    }
+  }
+
+  const server = createServer({ requestTimeout: 10000 },
+    /** 同一原生线程只允许一包在途，序号用于核对回执，完成后即释放传输任务。 */
+    (request: IncomingMessage, response: ServerResponse): void => {
+      if (signal.aborted || request.method !== "POST" || request.url !== "/v1/responses" || transfers.size) {
+        stop.abort(new Error("模型请求超出本轮授权范围"));
+        response.destroy();
+        return;
+      }
+      const transfer = forward(request, response, ++sequence).catch(
+        /** 上游失败只保留受控错误，不把原始网络消息写入业务事件或日志。 */
+        (error: unknown): void => {
+          if (!signal.aborted) stop.abort(error instanceof Error ? error : new ProviderError("upstream_interrupted"));
+        },
+      ).finally(
+        /** 连接结束后立即释放请求、响应及相关闭包。 */
+        (): void => { transfers.delete(transfer); },
+      );
+      transfers.add(transfer);
+    },
+  );
+  const dir = await mkdtemp(join(tmpdir(), "b1-app-"));
+  const socket = join(dir, "provider.sock");
+  let child: ChildProcessWithoutNullStreams | undefined, exited: Promise<void> | undefined;
+  const startup = setTimeout(
+    /** 初始化和登记未按时完成时不再启动上游。 */
+    (): void => stop.abort(new Error("经营分析进程启动超时")), 15000,
+  );
+  try {
+    await once(server.listen(socket), "listening", { signal });
+    signal.throwIfAborted();
+    child = launch(binary, socket);
+    /** 启动错误、管道错误和写入已关闭连接统一终止当前运行。 */
+    function brokenPipe(): void {
+      stop.abort(new Error("经营分析进程连接失败"));
+    }
+    child.on("error", brokenPipe);
+    child.stdin.on("error", brokenPipe);
+    child.stdout.on("error", brokenPipe);
+    // 标准错误可能含有上游资料，排空独立管道，不进入应用日志和 stdout 协议。
+    child.stderr.resume();
+    const closed = Promise.withResolvers<void>();
+    child.once("close", closed.resolve);
+    exited = closed.promise;
+    return await runTurn({ ...options, signal }, child.stdin, child.stdout,
+      /** 等待线程标识已成功登记，释放首个模型请求。 */
+      (): void => {
+        clearTimeout(startup);
+        ready.resolve();
+      },
+    );
+  } catch (error) {
+    signal.throwIfAborted();
+    throw error;
+  } finally {
+    clearTimeout(startup);
+    stop.abort();
+    ready.resolve();
+    if (child?.pid && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    try {
+      const closing = server[Symbol.asyncDispose]();
+      server.closeAllConnections();
+      await Promise.all([exited, closing, ...transfers]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+}

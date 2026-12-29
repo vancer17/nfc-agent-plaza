@@ -1,7 +1,6 @@
 /** B1 输入边界与统计范围校验，缺值和零分开处理。 */
 import { z } from "zod";
 import { ShopError } from "@/server/shops/http";
-import type { B1Request } from "@/domain/b1/diagnosis";
 
 const revision = z.number().int().min(0).max(2147483646);
 const count = z.number().int().nonnegative().max(100000000);
@@ -22,11 +21,13 @@ const supplemental = z.discriminatedUnion("kind", [
   }).strict().refine(value => (value.latitude === undefined) === (value.longitude === undefined)),
 ]);
 const periodSchema = z.enum(["week","lastWeek"]);
-const requestSchema = z.object({
-  period: periodSchema, asOf: z.iso.datetime({ offset: true }),
-  goal: z.enum(["overview","staffing","cash","location"]), question: z.string().trim().max(360).optional(),
-  skip: z.boolean().optional(), callId: z.string().min(1).max(160).optional(), input: supplemental.optional(),
-}).strict().refine(value => !(value.skip && value.input) && (!value.input || value.input.kind === value.goal));
+/** 独立保存仅接收已填写的单一主题，禁止夹带旧式模型问题或追问指令。 */
+const requestSchema = z.strictObject({
+  period: periodSchema, asOf: z.string().transform(validAsOf), goal: z.string(), input: supplemental,
+}).refine(
+  /** 主题与服务端校验过的经营资料类型必须相同。 */
+  (value: { goal: string; input: z.infer<typeof supplemental> }): boolean => value.input.kind === value.goal,
+);
 
 export function validAsOf(value: string | null): Date {
   if (value === null) return new Date();
@@ -44,9 +45,9 @@ export function validPeriod(value: string | null) {
   return result.data;
 }
 
-export function validB1Request(body: unknown): B1Request {
+/** 验证独立保存操作的周期、数据类型和计量单位，返回完整表单。 */
+export function validB1Request(body: unknown): z.infer<typeof requestSchema> {
   const result = requestSchema.safeParse(body);
   if (!result.success) throw new ShopError(422,"请核对周期、单位、非负金额、实际工时和必填项目后再提交。");
-  validAsOf(result.data.asOf);
   return result.data;
 }

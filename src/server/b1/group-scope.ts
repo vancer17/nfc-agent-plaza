@@ -1,81 +1,61 @@
-/** 跨店上下文仅由服务端枚举。会话与任务复用现有表，单店的 owner / shop / datasource 三元组保持不变。 */
+/** 经营诊断的门店授权。业务会话保存真实经营者与范围键，写入和订阅期间按当前归属重算。 */
 import "server-only";
-import { listOwnedShops, requireOwnedShop } from "@/server/shops/store";
-import { ShopError, shopIdentity } from "@/server/shops/http";
-import { groupDiagnosisCapabilities } from "./capabilities";
+import type { B1Processor } from "@/domain/b1/chat";
 import type { DatabaseSync } from "node:sqlite";
-import { groupScopeKey, ownerGroupKey } from "./group-snapshot";
-import { groupBinding, shopDatasourceId } from "./host-datasource";
+import { requireOwnedShop, withShopDb } from "@/server/shops/store";
+import { ShopError, shopIdentity } from "@/server/shops/http";
+import { diagnosisCapabilities } from "./capabilities";
+import { groupScopeKey } from "./group-snapshot";
 
-const prefix = "b1:all:";
-/** 固定清单优先。允许动态开店的绑定只在当前经营者下查找。 */
-function bindingKey(merchant: string, key: string) {
-  return groupBinding(key) ? key : ownerGroupKey(merchant);
-}
-function parseNamespace(owner: string) {
-  const [key, encoded] = owner.slice(prefix.length).split(":");
-  return { key, merchant: Buffer.from(encoded || "", "base64url").toString() };
-}
-
-export function groupPageScope(owner: string, shops: readonly { id: string }[]) {
-  const clientKey = groupScopeKey(owner, shops.map(s => s.id));
-  return { clientKey, chatEnabled: shops.length > 0 && groupDiagnosisCapabilities(bindingKey(owner, clientKey)).chatEnabled };
-}
-
-function groupContext(merchant: string, key: string) {
-  const shops = listOwnedShops(merchant);
-  const ids = shops.map(s => s.merchant.id).sort();
-  if (!ids.length || groupScopeKey(merchant, ids) !== key) {
-    throw new ShopError(409, "可查看的门店已变更，请刷新后再试。");
-  }
-  // 既有会话表要求真实门店外键。仅用排序首项维持外键，绝不用它选择经营数据。
-  // 以独立的会话命名空间隔开单店接口、资料空间与任务幂等键。
-  const owner = prefix + key + ":" + Buffer.from(merchant).toString("base64url");
-  const shop = shops.find(s => s.merchant.id === ids[0])!;
-  return { owner, shop, group: { ids, key, bindingKey: bindingKey(merchant, key) } };
+/** 根据已授权的页面门店生成集合标识。空集合不能发起经营问答。 */
+export function groupPageScope(
+  owner: string, shops: readonly { id: string }[],
+): { clientKey: string; chatEnabled: boolean; processor?: B1Processor } {
+  const ids = shops.map(
+    /** 只取门店标识参与范围计算，名称和门店顺序不影响归属。 */
+    (shop: { id: string }): string => shop.id,
+  );
+  const { chatEnabled, processor } = diagnosisCapabilities();
+  return { clientKey: groupScopeKey(owner, ids), chatEnabled: ids.length > 0 && chatEnabled, processor };
 }
 
-export function chatContext(request: Request, shopId?: string) {
+/** 区分所有门店的集合键与单店编号，只有单店会话能访问工作簿和文件空间。 */
+export function isGroupScope(scope: string): boolean {
+  return scope.startsWith("all-");
+}
+
+/** 在当前业务库连接内重新枚举经营者的全部门店，返回与请求范围完全匹配的有序清单。 */
+function groupIds(db: DatabaseSync, owner: string, scope: string): string[] | null {
+  const ids: string[] = [];
+  for (const row of db.prepare("SELECT id FROM shops WHERE owner=? ORDER BY id").iterate(owner)) ids.push(String(row.id));
+  return ids.length && groupScopeKey(owner, ids) === scope ? ids : null;
+}
+
+/** 复核会话和任务保存的授权范围；单店转手或跨店集合变化时立即失效。 */
+export function currentScope(db: DatabaseSync, owner: string, scope: string): boolean {
+  if (isGroupScope(scope)) return groupIds(db, owner, scope) !== null;
+  return Boolean(db.prepare("SELECT 1 FROM shops WHERE owner=? AND id=?").get(owner, scope));
+}
+
+/** 从登录身份和单店路径或跨店集合键解析业务范围，门店清单只来自服务端。 */
+export function chatContext(
+  request: Request, shopId?: string,
+): { owner: string; scope: string; shopIds: string[] } {
   const { owner } = shopIdentity(request);
-  if (shopId !== undefined) return { owner, shop: requireOwnedShop(owner, shopId) };
-  const q = new URL(request.url).searchParams;
-  const keys = q.getAll("scopeKey");
-  if (keys.length !== 1 || q.has("shop") || q.has("shopId") || q.has("datasource")) {
+  if (shopId !== undefined) {
+    requireOwnedShop(owner, shopId);
+    return { owner, scope: shopId, shopIds: [shopId] };
+  }
+  const query = new URL(request.url).searchParams;
+  const keys = query.getAll("scopeKey");
+  if (keys.length !== 1 || query.has("shop") || query.has("shopId") || query.has("datasource")) {
     throw new ShopError(400, "请从所有门店重新进入经营诊断。");
   }
-  return groupContext(owner, keys[0]);
-}
-
-/** 后台恢复不能依赖请求上下文，也不能沿用授权已经变化的任务。 */
-export function runContext(owner: string, shopId: string) {
-  if (!owner.startsWith(prefix)) return { shop: requireOwnedShop(owner, shopId), group: undefined };
-  const { merchant, key } = parseNamespace(owner);
-  const context = groupContext(merchant, key);
-  if (owner !== context.owner || shopId !== context.shop.merchant.id) throw new ShopError(403, "门店范围无效。");
-  return context;
-}
-
-/** 权限中途改变时同时终止旧 SSE 的读取，不能仅检查发起请求时的权限。 */
-export function currentRunScope(db: DatabaseSync, owner: string) {
-  if (!owner.startsWith(prefix)) return true;
-  const { merchant, key } = parseNamespace(owner);
-  const ids = db.prepare("SELECT id FROM shops WHERE owner=?").all(merchant).map(row => String(row.id));
-  return ids.length > 0 && groupScopeKey(merchant, ids) === key;
-}
-
-export function groupBindingKey(owner: string) {
-  if (!owner.startsWith(prefix)) return;
-  const { merchant, key } = parseNamespace(owner);
-  return bindingKey(merchant, key);
-}
-
-export function historyDatasource(owner: string, shopId: string) {
-  const key = groupBindingKey(owner);
-  return (key ? groupBinding(key)?.datasourceId : shopDatasourceId(shopId)) || "";
-}
-
-export function groupDatasource(key: string) {
-  const source = groupBinding(key);
-  if (!source) throw new ShopError(503, "当前门店范围尚未接入经营诊断数据源。");
-  return source.datasourceId;
+  const scope = keys[0];
+  const shopIds = withShopDb(
+    /** 对浏览器提交的集合标识验证归属，拒绝过期或伪造的门店集合。 */
+    (db: DatabaseSync): string[] | null => groupIds(db, owner, scope),
+  );
+  if (!shopIds) throw new ShopError(409, "可查看的门店已变更，请刷新后再试。");
+  return { owner, scope, shopIds };
 }

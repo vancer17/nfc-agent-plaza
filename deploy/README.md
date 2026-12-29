@@ -7,12 +7,13 @@
 | 入口 | 内容 |
 | --- | --- |
 | [deploy/.env.example](.env.example) → deploy/.env | 镜像仓库、完整 Git SHA、挂载根目录、UID、GID 和时区。该文件不放业务选项或凭据 |
-| [plaza.example.yaml](config/plaza.example.yaml) → /etc/nfc-agent-plaza/config/plaza.yaml | 站点策略。ai 下配置模型和端点，monitor.site 配置设备拓扑，monitor.gateway 和 monitor.vision 配置内部端口，b1 配置主机及绑定，maps 和 security 配置地图、会话与公开来源 |
+| [plaza.example.yaml](config/plaza.example.yaml) → /etc/nfc-agent-plaza/config/plaza.yaml | 站点策略。ai 配置共用模型和端点，monitor.site 配置设备拓扑，monitor.gateway 和 monitor.vision 配置内部端口，maps 和 security 配置地图、会话与公开来源 |
+| [b1.example.yaml](config/b1.example.yaml) → /etc/nfc-agent-plaza/config/b1.yaml | 可选的经营诊断配置。仅允许 b1 和 ai.b1，分别配置执行服务与记忆归属、独立问数与标题模型。A1 图文生成共用的 ai.b1Vision 保留在站点配置 |
 | [plaza.env.example](config/plaza.env.example) → /etc/nfc-agent-plaza/secrets/plaza.env | 外部密钥。每行原样填写一个 KEY=VALUE，禁止 export、引号、命令替换和重复字段 |
-| secrets/monitor/capture/、secrets/b1/ | 原有设备来源文件与 SSH 私钥、主机指纹。采流进程可以刷新来源文件 |
+| secrets/monitor/capture/ | 原有设备来源文件。采流进程可以刷新来源文件 |
 | secrets/monitor/devices/ | 标准摄像头与录像机授权、机位、共享读者及虚拟设备标识。仅设备管理器挂载，需受限备份 |
 | secrets/monitor/state/、secrets/lianjing/ | 持久化监控及连镜身份。恢复时必须与业务库一起恢复 |
-| /var/lib/nfc-agent-plaza/ | shop-data/ 含门店、账号会话、图片、标定与 monitor/traffic.sqlite，a2-data/ 为素材、作品和任务，b1-data/ 为经营快照，models/monitor/ 为视觉模型，lianjing/ 为 PostgreSQL 和生成素材 |
+| /var/lib/nfc-agent-plaza/ | shop-data/ 含门店、账号会话、图片、标定与 monitor/traffic.sqlite，a2-data/ 为素材、作品和任务，按轮生成的临时快照位于 shop-data/b1-runs/，models/monitor/ 为视觉模型，lianjing/ 为 PostgreSQL 和生成素材 |
 
 默认路径可通过部署参数换根。生成的 runtime/、generated/ 由部署器及设备管理器维护，其中包含敏感信息。不要手工编辑或提交它们。视觉服务用 mode=ro 查询门店主库。SQLite 需要在其父目录创建 WAL 共享文件，不能将整个目录挂为只读。业务策略与密钥文件归部署用户所有，目录权限 0700，文件权限 0600。工作台只取得普通服务账号，初始化任务单独持有连镜管理权限。门店正式用户与游客会话沿用原 SQLite 记录。
 
@@ -26,19 +27,19 @@
 
 ## 安装与发布
 
-从 [镜像工作流](../.github/workflows/images.yml) 选同一次通过的构建。版本标签发布到 GHCR，发布分支提供短期离线包。整套部署时把 PLAZA_IMAGE_TAG 设为该次构建的完整提交标识。独立发布工作台时，用 PLAZA_WEB_IMAGE_TAG 指定兼容的新版工作台镜像，配置校验器会自动使用这一版本，监控、连镜和隧道保持原版本。整套升级时移除该项。PostgreSQL 和 DNS 转发器由 [生产清单](compose.yaml) 固定上游摘要。现场禁止编译镜像。开发机如需构建可单独加载 [开发覆盖](compose.dev.yaml)。
+从 [镜像工作流](../.github/workflows/images.yml) 选同一次通过的构建。版本标签发布到 GHCR，发布分支提供短期离线包。整套部署时把 PLAZA_IMAGE_TAG 设为该次构建的完整提交标识。独立发布工作台时，用 PLAZA_WEB_IMAGE_TAG 指定兼容的新版工作台镜像，配置校验器和已启用的 B1 执行服务一同更新，监控与连镜保持原版本。整套升级时移除该项。PostgreSQL 和 DNS 转发器由 [生产清单](compose.yaml) 固定上游摘要。现场禁止编译镜像。开发机如需构建可单独加载 [开发覆盖](compose.dev.yaml)。
 
 仅对空站点创建文件。旧实例先按下文迁移。部署用户对根目录需要有写权限。
 
 ```bash
 umask 077
-install -d -m 0700 /etc/nfc-agent-plaza/{config,secrets/monitor/capture,secrets/b1} /var/lib/nfc-agent-plaza
+install -d -m 0700 /etc/nfc-agent-plaza/{config,secrets/monitor/capture} /var/lib/nfc-agent-plaza
 install -m 0600 deploy/.env.example deploy/.env
 install -m 0600 deploy/config/plaza.example.yaml /etc/nfc-agent-plaza/config/plaza.yaml
 install -m 0600 deploy/config/plaza.env.example /etc/nfc-agent-plaza/secrets/plaza.env
 ```
 
-填写 ALIBABA_API_KEY、声明真实门店与机位，放入对应的私有来源文件和已校验的 YOLOX 模型。未安装的可选剪辑与前景分割引擎不会被视为可用。接入异机经营资料时填写 b1.sshConfig、b1.snapshot、数据源绑定和 QWENPAW_DATA_API_TOKEN，在 secrets/b1 下提供 identity 与 known_hosts。配置文件内的业务数据路径使用容器路径。
+填写 ALIBABA_API_KEY、声明真实门店与机位，放入对应的私有来源文件和已校验的 YOLOX 模型。未安装的可选剪辑与前景分割引擎不会被视为可用。启用问答的站点按[经营诊断上线与回滚](#经营诊断上线与回滚)配置。配置文件内的业务数据路径使用容器路径。
 
 部署器根据站点启用 LAN RTSP、ONVIF、WSL 回环和 B1，LAN 出口需限定可信读者。工作台监听 127.0.0.1:3189，连镜监听 127.0.0.1:38180，PostgreSQL 不发布主机端口。容器内使用独立 AliDNS HTTPS 解析，避免代理虚拟 IP 被当作供应商地址。确认本机没有其它 172.30.242.0/28 网络。请保留连镜的公网地址和 TLS 检查。
 
@@ -52,7 +53,7 @@ python3 scripts/deploy/verify.py --timeout 90
 
 ```bash
 bundle=$(mktemp -d)
-for image in plaza-web plaza-monitor plaza-lianjing plaza-tunnel; do
+for image in plaza-web plaza-monitor plaza-lianjing plaza-b1-worker; do
   gh run download "$RUN" -n "$image-$SHA" -D "$bundle/$image" || exit 1
   (cd "$bundle/$image" && sha256sum -c image.sha256 && docker load -i image.tar.gz) || exit 1
 done
@@ -67,13 +68,24 @@ docker compose --env-file deploy/.env -f deploy/compose.yaml pull lianjing-db li
 docker compose --env-file deploy/.env -f deploy/compose.yaml run --rm --no-deps lianjing-check
 ```
 
+## 经营诊断上线与回滚
+
+首次升级时，将原 `plaza.yaml` 中的 `b1` 和 `ai.b1` 按原层级移入同目录下权限为 0600 的 `b1.yaml`。若已单独部署工作台，先核对在线工作台和执行服务使用的模型与端点，以实际生效值为准。预检拒绝站点文件中的诊断专有设置。发布时，校验器将两份输入合成为仅供工作台挂载的 `generated/web.yaml`，从同一策略派生 `generated/b1-worker.json`。网关和设备管理器继续仅读取站点文件。变更诊断配置后重新执行发布，勿手动编辑生成文件。
+
+1. 在镜像工作流选择 `scope=b1` 预构建工作台与执行镜像。按同一提交下载 `plaza-web` 和 `plaza-b1-worker`，校验摘要再导入。保留原版本镜像、部署清单、私密配置、门店库及外部文件，先在独立副本完成[退役与恢复演练](../docs/b1-retirement.md)。只读盘点旧会话无需配置执行进程。
+2. 在 `b1.yaml` 中按示例填写 `b1.execution` 的 `baseUrl`、`model` 和可选的 `concurrency`。在 `secrets/plaza.env` 分别填入独立随机的 `B1_WORKER_TOKEN` 和已授权的 `B1_RESPONSES_API_KEY`。只保留示例列出的现行字段。若使用 ReMe，请显式填写 `b1.remeShopId` 并核对服务端口和原映射。未配置 `execution` 时不运行执行容器，工作台仍可查阅资料。具体能力与范围见[经营诊断执行服务](../docs/b1-multi-shop.md)。
+3. 用 `docker info --format '{{json .SecurityOptions}}'` 核对主机安全模块。启用 AppArmor 时需支持 4.0 策略，由管理员使用 `sudo apparmor_parser --replace deploy/config/b1-worker.apparmor` 加载[执行服务专属策略](config/b1-worker.apparmor)，在主机启动时恢复该策略。它允许无特权子进程创建独立的用户命名空间和临时挂载。运行 `apply.py --check`。部署器从配置推导 `b1` profile，用无外网、无挂载的执行镜像检查真实原生进程与双向工具通信。主机须允许非特权用户命名空间，容器按[系统调用清单](config/b1-worker-seccomp.json)执行，禁止使用特权容器或关闭隔离来绕过失败。离线自检无法判定供应商授权、费用及模型的工具续答兼容性。正式切换前，使用隔离测试门店和批准的端点完成[发布前验收](../scripts/b1-field-tools/methods/validate-b1-analysis.md)，核对停止、断线恢复、权限、原件、明细与来源。
+4. 进入维护窗口，停止受理和扫描，排空诊断任务与笔记整理。用原清单停止旧隧道与快照服务，单独保留受控的远端维护通道。执行正式发布。执行容器只挂载只读的 `generated/b1-worker.json` 和 `generated/b1-worker.env`，工作台只获得调度身份。执行容器经回环访问工作台，外部反向代理须拒绝访问 `/api/internal/b1/execution` 与 `/api/b1/store-tools`。原生子进程只访问独立网络中的代理，不挂载宿主或容器的 procfs。沙箱仅提供指向固定原生程序的 `/proc/self/exe` 链接。成功领取轮询或续租会刷新心跳，超过 30 秒未更新则探针失败。
+5. 检查 `verify.py` 结果、工作台及执行服务日志。核对单店、跨店新目录，以及独立报表、共享成果、笔记和补录。出现越权、错误写入、指标错误或关键功能故障时，立即停止受理，终止运行并复核租约、凭据及在途写入，停止执行容器，使用原清单、镜像和配套配置回退。保留切换后的合法业务记录，不能用备份覆盖现库。
+6. 观察通过后再按[会话退役](../docs/b1-retirement.md)逐个清理核准的实验会话。远端未完成项与共享原件缺口须先处理。确认无其他消费者，再撤销旧密钥、下线旧服务、移除旧配置。部署器不会自动删除旧线程、旧卷或门店数据。
+
 ## 从 systemd 迁移
 
 1. 确认原始路径、已登记设备与站点，备份包含 WAL 的 SQLite 一致性快照、私有凭据、素材和配置。保留原服务定义、启动状态和 WSL 保活。已有原生连镜时，须单独备份并恢复其数据库、素材、账号、JWT 及加密密钥。迁移器会拒绝用空库替代。
-2. 在线运行预演，使用新的隔离空目录。--legacy 指向旧 monitor-live 根目录。迁移器读取旧 .env.local 与 b1/web.env，额外的旧服务参数可通过 --service-env 指定，冲突会中止。需要 B1 时同时指定 --identity、--known-hosts、--ssh-config 及 --snapshot-config，后两者使用容器侧 SSH 和快照路径。
+2. 在线运行预演，使用新的隔离空目录。--legacy 指向旧 monitor-live 根目录。迁移器读取旧 .env.local 与 b1/web.env，额外的旧服务参数可通过 --service-env 指定，冲突会中止。旧快照文件与隧道参数不再导入。迁移只保留显式设置的 ReMe 门店归属，请对照原门店编号补齐。
 3. 将预演导出的根目录填入临时部署参数文件，补齐缺少的外部凭据，执行 --check。不要用预演目录直接上线。
 4. 进入维护窗口，暂停新请求，排空任务。停止原 plaza-live.target、LAN RTSP、ONVIF、回环 socket 以及 B1 隧道、上传和分组 socket。确认旧采流进程和写入者已退出。在新的空目标再次运行相同迁移命令，去掉 --dry-run。迁移器检查所有者、摄像头标识、中继读址、标定签名及 SQLite 完整性，不修改源库，不合并既有目标。
-5. 核对正式配置和密钥，用正式部署参数执行 apply。确认原账号、顾客入口、各路实时预览、区域和门线、历史统计、热力及新增记录。检查 B1 监听和远端接收确认。切换期间的采集空档据实保留。核验完成后再禁用旧服务的重复开机启动。WSL 若有任务根据 plaza-live.target 状态维持实例，须改为检查 Compose 项目中的 web 容器，并预留 Docker 启动时间。
+5. 核对正式配置和密钥，用正式部署参数执行 apply。确认原账号、顾客入口、各路实时预览、区域和门线、历史统计、热力及新增记录。检查 B1 执行服务的心跳与本轮工具授权。切换期间的采集空档据实保留。核验完成后再禁用旧服务的重复开机启动。WSL 若有任务根据 plaza-live.target 状态维持实例，须改为检查 Compose 项目中的 web 容器，并预留 Docker 启动时间。
 6. 回滚时先关闭新入口并停止新栈，保留所有挂载卷。若已有新写入，先核对两边的会话、任务和客流增量，按版本兼容性回迁后再恢复旧服务。切勿直接用旧库覆盖新记录。
 
 ```bash
@@ -85,3 +97,28 @@ python3 scripts/deploy/migrate_from_systemd.py --dry-run \
 ## 变更与验收
 
 修改权威文件后重复运行 apply。它会重新校验凭据，保留未变的数据库账号和设备身份，只重新挂载有变化的消费者。verify 按声明的健康检查及实际状态判定，支持在末尾指定服务名。已标定的机位还需通过认证、帧龄、连续序号与规则版本检查。现场验收应另行对比统计库前后快照。仅首页返回成功无法证明外部模型可以生成内容。
+
+## B2 工作台发布与恢复
+
+**选定版本。** 按[安装与发布](#安装与发布)分别保存候选和回退 Web 的完整提交标识、离线包、校验和、镜像 ID 以及匹配的部署参数与配置。私密文件按原权限单独保管。对照现场整套版本、其他已上线功能和挂载逐项确认兼容性。回退版必须能保留新版写入、阻止批量采用或跳过未经当版审校的稿件，且不恢复已失效的审校依据。
+
+**预检。** 配置渲染器与生成器共用 B2 指令读取入口，缺文件或内容空白会阻断部署。联机检查按实际凭据与端点查询百炼目录，同一连接同时校验 A1 和 B2 模型。自定义 B2 端点须用独立凭据，预检不会向其发送目录请求。发布前另行使用获准的模型、样本和预算验证工具调用、独立审校、语义质量、时延及费用。
+
+**隔离演练。** 两个镜像均使用独立网络、临时门店库和测试凭据。先用合成反馈验证首次自动起草，再测详情、混合来源批次、同店 20 条、两店并发、取消、退避和重启重领。缺少指令时核对供应商调用数为零。恢复合成库后切到回退版，编辑、登记回复并再次升级。对照旧页请求、未完成的改写、补问、口吻样例、实际回复快照和版本。启动 Web 就会消费队列，不得将真实备份交给有模型访问能力的演练容器。
+
+**维护与交接。** 暂停新请求，排空可完成的工作，确认旧 Web 和其他写入者已停止。以部署用户在仓库根目录执行下列命令，`STATE` 与备份父目录按实际挂载调整。选择容量充足、受限且持久的备份位置。每次导出都要求来源目录之外的新目录。
+
+```bash
+umask 077
+STATE=/var/lib/nfc-agent-plaza
+work=$(mktemp -d "$STATE/b2-backup.XXXXXXXX")
+python3 -m scripts.deploy.b2_recovery --source "$STATE/shop-data/shops.sqlite" --output "$work/backup"
+python3 -m scripts.deploy.b2_recovery --source "$work/backup/shops.sqlite" --output "$work/restored"
+cmp "$work/backup/pending.jsonl" "$work/restored/pending.jsonl"
+```
+
+工具在私有临时区合并稳定主库与 WAL，执行 SQLite 一致性检查，输出完整门店库和仅含未完成任务编号、版本、批次、请求、执行时间、尝试次数及调度时间的清单。终端只报告数量。清单包含等待商家重试的请求，不能用作重放指令。副本含账号会话和门店资料，应限制访问并按保留期清理。素材和其他服务数据仍需另行备份。任一步失败均中止切换。
+
+只启动一个版本连接原库，按[后台调度](../docs/b2-review-reply.md#后台调度)核对清单、租约和尝试次数。不得重扫历史或补发消息。恢复流量后对照[执行日志](../docs/b2-review-reply.md#执行日志)、待处理数量、商家反馈与账单检查异常。
+
+**回退。** 出现越权、错误批量决定、写入丢失或严重语义问题时，立即暂停入口并停止不安全的消费。关闭自动起草不影响显式批次，清空独立密钥可能回落到共享凭据。再次保存当前库与清单，核对在途调用和切换后的人工编辑、登记及决定。确认当前 Web 已退出，使用已演练的兼容镜像与配置接管最新库。禁止用切换前整库覆盖新增写入。没有安全回退版本时保持维护并修复。

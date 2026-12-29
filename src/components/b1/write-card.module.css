@@ -1,0 +1,47 @@
+/* 单店补录和笔记确认沿用工作台的蓝灰色表单，草稿、待确认操作与受理回执分别呈现。 */
+.editor,.card { min-width:0; color:#263d59; font-size:.86rem; line-height:1.6; overflow-wrap:anywhere; }
+.editor { position:fixed; inset:0; margin:auto; width:min(31rem,calc(100vw - 1.5rem)); max-height:90dvh; overflow:auto; overscroll-behavior:contain; padding:1rem 1.15rem 1.15rem; border:1px solid #dbe5ef; border-radius:1rem; background:white; }
+.editor::backdrop { background:rgb(20 38 61 / 36%); }
+.editor header,.actions,.line,.check,.add,.chip,.card h4 { display:flex; align-items:center; gap:.5rem; }
+.editor header { justify-content:space-between; gap:.8rem; margin-bottom:.65rem; }
+.editor h3 { font-size:1.02rem; font-weight:650; margin:0; }
+.editor header button,.row button,.chip button:last-child { flex:none; display:grid; place-items:center; width:2rem; height:2rem; border-radius:.5rem; }
+.editor form { display:grid; gap:.75rem; }
+.editor label { display:grid; gap:.24rem; min-width:0; }
+.editor :is(input,textarea,select):not([type=checkbox],[type=radio]) { min-width:0; width:100%; padding:.45rem .55rem; border:1px solid #d1ddeb; border-radius:.5rem; outline:none; font:inherit; color:#243b57; background:white; }
+.editor :is(input,textarea,select):focus-visible { box-shadow:0 0 0 2px #bdd6ff; }
+.editor textarea { resize:vertical; }
+.editor .row { margin:0; min-width:0; display:grid; gap:.65rem; border:1px solid #dbe5ef; border-radius:.7rem; padding:.5rem .7rem .75rem; }
+.row legend { color:#415e86; font-weight:550; padding:0 .25rem; }
+.line label { flex:1; }
+.check,.editor .check { display:flex; font-size:.82rem; cursor:pointer; color:#395673; gap:.45rem; margin:.25rem 0; }
+.check input { accent-color:#3568b8; width:1rem; height:1rem; flex:none; }
+.line .check { flex:initial; margin-right:.55rem; }
+.actions { justify-content:flex-end; flex-wrap:wrap; margin-top:.3rem; }
+.actions button,.add { padding:.42rem .8rem; border:1px solid #d9e2ef; border-radius:.55rem; color:#315889; background:white; font-size:.82rem; }
+.actions .primary { color:white; background:#3268b8; border-color:#3268b8; }
+.actions .primary:hover { background:#245598; }
+.actions button:disabled { opacity:.6; }
+.add { justify-self:start; }
+.chip { margin:.5rem .7rem 0; width:fit-content; max-width:calc(100% - 1.4rem); color:#325785; background:#f3f7fd; border-radius:.55rem; }
+.chip button:first-child { font-size:.79rem; min-width:0; text-align:left; padding:.3rem 0 .3rem .6rem; text-overflow:ellipsis; white-space:nowrap; overflow:hidden; }
+.card { width:min(100%,32rem); border:1px solid #d9e4f1; border-radius:.75rem; background:#fff; margin:.65rem 0 .3rem; padding:.8rem .9rem; }
+.card h4 { color:#254569; margin:0 0 .3rem; font-size:.92rem; font-weight:600; }
+.card p { margin:.25rem 0; white-space:pre-wrap; }
+.card blockquote { margin:.28rem 0 .5rem; border-left:2px solid #abc6e8; padding:.2rem .75rem; white-space:pre-wrap; }
+.card .sub,.sub { color:#526983; font-size:.8rem; margin:0; }
+.editor>.sub { margin:.45rem 0 .8rem; }
+.editor>.check { margin-bottom:.9rem; }
+.periods { display:grid; gap:.2rem; padding:.5rem .65rem; background:#f4f8fc; border-radius:.6rem; font-variant-numeric:tabular-nums; font-size:.77rem; color:#4b6484; }
+.card .periods { margin:.35rem 0; }
+.card table { width:100%; table-layout:fixed; border-collapse:collapse; font-size:.79rem; font-variant-numeric:tabular-nums; }
+.card th,.card td { font-weight:400; text-align:right; padding:.3rem; }
+.card th:first-child { text-align:left; width:45%; }
+.card td,.card tbody th { border-top:1px solid #e7eef5; }
+.card thead th { font-weight:550; color:#465e7f; }
+.warning { color:#a13932; margin:.45rem 0; }
+.success { color:#197059; }
+@media(max-width:639px) {
+  .editor { inset:auto 0 0; width:100%; max-width:100%; border-radius:1rem 1rem 0 0; padding:.8rem .95rem max(.9rem,env(safe-area-inset-bottom)); }
+  .actions button { min-height:2.5rem; }
+}

@@ -4,42 +4,40 @@ import { removeB1Location } from "@/server/b1/private-inputs";
 import { boundedBody } from "@/server/request";
 import { sameShopOrigin, shopEndpoint, shopIdentity, ShopError } from "@/server/shops/http";
 import { requireOwnedShop } from "@/server/shops/store";
-import { diagnoseShop } from "@/server/b1/diagnosis";
+import { readShopEvidence } from "@/server/b1/diagnosis";
 import { validAsOf, validB1Request, validPeriod } from "@/server/b1/validation";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 type Context = { params: Promise<{id:string}> };
 
+/** 在当前经营者授权下读取指定统计窗口和已存经营资料。 */
 export function GET(request: Request, ctx: Context): Promise<Response> {
-  return shopEndpoint(async () => {
-    const shop = requireOwnedShop(shopIdentity(request).owner, (await ctx.params).id);
-    const query = new URL(request.url).searchParams;
-    return Response.json(await diagnoseShop(shop, validPeriod(query.get("period")), validAsOf(query.get("asOf"))));
-  });
+  return shopEndpoint(
+    /** 先核验门店归属，再读取当期证据。 */
+    async (): Promise<Response> => {
+      const shop = requireOwnedShop(shopIdentity(request).owner, (await ctx.params).id);
+      const query = new URL(request.url).searchParams;
+      return Response.json(await readShopEvidence(shop, validPeriod(query.get("period")), validAsOf(query.get("asOf"))));
+    },
+  );
 }
 
-export function POST(request: Request, ctx: Context): Promise<Response> {
-  return submit(request,ctx,"diagnose");
-}
-
-/** 独立保存补录数据，使经营对话可以在同一原生会话中继续。 */
+/** 独立维护收付、排班或位置，经营对话统一由运行接口受理。 */
 export function PATCH(request: Request, ctx: Context): Promise<Response> {
-  return submit(request,ctx,"save");
-}
-
-function submit(request: Request, ctx: Context, mode: "diagnose" | "save"): Promise<Response> {
-  return shopEndpoint(async () => {
-    sameShopOrigin(request);
-    const shop = requireOwnedShop(shopIdentity(request).owner, (await ctx.params).id);
-    const buffer = await boundedBody(request, 8192);
-    let body: unknown;
-    try { body = JSON.parse(buffer.toString("utf8")) as unknown; }
-    catch { throw new ShopError(400,"诊断请求格式有误。"); }
-    const req = validB1Request(body);
-    if (mode === "save" && (!req.input || req.question || req.skip || req.callId)) throw new ShopError(422,"请提供需要保存的经营资料。");
-    return Response.json(await diagnoseShop(shop, req.period, validAsOf(req.asOf), req, mode));
-  });
+  return shopEndpoint(
+    /** 仅接受已授权门店的结构化资料，已保存的版本随当前证据返回。 */
+    async (): Promise<Response> => {
+      sameShopOrigin(request);
+      const shop = requireOwnedShop(shopIdentity(request).owner, (await ctx.params).id);
+      const buffer = await boundedBody(request, 8192);
+      let body: unknown;
+      try { body = JSON.parse(buffer.toString("utf8")); }
+      catch { throw new ShopError(400, "经营资料格式有误。"); }
+      const { period, asOf, input } = validB1Request(body);
+      return Response.json(await readShopEvidence(shop, period, asOf, input));
+    },
+  );
 }
 
 export function DELETE(request: Request, ctx: Context): Promise<Response> {

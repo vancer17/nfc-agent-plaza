@@ -40,14 +40,10 @@ services:
     build:
       context: ..
       dockerfile: deploy/docker/monitor.Dockerfile
-  b1-tunnel:
+  b1-worker:
     build:
       context: ..
-      dockerfile: deploy/docker/tunnel.Dockerfile
-  b1-snapshot:
-    build:
-      context: ..
-      dockerfile: deploy/docker/monitor.Dockerfile
+      dockerfile: deploy/docker/b1-worker.Dockerfile
   monitor-rtsp-loopback:
     build:
       context: ..
