@@ -6,6 +6,9 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { createShop, getShop, saveShop, withShopDb } from "@/server/shops/store";
 import { fieldOwner, fieldShop, fieldUpload, finishField, lastEvidence, startField } from "@/test/run-field";
+import { controlRun } from "./chat-execution";
+import { readB1Evidence } from "./evidence";
+import { removeB1Location, saveB1Input } from "./private-inputs";
 import { groupPageScope } from "./group-scope";
 import { historyDetail } from "./history";
 import { stopChatRun } from "./chat-runs";
@@ -96,6 +99,7 @@ it("仅按请求调查门店，详情和步行比较必须核对本轮真实供�
     );
     expect(historyDetail(fieldOwner, shop, job.sessionId).turns[0].fieldEvidence).toHaveLength(3);
     const next = startField(shop, { sessionId: job.sessionId });
+    expect(next.prompt).not.toMatch(/上次提问|上次回答|正式南门/);
     await expect(invoke(next.access, detail)).rejects.toMatchObject({ status: 422 });
     expect(calls).toHaveLength(3);
   },
@@ -116,6 +120,83 @@ it("关闭外部地图服务后仅能核对已确认的门店位置，不能把�
     const walk = await invoke(job.access, { kind: "walk", input: { origins: [{ name: "甲站" }] } });
     expect(JSON.parse(walk).status).toBe("unavailable");
     expect(external).not.toHaveBeenCalled();
+  },
+);
+
+/** 从真实门店配置撤回经营者原来确认的入口。 */
+function removePin(): void {
+  const config = getShop(shop)!;
+  config.merchant.mapPin = null;
+  saveShop(fieldOwner, shop, config);
+}
+
+it.each(["正式入口", "私有位置"])("撤销%s后拒绝缓存命中，并在下次外发或交付前停止本轮",
+  /** 分别通过店铺配置和旧版定位仓储撤权，不访问外部地图。 */
+  async (source: string): Promise<void> => {
+    const external = vi.fn();
+    vi.stubGlobal("fetch", external);
+    const privatePin = source === "私有位置";
+    if (privatePin) {
+      removePin();
+      saveB1Input(readB1Evidence(getShop(shop)!), {
+        kind: "location", label: "旧版东门", latitude: 31, longitude: 119, save: true, revision: 0,
+      });
+    }
+    const job = startField(shop, {}), tool = { kind: "area", input: {} } as const;
+    const first = await invoke(job.access, tool);
+    expect(first).toContain(privatePin ? "旧版东门" : "正式南门");
+    expect(await invoke(job.access, tool)).toBe(first);
+    if (privatePin) removeB1Location(shop, 1);
+    else removePin();
+    await expect(invoke(job.access, tool)).rejects.toMatchObject({ status: 403 });
+    const { runId, attempt, ticket } = job;
+    const result = controlRun({ op: "report", runId, attempt, ticket, eventKey: 2, event: privatePin
+      ? { kind: "done", text: "这条回答不应交付" }
+      : { kind: "sending", sequence: 1, bodyBytes: 120, imageBytes: 0, images: [] } });
+    expect(result.state).toBe("closed");
+    expect(historyDetail(fieldOwner, shop, job.sessionId).turns[0]).toMatchObject({ answer: "", errorCode: "source_unavailable" });
+    expect(external).not.toHaveBeenCalled();
+  },
+);
+
+it("处理周边查询期间撤回入口，拒绝迟到地点与后续供应商请求",
+  /** 首个模拟网络请求撤权后，其他供应商及经营者都不得再收到基于该位置的结果。 */
+  async (): Promise<void> => {
+    vi.stubEnv("B1_AMAP_WEB_KEY", "fixture");
+    const external = vi.fn(
+      /** 使用真实门店仓储撤回位置，模拟在途请求回包。 */
+      async (): Promise<Response> => {
+        removePin();
+        return Response.json({ status: "1", pois: [] });
+      },
+    );
+    vi.stubGlobal("fetch", external);
+    const job = startField(shop, {});
+    await expect(invoke(job.access, { kind: "area", input: { keyword: "车站" } })).rejects.toMatchObject({ status: 403 });
+    expect(external).toHaveBeenCalledTimes(1);
+    finishField(job);
+    const turn = historyDetail(fieldOwner, shop, job.sessionId).turns[0];
+    expect(turn.errorCode).toBe("source_unavailable");
+    expect(turn.fieldEvidence).toBeUndefined();
+  },
+);
+
+it("只查询店主指定的其他地标时，撤回门店入口不影响该次查询",
+  /** 对照未使用店铺定位的查询，确保权限只影响实际依赖门店坐标的任务。 */
+  async (): Promise<void> => {
+    vi.stubGlobal("fetch",
+      /** 只响应本轮指定地标的查询。 */
+      async (): Promise<Response> => Response.json({ status: 0, result: {
+        title: "其他地标", location: { lat: 31, lng: 119 }, reliability: 10, level: 9,
+      } }),
+    );
+    const job = startField(shop, { message: "查看其他地标" });
+    const tool = { kind: "area", input: { address: "其他地标" } } as const;
+    const first = await invoke(job.access, tool);
+    removePin();
+    expect(await invoke(job.access, tool)).toBe(first);
+    finishField(job);
+    expect(historyDetail(fieldOwner, shop, job.sessionId).status).toBe("done");
   },
 );
 

@@ -13,6 +13,7 @@ import { contextSchema, type PreviousContext } from "./chat-input";
 import { bindContextFile, finish, type Run } from "./chat-store";
 import { parseDatasets, queryDataset, type DatasetKind, type DatasetResult } from "./dataset";
 import { extractDocument } from "./document-text";
+import { currentMapLocation } from "./field-investigation";
 import { isGroupScope } from "./group-scope";
 import { recallOperatingNoteFiles } from "./notes";
 import { authorizedRun } from "./run-snapshot";
@@ -117,6 +118,10 @@ export function previousContext(db: DatabaseSync, run: Run): PreviousContext {
 
 /** 续包包含之前的工具回执。复核所有选入、检索或实读的版本，失效后在同一事务内撤权并终止。 */
 export function checkContextFiles(db: DatabaseSync, run: Run): boolean {
+  if (!currentMapLocation(db, run)) {
+    finish(db, run, { status: "failed", code: "source_unavailable", text: "门店位置已变更或撤回，已停止本轮分析。" });
+    return false;
+  }
   const files = db.prepare("SELECT file,version FROM b1_run_context_files WHERE run=?");
   try {
     for (const row of files.iterate(run.id)) {

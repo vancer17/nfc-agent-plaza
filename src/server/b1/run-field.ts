@@ -3,15 +3,15 @@ import "server-only";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { businessTimestamp } from "@/domain/b1/evidence";
-import { mapEvidenceForHistory, type B1MapResult, type MapReference } from "@/domain/b1/map-investigation";
+import { mapEvidenceForHistory, type B1MapRequest, type B1MapResult } from "@/domain/b1/map-investigation";
 import { ShopError } from "@/server/shops/http";
 import { requireOwnedShop, withShopDb } from "@/server/shops/store";
 import { contextSchema } from "./chat-input";
-import type { Run } from "./chat-store";
-import { mapForShop, mapProvenance } from "./field-investigation";
+import { writeChat, type Run } from "./chat-store";
+import { mapForShop, mapLocation, mapProvenance } from "./field-investigation";
 import { isGroupScope } from "./group-scope";
-import { mapRequestSchema } from "./map-investigation";
-import { investigatePlaceDetails, investigateWalks, type WalkingOrigin } from "./maps/follow-up";
+import { investigateMap, mapRequestSchema } from "./map-investigation";
+import { investigatePlaceDetails, investigateWalks, type ReferencedPlace, type WalkingOrigin } from "./maps/follow-up";
 import { reviewSamples, reviewsSchema } from "./reviews";
 import type { FieldResult } from "./run-field-store";
 import { readFileMeta, type readOriginal } from "./run-materials";
@@ -43,42 +43,46 @@ export type FieldTool =
   | { kind: "walk"; input: z.infer<typeof walkSchema> }
   | { kind: "reviews"; input: z.infer<typeof reviewsSchema> };
 
-/** 当前地图调查仅信任本轮已保存的真实地点，不能从展示文本提取或跨轮借用地点编号。 */
+/** 地图端只消费本轮已核验的目的地、起点或地点引用。 */
+type MapQuery = { places: ReferencedPlace[] } | { request: B1MapRequest; origins?: WalkingOrigin[] };
+
+/** 在名称与坐标实际进入查询时登记来源，地图请求和后续工具调用均受这次绑定约束。 */
 async function investigate(
-  run: Run, tool: Extract<FieldTool, {kind: "area" | "place" | "walk"}>, input: z.infer<typeof contextSchema>,
+  token: string, tool: Extract<FieldTool, {kind: "area" | "place" | "walk"}>, input: z.infer<typeof contextSchema>,
   signal: AbortSignal,
 ): Promise<B1MapResult> {
   if (input.evidenceScope !== "store") throw new ShopError(403, "仅使用选中资料时无法访问地图。");
-  const evidence = withShopDb(
+  const query = writeChat(
     /** 只读取同轮地点回执，不把旧结论、照片文字或任意附件当成地址授权。 */
-    (db: DatabaseSync): B1MapResult[] => {
-      const results: B1MapResult[] = [];
+    (db: DatabaseSync): MapQuery => {
+      const run = authorizedRun(db, token);
+      const evidence: B1MapResult[] = [];
       for (const row of db.prepare("SELECT payload FROM b1_run_evidence WHERE run=? AND json_extract(payload,'$.kind')='map'").iterate(run.id)) {
-        results.push(JSON.parse(String(row.payload)));
+        evidence.push(JSON.parse(String(row.payload)));
       }
-      return results;
+      const messages = [input.message, input.original ?? ""];
+      for (const reply of input.responses ?? []) messages.push(reply.text);
+      const location = mapLocation(db, run.owner, run.scope, input.location);
+      const { validateNames, findPlace } = mapProvenance(location, messages, evidence);
+      if (tool.kind === "place") return { places: tool.input.refs.map(findPlace) };
+      const { address, city } = tool.input;
+      const names = [address, city];
+      const origins: WalkingOrigin[] = [];
+      if (tool.kind === "area") names.push(tool.input.origin);
+      else for (const origin of tool.input.origins) {
+        if ("name" in origin) names.push(origin.name);
+        origins.push("name" in origin ? origin : findPlace(origin));
+      }
+      const request = mapForShop(tool.kind === "area" ? tool.input : { address, city }, location);
+      if (validateNames(names) || request.shopName) {
+        db.prepare("INSERT OR IGNORE INTO b1_run_locations(run,version) VALUES(?,?)").run(run.id, location.version);
+      }
+      return { request, origins: tool.kind === "walk" ? origins : undefined };
     },
   );
-  const messages = [input.message, input.original ?? ""];
-  for (const reply of input.responses ?? []) messages.push(reply.text);
-  const { validateNames, findPlace } = mapProvenance(run.owner, run.scope, input.location ?? null, messages, evidence);
-  if (tool.kind === "place") return investigatePlaceDetails(tool.input.refs.map(findPlace), signal);
-  const { address, city } = tool.input;
-  validateNames([address, city]);
-  if (tool.kind === "area") {
-    validateNames([tool.input.origin]);
-    return mapForShop(tool.input, run.owner, run.scope, input.location, signal);
-  }
-  const origins = tool.input.origins.map(
-    /** 查验所有起点，再发起任何外部定位请求。 */
-    (origin: MapReference | { name: string }): WalkingOrigin => {
-      if (!("name" in origin)) return findPlace(origin);
-      validateNames([origin.name]);
-      return origin;
-    },
-  );
-  const base = await mapForShop({ address, city }, run.owner, run.scope, input.location, signal);
-  return investigateWalks(base, origins, city ?? "", signal);
+  if ("places" in query) return investigatePlaceDetails(query.places, signal);
+  const base = await investigateMap(query.request, signal);
+  return query.origins ? investigateWalks(base, query.origins, query.request.city ?? "", signal) : base;
 }
 
 /** 商户保留完整点位和路线，模型仅取有界样本及整批计数，商业详情不进入历史记录。 */
@@ -125,7 +129,7 @@ export async function runField(
   withShopDb(check);
   const input = contextSchema.parse(JSON.parse(run.input));
   if (tool.kind === "area" || tool.kind === "place" || tool.kind === "walk") {
-    const receipt = await investigate(run, tool, input, signal);
+    const receipt = await investigate(token, tool, input, signal);
     signal.throwIfAborted();
     withShopDb(check);
     return mapResult(receipt);

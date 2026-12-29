@@ -41,6 +41,9 @@ export function chatSchema(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS b1_run_context_files(
       run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, file TEXT NOT NULL, version INTEGER NOT NULL,
       PRIMARY KEY(run,file,version));
+    -- 仅在实际采用门店位置时登记来源版本摘要，不复制坐标和地址。
+    CREATE TABLE IF NOT EXISTS b1_run_locations(
+      run TEXT PRIMARY KEY REFERENCES b1_runs(id) ON DELETE CASCADE, version TEXT NOT NULL);
     -- 只为可继续的一轮保留来源版本。没有记录的旧会话不能从展示历史推断授权。
     CREATE TABLE IF NOT EXISTS b1_session_context(
       session TEXT PRIMARY KEY REFERENCES b1_sessions(id) ON DELETE CASCADE,
@@ -258,6 +261,7 @@ export function finish(db: DatabaseSync, run: Run, outcome: Outcome): void {
           AND json_extract(parameters,'$.saveToShop') IS NOT 1)
         AND NOT EXISTS(SELECT 1 FROM b1_run_computations WHERE run=r.id AND operation IN ('area','place','walk'))`).run(run.id);
   }
+  db.prepare("DELETE FROM b1_run_locations WHERE run=?").run(run.id);
   db.prepare("DELETE FROM b1_run_context_files WHERE run=?").run(run.id);
   db.prepare("DELETE FROM b1_active_sources WHERE run=?").run(run.id);
   db.prepare("DELETE FROM b1_run_tools WHERE run=?").run(run.id);
