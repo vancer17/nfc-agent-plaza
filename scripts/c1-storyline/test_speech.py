@@ -1,0 +1,153 @@
+"""C1 逐句剪辑的离线验收。通过真实快照、公开样片和本地渲染覆盖删句后的时间映射。"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+from pathlib import Path
+import sys
+from typing import Any
+import unittest
+
+sys.dont_write_bytecode = True
+from run import save_json, stage_files, workspace
+from test_studio import MEDIA, sample_layers
+
+Data = dict[str, Any]
+
+
+def sample_tracks() -> tuple[Data, list[Data]]:
+    """含两个重复原片、两种播放倍速、跨镜头配音和特效的五秒时间线。"""
+    from revisions import Shot, revision_shots
+
+    source = {"media_type": "video", "metadata": {"duration": 5000, "width": 180, "height": 320}}
+    a = Shot(source="m1.mp4", startMs=1000, endMs=4000, durationMs=1500)
+    b = Shot(source="m2.mp4", startMs=700, endMs=1700, durationMs=2000)
+    shots = revision_shots([a, b, a], {}, {"m1.mp4": source, "m2.mp4": source})
+    ranges = [(0, 250), (250, 650), (650, 1300), (1300, 2100), (2100, 4100), (4100, 4600)]
+    lines = [{"id": f"text-{n}", "text": "重复", "startMs": start, "endMs": end}
+             for n, (start, end) in enumerate(ranges, 1)]
+    tracks = {
+        "video": shots, "bgm": [], "sound": {"normalize": True, "volume": 22},
+        "subtitles": [{"text": "重复", "timeline_window": {"start": start, "end": end}} for start, end in ranges],
+        "voiceover": [{"assetId": "voice1", "timeline_window": {"start": 100, "end": 3000},
+                       "source_window": {"start": 400, "end": 3300}}],
+        "decorations": [{"assetId": "logo", "timeline_window": {"start": 300, "end": 4600}}],
+        "effects": [
+            {"kind": "zoom_in", "targetId": "shot-1", "durationMs": 1500},
+            {"kind": "dissolve", "targetId": "shot-2", "durationMs": 300},
+            {"kind": "fade_out", "targetId": "shot-3", "durationMs": 200},
+            {"kind": "text_fade", "targetId": "text-2", "durationMs": 180},
+            {"kind": "text_rise", "targetId": "text-5", "durationMs": 300},
+        ],
+    }
+    return tracks, lines
+
+
+class SpeechTests(unittest.TestCase):
+    """字幕改字、真实删段、无声素材和授权边界。"""
+
+    def test_cut_ranges(self) -> None:
+        """精确映射镜头与语音源偏移。效果以原位置绑定，不能按重复文本或文件名猜测。"""
+        with workspace():
+            from speech import edit_lines
+
+            tracks, lines = sample_tracks()
+            original = copy.deepcopy(tracks)
+            lines[4]["text"] = "洗护"
+            edited = edit_lines(tracks, lines)
+            self.assertEqual(edited["subtitles"][4]["text"], "洗护")
+            for key in ("video", "voiceover", "decorations", "effects", "sound"):
+                self.assertEqual(edited[key], original[key])
+            lines[1]["deleted"] = lines[3]["deleted"] = True
+            cut = edit_lines(tracks, lines)
+            self.assertEqual(original, tracks)
+            self.assertEqual(cut["sound"], original["sound"])
+            self.assertEqual(cut["video"][-1]["timeline_window"]["end"], 3800)
+            self.assertEqual([shot["playback_rate"] for shot in cut["video"]], [2, 2, .5, 2])
+            self.assertEqual([tuple(shot["source_window"][k] for k in ("start", "end")) for shot in cut["video"]],
+                             [(1000, 1500), (2300, 3600), (1000, 1700), (1000, 4000)])
+            self.assertEqual([v["source_window"] for v in cut["voiceover"]], [
+                {"start": 400, "end": 550}, {"start": 950, "end": 1600}, {"start": 2400, "end": 3300},
+            ])
+            self.assertEqual(cut["decorations"][0]["timeline_window"], {"start": 250, "end": 3400})
+            self.assertEqual(cut["subtitles"][2], {"text": "洗护", "timeline_window": {"start": 900, "end": 2900}})
+            self.assertEqual([(fx["kind"], fx["targetId"]) for fx in cut["effects"]], [
+                ("zoom_in", "shot-1"), ("zoom_in", "shot-2"), ("dissolve", "shot-3"),
+                ("fade_out", "shot-4"), ("text_rise", "text-3"),
+            ])
+            lines[3]["startMs"] = 0
+            with self.assertRaises(ValueError):
+                edit_lines(tracks, lines)
+
+    def test_silent_and_confirmed(self) -> None:
+        """无音轨不需要模型或原片。识别时间直接对应成片，全删及只读请求不能写稿。"""
+        with workspace() as cfg:
+            from speech import edit_lines, speech_request
+
+            request = {"speech": {"action": "transcribe"}, "readOnly": True,
+                       "preview": {"version": 2, "durationMs": 5000, "path": str(MEDIA / "window-lunch.mp4")}}
+            result, snap, video = asyncio.run(speech_request(cfg, request, {}, Path("/missing")))
+            self.assertEqual(result["transcript"], [])
+            self.assertIsNone(snap)
+            self.assertIsNone(video)
+            tracks, lines = sample_tracks()
+            tracks.update(subtitles=[], effects=[])
+            for n, line in enumerate(lines, 1):
+                line["id"] = f"speech-{n}"
+            self.assertEqual(edit_lines(tracks, lines)["subtitles"][1]["timeline_window"], {"start": 250, "end": 650})
+            with self.assertRaises(ValueError):
+                edit_lines(tracks, [{**line, "deleted": True} for line in lines])
+            for item in tracks["video"]:
+                item["assetId"] = item.pop("source")
+            save_json(Path.cwd() / "snapshot.json", {"tracks": tracks, "style": {}})
+            sources = {key: {"id": key} for key in ("m1.mp4", "m2.mp4")}
+            job = {"baseDir": str(Path.cwd()), "baseVersion": 1, "readOnly": True,
+                   "speech": {"action": "edit", "lines": lines}}
+            with self.assertRaises(ValueError):
+                asyncio.run(speech_request(cfg, job, sources, Path("/missing")))
+
+    def test_actual_render(self) -> None:
+        """重开含配音与贴纸的已存快照，剪掉中间一句，检查导出的新稿与未改动的基础版。"""
+        with workspace() as cfg:
+            import av
+            from speech import speech_request
+
+            job = sample_layers(Path.cwd())
+            sources = stage_files(job, Path.cwd())
+            tracks, lines = sample_tracks()
+            tracks["video"] = [tracks["video"][0]]
+            tracks["subtitles"] = tracks["subtitles"][:3]
+            tracks["effects"] = tracks["effects"][:1]
+            tracks["voiceover"] = [{"assetId": "g-voice", "timeline_window": {"start": 150, "end": 550},
+                                     "source_window": {"start": 0, "end": 400}}]
+            tracks["decorations"] = [{"assetId": "g-art", "position": "top_left", "widthPercent": 25,
+                                       "timeline_window": {"start": 100, "end": 1400}}]
+            shot = tracks["video"][0]
+            shot["assetId"] = "a0"
+            shot.pop("source")
+            shot["source_window"] = {"start": 0, "end": 1500, "duration": 1500}
+            shot["playback_rate"] = 1
+            style = {"aspect_ratio": "9:16", "output_max_dimension_px": 360, "margin_bottom": 40}
+            original = {"tracks": tracks, "style": style}
+            save_json(Path.cwd() / "snapshot.json", original)
+            lines[1]["deleted"] = True
+            job.update(baseDir=str(Path.cwd()), baseVersion=1, speech={"action": "edit", "lines": lines[:3]})
+            result, snapshot, movie = asyncio.run(speech_request(cfg, job, sources, Path("/missing")))
+            self.assertEqual(original, json.loads(Path("snapshot.json").read_text()))
+            self.assertIsNotNone(snapshot)
+            self.assertEqual(len(result["clips"]), 2)
+            self.assertEqual(snapshot["tracks"]["sound"], original["tracks"]["sound"])
+            self.assertEqual(snapshot["tracks"]["decorations"][0]["timeline_window"], {"start": 100, "end": 1000})
+            self.assertEqual(result["subtitles"][1]["startMs"], 250)
+            self.assertAlmostEqual(result["durationMs"], 1100, delta=60)
+            self.assertNotIn(str(Path.cwd()), json.dumps(snapshot))
+            with av.open(str(movie)) as media:
+                self.assertTrue(media.streams.audio)
+                self.assertTrue(media.streams.video)
+                self.assertGreater(next(media.decode(video=0)).width, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

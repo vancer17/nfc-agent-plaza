@@ -12,7 +12,7 @@ trap 'rm -rf -- "$temp"' EXIT
 mkdir -p "$temp"/{scripts/c1-worker,scripts/c1-storyline,src/server/c1,src/domain/c1,node_modules}
 cp "$(command -v node)" "$temp/node"
 cp scripts/c1-worker/*.mts "$temp/scripts/c1-worker/"
-cp scripts/c1-storyline/{run,studio,revisions,effects,generation,layers,computation}.py "$temp/scripts/c1-storyline/"
+cp scripts/c1-storyline/{run,studio,revisions,effects,generation,layers,computation,speech}.py "$temp/scripts/c1-storyline/"
 cp src/domain/c1/studio.ts "$temp/src/domain/c1/"
 cp src/server/c1/{storage,jobs,charges}.ts "$temp/src/server/c1/"
 cp -R node_modules/zod "$temp/node_modules/"

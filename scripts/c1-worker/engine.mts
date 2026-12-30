@@ -24,6 +24,7 @@ export interface Creation {
   readOnly?: boolean;
   preview?: {path: string; version: number; durationMs: number};
   publish?: boolean;
+  speech?: {action:"transcribe"} | {action:"edit";lines:(RenderInfo["subtitles"][number] & {deleted?:boolean})[]};
   selectedAssetIds: string[];
   shop?: { name: string; address: string; hours: string; description: string };
   assets: { id: string; name: string; path: string; logo?: boolean; brief?: {intent: string; plan: string} }[];
@@ -69,6 +70,7 @@ async function isolate(runtime: Runtime, request?: Creation): Promise<string[]> 
   const link = await readlink(python).catch(/** 解释器也可以直接安装在虚拟环境中。 */ () => "");
   if (link && !resolve(dirname(python), link).startsWith("/usr/"))
     dirs.add(dirname(dirname(resolve(dirname(python), link))));
+  if (request?.speech?.action === "transcribe") dirs.add(join(runtime.home, "c1-asr"));
   if (request?.preview) dirs.add(request.preview.path);
   if (request?.baseDir) dirs.add(join(request.baseDir, "snapshot.json"));
   for (const ref of request?.versionRefs ?? []) dirs.add(join(ref.dir, "snapshot.json"));
@@ -78,6 +80,7 @@ async function isolate(runtime: Runtime, request?: Creation): Promise<string[]> 
     "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
     "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64"];
   for (const path of dirs) args.push("--ro-bind", path, path);
+  if (request?.speech) args.push("--unshare-net");
   if (request) args.push("--bind", request.outputDir, request.outputDir);
   args.push("--chdir", "/tmp", "--", python,
     join(runtime.scripts, "run.py"), request ? join(request.outputDir, "request.json") : "--check");
@@ -93,6 +96,7 @@ export async function checkEngine(runtime: Runtime): Promise<void> {
 
 /** 仅显示上游已经进入的步骤，空闲等待期间不虚构进度百分比。 */
 const progress = new Map<string, string>([
+  ["local_asr", "正在本机识别口播…"],
   ["compute_python", "正在查看素材与计算…"],
   ["load_media", "正在读取已选素材…"],
   ["split_shots", "正在识别镜头…"],
@@ -113,7 +117,8 @@ export async function runEngine(runtime: Runtime, request: Creation, signal: Abo
   const args = await isolate(runtime, request);
   signal.throwIfAborted();
   await new Promise<void>(/** 等待沙箱进程完全退出，之后才能删除工作目录。 */ (accept, reject) => {
-    const child = spawn("bwrap", args, { env: runtime.environment, stdio: ["ignore", "pipe", "ignore"], detached: true });
+    const env = request.speech ? {...runtime.environment,C1_MODEL_API_KEY:""} : runtime.environment;
+    const child = spawn("bwrap", args, { env, stdio: ["ignore", "pipe", "ignore"], detached: true });
     let pending = "";
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", /** 原生节点标识可能在两次读之间被切开，不接收其他动态文本。 */ (chunk: string) => {
@@ -157,6 +162,16 @@ export async function inspectOutput(request: Creation): Promise<{ reply: string;
   const path = join(request.outputDir, "result.json"), video = join(request.outputDir, "video.mp4");
   await regular(path, 2 * 1024 * 1024);
   const raw: unknown = JSON.parse(await readFile(path, "utf8"));
+  if (request.speech?.action === "transcribe" && request.preview) {
+    const {reply, transcript} = question.extend({transcript:track.shape.subtitles}).parse(raw);
+    let end = 0;
+    for (const [index,line] of transcript.entries()) {
+      if (!line.text.trim() || line.text.length > 500 || line.id !== "speech-"+(index+1) || line.startMs < end ||
+        line.startMs >= line.endMs || line.endMs > request.preview.durationMs) throw new Error("口播时间不合法");
+      end = line.endMs;
+    }
+    return {reply,extras:{transcript}};
+  }
   if (request.publish && request.preview) {
     const {reply} = question.parse(raw);
     const text = reply.slice(reply.indexOf("{"), reply.lastIndexOf("}") + 1);

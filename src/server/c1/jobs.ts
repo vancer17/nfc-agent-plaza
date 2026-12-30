@@ -1,6 +1,6 @@
 /** C1 任务队列仓储。除了抢占、停止、交付等短事务，渲染期间不持有数据库锁。 */
 import type { DatabaseSync } from "node:sqlite";
-import { readTurns, renderInfo, turnInput, type GeneratedItem, type TurnExtras, type RenderInfo, type TurnRow } from "./storage.ts";
+import { turnExtras, readTurns, renderInfo, turnInput, type GeneratedItem, type TurnExtras, type RenderInfo, type TurnRow } from "./storage.ts";
 
 /** 工作进程获得的最小授权上下文。 */
 export interface Job extends TurnRow { shop: string }
@@ -125,7 +125,8 @@ export function revisionContext(db: DatabaseSync, job: Job): {
     const info = renderInfo(row);
     if (!info) continue;
     const version = {version: row.version, id: row.id};
-    if (row.version === input.previewVersion) preview = {...version, durationMs:info.durationMs};
+    if (row.version === input.previewVersion) preview = {...version, durationMs:input.speech
+      ? Math.min(info.durationMs,info.clips.at(-1)?.endMs ?? info.durationMs) : info.durationMs};
     const ref = input.reference;
     if (ref?.version === row.version) {
       const items = ref.kind === "generated" ? info.generated ?? [] : ref.kind === "clip" ? info.clips : info.subtitles;
@@ -171,4 +172,17 @@ export function originalBrief(db: DatabaseSync, shops: DatabaseSync, job: Job, i
   if (!row || !shops.prepare("SELECT 1 FROM shop_points WHERE shop_id=? AND card=?").get(job.shop,row.card))
     throw new Error("碰卡出片归属已变化");
   return { intent:String(row.intent ?? ""), plan:String(row.plan ?? "") };
+}
+
+/** 优先使用该版的独立字幕，没有时按成片编号取本地识别回执。字幕起止不接受前端改写。 */
+export function timedLines(db: DatabaseSync, session: string, version: number): RenderInfo["subtitles"] {
+  const row = db.prepare("SELECT * FROM c1_turns WHERE session=? AND version=? AND status='completed'")
+    .get(session,version) as unknown as TurnRow | undefined;
+  const info = row && renderInfo(row);
+  if (!info) return [];
+  if (info.subtitles.length) return info.subtitles;
+  const found = db.prepare(`SELECT result FROM c1_turns WHERE session=? AND status='completed'
+    AND input->>'$.speech.action'='transcribe' AND input->>'$.previewVersion'=? ORDER BY rowid DESC LIMIT 1`)
+    .get(session,version) as unknown as TurnRow | undefined;
+  return found ? turnExtras(found).transcript ?? [] : [];
 }

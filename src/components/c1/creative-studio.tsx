@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   ArrowLeft, ArrowUp, Check, ChevronDown, ChevronRight, CircleCheck, History, Play, Clapperboard, Download, Film, FolderOpen, Import, LoaderCircle,
-  PanelLeft, Plus, Sparkles, Square, Upload, X,
+  PanelLeft, Plus, Scissors, Sparkles, Square, Upload, X,
 } from "lucide-react";
 import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type ReactElement } from "react";
 import { uploadStudioFiles } from "@/components/a2/studio-media";
@@ -20,6 +20,7 @@ import { StudioMaterials } from "./studio-materials";
 import { StudioPlayer } from "./studio-player";
 import { StudioReply } from "./studio-reply";
 import { PublicationDialog } from "./studio-publication";
+import { StudioLines } from "./studio-lines";
 import s from "./creative-studio.module.css";
 
 /** 由经营入口筛选出的本店点位和可选的原片、作品。 */
@@ -84,6 +85,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   const exporting = useRef<HTMLDialogElement>(null);
   const playback = useRef<() => number | undefined>(null);
   const [publishing, setPublishing] = useState<{version:number; atMs?:number}>();
+  const [tool, setTool] = useState<"lines">();
   const library = useRef<HTMLElement>(null);
   const assets = studioMedia(state, files);
   const byId = new Map(assets.map(/** 按选择顺序而非素材入库顺序显示引用。 */ item => [item.id, item]));
@@ -113,7 +115,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   useEffect(/** 新消息或状态变化时显示最近回复，普通轮询不打断翻阅。 */ () => {
     pinned.current = true;
     if (messages.current) messages.current.scrollTop = messages.current.scrollHeight;
-  }, [latest?.requestId, latest?.status, latest?.reply]);
+  }, [latest?.requestId, latest?.status, latest?.reply, tool]);
 
   useEffect(/** 引用附件、收起面板或调整浏览器大小时，保持最近一轮可见。 */ () => {
     const element = messages.current;
@@ -123,7 +125,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
     });
     observer.observe(element);
     return /** 释放当前会话的尺寸观察。 */ () => observer.disconnect();
-  }, []);
+  }, [tool]);
 
   /** 窄屏素材为抽屉，选择后收起，不影响大屏固定三栏。 */
   function dismissDrawer(): void {
@@ -132,6 +134,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
 
   /** 从对话或左侧选稿。切换镜头上下文时清除上一稿的局部引用。 */
   function view(number: number, atMs?: number): void {
+    setTool(undefined);
     setWatch({version: number, atMs});
     setPreview(null);
     setQuotation(undefined);
@@ -159,6 +162,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   }
   /** 点击成片片段后直接在右侧输入框内描述修改。 */
   function quote(item: StudioReference): void {
+    setTool(undefined);
     setOnlySelected(false);
     setQuotation(item);
     composer.current?.focus({preventScroll:true});
@@ -176,6 +180,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   /** 预览当前版本附带的生成素材，切换后关闭窄屏抽屉。 */
   function playGenerated(item: StudioGenerated): void {
     if (!version) return;
+    setTool(undefined);
     setPreview({version: version.version, generated: item.id});
     dismissDrawer();
   }
@@ -205,6 +210,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
     dismissDrawer();
     try {
       const {failures} = await uploadStudioFiles(batch, /** 只把成功的素材带入输入框。 */ (asset): void => {
+        setTool(undefined);
         setFiles(/** 会话前也可随时重新选取。 */ old => [...old, asset]);
         setSelected(/** 自动选中刚上传的文件。 */ old => [...old, asset.id]);
         setPreview({source: asset.id});
@@ -279,7 +285,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
           : <StudioMaterials assets={assets} selected={selected} current={active?.id} sources={sources} version={version}
             shopPhotos={state.shopPhotos} upload={choose}
             loading={uploading} locked={sending || !!gate} toggle={toggle} preview={/** 预览原片不自动添加引用。 */ id => {
-              setPreview({source:id}); dismissDrawer();
+              setTool(undefined); setPreview({source:id}); dismissDrawer();
             }}>
               {!!version?.generated?.length && <GeneratedMaterials items={version.generated}
                 active={generated?.id} preview={playGenerated}/>}
@@ -292,6 +298,8 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
             setPreview(null);
           }}/>
           : media ? <StudioPlayer key={media.url} capture={playback} quote={quote} reference={reference} media={media} position={watch} zoomed={zoom} zoom={/** 放大只影响工作台内部。 */ () => setZoom(!zoom)}
+          tools={<button aria-pressed={tool === "lines"} disabled={!!gate}
+            onClick={/** 打开字幕轨或转写入口。 */ () => setTool(tool === "lines" ? undefined : "lines")}><Scissors/>按句剪辑</button>}
           header={<>
             {active ? <strong><Clapperboard/>原片预览</strong> : version && <>
               <button className={s.watch} title="切换版本" onClick={/** 打开历史版本入口。 */ () => {
@@ -315,6 +323,20 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
           </section>}
       </div>
       <section className={s.copilot} aria-label="创作助手">
+        {tool === "lines" && version && session ? <StudioLines key={version.version} version={version} turns={session.turns}
+          ready={ready} locked={locked} different={different} issue={issue}
+          close={/** 不提交草稿，返回助手。 */ () => setTool(undefined)}
+          seek={/** 回看语句定位到对应的成片画面。 */ atMs => setWatch({version:version.version,atMs})}
+          branch={/** 明确选择旧稿为编辑基础。 */ () => void change("branch")}
+          run={/** 识别只附加转写，确认编辑后才退出工具查看新稿。 */ async (speech,text) => {
+            const accepted = await submit({action:"create", baseVersion:session.baseVersion,previewVersion:version.version,
+              assetIds:[], speech, prompt:text, readOnly:speech.action === "transcribe" || undefined});
+            if (accepted && speech.action === "edit") {
+              setTool(undefined);
+              setWatch(/** 不打断用户主动切换的其他版本。 */ current => current === watch ? undefined : current);
+              setQuotation(undefined);
+            }
+          }}/> : <>
         <div className={s.agentHead}><Sparkles/>创作助手<span className={s.spacer}/><StudioHistory state={state} card={cardId} locked={locked}/></div>
         <div className={s.dialog} ref={messages} role="log" aria-label="创作对话"
           onScroll={/** 记录用户是否停留在最新一条消息。 */ event => {
@@ -340,7 +362,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
                 {turn.publication && turn.previewVersion && <button onClick={/** 从生成建议返回当时的版本。 */ () => {
                   if (turn.previewVersion) prepare(turn.previewVersion);
                 }}>查看第 {turn.previewVersion} 版发布建议</button>}
-                {turn === latest && turn.readOnly && !turn.publication && turn.status === "completed" && turn.previewVersion === version?.version &&
+                {turn === latest && turn.readOnly && !turn.publish && !turn.speech && turn.status === "completed" && turn.previewVersion === version?.version &&
                   version?.editable && !different && !prompt && <button className={s.revise}
                     onClick={/** 用户仍可在发送前限定要应用的建议。 */ () => suggest("按刚才的建议改一版，其他地方保持不变。", false)}>
                     按建议改一版</button>}
@@ -401,6 +423,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
             </div>
           </div></>}
         </div>
+        </>}
       </section>
     </div>
     {version && <dialog ref={exporting} className={s.modal} aria-label="导出作品">

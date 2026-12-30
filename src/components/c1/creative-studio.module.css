@@ -239,6 +239,7 @@
 .tools { height: 40px; }
 .tools strong { margin-right: auto; font-weight: 550; }
 .tools button { padding: 4px; color: var(--dim); font-size: 12px; }
+.tools button[aria-pressed=true] { color: var(--aqua); background: #203b3c; }
 .cutField { position: relative; margin: 0 6px 11px; }
 .ruler { position: relative; height: 26px; color: #b1b3bb; font: 11px/1.15 system-ui; font-variant-numeric: tabular-nums; }
 .ruler span { position: absolute; top: 1px; transform: translateX(-50%); }
@@ -356,6 +357,8 @@
   .bar .crumb { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .player { grid-template-rows: 34px minmax(0,1fr) 34px; }
   .tools { height: 29px; }
+  .tools .endFrame { display:none; }
+  .tools { gap:3px; }
   .ruler { height: 21px; }
   .ruler span:nth-child(even):not(:last-child) { display: none; }
   .cutField { margin-bottom: 6px; }

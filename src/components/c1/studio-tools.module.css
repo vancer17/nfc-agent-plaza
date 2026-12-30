@@ -1,0 +1,27 @@
+/* 口播与声音工具复用创作助手位置，保留播放器和时间线。 */
+.panel { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: auto; }
+.panel header { display: flex; gap: 7px; align-items: center; background: var(--bar); padding: 5px 10px; min-height: var(--lh); }
+.panel header strong { font-size: 14px; }
+.panel header span { margin-left: auto; font-size: 12px; color: var(--dim); }
+.panel p { font-size: 12px; color:var(--dim); line-height: 1.6; }
+.panel .issue { color: #ffbda9; padding: 7px 12px; }
+.panel footer, .notice, .body { display:flex; flex-direction:column; gap:10px; padding:var(--in); }
+.notice { flex: 1; text-align:center; align-items:center; justify-content:center; }
+.notice > svg { width: 28px; height: 28px; color:var(--aqua); }
+.body { flex:1; min-height:90px; overflow:auto; }
+.panel footer { gap:5px; border-top:1px solid var(--divider); }
+.panel .primary { width: 100%; background:var(--aqua); color:#06201f; font-weight:600; padding:8px; }
+.panel .primary:hover:not(:disabled) { background:#75efe7; color:#06201f; }
+.sentence { display:flex; flex-direction: column; gap:6px; }
+.row { display: flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:3px; }
+.row button { font-size: 12px; padding: 4px 6px; }
+.row .stamp { background:#203b3c; color:var(--aqua); font:12px/1.4 ui-monospace,monospace; }
+.sentence textarea { border:1px solid #4e535d; color:var(--txt); font-size:14px; resize: vertical; padding:8px; background:#1c1e23; border-radius:7px; line-height:1.5; }
+.sentence textarea:disabled { text-decoration:line-through; background:#302729; color:#c1a6a2; }
+@container editing (max-width:630px) {
+  .panel header, .panel footer { padding:4px 8px; }
+  .panel footer { display:grid; grid-template-columns: 1fr auto; }
+  .panel footer p { grid-column:1/-1; }
+  .sentence textarea { font-size:16px; padding:6px; }
+  .panel .body { gap:8px; }
+}

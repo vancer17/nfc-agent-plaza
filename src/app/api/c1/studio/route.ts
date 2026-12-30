@@ -20,7 +20,7 @@ export function GET(request: Request): Promise<Response> {
 export function POST(request: Request): Promise<Response> {
   return endpoint(/** 限制请求体并在写库前校验指令。 */ async () => {
     sameOrigin(request);
-    const bytes = await boundedBody(request, 32 * 1024);
+    const bytes = await boundedBody(request, 1024 * 1024);
     let value: unknown;
     try { value = JSON.parse(bytes.toString("utf8")); }
     catch { throw new A2Error(400, "请提交有效的创作指令。"); }
