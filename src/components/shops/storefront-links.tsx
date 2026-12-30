@@ -133,7 +133,7 @@ function ShareDrawer({ saved, card, onDismiss }: ShareProps & { onDismiss: () =>
   const id = saved.merchant.id;
   const target = card ? "entry/" + encodeURIComponent(card.cardId) : encodeURIComponent(id);
   const endpoint = "/api/stores/" + target + "/share" + (destination ? "?app=" + destination.id : "");
-  const experience = destination && card
+  const experience = destination && card && destination.id !== "a5"
     ? workspaceAppHref(destination.id, id, card.cardId)
     : merchantExperienceHref(id, card?.cardId, destination?.id);
   return <EditorDrawer title={"分享 · " + (card?.pointLabel ?? "线上门店")} onDismiss={onDismiss} cancelLabel="关闭">

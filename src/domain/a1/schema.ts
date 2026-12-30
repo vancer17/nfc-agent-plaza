@@ -5,6 +5,7 @@
  * 页面、API 与测试只从这里派生类型，避免复制状态和字段定义。
  */
 import { z } from "zod";
+import { catalogPriceSchema } from "../catalog-price";
 import { containsContact, photoObservationsSchema } from "../vision/evidence";
 import { countGraphemes, DRAFT_MAX_LENGTH, NOTE_MAX_LENGTH } from "./draft-text";
 
@@ -186,8 +187,12 @@ export const CatalogItemSchema = z.object({
   merchantId: z.string().min(1),
   /** 项目展示名称。 */
   name: z.string().min(1),
-  /** 项目事实描述，仅用于离线标签生成。 */
+  /** 到店评价的项目说明，供评价选择页和标签生成使用。 */
   description: z.string(),
+  /** 店长接待的公开介绍，不回退到评价项目说明。 */
+  publicDescription: z.string().trim().max(500).optional(),
+  /** 门店维护的对外报价，未提供时不得推断金额。 */
+  price: catalogPriceSchema.optional(),
   /** 通用项目类型；未提供时落入其他类型。 */
   type: CatalogItemTypeSchema.default(CATALOG_ITEM_TYPE.CUSTOM),
   /** 商户自定义的类型展示名称，不改变稳定类型。 */

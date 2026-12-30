@@ -66,6 +66,41 @@ it("建店事务失败不会提前占用首店绑定", () => {
   expect(createShop("owner", input).merchant.id).toBe(siteId);
 });
 
+/** 以真实门店版本验证公开报价在旧草稿及显式移除两种整店保存中的语义。 */
+it("门店项目按稳定编号保留省略的介绍和报价，允许商户主动清空", (): void => {
+  const shop = createShop("owner", { name: "自习空间", category: "other" });
+  const { id } = shop.merchant;
+  const seat = { id: "seat", merchantId: id, name: "窗边座位", type: "seat", description: "座位体验" };
+  const room = { ...seat, id: "room", name: "会议室" };
+  const offer = { publicDescription: "配有台灯", price: { kind: "fixed", fen: 1999, unit: "小时" } };
+  const saved = saveShop("owner", id, { ...shop, items: [{ ...seat, ...offer }, room] });
+  expect(getShop(id)?.items[0]).toMatchObject({ ...seat, ...offer });
+  const legacy = saveShop("owner", id, { ...saved, items: [room, seat] });
+  expect(legacy.items[0].price).toBeUndefined();
+  expect(legacy.items[1]).toMatchObject({ ...seat, ...offer });
+  const empty = { ...seat, publicDescription: "", price: { kind: "none" } };
+  saveShop("owner", id, { ...legacy, items: [room, empty] });
+  expect(getShop(id)?.items[1]).toMatchObject(empty);
+});
+
+/** 绕过前端的无效价格、越界介绍应在写库前被拒绝。 */
+it("整店保存拒绝非整数分、越界金额、额外价格字段与过长的对外介绍", (): void => {
+  const shop = createShop("owner", { name: "创意工坊", category: "other" });
+  const { id } = shop.merchant;
+  const item = { id: "lesson", merchantId: id, name: "体验课", type: "service", description: "" };
+  for (const invalid of [
+    { price: { kind: "fixed", fen: 1.2, unit: "次" } },
+    { price: { kind: "from", fen: 100_000_001, unit: "次" } },
+    { price: { kind: "range", fen: 200, maxFen: 199, unit: "次" } },
+    { price: { kind: "free", fen: 100 } },
+    { publicDescription: "长".repeat(501) },
+  ]) {
+    expect(/** 以同一有效版本重试，保证任意非法字段均未写入门店。 */ (): ShopConfig =>
+      saveShop("owner", id, { ...shop, items: [{ ...item, ...invalid }] })).toThrow();
+  }
+  expect(getShop(id)?.version).toBe(shop.version);
+});
+
 it("旧版整店保存不丢失已核对的分店，修改链接不再唤起旧分店", () => {
   const shop = createShop("owner", { name: "小馆", category: "restaurant" });
   const { id } = shop.merchant;
@@ -214,4 +249,12 @@ it("管理 API 的同一账号跨浏览器共享门店数据，范围外门店�
   }), context);
   expect((await updateWith("https://elsewhere.test")).status).toBe(403);
   expect((await updateWith("http://site.test")).status).toBe(200);
+});
+
+it("通用门店保存不能绕过小禾资料发布或覆盖并发修改", () => {
+  const shop = createShop("owner", { name: "独立工作室", category: "other" });
+  shop.enabledApps.push("a5");
+  expect(() => saveShop("owner", shop.merchant.id, shop)).toThrow("请在碰卡 AI 店长中");
+  shop.version++;
+  expect(() => saveShop("owner", shop.merchant.id, shop)).toThrow("资料已更新");
 });

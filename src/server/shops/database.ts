@@ -2,6 +2,7 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { ShopConfig } from "@/domain/shops";
 import { getServerRuntimeConfig } from "@/config/runtime";
 
 /** 门店数据和图片与 A2 顾客个人素材分别持久保存。 */
@@ -24,9 +25,37 @@ export function transaction<T>(db: DatabaseSync, run: () => T): T {
   }
 }
 
+/** 旧版接待按项目授权。只将已发布报价迁回本店同一项目，保留私有底稿，待商家确认新的沿用范围后再接待。 */
+function migrateManagerCatalog(db: DatabaseSync): void {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='a5_profiles'").get()) return;
+  const legacy = db.prepare("SELECT shop_id,published FROM a5_profiles WHERE json_type(draft,'$.items')='array'").all();
+  if (!legacy.length) return;
+  db.exec("CREATE TABLE a5_profiles_v3 AS SELECT * FROM a5_profiles WHERE json_type(draft,'$.items')='array'");
+  const load = db.prepare("SELECT config FROM shops WHERE id=?");
+  const update = db.prepare("UPDATE shops SET config=? WHERE id=?");
+  const reset = db.prepare(`UPDATE a5_profiles SET draft=json_remove(draft,'$.items','$.allowSelection','$.showAddress','$.showHours'),
+    published=NULL,revision=revision+1,release=release+1 WHERE shop_id=?`);
+  for (const row of legacy) {
+    const shop: ShopConfig = JSON.parse(String(load.get(row.shop_id)?.config));
+    const published: { items: { id: string; detail: string; price: ShopConfig["items"][number]["price"] }[] } | null =
+      JSON.parse(String(row.published));
+    const byId = new Map(published?.items.map(/** 仅从此次发布中取值。 */ item => [item.id, item]));
+    for (const item of shop.items) {
+      const previous = byId.get(item.id);
+      if (!previous) continue;
+      item.price ??= previous.price;
+      item.publicDescription ??= previous.detail;
+    }
+    shop.enabledApps = shop.enabledApps.filter(/** 保留其他已开通应用。 */ app => app !== "a5");
+    shop.version++;
+    update.run(JSON.stringify(shop), row.shop_id);
+    reset.run(row.shop_id);
+  }
+}
+
 /** 初始化并升级门店关系表，补齐配置字段时保留门店归属、实体卡号和访问记录。 */
 function initializeShopSchema(db: DatabaseSync): void {
-  if (Number(db.prepare("PRAGMA user_version").get()?.user_version) >= 3) return;
+  if (Number(db.prepare("PRAGMA user_version").get()?.user_version) >= 4) return;
   db.exec("PRAGMA journal_mode=WAL");
   transaction(db, () => {
     const version = Number(db.prepare("PRAGMA user_version").get()?.user_version);
@@ -66,6 +95,10 @@ function initializeShopSchema(db: DatabaseSync): void {
         key TEXT PRIMARY KEY, attempts INTEGER NOT NULL, expires_at INTEGER NOT NULL
       );
       PRAGMA user_version=3;`);
+    }
+    if (version < 4) {
+      migrateManagerCatalog(db);
+      db.exec("PRAGMA user_version=4");
     }
   });
 }

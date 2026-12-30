@@ -1,0 +1,87 @@
+/** 通话内部的局部面板，覆盖高度随顾客页和工作台预览区调整。 */
+.backdrop {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: end;
+  justify-content: center;
+  z-index: 6;
+  background: rgb(18 20 38 / 26%);
+  backdrop-filter: blur(5px);
+}
+.sheet {
+  width: min(100%, 580px);
+  max-height: 88%;
+  display: flex;
+  flex-direction: column;
+  background: #fff;
+  color: #20242d;
+  font-size: 15px;
+  text-align: left;
+  overflow: hidden;
+  outline: none;
+  border-radius: 26px 26px 0 0;
+  box-shadow: 0 -5px 38px #33365a10;
+  padding-bottom: var(--safe-b);
+  animation: rise .24s ease;
+}
+@keyframes rise {
+  from { transform: translateY(32px); opacity: .2; }
+  to { transform: none; opacity: 1; }
+}
+.sheet[data-summary="true"] { height: 100%; max-height: 100%; border-radius: 0; }
+.sheet header, .sheet footer, .total, .project, .counter, .line, .info summary, .search {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.sheet header, .sheet footer, .total, .info summary { justify-content: space-between; }
+.sheet header { padding: 16px 20px 11px; }
+.sheet h3, .sheet h4 { margin: 0; font-weight: 650; color: #1f2636; }
+.sheet h3 { font-size: 18px; }
+.sheet h4 { font-size: 16px; }
+.sheet header button { border-radius: 50%; width: 34px; height: 34px; background: #f2f3f6; }
+.body {
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 5px 20px 18px;
+  min-height: 0;
+  overflow-wrap: anywhere;
+}
+.body > h3 { font-size: 20px; }
+.body p { color: #4d5668; line-height: 1.65; margin: 5px 0; white-space: pre-line; }
+.body .disclaimer { font-size: 14px; color: #86531a; }
+.body .summary { padding: 14px 0; font-size: 17px; color: #17213b; }
+.info { margin-block: 9px 19px; }
+.info p strong { margin-right: 12px; }
+.info > div { margin: 12px 0; }
+.info details { border-top: 1px solid #eef0f4; }
+.info summary { cursor: pointer; list-style: none; padding: 13px 0; }
+.info summary svg { flex-shrink: 0; }
+.info details[open] summary svg { transform: rotate(90deg); }
+.search { background: #f5f6f9; border-radius: 14px; padding: 10px 14px; margin-top: 10px; }
+.search input { width: 100%; outline: 0; border: 0; background: transparent; font-size: 16px; }
+.project { margin: 10px 0; padding: 16px 14px; border: 1px solid #e5e9f1; border-radius: 18px; flex-wrap: wrap; }
+.project[data-focus="true"] { border-color: #b6caff; background: #f3f7ff; }
+.image { width: 62px; height: 62px; border-radius: 14px; object-fit: cover; }
+.description { flex: 1 1 125px; }
+.line { gap: 6px; color: #586578; flex-wrap: wrap; font-size: 13px; }
+.line strong { color: #34445e; font-size: 14px; }
+.description p { font-size: 14px; margin-bottom: 0; }
+.counter { gap: 8px; margin-left: auto; }
+.counter button { width: 34px; height: 34px; background: #ebf1ff; border-radius: 50%; color: #2d5afa; }
+.counter button:last-child { background: #315efb; color: white; }
+.total { margin: 14px 2px; flex-wrap: wrap; }
+.total strong { font-size: 18px; }
+.total small { width: 100%; color: #647087; }
+.sheet footer { border-top: 1px solid #eff1f6; padding: 12px 20px 6px; }
+.sheet footer:empty { display: none; }
+.sheet footer button { background: #f0f3f9; padding: 13px 15px; border-radius: 24px; white-space: nowrap; gap: 4px; }
+.sheet footer button.primary { background: #315efb; color: white; flex: 1; }
+@container (width < 360px) {
+  .sheet footer button { font-size: 13px; padding-inline: 11px; }
+  .sheet footer { padding-inline: 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sheet { animation: none; }
+}
