@@ -243,6 +243,7 @@ label.field { display:flex; flex-direction:column; gap:5px; font-size:12px; colo
 .page .composer:focus-within, .page .composer[data-dropping=true] { box-shadow:0 0 0 4px #416bff14,0 10px 35px #315efb10; }
 .page .composer[data-dropping=true] { border-style:dashed; border-color:var(--bright); }
 .composer textarea { padding:1px 2px; margin-bottom:9px; min-height:57px; }
+@media (forced-colors:none) { .composer textarea:focus-visible { outline:none; } }
 .page .composer .plus, .page .composer .submit { padding:0; border-radius:30px; min-height:38px; min-width:38px; }
 .page .composer .plus { background:var(--mist); color:var(--ink); }
 .page .composer .plus:hover:not(:disabled) { background:var(--stroke); }

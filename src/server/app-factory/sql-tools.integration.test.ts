@@ -39,6 +39,13 @@ it.skipIf(!socket || !browser)("修改代码会撤销既有检查，新增项目
     let second: Awaited<ReturnType<typeof sqlTools>> | undefined;
     try {
       const call = first.call;
+      const unreachable = { ...home, sql: "SELECT 'title' AS component, '工作台' AS contents; " +
+        "SELECT 'button' AS component, '登记' AS title, '/new.sql' AS link;" };
+      const hidden = { ...home, path: "new.sql" };
+      expect((await call("empty", "write_project", { files: [unreachable, hidden, write, migration] })).success).toBe(true);
+      expect((await call("direct", "browser", { ...form, path: "/new.sql" })).success).toBe(true);
+      expect((await call("verify", "read_sample", { table: "notes" })).success).toBe(true);
+      expect((await call("no-entry", "finish_project", finish)).text).toContain("空库首页没有表单或链接");
       const contradictory = { ...write, sql: "INSERT INTO notes(title) VALUES (:title); " +
         "SELECT 'alert' AS component, '余额不足' AS title; SELECT 'alert' AS component, '保存成功' AS title;" };
       expect((await call("bad", "write_project", { files: [home, contradictory, migration] })).success).toBe(true);
