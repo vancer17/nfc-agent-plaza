@@ -2,7 +2,7 @@
 /** B1 真实路由与临时门店库联测。仅替换登录上下文，验证授权、受理、追问、失租及断线恢复。 */
 import { fixtureProcessorId } from "@/test/b1-processor";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -1927,5 +1927,42 @@ it("升级前在途任务可先续租再读取原件，无须先打开资料空�
     expect(renewed.status).toBe(200);
     expect(await renewed.json()).toEqual({ state: "running" });
     await report(job, 2, done);
+  },
+);
+
+it("同店的新会话没有原会话记忆，孤立、已替换和已删除的状态目录由轮询回收",
+  /** 不读取任何 Codex 内部文件。用真实会话授权和目录键验证切换、停止复用和物理清理的顺序。 */
+  async (): Promise<void> => {
+    const root = join(dir, "b1-threads");
+    const first = await accept({ message: "这次方案暂定名为清风" });
+    const original = await claim();
+    if (!original.native) throw new Error("未签发原生状态键");
+    mkdirSync(join(root, original.native.key), { recursive: true });
+    mkdirSync(join(root, randomUUID()));
+    await cleanupSnapshots();
+    expect(readdirSync(root)).toEqual([original.native.key]);
+    await report(original, 1, started);
+    await report(original, 2, done);
+    const other = await accept({ message: "我刚才说了什么？" });
+    const isolated = await claim();
+    expect(isolated.native?.resume).toBeUndefined();
+    expect(isolated.prompt).not.toContain("清风");
+    await report(isolated, 1, { ...started, thread: "other" });
+    await report(isolated, 2, done);
+    await deleteHistory(owner, shop, other.sessionId);
+    await accept({ sessionId: first.sessionId, message: "改一下方案" });
+    const next = await claim();
+    if (!next.native) throw new Error("未签发原生状态键");
+    expect(next.native.resume).toEqual({ threadId: started.thread, key: original.native.key });
+    mkdirSync(join(root, next.native.key));
+    await cleanupSnapshots();
+    expect(readdirSync(root)).toHaveLength(2);
+    await report(next, 1, { ...started, turn: "next" });
+    await report(next, 2, done);
+    await cleanupSnapshots();
+    expect(readdirSync(root)).toEqual([next.native.key]);
+    await deleteHistory(owner, shop, first.sessionId);
+    await cleanupSnapshots();
+    expect(readdirSync(root)).toEqual([]);
   },
 );

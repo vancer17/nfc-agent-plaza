@@ -365,7 +365,8 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
       (): void => disconnected.abort(),
     );
     await options.beforeSend({ sequence, bodyBytes, imageBytes });
-    const timeout = AbortSignal.timeout(executionLimits.upstreamMs);
+    // 持久线程可能一次生成完整计算程序，仍在 120 秒进度保护前收回。临时调用沿用原有时限。
+    const timeout = AbortSignal.timeout(options.native ? 105000 : executionLimits.upstreamMs);
     const upstreamSignal = AbortSignal.any([disconnected.signal, signal, timeout]);
     upstreamSignal.throwIfAborted();
     previous = completed;
