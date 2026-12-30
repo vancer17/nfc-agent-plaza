@@ -15,6 +15,8 @@ import {
   type GeocodeIssue,
   type Coordinates,
   type MapProvider,
+  type Nearby,
+  type NearbyQuery,
 } from "./providers";
 
 const amap = "高德地图",
@@ -30,6 +32,7 @@ class ProviderFailure extends Error {
   constructor(readonly code: string) { super("地图服务未返回有效数据"); }
 }
 
+/** 按配置选择国内地图，地点查询和详情复用同一来源的编号。 */
 export function createDomesticProvider(provider: "amap" | "tencent", key: string): MapProvider {
   const isAmap = provider === "amap";
   const source = isAmap ? amap : tencent;
@@ -128,36 +131,39 @@ export function createDomesticProvider(provider: "amap" | "tencent", key: string
         });
       }, e => e instanceof ProviderFailure && e.code === "120", () => sleep(1050,undefined,{signal}));
     }} : {}),
-    async nearby(center, keyword, radius, signal) {
-      if (!isAmap && (radius > 1000 || Buffer.byteLength(keyword) > 96))
-        throw new Error("该范围或关键词超出腾讯周边服务支持范围");
-      const size = isAmap ? 25 : 20;
-      const data = isAmap
-        ? await query(
-            "/v5/place/around",
-            {
-              location: coord(center),
-              keywords: keyword,
-              radius: String(radius),
-              sortrule: "distance",
-              page_size: String(size),
-              page_num: "1",
-              show_fields: "indoor",
-            },
-            signal,
-          )
-        : await query(
-            "/ws/place/v1/search",
-            {
-              keyword,
-              boundary: "nearby(" + reversed(center) + "," + radius + ",0)",
-              orderby: "_distance",
-              page_size: String(size),
-              page_index: "1",
-            },
-            signal,
-          );
-      const rows = isAmap ? data.pois : data.data;
+    /** 概览使用逆地址解析附带的附近地点，不指定行业。带关键词时使用定向周边搜索。 */
+    async nearby(center: B1MapPoint, { keyword }: NearbyQuery, radius: number, signal?: AbortSignal): Promise<Nearby> {
+      let rows: unknown;
+      let limited = false;
+      if (!keyword) {
+        if (isAmap) {
+          if (radius > 3000) throw new Error("该范围超出高德逆地址解析支持的半径");
+          const data = await query("/v3/geocode/regeo", {
+            location: coord(center), radius: String(radius), extensions: "all",
+          }, signal);
+          rows = object(data.regeocode).pois;
+        } else {
+          const data = await query("/ws/geocoder/v1/", {
+            location: reversed(center), get_poi: "1", poi_options: "radius=" + radius + ";policy=1",
+          }, signal);
+          rows = object(data.result).pois;
+        }
+      } else {
+        if (!isAmap && (radius > 1000 || Buffer.byteLength(keyword) > 96))
+          throw new Error("该范围或关键词超出腾讯周边服务支持范围");
+        const size = isAmap ? 25 : 20;
+        const data = isAmap
+          ? await query("/v5/place/around", {
+              location: coord(center), keywords: keyword, radius: String(radius), sortrule: "distance",
+              page_size: String(size), page_num: "1", show_fields: "indoor",
+            }, signal)
+          : await query("/ws/place/v1/search", {
+              keyword, boundary: "nearby(" + reversed(center) + "," + radius + ",0)",
+              orderby: "_distance", page_size: String(size), page_index: "1",
+            }, signal);
+        rows = isAmap ? data.pois : data.data;
+        limited = Array.isArray(rows) && (rows.length >= size || (number(data.count) ?? 0) > rows.length);
+      }
       if (!Array.isArray(rows)) throw new Error("周边检索数据不完整");
       const places: B1MapPlace[] = [];
       for (const row of rows.map(object)) {
@@ -168,13 +174,12 @@ export function createDomesticProvider(provider: "amap" | "tencent", key: string
         if (!name || !id || !at) continue;
         const indoor = object(row.indoor);
         const floor = word(indoor.truefloor) || word(indoor.floor) || word(object(row.indoor_data).floor);
-        places.push(place(source, id, name, at, word(row.address), center, floor));
+        const record = place(source, id, name, at, word(row.address), center, floor);
+        const category = word(isAmap ? row.type : row.category);
+        if (category) record.category = category;
+        places.push(record);
       }
-      return {
-        raw: rows.length,
-        places,
-        limited: rows.length >= size || (number(data.count) ?? 0) > rows.length,
-      };
+      return { raw: rows.length, places, limited };
     },
     async walk(origin, destination, signal) {
       if (isAmap) {

@@ -62,10 +62,10 @@ function MapView({item}:{item:B1MapResult}){
     {item.locationIssue?.address&&<dl className={styles.trace}><dt>本次查询地址</dt><dd>{item.locationIssue.address}</dd>{item.locationIssue.scope&&<><dt>城市范围</dt><dd>{item.locationIssue.scope}</dd></>}</dl>}
     {item.matchedStore&&<dl className={styles.trace}><dt>匹配到的本店</dt><dd>{item.matchedStore.name}</dd><dt>点位来源</dt><dd>{item.matchedStore.references.map(r=>r.source+" · "+r.id).join("，")}</dd></dl>}
     {item.details?.map(d=><section key={d.reference.source+":"+d.reference.id} className={styles.route}><div><strong>{d.name}</strong><p>{[d.category,d.address,d.rating!=null?"评分 "+d.rating:"",d.averagePrice!=null?"人均 "+d.averagePrice+" 元":"",d.openingHours].filter(Boolean).join(" · ")}</p><small>{d.reference.source} · {d.reference.id}</small>{d.limitations.map(n=><p key={n} className={styles.note}>{n}</p>)}</div></section>)}
-    {item.walks?.map((w,i)=><div className={styles.route} key={i}><Footprints size={15}/><div><strong>{w.origin}</strong><p>{[w.distanceMeters!=null?distance(w.distanceMeters):"",w.durationSeconds!=null?"约 "+Math.max(1,Math.round(w.durationSeconds/60))+" 分钟":"",w.source,w.note].filter(Boolean).join(" · ")}</p></div></div>)}
-    {item.counts&&<p>半径 {distance(item.radiusMeters)} · {item.keyword} · 返回 {item.counts.raw} 条，合并后 {item.counts.unique} 个点位{item.counts.ambiguous>0&&"（含待核实 "+item.counts.ambiguous+" 个）"}</p>}
+    {!route&&item.walks?.map((w,i)=><div className={styles.route} key={i}><Footprints size={15}/><div><strong>{w.origin}</strong><p>{[w.distanceMeters!=null?distance(w.distanceMeters):"",w.durationSeconds!=null?"约 "+Math.max(1,Math.round(w.durationSeconds/60))+" 分钟":"",w.source,w.note].filter(Boolean).join(" · ")}</p></div></div>)}
+    {item.counts&&<p>半径 {distance(item.radiusMeters)}{item.keyword&&" · "+item.keyword} · 返回 {item.counts.raw} 条，范围内保留 {item.counts.unique} 个点位{item.counts.ambiguous>0&&"（含待核实 "+item.counts.ambiguous+" 个）"}</p>}
     {places.length>0&&<details><summary>点位清单（{places.length}）</summary><ol className={styles.placeList}>{places.map((p,i)=><li key={p.id+"-"+i}><button type="button" aria-pressed={index===i} onClick={()=>setIndex(i)}>
-      <strong>{p.name}</strong><small>{[p.address,p.floor,p.distanceMeters!==undefined?distance(p.distanceMeters):"",p.needsReview?"待核实":""].filter(Boolean).join(" · ")}</small></button></li>)}</ol></details>}
+      <strong>{p.name}</strong><small>{[p.address,p.floor,p.distanceMeters!==undefined?"直线 "+distance(p.distanceMeters):"",p.needsReview?"待核实":""].filter(Boolean).join(" · ")}</small></button></li>)}</ol></details>}
     {item.source.includes("OpenStreetMap")&&<p className={styles.note}><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">© OpenStreetMap contributors</a> · <a href="https://www.openstreetmap.org/fixthemap" target="_blank" rel="noreferrer">修正地图</a></p>}
     {item.notes.map((note,i)=><p key={i} className={styles.note}>{note}</p>)}
   </div>;
@@ -94,12 +94,21 @@ function PhotoView({item}:{item:FieldPhotoEvidence}){
     {item.limitations.map((n,i)=><p className={styles.note} key={i}>{n}</p>)}
   </div>;
 }
-export function FieldEvidenceList({items,focus}:{items:FieldEvidence[];focus?:FieldEvidence}){
+/** 历史仅定位的回执也可能带默认半径。依据真实点位计数区分已定位与查无匹配。 */
+function mapStatus(item:B1MapResult):string {
+  if (item.status==="needs_input") return "待补充";
+  if (item.status==="unavailable") return "暂不可用";
+  if (item.status==="partial") return "部分结果";
+  if (item.counts) return item.counts.unique ? item.counts.unique+" 个点位" : "未匹配";
+  return item.center && !item.keyword && !item.route && !item.walks && !item.details && !item.places.length ? "仅定位" : "已查询";
+}
+/** 以本轮存档的证据和查询状态展示可展开的现场资料。 */
+export function FieldEvidenceList({items,focus}:{items:FieldEvidence[];focus?:FieldEvidence}):React.ReactElement|null{
   if(!items.length)return null;
   return <section className={styles.section} aria-label="本次会话现场依据"><h3>本次会话现场依据</h3>
     {items.map((item,i)=><details open={focus===item||undefined} key={item.kind==="photo"?item.photoId:item.kind==="reviews"?item.datasetId:item.observedAt+"-"+i} className={styles.entry}>
-      <summary>{item.kind==="photo"?<Camera size={16}/>:item.kind==="reviews"?<MessageSquare size={16}/>:<MapPin size={16}/>}<span>{item.kind==="photo"?"门店现场照片":item.label}</span>
-        <small>{item.kind==="photo"?(item.status==="analyzed"?"已核对":"原图已保存"):item.kind==="reviews"?"已导入":({ready:"已查询",partial:"部分结果",needs_input:"待补充",unavailable:"暂不可用"})[item.status]}</small><ChevronRight size={14}/></summary>
+      <summary>{item.kind==="photo"?<Camera size={16}/>:item.kind==="reviews"?<MessageSquare size={16}/>:<MapPin size={16}/>}<span>{item.kind==="photo"?"门店现场照片":item.label}{item.kind==="map"&&item.keyword&&" · "+item.keyword}</span>
+        <small>{item.kind==="photo"?(item.status==="analyzed"?"已核对":"原图已保存"):item.kind==="reviews"?"已导入":mapStatus(item)}</small><ChevronRight size={14}/></summary>
       {item.kind==="photo"?<PhotoView item={item}/>:item.kind==="reviews"?<ReviewEvidenceView item={item}/>:<MapView item={item}/>}
     </details>)}
   </section>;

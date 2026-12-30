@@ -11,7 +11,9 @@ import { calculationSchema } from "@/server/b1/calculate-metrics";
 import { aggregateDatasetSchema, comparePeriodsSchema, describeDatasetSchema } from "@/server/b1/dataset";
 import { proposalSchema } from "@/server/b1/note-proposals";
 import { reportSchema } from "@/server/b1/report-generate";
-import { areaSchema, placeSchema, reviewsSchema, walkSchema } from "@/server/b1/run-field";
+import { configuredProviders } from "@/server/b1/map-investigation";
+import type { MapProvider } from "@/server/b1/maps/providers";
+import { areaSchema, categorySchema, discoverSchema, locateSchema, placeSchema, reviewsSchema, walkSchema } from "@/server/b1/run-field";
 import { openSchema, searchSchema } from "@/server/b1/run-materials";
 import { citeSchema } from "@/server/b1/run-results";
 import { methodSchema, runTool, toolScope, type RunTool } from "@/server/b1/run-tools";
@@ -193,13 +195,39 @@ export async function POST(request: Request): Promise<Response> {
       reply(extra, { kind: "proposal", name: "笔记草案", input }));
   }
   if (scope.store && scope.single) {
+    server.registerTool("locate_store", {
+      description: "仅核对门店或指定地点的位置。查询周边可直接使用概览或关键词检索工具，无需先定位。",
+      inputSchema: locateSchema, annotations: { readOnlyHint: true },
+    },
+    /** 定位只核对中心点，不能作为周边地点的证据。 */
+    (input: z.infer<typeof locateSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
+      reply(extra, { kind: "locate", name: "门店位置", input }));
+    server.registerTool("discover_store_surroundings", {
+      description: "了解周边环境时，直接获取附近的地图地点样本，默认以本店为中心，无需关键词。样本不能证明实际客流。",
+      inputSchema: discoverSchema, annotations: { readOnlyHint: true },
+    },
+    /** 概览标识由服务端写入，独立于定位和关键词检索的缓存。 */
+    (input: z.infer<typeof discoverSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
+      reply(extra, { kind: "area", name: "周边地点概览", input: { ...input, discover: true } }));
+    const byTag = configuredProviders().some(
+      /** 国内地图通过关键词直接检索类别，备用地图提供独立的分类检索。 */
+      (provider: MapProvider): boolean => !!provider.supportsOsmTags,
+    );
+    if (byTag) server.registerTool("search_nearby_by_category", {
+      description: "按类别查找周边地点，默认以本店为中心。不要求地点名称中出现类别词。返回的标签表示地图分类，不代表客源或客流。",
+      inputSchema: categorySchema, annotations: { readOnlyHint: true },
+    },
+    /** 地图按所给标签检索，名称仅用于向店主说明此次查询目的。 */
+    (input: z.infer<typeof categorySchema>, extra: ToolMetadata): Promise<CallToolResult> =>
+      reply(extra, { kind: "area", name: "按类别检索周边", input }));
     server.registerTool("investigate_store_area", {
-      description: "核查本店或经营者明确提供的地点、周边与步行路线。默认终点为本店，地点样本不能证明客流。",
+      description: byTag ? "仅按具体地点名称检索。调查某类地点请用 search_nearby_by_category。"
+        : "按关键词或类别查询周边地点，默认以本店为中心。未匹配到地点不代表附近没有。",
       inputSchema: areaSchema, annotations: { readOnlyHint: true },
     },
     /** 由服务端校验地点来源。 */
     (input: z.infer<typeof areaSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
-      reply(extra, { kind: "area", name: "门店周边", input }));
+      reply(extra, { kind: "area", name: "周边地点检索", input }));
     server.registerTool("get_place_details", {
       description: "按同轮地图回执 references 中的 source 和 id 查询地点详情，缺失字段不能推断。",
       inputSchema: placeSchema, annotations: { readOnlyHint: true },
@@ -208,7 +236,7 @@ export async function POST(request: Request): Promise<Response> {
     (input: z.infer<typeof placeSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
       reply(extra, { kind: "place", name: "地点详情", input }));
     server.registerTool("compare_walking_origins", {
-      description: "对比多个起点到同一目的地的真实步行路线。起点来自同轮地点引用或经营者明确提供的原话。",
+      description: "查询一个或多个起点到同一目的地的真实步行路线，默认终点为本店。起点来自同轮地点引用或经营者明确提供的原话。",
       inputSchema: walkSchema, annotations: { readOnlyHint: true },
     },
     /** 未取得的路线不补为直线距离。 */

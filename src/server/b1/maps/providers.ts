@@ -1,7 +1,7 @@
 /** 供应商适配契约。经纬度均用 GCJ-02，第三方原始响应不进入会话。 */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { boundedBody } from "@/server/request";
-import type { B1MapPlace, B1MapPoint, B1MapRoute, B1PlaceDetail } from "@/domain/b1/map-investigation";
+import type { B1MapPlace, B1MapPoint, B1MapRequest, B1MapRoute, B1PlaceDetail } from "@/domain/b1/map-investigation";
 import { haversine } from "../../../../third-party/site-selection/geo";
 
 export type Coordinates = Pick<B1MapPoint, "lat" | "lng">;
@@ -11,12 +11,17 @@ export interface Nearby {
   limited: boolean;
 }
 export type GeocodeIssue = "no_match" | "ambiguous" | "coarse";
+/** 概览不指定关键词，定向查询保留原始检索词和可选的地图原生分类。 */
+export type NearbyQuery = Pick<B1MapRequest, "keyword" | "osmTags">;
+/** 各地图提供方只接收单次操作所需的已授权位置、检索条件和取消信号。 */
 export interface MapProvider {
   source: string;
+  /** 支持独立于地名的 OpenStreetMap 主标签查询。 */
+  supportsOsmTags?: true;
   geocode(address: string, city: string, signal?: AbortSignal, report?: (code: GeocodeIssue) => void): Promise<B1MapPoint | undefined>;
   detail(id: string, signal?: AbortSignal, knownPlace?: B1MapPlace): Promise<B1PlaceDetail | undefined>;
   walkingMatrix?(origins: B1MapPoint[], destination: B1MapPoint, signal?: AbortSignal): Promise<(B1MapRoute | undefined)[]>;
-  nearby(point: B1MapPoint, keyword: string, radius: number, signal?: AbortSignal): Promise<Nearby>;
+  nearby(point: B1MapPoint, query: NearbyQuery, radius: number, signal?: AbortSignal): Promise<Nearby>;
   walk(origin: B1MapPoint, destination: B1MapPoint, signal?: AbortSignal): Promise<B1MapRoute | undefined>;
 }
 
