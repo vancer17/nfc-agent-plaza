@@ -18,6 +18,8 @@ from layers import Decoration, Voice, edit_layers, layer_assets
 from sound import Sound, edit_sound
 
 Data = dict[str, Any]
+# 长时间线交给通用计算按需查看，避免在每次工具回执和后续消息中展开。
+INLINE_INDEX_LIMIT = 4000
 
 
 class Shot(BaseModel):
@@ -365,6 +367,7 @@ class StudioStore(ArtifactStore):
         }
         self.aliases = {item["id"]: name for name, item in sources.items()}
         self.context: Data = {}
+        self.catalog: list[list[int]] = []
         if job.get("baseDir"):
             self.snapshot = read_snapshot(job["baseDir"], self.aliases)
             self.add_version(job["baseVersion"], self.snapshot)
@@ -407,6 +410,21 @@ class StudioStore(ArtifactStore):
                 "widthPercent": item["widthPercent"],
             } for item in tracks.get("decorations", [])],
         }
+        duration = tracks["video"][-1]["timeline_window"]["end"] if outline else 0
+        self.catalog.append([version, duration, len(outline), len(texts)])
+
+    def version_summary(self, base: int | None) -> Data | None:
+        """只把授权目录与当前基础版的必要信息发给模型，旧版详细内容留在只读沙箱。"""
+        if not self.catalog:
+            return None
+        summary: Data = {
+            "目录（版号、时长毫秒、镜头数、字幕数）": self.catalog,
+            "按版查看": "用 compute_python 按需读取 /input/versions.json，键为第N版，使用索引中的历史镜头编号引用。",
+        }
+        current = self.context.get(f"第{base}版")
+        if current and len(json.dumps(current, ensure_ascii=False)) <= INLINE_INDEX_LIMIT:
+            summary.update({"基础版": current, "索引说明": self.context["索引说明"]})
+        return summary
 
     def includes_approved(self, tracks: Data) -> bool:
         """交付前确认本轮付费素材已排入作品，历史素材不会触发重复生成。"""

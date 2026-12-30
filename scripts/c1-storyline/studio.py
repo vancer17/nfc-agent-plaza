@@ -41,7 +41,7 @@ from effects import EffectsPipeline, edit_effects
 from generation import ProposalNode, proposal_for
 from layers import validate_layers
 from sound import has_foreground, prepare_sound
-from revisions import RevisionNode, StudioStore, timeline_index
+from revisions import INLINE_INDEX_LIMIT, RevisionNode, StudioStore, timeline_index
 from run import save_json
 
 # 每次执行均使用进程隔离的媒体目录、MCP 套接字、会话与工作副本。
@@ -290,7 +290,7 @@ def draft_summary(draft: Data) -> str:
             f"{len(draft['clips'])} 个镜头、{len(draft['subtitles'])} 条字幕。"
             "后续修改须用本修订号及对应编号和时间。")
     index = json.dumps(draft, ensure_ascii=False, separators=(",", ":"))
-    return info + (index if len(index) <= 4000 else "完整索引请用 compute_python 读取 /input/draft.json。")
+    return info + (index if len(index) <= INLINE_INDEX_LIMIT else "完整索引请用 compute_python 读取 /input/draft.json。")
 
 
 async def restricted(request: MCPToolCallRequest, handler: Any) -> Any:
@@ -452,7 +452,8 @@ def messages_for(job: Data, sources: Sources, store: StudioStore) -> list[BaseMe
                         for key, value in store.layer_info.items()},
         "本轮已生成需入片的素材 id": store.approved_id,
         "本轮已生成的内容": (job.get("approved") or {}).get("description"),
-        "续改基础版": job.get("baseVersion"), "旧稿": store.context, "原剪辑设置": store.snapshot.get("style"),
+        "续改基础版": job.get("baseVersion"), "原剪辑设置": store.snapshot.get("style"),
+        "作品版本": store.version_summary(job.get("baseVersion")),
         "本轮可用的只读资料（用 compute_python 读取，时间单位毫秒）": [
             "/input/" + name for name in job.get("documents", {})
         ],
