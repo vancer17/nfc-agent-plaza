@@ -10,7 +10,7 @@ type Speech = NonNullable<Extract<StudioAction,{action:"create"}>["speech"]>;
 
 /** 时间定位沿用当前播放器。旧版本需显式切换编辑基础再提交。 */
 interface Props {
-  version: StudioVersion; turns: StudioTurn[]; different: boolean; locked: boolean; issue: string; ready: boolean;
+  local?: boolean; version: StudioVersion; turns: StudioTurn[]; different: boolean; locked: boolean; issue: string; ready: boolean;
   close: () => void; seek: (atMs:number) => void; branch: () => void; run: (speech:Speech, prompt:string) => void;
 }
 
@@ -35,10 +35,11 @@ export function StudioLines(props: Props): ReactElement {
         <strong>先识别视频里的说话声</strong>
         <p>识别后可以修改字幕或剪掉整句。画面里已有的文字会保留。</p>
         {last && <p role="status">{last.reply || "正在识别口播…"}</p>}
+        {props.local === false ? <p>当前设备未安装本地语音识别组件。</p> :
         <button className={s.primary} disabled={locked || !ready}
           onClick={/** 在对应版本上建立可回查的语音时间。 */ () =>
             run({action:"transcribe"}, "识别第 " + version.version + " 版的口播并按句列出。")}>
-          {last && !locked ? "重新识别" : "识别口播"}</button>
+          {last && !locked ? "重新识别" : "识别口播"}</button>}
       </div>}
     {(issue || !ready) && <p role="alert" className={s.issue}>{issue || "创作助手暂时离线。"}</p>}
   </section>;

@@ -65,7 +65,8 @@ function LoadStudio(props: Entry & {cardId: string}): ReactElement {
 function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: string; initial: StudioState}): ReactElement {
   const router = useRouter();
   const {state, pending, issue, sending, submit, addMusic} = useStudioSession(cardId, initial);
-  const {session, sources, ready} = state;
+  const {session, sources} = state;
+  const ready = state.ready && state.capabilities?.assistant !== false;
   const [selected, setSelected] = useState(/** 只有出片入口明确带入的原片会自动勾选。 */ () => initialSelection(initial, jobId));
   const [files, setFiles] = useState<A2Asset[]>([]);
   const [uploading, setUploading] = useState(false);
@@ -365,14 +366,14 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
       </div>
       <section className={s.copilot} aria-label="创作助手">
         {tool === "lines" && version && session ? <StudioLines key={version.version} version={version} turns={session.turns}
-          ready={ready} locked={locked} different={different} issue={issue}
+          local={state.capabilities?.localSpeech} ready={state.ready} locked={locked} different={different} issue={issue}
           close={/** 不提交草稿，返回助手。 */ () => setTool(undefined)}
           seek={/** 回看语句定位到对应的成片画面。 */ atMs => setWatch({version:version.version,atMs})}
           branch={/** 明确选择旧稿为编辑基础。 */ () => void change("branch")}
           run={/** 只提交相应的语音任务。 */ (speech,text) => void applyEdit({speech},text)}/>
           : tool === "sound" && version && session ? <StudioSoundPanel key={version.version} version={version}
             music={session.music ?? []} card={cardId} session={session.id} added={addMusic}
-            ready={ready} locked={locked} different={different} issue={issue}
+            ready={state.ready} locked={locked} different={different} issue={issue}
             close={/** 结束试听并保留作品中的配乐。 */ () => setTool(undefined)}
             pause={/** 试听配乐时停止视频。 */ () => playback.current?.()}
             branch={/** 明确选择旧稿为混音基础。 */ () => void change("branch")}
@@ -430,7 +431,8 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
         </div>
         <div className={s.compose}>
           {(!ready || noSource || issue || error) && <div role="alert" className={s.issue}>
-            {error || issue || (noSource ? "这条原片已不可用，请重新选择。" : "创作助手暂时离线，已有作品仍可查看和下载。")}
+            {error || issue || (noSource ? "这条原片已不可用，请重新选择。" : state.ready ?
+              "云端助手未配置，仍可本地编辑和导出。" : "创作助手暂时离线，已有作品仍可查看和下载。")}
           </div>}
           {gate ? <ChargeReview turn={gate} sending={sending} ready={ready} decide={decide}/>
           : <>

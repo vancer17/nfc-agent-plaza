@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 import json
 from pathlib import Path
+import subprocess
 import sys
 from typing import Any, TYPE_CHECKING
 import unittest
@@ -44,6 +45,40 @@ def sample_layers(folder: Path) -> dict[str, Any]:
 
 class StudioTests(unittest.TestCase):
     """不调用模型，使用官方 MCP 工具及导出的实际视频验收修改能力。"""
+
+    def test_shot_boundaries(self) -> None:
+        """验证弱对比硬切、最短镜头及连续运动中的单帧闪光。检测失败时保留整段并提示。"""
+        with workspace() as cfg:
+            from open_storyline.nodes.node_summary import NodeSummary
+            from shots import StudioShots, scene_times
+
+            self.assertEqual(scene_times(MEDIA / "bowl-arrives.mp4"), [3.0, 6.0])
+            self.assertEqual(scene_times(MEDIA / "today-order.mp4"), [3.0, 7.0])
+            continuous = Path.cwd() / "continuous.mp4"
+            subprocess.run([
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                "testsrc2=d=4:r=20,fade=t=in:d=1,fade=t=out:d=1:st=3,drawbox=enable='eq(n,40)':color=white:t=fill",
+                "-c:v", "libx264", "-threads", "1", str(continuous),
+            ], check=True)
+            self.assertEqual(scene_times(continuous), [])
+            node, summary = StudioShots(cfg), NodeSummary()
+
+            def split(path: Path) -> list[dict[str, Any]]:
+                """按集成时使用的原片结构读取检测结果，不落盘临时视频片段。"""
+                clips, next_index = node._process_video_media_item(
+                    media_id="m", media_item={"media_id": "m", "media_type": "video",
+                                             "path": str(path), "metadata": {"duration": 12000}},
+                    output_directory=Path.cwd(), starting_clip_index=2, node_summary=summary,
+                    min_shot_duration_milliseconds=3500, max_shot_duration_milliseconds=10000)
+                self.assertEqual(next_index, 2 + len(clips))
+                self.assertTrue(all(clip["path"] == str(path) for clip in clips))
+                return clips
+
+            clips = split(MEDIA / "bowl-arrives.mp4")
+            self.assertEqual([(c["clip_id"], c["source_ref"]["start"], c["source_ref"]["end"]) for c in clips],
+                             [("clip_0002", 0, 6000), ("clip_0003", 6000, 12000)])
+            self.assertEqual(len(split(Path("unreadable.mp4"))), 1)
+            self.assertTrue(summary.log_warn)
 
     def test_revision_roundtrip(self) -> None:
         """两段公开原片剪成一份短稿，重开后只改字幕。"""

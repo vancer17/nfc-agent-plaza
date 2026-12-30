@@ -38,7 +38,40 @@ Web 通过 A2 的私有 SQLite 库收发任务。独立进程持有排他锁，�
 
 ## 独立部署
 
-以下命令适用于 Debian 13 x86_64、部署账号 deploy、标准持久卷路径和 Node 24。Web 镜像沿用仓库发布工作流。工作进程还需要 uv、Python 3.11、FFmpeg、ffprobe、Noto CJK、支持 --disable-userns 的 Bubblewrap、util-linux、python3-pil、python3-numpy、patch 和同一提交的 npm 依赖。首次使用前应已初始化门店和 A2 私有存储。非标准路径请同步调整服务单元的工作目录及环境变量。
+基础包适用于 Debian 13 x86_64、部署账号 deploy 和标准持久卷路径。Web 镜像沿用仓库发布工作流。工作进程使用 FFmpeg、ffprobe、Noto CJK、支持 `--disable-userns` 的 Bubblewrap、util-linux、python3-pil、python3-numpy 和 patch。首次使用前应已初始化门店和 A2 私有存储。非标准路径请同步调整服务单元的工作目录及环境变量。
+
+镜头检测在同一 FireRed 节点内使用 FFmpeg 的缩放、三帧中值和 scdet 滤镜。每秒检测 20 个最长边 320 像素的画面，按源片时间引用镜头，无有效边界时保留整段。渐变和快速运动仍可能误判。旧稿沿用已保存的时间区间。无需 GPU、Torch 或镜头模型权重。每个执行进程及子进程最多使用两个可用逻辑核，外层沙箱临时目录上限为 1 GiB。
+
+### 门店离线安装
+
+在同版同架构构建机准备好 Node 24、对应提交的 npm 依赖、uv、curl 和 patch。使用干净的 Git 检出目录构建。可在末尾追加目标系统的 `/var/lib/dpkg/status` 副本路径，按同一 Debian 软件源下载目标机缺少的系统依赖，放到包内 `debs/`。未提供副本时假定系统依赖已预装。
+
+```sh
+umask 077
+revision=$(git rev-parse HEAD)
+bundle="$HOME/c1-$revision"
+bash scripts/c1-storyline/install.sh --prepare "$bundle"
+```
+
+把整个目录连同软链接、权限和校验清单经可信渠道传到门店。基础包包含对应版本的工作进程、FireRed、CPython 3.11 和锁定哈希的预编译 wheels。门店不需要 uv、Git 或编译器。以下示例适用于首次安装。在门店端设置相同的 `revision` 和实际的 `bundle` 绝对路径。
+
+```sh
+umask 077
+(cd "$bundle" && sha256sum --quiet -c SHA256SUMS)
+# 如有系统依赖缺口，先由管理员安装所需的本地包
+if compgen -G "$bundle/debs/*.deb" >/dev/null; then
+  sudo apt-get --no-download --no-remove --no-install-recommends install "$bundle"/debs/*.deb
+fi
+export C1_STORYLINE_HOME="$HOME/.local/share/c1-storyline"
+bash "$bundle/worker/scripts/c1-storyline/install.sh" --offline "$bundle"
+root=/var/lib/nfc-agent-plaza/c1-engine
+mkdir -p "$root"
+mkdir "$root/$revision" && cp -a "$bundle/worker/." "$root/$revision/"
+```
+
+离线安装要求新的运行目录。更新工作进程时如 Python 依赖和上游版本均未变，可复用现有环境，保留本地口播识别和历史依赖。若需重装，使用单独的绝对路径并在系统服务中同步调整 `C1_STORYLINE_HOME`。不要移动已经安装的虚拟环境。离线安装不包含可选语音模型或离线大语言模型。
+
+### 开发机联网安装与测试
 
 ```sh
 umask 077
@@ -46,22 +79,22 @@ export C1_STORYLINE_HOME="$HOME/.local/share/c1-storyline"
 bash scripts/c1-storyline/install.sh
 # 首次启用本地口播识别时另装 FunASR 的 CPU 依赖和校验过的官方量化模型
 bash scripts/c1-storyline/install-speech.sh
-"$C1_STORYLINE_HOME/.venv/bin/python" scripts/c1-storyline/test_computation.py
-"$C1_STORYLINE_HOME/.venv/bin/python" scripts/c1-storyline/test_speech.py
-"$C1_STORYLINE_HOME/.venv/bin/python" scripts/c1-storyline/test_sound.py
-"$C1_STORYLINE_HOME/.venv/bin/python" scripts/c1-storyline/test_studio.py
-"$C1_STORYLINE_HOME/.venv/bin/python" scripts/c1-storyline/test_generation.py
+for suite in scripts/c1-storyline/test_*.py; do
+  "$C1_STORYLINE_HOME/.venv/bin/python" "$suite" || exit 1
+done
 root=/var/lib/nfc-agent-plaza/c1-engine
 revision=$(git rev-parse HEAD)
 bash scripts/c1-worker/prepare.sh "$root/$revision"
 ```
+
+### 安装服务与回滚
 
 在该服务的私有文件 `/var/lib/nfc-agent-plaza/c1-engine/worker.env` 设置 `C1_MODEL_API_KEY`，文件权限 0600。按需覆盖 `C1_MODEL_BASE_URL`、`C1_MODEL` 和 `C1_VISION_MODEL`。附加生成额度 `C1_GENERATION_BUDGET_FEN` 表示每个内容账号在滚动 24 小时内可免逐笔确认的人民币分数。默认值为零，每次均需确认。普通对话、素材理解和剪辑模型调用另计。不要把 Web 的完整凭据文件加载给创作进程。首次发布前检查单元名和目录没有同名服务。升级前等待已有任务结束，并记录原 current 指针。
 
 ```sh
 ln -s "$revision" "$root/next-$revision"
 mv -Tf "$root/next-$revision" "$root/current"
-sudo install -m 0644 scripts/c1-worker/plaza-c1.service /etc/systemd/system/plaza-c1.service
+sudo install -m 0644 "$root/current/scripts/c1-worker/plaza-c1.service" /etc/systemd/system/plaza-c1.service
 sudo systemctl daemon-reload
 sudo systemctl enable plaza-c1.service
 sudo systemctl restart plaza-c1.service

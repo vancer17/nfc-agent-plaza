@@ -119,5 +119,13 @@ export interface StudioSession extends StudioSummary {
 export interface StudioState {
   shopPhotos?: (A2Asset & {logo: boolean})[];
   sources: StudioSource[]; sessions: StudioSummary[]; session: StudioSession | null;
+  /** 工作进程正常时，缺失云凭据仍允许本地编辑。 */
+  capabilities?: StudioCapabilities;
   ready: boolean;
+}
+
+/** 只包含可用入口，无地址或凭据。 */
+export interface StudioCapabilities {
+  assistant: boolean;
+  localSpeech: boolean;
 }

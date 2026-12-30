@@ -85,7 +85,7 @@ async function isolate(runtime: Runtime, request?: Creation): Promise<string[]> 
   for (const asset of request?.assets ?? []) dirs.add(asset.path);
   for (const item of request?.generated ?? []) dirs.add(item.path);
   const args = ["--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
-    "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+    "--proc", "/proc", "--dev", "/dev", "--size", "1073741824", "--tmpfs", "/tmp",
     "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64"];
   for (const path of dirs) args.push("--ro-bind", path, path);
   if (request?.speech || request?.sound) args.push("--unshare-net");
@@ -95,7 +95,7 @@ async function isolate(runtime: Runtime, request?: Creation): Promise<string[]> 
   return args;
 }
 
-/** 不带用户资料启动同一个沙箱，确认 Python、工具、字体和原生权重已就绪。 */
+/** 不带用户资料启动同一个沙箱，确认 Python、工具、字体和镜头检测已就绪。 */
 export async function checkEngine(runtime: Runtime): Promise<void> {
   await promisify(execFile)("bwrap", await isolate(runtime), {
     timeout: 60000, maxBuffer: 65536, env: { ...runtime.environment, C1_MODEL_API_KEY: "" },
