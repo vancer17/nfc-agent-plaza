@@ -104,6 +104,10 @@ export const sourceSchema = z.strictObject({
   sheet: nonblank.optional(),
   metric: nonblank.optional(),
   resultId: z.uuid().optional(),
+  /** 仅由服务端公开检索或正文读取产生，不从模型回答中提取网址。 */
+  publicLinks: z.array(z.strictObject({
+    index: z.int().positive(), title: nonblank, url: z.url({ protocol: /^https$/u }).max(1024),
+  })).max(8).optional(),
   details: z.array(nonblank).max(8).optional(),
   truncated: z.boolean().optional(),
   limitations: z.array(nonblank).optional(),
