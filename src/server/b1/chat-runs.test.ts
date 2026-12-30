@@ -1,5 +1,6 @@
 // @vitest-environment node
 /** B1 真实路由与临时门店库联测。仅替换登录上下文，验证授权、受理、追问、失租及断线恢复。 */
+import { productHeader } from "@/domain/b1/analysis";
 import { fixtureProcessorId } from "@/test/b1-processor";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
@@ -1945,23 +1946,38 @@ it("分析成果按版本归档，导出工作表可复读且依赖撤销后不�
     const job = await claim();
     await report(job, 1, started);
     const command = { callId: randomUUID(), fileIds: [file.id], bytes: 120, digest: "b".repeat(64) };
-    /** 生成数据只由已验权的计算请求提交。 */
-    function invoke(action: object): Promise<Response> {
+    /** 走同一工作台 API，二进制请求的元数据与原件授权解析分开。 */
+    function invoke(action: object, bytes?: Buffer): Promise<Response> {
+      const metadata = JSON.stringify({ ...command, action });
       return analysis(new Request(base + "/api/internal/b1/analysis", {
-        method: "POST", headers: { Authorization: "Bearer " + token, [storeToolHeader]: job.access },
-        body: JSON.stringify({ ...command, action }),
+        method: "POST", headers: { Authorization: "Bearer " + token, [storeToolHeader]: job.access,
+          ...bytes ? { [productHeader]: Buffer.from(metadata).toString("base64url") } : {} },
+        body: bytes ? new Uint8Array(bytes) : metadata,
       }));
     }
     const ids: string[] = [];
+    expect((await invoke({ op: "start" })).status).toBe(204);
+    expect((await invoke({ op: "read", index: 0 })).status).toBe(200);
+    expect((await invoke({ op: "finish", result: { ok: true, output: "已装载" } })).status).toBe(200);
+    command.fileIds = [];
     for (const version of [1, 2]) {
-      command.callId = randomUUID();
-      expect((await invoke({ op: "start" })).status).toBe(204);
-      const artifact = { name: "入库.png", rows: [["批次", "数量"], ["=1+1", 2], ["第二次", 12 + version]] };
-      const response = await invoke({ op: "finish", result: { ok: true, output: "已完成", artifact } });
-      expect(response.status).toBe(200);
-      const data = (await response.json()).data;
-      expect(data.artifacts).toMatchObject([{ title: "入库.png", version }, { title: "入库.xlsx", version }]);
-      ids.push(data.artifacts[0].id, data.artifacts[1].id);
+      const workbook = new ExcelJS.Workbook();
+      workbook.addWorksheet("明细").addRows([["批次", "数量"], ["=1+1", 2], ["第二次", 12 + version]]);
+      for (const [title, content] of [
+        ["入库.png", await sharp({ create: { width: 80, height: 70, channels: 3, background: "blue" } }).png().toBuffer()],
+        ["入库.xlsx", Buffer.from(await workbook.xlsx.writeBuffer())],
+      ] as const) {
+        command.callId = randomUUID();
+        expect((await invoke({ op: "start" })).status).toBe(204);
+        const action = { op: "deliver", title };
+        expect((await invoke(action, Buffer.from("invalid"))).status).toBe(422);
+        const response = await invoke(action, content);
+        expect(response.status).toBe(200);
+        const data = (await response.json()).data;
+        expect(data.artifacts).toMatchObject([{ title, version }]);
+        ids.push(data.artifacts[0].id);
+        expect((await invoke(action, content)).status).toBe(409);
+      }
     }
     const context = { sessionId: run.sessionId };
     expect(() => getWorkspaceItem(owner, shop, context, ids[0])).toThrow();

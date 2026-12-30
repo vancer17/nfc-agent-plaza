@@ -4,7 +4,8 @@ import type { AnalysisCommand } from "@/domain/b1/analysis";
 import { executionLimits } from "@/domain/b1/execution";
 import { workspaceFileLimit, workspaceMimes } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
-import { prepareExports, storeExports } from "./analysis-export";
+import { prepareProduct } from "./analysis-product";
+import { storeExports } from "./analysis-export";
 import { bindContextFile, digest, publish, writeChat, type Run } from "./chat-store";
 import { convertDocument } from "./document-conversion";
 import { isGroupScope } from "./group-scope";
@@ -25,17 +26,18 @@ function download(data: Buffer, extension: string): Response {
 
 /** 锁内只核验当前授权并读写业务记录。原件转换在事务结束后运行，交付前复查授权和调用状态。 */
 export async function runAnalysis(
-  token: string, command: AnalysisCommand, signal: AbortSignal = AbortSignal.timeout(15000),
+  token: string, command: AnalysisCommand, signal: AbortSignal = AbortSignal.timeout(15000), productBytes?: Buffer,
 ): Promise<Response> {
   signal.throwIfAborted();
   const { action, callId, fileIds, bytes } = command;
   if (bytes > executionLimits.toolInputBytes) throw new ShopError(413, "计算程序过长，请分段核对。");
-  const products = action.op === "finish" && action.result.ok && action.result.artifact
-    ? await prepareExports(action.result.artifact) : [];
+  if ((action.op === "deliver") !== Boolean(productBytes) || (action.op === "deliver" && fileIds.length)) {
+    throw new ShopError(422, "交付请求与文件不符。");
+  }
   /** 取件、转换后交付和提交共用授权校验。撤权导致的终态必须随事务提交。 */
   function current(db: DatabaseSync): { run: Run; hash: string } | ShopError {
     const run = authorizedRun(db, token);
-    if (isGroupScope(run.scope) && (fileIds.length || action.op === "read" || products.length)) {
+    if (isGroupScope(run.scope) && (fileIds.length || action.op === "read" || action.op === "deliver")) {
       throw new ShopError(403, "跨店只允许核算已取得的数据。");
     }
     if (!checkContextFiles(db, run)) return new ShopError(403, "资料授权已失效。");
@@ -46,6 +48,13 @@ export async function runAnalysis(
     }
     return { run, hash };
   }
+  // 先核对租约和调用，再在写事务外校验实际内容。重新进入事务时复查来源，取消后不发布。
+  if (action.op === "deliver") {
+    const checked = writeChat(current);
+    if (checked instanceof ShopError) throw checked;
+  }
+  const product = action.op === "deliver" && productBytes ? await prepareProduct(action.title, productBytes, signal) : undefined;
+  signal.throwIfAborted();
   const result = writeChat(
     /** 核对输入顺序和确切版本，按需只取出一份原件。 */
     (db: DatabaseSync): Response | ShopError | RenderSource => {
@@ -55,12 +64,12 @@ export async function runAnalysis(
       const files = [];
       for (const id of fileIds) {
         const item = readFileMeta(db, run, id);
-        // 图片只通过本轮经批准的原生视觉输入投递。目录、预览或语义索引都不能扩展原件权限。
+        // 商户照片只通过授权视觉输入传递。已发布并受版本检查的成果图可作为编辑原件重新装载。
         const extension = Object.keys(workspaceMimes).find(
           /** 扩展名由工作台的实际类型映射，原始标题不进入沙箱路径。 */
           (ext: string): boolean => workspaceMimes[ext] === item.mime,
         );
-        if (!extension || item.mime.startsWith("image/") || item.size > workspaceFileLimit) {
+        if (!extension || (item.mime.startsWith("image/") && item.kind !== "result") || item.size > workspaceFileLimit) {
           throw new ShopError(415, "该文件请使用资料阅读工具或本轮图片输入。");
         }
         if (action.op === "start") bindContextFile(db, run, id, item.version, "content");
@@ -69,7 +78,7 @@ export async function runAnalysis(
       if (action.op === "start") {
         if (!reserveComputation(db, run, callId, "analyze_files", bytes)) throw new ShopError(429, "计算额度不足。");
         db.prepare("INSERT INTO b1_run_tools(run,call_id,digest) VALUES(?,?,?)").run(run.id, callId, hash);
-        publish(db, run, { type: "progress", kind: "tool", text: files.length ? "正在读取资料并计算" : "正在核对计算结果" });
+        publish(db, run, { type: "progress", kind: "tool", text: files.length ? "正在装载只读资料" : "正在检查交付文件" });
         return new Response(null, { status: 204 });
       }
       if (action.op === "read") {
@@ -78,8 +87,8 @@ export async function runAnalysis(
         const data = workspaceBytesIn(db, run.owner, run.scope, { sessionId: run.session }, file.fileId);
         return action.asPdf ? { data, extension: file.extension } : download(data, file.extension);
       }
-      const { ok, output } = action.result;
-      const artifacts = products.length ? storeExports(db, run, products) : undefined;
+      const { ok, output } = action.op === "finish" ? action.result : { ok: true, output: "成果已登记。" };
+      const artifacts = product ? storeExports(db, run, [product]) : undefined;
       // 与正文阅读同样处理，程序和临时输出不作为永久经营结果归档。需要列依据时引用已核对的文件编号。
       const receipt = saveResult(db, run, "file", "资料计算", {}, {
         files: files.map(
@@ -87,7 +96,7 @@ export async function runAnalysis(
           ({ fileId, version }): { fileId: string; version: number } => ({ fileId, version }),
         ),
         result: {
-          status: ok ? "ready" : "unavailable", summary: ok ? "已执行资料计算。" : "本次计算未完成，可以修正后重试。",
+          status: ok ? "ready" : "unavailable", summary: product ? "已登记成果。" : ok ? "已装载只读资料。" : "装载未完成，可以修正后重试。",
           data: { output, artifacts }, coverage: { files: files.length }, limitations: [], truncated: false,
         },
       });
