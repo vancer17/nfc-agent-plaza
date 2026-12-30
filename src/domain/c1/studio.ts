@@ -42,6 +42,7 @@ export const studioActionSchema = z.discriminatedUnion("action", [
     assetIds: z.array(z.string().min(1).max(180)).max(studioAssetLimit),
     baseVersion: z.number().int().positive().nullable(),
     reference: referenceSchema.optional(),
+    resumeAssetId: z.string().regex(/^g-[0-9a-f-]{36}$/).optional(),
     readOnly: z.boolean().optional(),
     onlySelected: z.boolean().optional(),
     publish: z.boolean().optional(),
@@ -98,6 +99,7 @@ export interface StudioVersion {
 export interface StudioTurn {
   requestId: string; prompt: string; reply: string; createdAt: string;
   quote?: StudioQuote;
+  recovery?: { id: string; asset?: StudioGenerated };
   status: "queued" | "running" | "confirming" | "stopped" | "failed" | "completed";
   version: number | null; baseVersion: number | null; assetIds: string[];
   reference?: StudioReference;

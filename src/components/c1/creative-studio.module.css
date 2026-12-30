@@ -428,6 +428,10 @@
 .agentHead :is(a,button) { padding-inline: 4px; color: var(--dim); }
 .ask small { margin: 0 0 4px; color: #a0efe9; }
 .answer button { display: flex; margin-top: 7px; padding: 5px 8px; border: 1px solid #50545d; color: var(--dim); font-size: 12px; }
+.recovery { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 10px; color: var(--dim); }
+.recovery a { color: var(--aqua); font-size: 13px; text-decoration: underline; }
+.recovery small { flex-basis: 100%; font-size: 12px; }
+.answer .recovery button { margin: 0; }
 .answer .stamp, .answer .revise { color: var(--aqua); background: #203b3c; border: 0; }
 .answer .stamp { display: inline-flex; margin: 0 4px 0 0; min-height: 22px; padding: 2px 6px; font-variant-numeric: tabular-nums; }
 .quick { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
