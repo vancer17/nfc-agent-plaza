@@ -16,6 +16,7 @@ type Location = Pick<B1LocationInput, "label" | "latitude" | "longitude">;
 interface MapLocation {
   name: string;
   pinLabel?: string;
+  baiduPoiId?: string;
   selected: ReturnType<typeof resolveShopLocation>;
   version: string;
 }
@@ -33,7 +34,9 @@ export function mapLocation(db: DatabaseSync, owner: string, shopId: string, loc
   const selected = resolveShopLocation({ merchant }, location, saved && JSON.parse(String(saved.payload)));
   const revision = selected.source === "private" ? saved?.revision : selected.source === "session" ? undefined : row.version;
   const version = digest(JSON.stringify([selected, revision, merchant.name]));
-  return { name: merchant.name, pinLabel: merchant.mapPin?.label, selected, version };
+  const pin = merchant.mapPin;
+  const baiduPoiId = selected.source === "shop" && pin?.source === "baidu" ? pin.providerPoiId : undefined;
+  return { name: merchant.name, pinLabel: pin?.label, baiduPoiId, selected, version };
 }
 
 /** 已发给地图或模型的位置不可更换来源。未使用位置的运行不读取门店定位。 */
@@ -55,7 +58,7 @@ export function mapForShop(input: B1MapRequest, location: MapLocation): B1MapReq
   const aliases = [name, selected.registeredAddress, selected.label, pinLabel ?? ""];
   if (input.address?.trim() && !aliases.map(normalize).includes(normalize(input.address))) return input;
   return { ...input, address: selected.label || selected.registeredAddress || input.address,
-    center: input.center ?? selected.center, shopName: name };
+    center: input.center ?? selected.center, shopName: name, baiduPoiId: location.baiduPoiId };
 }
 
 /** 从本轮真实来源建立名称依据和供应商地点索引，供地图检索、详情与路线复查共用。 */

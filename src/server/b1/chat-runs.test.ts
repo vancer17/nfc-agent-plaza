@@ -544,7 +544,7 @@ it("地图工具区分定位、无关键词概览和定向检索。无效参数�
   async (): Promise<void> => {
     vi.stubEnv("B1_OSM_FALLBACK", "1");
     vi.stubEnv("B1_PHOTON_URL", "https://store-discovery.invalid");
-    for (const key of ["B1_AMAP_WEB_KEY", "AMAP_WEB_SERVICE_KEY", "AMAP_MAPS_API_KEY", "B1_TENCENT_MAP_KEY", "TENCENT_MAP_KEY"]) vi.stubEnv(key, "");
+    for (const key of ["B1_BAIDU_SERVER_AK", "B1_AMAP_WEB_KEY", "AMAP_WEB_SERVICE_KEY", "AMAP_MAPS_API_KEY", "B1_TENCENT_MAP_KEY", "TENCENT_MAP_KEY"]) vi.stubEnv(key, "");
     const calls: URL[] = [];
     const external = vi.spyOn(globalThis, "fetch").mockImplementation(
       /** 概览取到真实格式的命名地点，随后按指定名称查询没有匹配点位。 */

@@ -23,7 +23,7 @@ export function fieldShop(): { shop: string; close: () => void } {
   vi.stubEnv("DEMO_MERCHANT_OWNER", fieldOwner);
   vi.stubEnv("B1_WORKER_TOKEN", randomBytes(32).toString("hex"));
   vi.stubEnv("B1_OSM_FALLBACK", "0");
-  for (const key of ["B1_AMAP_WEB_KEY",
+  for (const key of ["B1_BAIDU_SERVER_AK", "B1_AMAP_WEB_KEY",
     "AMAP_WEB_SERVICE_KEY", "AMAP_MAPS_API_KEY", "B1_TENCENT_MAP_KEY", "TENCENT_MAP_KEY"]) {
     vi.stubEnv(key, "");
   }

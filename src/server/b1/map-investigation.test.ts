@@ -7,6 +7,8 @@ import { place } from "./maps/providers";
 import { reconcilePlaces } from "./maps/merge";
 
 const allKeys = [
+  "B1_BAIDU_SERVER_AK",
+  "B1_BAIDU_MAP_AK",
   "B1_AMAP_WEB_KEY",
   "AMAP_WEB_SERVICE_KEY",
   "AMAP_MAPS_API_KEY",
@@ -25,6 +27,30 @@ describe("门店周边调查", () => {
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
   });
+  it("浏览器 AK 不启用百度后台，服务端 AK 被拒时不转交其他平台或生成零匹配",
+    /** 同时配置其他来源，核对本轮选用的唯一接口和实际凭据。 */
+    async (): Promise<void> => {
+      vi.stubEnv("B1_BAIDU_MAP_AK", "browser-only");
+      vi.stubEnv("B1_OSM_FALLBACK", "0");
+      const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ status: 240, results: [] }));
+      vi.stubGlobal("fetch", fetcher);
+      const request = { center, keyword: "文具" };
+      expect((await investigateMap(request)).status).toBe("unavailable");
+      expect(fetcher).not.toHaveBeenCalled();
+      vi.stubEnv("B1_BAIDU_SERVER_AK", "private-web-service");
+      vi.stubEnv("B1_AMAP_WEB_KEY", "amap-fixture");
+      vi.stubEnv("B1_TENCENT_MAP_KEY", "tencent-fixture");
+      vi.stubEnv("B1_OSM_FALLBACK", "1");
+      const failed = await investigateMap(request);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      const outgoing = new URL(String(fetcher.mock.calls[0][0]));
+      expect(outgoing.hostname).toBe("api.map.baidu.com");
+      expect(outgoing.searchParams.get("ak")).toBe("private-web-service");
+      expect(failed).toMatchObject({ source: "百度地图", status: "unavailable" });
+      expect(failed.counts).toBeUndefined();
+      expect(JSON.stringify(failed)).not.toContain("private-web-service");
+    },
+  );
   it("附近概览复用国内地图的逆地址解析，保留每个地点的来源和实际分类",
     /** 检查经纬度顺序、半径与返回字段，确认概览不预置行业筛选。 */
     async (): Promise<void> => {

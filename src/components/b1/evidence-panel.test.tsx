@@ -160,3 +160,32 @@ it("现场依据区分已保存入口、已查无匹配和没有获得响应",
     expect(screen.getByText("暂不可用").closest("summary")).toHaveTextContent("另一地点");
   },
 );
+
+it("百度调查的点位和步行路线使用百度链接，不加载其他平台的底图",
+  /** 复用当前入口和已查地点的 GCJ-02 坐标，网页链接不携带服务端凭据。 */
+  ():void=>{
+    const center={lat:30.1,lng:120.1,name:"正门"};
+    const origin={lat:30.101,lng:120.102,name:"少年宫"};
+    const source="百度地图";
+    const item:B1MapResult={
+      kind:"map",label:"门店周边调查",status:"ready",observedAt:time.toISOString(),crs:"gcj02",keyword:"",
+      center,source,radiusMeters:800,notes:[],places:[{...origin,source,id:"test",address:"新街",references:[]}],
+      route:{source,origin,destination:center,distanceMeters:300,durationSeconds:255,path:[]},
+    };
+    render(<FieldEvidenceList items={[item]} focus={item}/>);
+    expect(screen.queryByText(/高德/)).toBeNull();
+    fireEvent.click(screen.getByText(/点位清单/));
+    fireEvent.click(screen.getByRole("button",{name:/少年宫/}));
+    const marker=new URL(screen.getByRole<HTMLAnchorElement>("link",{name:/在百度地图查看少年宫/}).href);
+    const route=new URL(screen.getByRole<HTMLAnchorElement>("link",{name:/在百度地图查看走法/}).href);
+    for(const url of [marker,route]){
+      expect(url.origin).toBe("https://api.map.baidu.com");
+      expect(url.searchParams.has("ak")).toBe(false);
+      expect(url.searchParams.get("coord_type")).toBe("gcj02");
+    }
+    expect(marker.searchParams.get("location")).toBe("30.101,120.102");
+    expect(Object.fromEntries(route.searchParams)).toMatchObject({
+      origin:"30.101,120.102",destination:"30.1,120.1",mode:"walking",
+    });
+  },
+);

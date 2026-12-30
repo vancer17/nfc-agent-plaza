@@ -6,7 +6,7 @@ export const workerKeys = ["B1_WORKER_TOKEN", "B1_RESPONSES_API_KEY"];
 
 /** 工作台业务使用的外部凭据。 */
 const businessKeys = [
-  "ALIBABA_API_KEY", "B1_BAIDU_MAP_AK", "B1_AMAP_WEB_KEY", "B1_TENCENT_MAP_KEY",
+  "ALIBABA_API_KEY", "B1_BAIDU_MAP_AK", "B1_BAIDU_SERVER_AK", "B1_AMAP_WEB_KEY", "B1_TENCENT_MAP_KEY",
   "B1_VISION_API_KEY", "B2_LLM_API_KEY", "A5_API_KEY",
 ];
 
