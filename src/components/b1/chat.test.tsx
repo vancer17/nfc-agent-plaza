@@ -1862,7 +1862,7 @@ it("桌面中文输入与换行不误发，回车只发送一次，复制不包�
       expect(screen.getByText("资料来源（1）")).not.toBeVisible();
       fireEvent.click(receipt);
       expect(screen.getByText("本期收款 10 笔")).toBeVisible();
-      expect(screen.getByText(/默认统计区间.*截止.*北京时间/)).toBeVisible();
+      expect(screen.getByText(/默认统计区间.*截止.*默认按北京时间/)).toBeVisible();
       fireEvent.click(screen.getByRole("button", { name: "复制回答" }));
       expect(await screen.findByText("已复制")).toBeVisible();
       expect(writeText).toHaveBeenCalledWith("合计 10 笔。");

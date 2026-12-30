@@ -11,6 +11,9 @@ import { historySchema, requestTitle, transaction } from "./history-store";
 import { lifetimeEnd, resourceSchema } from "./run-resources";
 import { currentScope } from "./group-scope";
 
+// 存量在途任务没有区分目录和内容。缺少记录时从严保留全部依赖，避免升级扩大既有授权。
+const contentColumn = "content INTEGER NOT NULL DEFAULT 1 CHECK(content IN (0,1))";
+
 /** 保留独立工作簿及管理表。业务会话不引用旧 Host 线程，也不导入旧任务。 */
 export function chatSchema(db: DatabaseSync): void {
   historySchema(db);
@@ -40,7 +43,7 @@ export function chatSchema(db: DatabaseSync): void {
     -- 模型上下文包含的资料版本。原件消失时仍需据此阻断续发，不能级联删除此项或从引用状态反推。
     CREATE TABLE IF NOT EXISTS b1_run_context_files(
       run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, file TEXT NOT NULL, version INTEGER NOT NULL,
-      PRIMARY KEY(run,file,version));
+      ${contentColumn}, PRIMARY KEY(run,file,version));
     -- 旧库在途任务会先续租再访问工作区，故在调用工作区权限查询前就建好成果依赖表。
     -- 计算成果依赖在原件删除后仍须保留，缺失的原件将阻断所有派生成果的读取。
     CREATE TABLE IF NOT EXISTS b1_analysis_sources(
@@ -92,6 +95,15 @@ export function chatSchema(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS b1_run_citations(
       run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, source TEXT NOT NULL,
       PRIMARY KEY(run,source));`);
+  const hasContent = db.prepare("SELECT 1 FROM pragma_table_info('b1_run_context_files') WHERE name='content'");
+  if (!hasContent.get()) {
+    /** 兼容旧库，在已有写事务中或竞争取得写锁后复查，避免并发添加同一字段。 */
+    function upgrade(): void {
+      if (!hasContent.get()) db.exec("ALTER TABLE b1_run_context_files ADD COLUMN " + contentColumn);
+    }
+    if (db.isTransaction) upgrade();
+    else transaction(db, upgrade);
+  }
   resourceSchema(db);
 }
 
@@ -134,9 +146,13 @@ export function readRun(db: DatabaseSync, id: string): Run {
   return rowSchema.parse(row);
 }
 
-/** 在文件目录或工具内容交付时保存对应授权依赖。只记录版本，不持有原始资料。 */
-export function bindContextFile(db: DatabaseSync, run: Run, id: string, version: number): void {
-  db.prepare("INSERT OR IGNORE INTO b1_run_context_files(run,file,version) VALUES(?,?,?)").run(run.id, id, version);
+/** 目录项约束续聊。文件内容一旦进入模型或计算环境，还需约束后续成果，重复检索不得降级。 */
+export function bindContextFile(
+  db: DatabaseSync, run: Run, id: string, version: number, access: "catalog" | "content" = "catalog",
+): void {
+  db.prepare(`INSERT INTO b1_run_context_files(run,file,version,content) VALUES(?,?,?,?)
+    ON CONFLICT(run,file,version) DO UPDATE SET content=1 WHERE excluded.content=1 AND content=0`)
+    .run(run.id, id, version, Number(access === "content"));
 }
 
 /** 在途来源通过事件序号定位，禁止按资料标题或跨轮查找。 */
@@ -261,9 +277,9 @@ export function finish(db: DatabaseSync, run: Run, outcome: Outcome): void {
   if (outcome.status === "done") {
     requestTitle(db, run.session, run.id, now.getTime());
     db.prepare(`INSERT INTO b1_session_context(session,run,files)
-      SELECT session,id,(SELECT json_group_array(json_object('id',file,'version',version))
+      SELECT session,id,(SELECT json_group_array(json_object('id',file,'version',version,'content',content))
         FROM b1_run_context_files WHERE run=r.id)
-      FROM b1_runs r WHERE id=? AND json_extract(input,'$.images') IS NULL
+      FROM b1_runs r WHERE id=? AND (json_extract(input,'$.images') IS NULL OR json_extract(input,'$.imageScope')='session')
         AND json_extract(input,'$.location') IS NULL AND json_extract(input,'$.replyTo') IS NULL
         AND json_extract(input,'$.captureText') IS NULL
         AND NOT EXISTS(SELECT 1 FROM b1_run_results WHERE run=r.id AND operation='supplement'

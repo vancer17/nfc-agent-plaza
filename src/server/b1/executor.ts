@@ -3,6 +3,9 @@
  * 服务身份、运行票据、单轮工具授权和模型凭据分别用于各自的连接。
  */
 import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -188,6 +191,7 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
   }
   const heartbeat = renew();
   let terminal: RunReport;
+  let directory: string | undefined;
   let preparing = Boolean(job.images);
   try {
     const prepared = await prepareInput(config, job, signal);
@@ -206,13 +210,18 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
       /** 沿用业务目录授予的原件读取权限。 */
       (tool: { name: string }): boolean => tool.name === "open_workspace_file",
     );
-    // 跨店范围可以复算已授权的分店指标，不能因此读取文件或提交成果。
-    const computeOnly = z.strictObject({ code: z.string().min(1) });
-    tools.push(canRead ? analysisTool : {
-      name: analysisTool.name, description: "离线运行 Python 3，分店核对已取得的经营数据。用 print 打印汇总，不读取原件、不导出文件。",
-      inputSchema: z.toJSONSchema(computeOnly, { target: "draft-7" }),
-    });
+    // 每次运行从空目录开始。跨店只开放离线计算，不注册任何资料装载和交付权限。
+    directory = await mkdtemp(join(tmpdir(), "b1-work-"));
+    const workspace = { input: join(directory, "input"), work: join(directory, "work") };
+    await mkdir(workspace.input);
+    await mkdir(workspace.work);
+    if (canRead) tools.push(analysisTool);
     const text = await runAppServer({
+      workspace,
+      /** 原生运行事件仅登记工具种类和标识，不上传程序、路径和标准输出。 */
+      async activity(callId: string, operation: "exec_command" | "view_image"): Promise<void> {
+        await report({ kind: "activity", callId, operation }, signal);
+      },
       binary: config.binary, model: config.model, baseUrl: config.baseUrl, apiKey: config.apiKey,
       native: job.native && { ...job.native, root: config.threadDir },
       instructions: job.instructions, prompt: prepared.prompt, images: prepared.images, tools, signal,
@@ -243,9 +252,8 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
         const input = z.record(z.string(), z.unknown()).safeParse(args);
         if (!input.success) return { success: false, text: "请使用对象形式的工具参数。" };
         if (name === analysisTool.name) {
-          if (!canRead && !computeOnly.safeParse(input.data).success) return { success: false, text: "跨店计算只接受程序正文。" };
-          const program = canRead ? input.data : { code: input.data.code, fileIds: [] };
-          return { ...await analyzeFiles(config, job.access, callId, program, signal), resourceHint: control.resourceHint };
+          if (!canRead) return { success: false, text: "跨店计算不开放原件。" };
+          return { ...await analyzeFiles(config, job.access, callId, input.data, signal, workspace), resourceHint: control.resourceHint };
         }
         let receipt: z.infer<typeof CallToolResultSchema>;
         try {
@@ -279,6 +287,7 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
   } finally {
     stop.abort();
     await heartbeat;
+    if (directory) await rm(directory, { force: true, recursive: true, maxRetries: 2 });
     await client.close();
     // 反向调用可能在中断的同时结束，等待已发送的回执完成有限重传后再确定终态。
     await Promise.allSettled([sending]);

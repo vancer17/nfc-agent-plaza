@@ -2,6 +2,7 @@
 /** B1 资料版本与共享报告。用独立门店库、业务受理和真实 HTTP 路由核对退役前后的授权范围。 */
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import sharp from "sharp";
 import ExcelJS from "exceljs";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { GET, PATCH, POST } from "@/app/api/merchant/shops/[id]/diagnosis/workspace/route";
@@ -379,11 +380,18 @@ async function generatedFiles(fileIds: string[], draftId?: string): Promise<{ se
   const job = startField(shop, { workspaceFileIds: fileIds, draftId });
   const command = { callId: randomUUID(), digest: "e".repeat(64), fileIds, bytes: 150 };
   await runAnalysis(job.access, { ...command, action: { op: "start" } });
-  const result = await runAnalysis(job.access, { ...command, action: { op: "finish", result: {
-    ok: true, output: "已核算", artifact: { name: "库存.png", rows: [["批次", "数量"], ["周一", 10], ["周二", 20]] },
-  } } });
-  const { data } = await result.json();
-  const chart = String(data.artifacts[0].id), workbook = String(data.artifacts[1].id);
+  await runAnalysis(job.access, { ...command, action: { op: "finish", result: { ok: true, output: "已装载" } } });
+  /** 每个最终文件使用独立授权和收据。 */
+  async function deliver(title: string, raw: Buffer): Promise<string> {
+    const call = { ...command, callId: randomUUID(), fileIds: [] };
+    await runAnalysis(job.access, { ...call, action: { op: "start" } });
+    const response = await runAnalysis(job.access, { ...call, action: { op: "deliver", title } }, undefined, raw);
+    return (await response.json()).data.artifacts[0].id;
+  }
+  const book = new ExcelJS.Workbook();
+  book.addWorksheet("库存").addRows([["批次", "数量"], ["周一", 10], ["周二", 20]]);
+  const chart = await deliver("库存.png", await sharp({ create: { width: 10, height: 20, channels: 3, background: "blue" } }).png().toBuffer());
+  const workbook = await deliver("库存.xlsx", Buffer.from(await book.xlsx.writeBuffer()));
   expect((await share({ sessionId: job.sessionId, id: chart })).status).toBe(404);
   finishField(job);
   return { sessionId: job.sessionId, chart, workbook };

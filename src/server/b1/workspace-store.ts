@@ -114,12 +114,13 @@ export function workspaceItemIn(db: DatabaseSync, owner: string, shop: string, c
   return toItem(db, shop, visibleRow(db, owner, shop, ctx, id), ctx);
 }
 
-/** 校验原件归属与可视范围，仅为当前会话可见的图片上传版本签发内容绑定。 */
+/** 校验原件归属与可视范围，仅为本问选中的上传图片和当前可用的分析成果签发内容绑定。 */
 export function workspaceImageIn(db: DatabaseSync, owner: string, shop: string, sessionId: string, id: string): {
   version: number; digest: string; mime: string;
 } {
   const { version, digest, mime, kind } = visibleRow(db, owner, shop, { sessionId }, id);
-  if (kind !== "upload" || !mime.startsWith("image/")) throw new ShopError(422, "仅能授权本问选中的图片原件。");
+  const generated = kind === "result" && db.prepare("SELECT 1 FROM b1_workspace_items WHERE id=? AND origin LIKE 'b1-analysis/%'").get(id);
+  if ((!generated && kind !== "upload") || !mime.startsWith("image/")) throw new ShopError(422, "仅能授权本问选中的图片原件或分析图。");
   return { version, digest, mime };
 }
 

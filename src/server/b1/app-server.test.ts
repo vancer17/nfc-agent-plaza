@@ -269,12 +269,17 @@ it("派生页面必须来自已开放的通用计算，按真实图块计量并�
   (): void => {
     const turn = turnOptions(new AbortController(), []);
     turn.native = { root: tmpdir(), key: crypto.randomUUID() };
-    turn.tools[0].name = "analyze_files";
+    turn.workspace = { input: "/input", work: "/work" };
+    turn.tools = [];
+    /** 压缩请求没有工具目录，此时仍须逐个核验历史画面。 */
+    function compact(history: object[]): object {
+      return { ...packet(turnOptions(new AbortController(), []), [], history), tools: [] };
+    }
     const url = "data:image/jpeg;base64,/9j/2Q==";
-    const call = { type: "function_call", call_id: "view1", name: "analyze_files", arguments: "{}" };
+    const call = { type: "function_call", call_id: "view1", name: "view_image", arguments: "{}" };
     const block = { type: "input_image", image_url: url, detail: "high" };
     const result = { type: "function_call_output", call_id: "view1", output: [block] };
-    const body = providerBody(packet(turn, [], [call, result]), turn);
+    const body = providerBody(compact([call, result]), turn);
     expect(body.views).toEqual([{ callId: "view1", bytes: url.length }]);
     expect(body.imageBytes).toBe(url.length);
     for (const history of [
@@ -283,7 +288,7 @@ it("派生页面必须来自已开放的通用计算，按真实图块计量并�
     ]) {
       expect(
         /** 未经计算沙箱确认的图块在出站前被拒绝。 */
-        (): unknown => providerBody(packet(turn, [], history), turn),
+        (): unknown => providerBody(compact(history), turn),
       ).toThrow(ImageInputError);
     }
   },
@@ -711,7 +716,11 @@ it.skipIf(!binary)("持久线程跨进程恢复历史和工具，拒绝原生命
         for await (const chunk of request) body += chunk;
         packets.push(body);
         // 第三包回报超过原生阈值的用量，下一轮先触发无工具的压缩请求。
-        const denied = packets.length === 7;
+        if (packets.length === 8) {
+        respond(response, true, "exec_command", { cmd: "python3 -I -c 'print(67*91)'" }, "", "verify");
+        return;
+      }
+      const denied = packets.length === 7;
         respond(response, packets.length === 1 || denied, denied ? "exec_command" : "get_records", {},
           packets.length === 4 ? "压缩后的约定725" : "本期预约17笔。", "c", "complete", undefined, packets.length === 3 ? 46900 : 10);
       },
@@ -756,6 +765,13 @@ it.skipIf(!binary)("持久线程跨进程恢复历史和工具，拒绝原生命
       expect(packets[5]).not.toMatch(/约定725|预约17笔/);
       await expect(runAppServer({ ...options, native: { root, key: crypto.randomUUID() } }))
         .rejects.toMatchObject({ reason: "context_changed" });
+      // 升级前保存的只读线程应在显式选用新权限配置后自然接续。旧目录不直接作为工作目录。
+      const workspace = { input: await mkdtemp(join(root, "input-")), work: await mkdtemp(join(root, "work-")) };
+      await runAppServer({ ...options, workspace, native: {
+        root, key: crypto.randomUUID(), resume: { key, threadId: ids[0] },
+      } });
+      expect(ids.at(-1)).toBe(ids[1]);
+      expect(packets.at(-1)).toContain("6097");
     } finally {
       await server[Symbol.asyncDispose]();
       await rm(root, { force: true, recursive: true });

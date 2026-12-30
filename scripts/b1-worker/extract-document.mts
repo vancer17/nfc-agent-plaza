@@ -15,10 +15,9 @@ interface Extraction {
   inspected: number;
   limitations: string[];
   truncated: boolean;
-  emptyPages?: number[];
 }
 
-/** 逐页检查可选择的 PDF 文字，记录未读取或没有文本层的页面。 */
+/** 逐页读取 PDF 文字层。页面有文字也可能包含图像，不能据此推断可见内容完整。 */
 async function readPdf(bytes: Buffer): Promise<Extraction> {
   const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
   const task = getDocument({ data: new Uint8Array(bytes), stopAtErrors: true, verbosity: 0, useSystemFonts: false,
@@ -27,8 +26,8 @@ async function readPdf(bytes: Buffer): Promise<Extraction> {
     const document = await task.promise;
     const units = document.numPages;
     let text = "", inspected = 0;
-    const emptyPages: number[] = [];
-    const limitations: string[] = [];
+    const empty: number[] = [], numberOnly: number[] = [];
+    const limitations = ["仅检查 PDF 文字层，未核对图像和版面。即使有文字也可能遗漏图中信息，请按需渲染原件页面查看。"];
     while (inspected < Math.min(units, 100) && text.length < maxCharacters) {
       const page = await document.getPage(++inspected);
       const content = await page.getTextContent();
@@ -37,11 +36,17 @@ async function readPdf(bytes: Buffer): Promise<Extraction> {
         if ("str" in item) body += item.str + (item.hasEOL ? "\n" : "");
       }
       page.cleanup();
-      if (!body.trim()) emptyPages.push(inspected);
-      else text += "第 " + inspected + " 页\n" + body.trim() + "\n";
+      body = body.trim();
+      if (!body) empty.push(inspected);
+      else {
+        if (body === String(inspected)) numberOnly.push(inspected);
+        text += "第 " + inspected + " 页\n" + body + "\n";
+      }
     }
 
-    return { text: text.slice(0, maxCharacters), units, inspected, limitations, emptyPages,
+    if (empty.length) limitations.push("第 " + empty.join("、") + " 页未取得文字。");
+    if (numberOnly.length) limitations.push("第 " + numberOnly.join("、") + " 页只提取到与页码相同的数字。");
+    return { text: text.slice(0, maxCharacters), units, inspected, limitations,
       truncated: inspected < units || text.length > maxCharacters };
   } finally { await task.destroy(); }
 }

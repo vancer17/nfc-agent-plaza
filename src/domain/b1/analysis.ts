@@ -3,30 +3,22 @@ import { z } from "zod";
 import { workspaceAttachmentLimit } from "./workspace.ts";
 
 const fileIds = z.array(z.uuid()).max(workspaceAttachmentLimit);
-// 多模态服务会用另一种正则引擎解析工具的 JSON Schema，Unicode 属性检查仅在本地执行。
-const outputName = z.string().trim().regex(/^[^/\\<>:"|?*]{1,64}\.(xlsx|png)$/u).refine(
-  /** 拒绝 C0、C1 以及 DEL，上传和发布成果时使用相同校验。 */
-  (name): boolean => !/\p{Cc}/u.test(name),
+/** 内部提交单个最终文件时用短报头传递调用身份，文件字节走受限的二进制请求体。 */
+export const productHeader = "x-b1-product";
+/** 只允许工作目录下的普通文件名。Unicode 属性不下发到模型服务的正则引擎。 */
+export const productName = z.string().regex(/^[^/\\<>:"|?*]{1,64}\.(png|jpe?g|xlsx|docx|pptx|pdf|csv|txt)$/iu).refine(
+  /** 排除隐藏项、控制符、双向文本和换行。 */
+  (name: string): boolean => name.isWellFormed() && name.trim() === name && !name.startsWith(".") && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name),
 );
-/** 成果只接收普通标量组成的数据表。禁止上传二进制、公式对象、嵌入式内容或路径。 */
-export const exportTable = z.array(z.array(z.union([z.string().max(2048), z.number(), z.boolean(), z.null()]))
-  .min(1).max(40)).min(2).max(8193).refine(
-    /** 限制单次表格的总规模和稀疏行，避免图表与数据表对应错误。 */
-    (rows): boolean => rows.length * rows[0].length <= 32768 && rows.every(
-      /** 数据行必须与表头列数相同。 */
-      (row): boolean => row.length === rows[0].length,
-    ),
-  );
-/** 程序不能指定挂载路径、网络或运行参数。空文件列表可用于直接核算。 */
+/** 文件装载与最终交付互斥，授权和依赖一律由平台核定。 */
 export const analysisInput = z.strictObject({
-  fileIds: fileIds.describe("按需要处理的顺序传入可见文件版本 id。只需计算时传空数组。"),
-  renderIds: fileIds.optional().describe("fileIds 中需要先转为 PDF 的 Office 文件编号，按需查看页图时传。其他文件仍为原件。"),
-  outputName: outputName.optional().describe("仅店主要求导出或作图时传文件名（.xlsx 或 .png），并在程序中调用一次 export_rows(rows)。"),
-  code: z.string().min(1).describe("独立的 Python 3 程序，print 关键依据、口径和结果。"),
-});
-/** 单次计算有限的标准输出或错误回执。 */
-export const analysisResult = z.strictObject({ ok: z.boolean(), output: z.string().max(16000),
-  artifact: z.strictObject({ name: outputName, rows: exportTable }).optional() });
+  fileIds: fileIds.optional().describe("装载原件时传可见的文件版本 id。"),
+  renderIds: fileIds.optional().describe("同时需要 PDF 副本的 Office 文件编号，必须来自 fileIds。"),
+  outputName: productName.optional().describe("交付时仅传 /work 下的文件名，不含目录。每次交付一个已生成的最终文件。"),
+}).refine(
+  /** 提交原件编号不能改变成果的真实依赖。 */
+  (data): boolean => data.outputName ? !data.fileIds?.length && !data.renderIds?.length : Boolean(data.fileIds?.length),
+);
 /** 按同一调用编号及不可变输入关联开始、取件和提交，参数签名不包含凭据。 */
 export const analysisCommand = z.strictObject({
   callId: z.string().trim().min(1).max(200),
@@ -38,8 +30,10 @@ export const analysisCommand = z.strictObject({
     z.strictObject({ op: z.literal("start") }),
     /** 只取本次计算选中的原件，必要时由工作台离线生成只读 PDF。 */
     z.strictObject({ op: z.literal("read"), index: z.int().nonnegative(), asPdf: z.literal(true).optional() }),
-    /** 只有本轮仍然有权读取时才发布计算结果。 */
-    z.strictObject({ op: z.literal("finish"), result: analysisResult }),
+    /** 只确认装载结果，不上传原生命令和输出。 */
+    z.strictObject({ op: z.literal("finish"), result: z.strictObject({ ok: z.boolean(), output: z.string().max(512) }) }),
+    /** 内容独立传输，按任务、文件名和调用编号共同核验。 */
+    z.strictObject({ op: z.literal("deliver"), title: productName }),
   ]),
 });
 /** Web 与 Worker 共用的内部分析请求。 */

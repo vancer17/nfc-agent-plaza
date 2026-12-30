@@ -384,8 +384,15 @@ it.skipIf(!binary).each([
           expect(packets).toHaveLength(requests.length);
           for (const [index, body] of requests.entries()) {
             const { input } = z.object({ input: z.array(z.object({ content: z.unknown().optional() })) }).parse(JSON.parse(body));
+            const question = input.find(
+              /** 原生工作目录会插入环境上下文。只定位带图块的用户输入，不依赖其在历史中的绝对位置。 */
+              (entry): boolean => Array.isArray(entry.content) && entry.content.some(
+                /** 实际图像块必须和提问正文在同一个消息中。 */
+                (block: unknown): boolean => z.object({ type: z.literal("input_image") }).safeParse(block).success,
+              ),
+            );
             const [prompt, ...blocks] = z.tuple([z.object({ text: z.string() })],
-              z.object({ type: z.literal("input_image"), image_url: z.string() })).parse(input[2].content);
+              z.object({ type: z.literal("input_image"), image_url: z.string() })).parse(question?.content);
             const metadata = JSON.parse(prompt.text);
             expect(prompt.text).not.toMatch(/data:image|损坏的合成图片/);
             const single = second || partial;

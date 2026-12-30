@@ -12,14 +12,14 @@ export interface ToolReply {
   success: boolean;
   text: string;
   resourceHint?: string;
-  /** 仅通用计算沙箱可返回重新编码的本地图像，不接受外部 URL。 */
-  images?: readonly string[];
 }
 
 /** 本次运行的图文、临时工具清单及已绑定业务租约的回调。 */
 export interface AppServerTurn {
   /** 只能由执行进程传入，业务指令、模型和外部调用均不能指定存储路径。 */
   native?: NonNullable<Job["native"]> & { root: string };
+  /** 按尝试创建的隔离目录。缺少时保持原生只读模式，不下发执行工具。 */
+  workspace?: { input: string; work: string };
   model: string;
   prompt: string;
   /** Worker 按本次许可和文件版本取得的有序图块，仅用于原生用户输入。 */
@@ -27,6 +27,8 @@ export interface AppServerTurn {
   instructions: string;
   tools: { name: string; description: string; inputSchema: Record<string, unknown> }[];
   signal: AbortSignal;
+  /** 原生命令或图像操作实际启动时登记进度。 */
+  activity?(callId: string, operation: "exec_command" | "view_image"): Promise<void>;
   /** 确认内部线程和回合已持久化，成功后才允许首个模型请求出站。 */
   started(threadId: string, turnId: string): Promise<void>;
   /** 只投影明确标记为最终回答的增量正文。 */
@@ -48,7 +50,11 @@ const initialized = z.object({ userAgent: z.string().startsWith("plaza/0.180.0 "
 const threadStarted = z.object({
   isolatedDynamicTools: z.boolean().optional(), model: z.string(), modelProvider: z.literal("plaza"),
   thread: z.object({ id: z.string().min(1), ephemeral: z.boolean(), environments: z.array(z.unknown()) }),
-  approvalPolicy: z.literal("never"), sandbox: z.object({ type: z.literal("readOnly"), networkAccess: z.literal(false) }),
+  approvalPolicy: z.literal("never"), sandbox: z.discriminatedUnion("type", [
+    z.object({ type: z.literal("readOnly"), networkAccess: z.literal(false) }),
+    z.object({ type: z.literal("workspaceWrite"), writableRoots: z.tuple([]), networkAccess: z.literal(false),
+      excludeTmpdirEnvVar: z.literal(true), excludeSlashTmp: z.literal(true) }),
+  ]),
 });
 const turnStarted = z.object({ turn: z.object({ id: z.string().min(1), status: z.literal("inProgress") }) });
 const owned = z.object({ threadId: z.string(), turnId: z.string() });
@@ -145,7 +151,7 @@ class TurnAnswer {
   finish(items: z.infer<typeof item>[], tools: number): string {
     let terminal: z.infer<typeof item> | undefined;
     for (const event of items) {
-      if (event.type === "dynamicToolCall") terminal = undefined;
+      if (["dynamicToolCall", "commandExecution", "imageView"].includes(event.type)) terminal = undefined;
       if (event.type !== "agentMessage") {
         this.record(event, tools, true);
         continue;
@@ -287,15 +293,7 @@ export async function runTurn(
         if (!receipt || signal.aborted) continue;
         const bytes = Buffer.byteLength(receipt.text);
         if (bytes > executionLimits.receiptBytes) throw new Error("经营工具回执超过本轮上限");
-        const contentItems: ({ type: "inputText"; text: string } | { type: "inputImage"; imageUrl: string })[] = [
-          { type: "inputText", text: receipt.text },
-        ];
-        for (const imageUrl of receipt.images ?? []) {
-          if (call.tool !== "analyze_files" || !receipt.success || !imageUrl.startsWith("data:image/jpeg;base64,")) {
-            throw new ProviderError("context_changed");
-          }
-          contentItems.push({ type: "inputImage", imageUrl });
-        }
+        const contentItems = [{ type: "inputText", text: receipt.text }];
         if (receipt.resourceHint && bytes + Buffer.byteLength(receipt.resourceHint) <= executionLimits.receiptBytes) {
           contentItems.push({ type: "inputText", text: receipt.resourceHint });
         }
@@ -318,19 +316,23 @@ export async function runTurn(
         // 固定版本的隔离工具模式只支持临时线程。持久线程由代理收窄目录，执行入口再核对一次。
         if (options.native?.resume) {
           send({ id: 2, method: "thread/resume", params: {
-            ...setup, threadId: options.native.resume.threadId, excludeTurns: true,
+            ...setup, permissions: options.workspace ? "b1" : undefined, threadId: options.native.resume.threadId, excludeTurns: true,
           } });
         } else {
           send({ id: 2, method: "thread/start", params: {
-            ...setup, ephemeral: !options.native, environments: [], isolatedDynamicTools: options.native ? undefined : true, dynamicTools,
+            ...setup, ephemeral: !options.native, environments: options.workspace ? undefined : [], isolatedDynamicTools: options.native || options.workspace ? undefined : true, dynamicTools,
           } });
         }
       } else if (id === 2) {
         const started = checked(threadStarted, result);
         const resume = options.native?.resume;
         // resume 回执会列出默认环境，turn/start 再明确关闭。本地命令在上游返回时即被拦截。
-        if (started.thread.ephemeral !== !options.native || (!options.native && !started.isolatedDynamicTools) ||
-            (resume ? started.thread.id !== resume.threadId : started.thread.environments.length > 0)) {
+        if (started.thread.ephemeral !== !options.native || (!options.native && !options.workspace && !started.isolatedDynamicTools) ||
+            started.sandbox.type !== (options.workspace ? "workspaceWrite" : "readOnly") ||
+            (resume && started.thread.id !== resume.threadId) ||
+            (options.workspace ? !z.tuple([z.object({ environmentId: z.literal("local"), cwd: z.literal("/work"),
+              runtimeWorkspaceRoots: z.tuple([z.literal("/work")]) })]).safeParse(started.thread.environments).success
+              : !resume && started.thread.environments.length > 0)) {
           throw new ProviderError("context_changed");
         }
         if (started.model !== model) throw new Error("经营分析模型不匹配");
@@ -338,7 +340,7 @@ export async function runTurn(
         threadId = started.thread.id;
         const content: ({ type: "text"; text: string } | { type: "image"; url: string })[] = [{ type: "text", text: options.prompt }];
         for (const url of options.images ?? []) content.push({ type: "image", url });
-        send({ id: 3, method: "turn/start", params: { threadId, input: content, environments: options.native ? [] : undefined } });
+        send({ id: 3, method: "turn/start", params: { threadId, input: content, environments: options.native && !options.workspace ? [] : undefined } });
       } else if (id === 3) {
         expected = undefined;
         turnId = checked(turnStarted, result).turn.id;
@@ -354,6 +356,12 @@ export async function runTurn(
           continue;
         }
         if (!belongs(event)) throw new Error("经营分析消息不属于当前回合");
+        if (options.workspace && method === "item/started" && ["commandExecution", "imageView"].includes(event.item.type)) {
+          if (!calls.has(event.item.id) && options.activity) {
+            await cancellable(options.activity(event.item.id, event.item.type === "imageView" ? "view_image" : "exec_command"));
+          }
+          calls.add(event.item.id);
+        }
         answer.record(event.item, calls.size, method === "item/completed");
       } else if (method === "item/agentMessage/delta") {
         const event = checked(messageDelta, params);
