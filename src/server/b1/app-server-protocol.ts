@@ -316,7 +316,7 @@ export async function runTurn(
         // 固定版本的隔离工具模式只支持临时线程。持久线程由代理收窄目录，执行入口再核对一次。
         if (options.native?.resume) {
           send({ id: 2, method: "thread/resume", params: {
-            ...setup, threadId: options.native.resume.threadId, excludeTurns: true,
+            ...setup, permissions: options.workspace ? "b1" : undefined, threadId: options.native.resume.threadId, excludeTurns: true,
           } });
         } else {
           send({ id: 2, method: "thread/start", params: {

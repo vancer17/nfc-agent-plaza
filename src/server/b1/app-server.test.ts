@@ -716,7 +716,11 @@ it.skipIf(!binary)("持久线程跨进程恢复历史和工具，拒绝原生命
         for await (const chunk of request) body += chunk;
         packets.push(body);
         // 第三包回报超过原生阈值的用量，下一轮先触发无工具的压缩请求。
-        const denied = packets.length === 7;
+        if (packets.length === 8) {
+        respond(response, true, "exec_command", { cmd: "python3 -I -c 'print(67*91)'" }, "", "verify");
+        return;
+      }
+      const denied = packets.length === 7;
         respond(response, packets.length === 1 || denied, denied ? "exec_command" : "get_records", {},
           packets.length === 4 ? "压缩后的约定725" : "本期预约17笔。", "c", "complete", undefined, packets.length === 3 ? 46900 : 10);
       },
@@ -761,6 +765,13 @@ it.skipIf(!binary)("持久线程跨进程恢复历史和工具，拒绝原生命
       expect(packets[5]).not.toMatch(/约定725|预约17笔/);
       await expect(runAppServer({ ...options, native: { root, key: crypto.randomUUID() } }))
         .rejects.toMatchObject({ reason: "context_changed" });
+      // 升级前保存的只读线程应在显式选用新权限配置后自然接续。旧目录不直接作为工作目录。
+      const workspace = { input: await mkdtemp(join(root, "input-")), work: await mkdtemp(join(root, "work-")) };
+      await runAppServer({ ...options, workspace, native: {
+        root, key: crypto.randomUUID(), resume: { key, threadId: ids[0] },
+      } });
+      expect(ids.at(-1)).toBe(ids[1]);
+      expect(packets.at(-1)).toContain("6097");
     } finally {
       await server[Symbol.asyncDispose]();
       await rm(root, { force: true, recursive: true });
