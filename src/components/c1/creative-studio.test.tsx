@@ -28,13 +28,15 @@ function recordSubmissions(): StudioAction[] {
   return actions;
 }
 
-it("默认勾选最近两条；只预览不授权，取消后按输入框提交，重试复用请求编号", /** 验证选片、授权和请求幂等。 */ async () => {
+it("只预览不授权，按输入框明确选择提交，重试复用请求编号", /** 验证选片、授权和请求幂等。 */ async () => {
   const actions = recordSubmissions();
   render(<CreativeStudio shops={shops} cardId="BOOKS"/>);
   const field = await screen.findByRole("textbox");
-  expect(screen.getByLabelText("移除引用 门口")).toBeVisible();
+  expect(screen.queryByLabelText(/移除引用/)).toBeNull();
   fireEvent.click(screen.getByRole("button", {name:"预览 窗边"}));
   expect(screen.queryByLabelText("移除引用 窗边")).toBeNull();
+  fireEvent.click(screen.getByLabelText("引用 门口"));
+  fireEvent.click(screen.getByLabelText("引用 新书架"));
   fireEvent.click(screen.getByLabelText("移除引用 新书架"));
   fireEvent.change(field, {target:{value:"把这条片子剪短一些"}});
   const send = screen.getByLabelText("发送");
@@ -45,6 +47,54 @@ it("默认勾选最近两条；只预览不授权，取消后按输入框提交�
   await waitFor(/** 确认重发时不是新的创作请求。 */ () => expect(actions).toHaveLength(2));
   expect(actions[1]).toEqual(actions[0]);
   expect(field).toHaveValue("把这条片子剪短一些");
+});
+
+it("未选择素材也能讨论，修改建议后再发送且不会附带最近成片", /** 纯文字创作保留只读限制。 */ async () => {
+  const actions = recordSubmissions();
+  render(<CreativeStudio shops={shops} cardId="BOOKS"/>);
+  fireEvent.click(await screen.findByText("先聊创意"));
+  expect(actions).toHaveLength(0);
+  fireEvent.change(screen.getByRole("textbox"), {target:{value:"想两个新书预告的点子"}});
+  fireEvent.click(screen.getByLabelText("发送"));
+  await screen.findByText("请重试");
+  expect(actions[0]).toMatchObject({action:"create", assetIds:[], baseVersion:null, readOnly:true, prompt:"想两个新书预告的点子"});
+  fireEvent.click(screen.getByLabelText("取消只讨论"));
+  fireEvent.click(screen.getByLabelText("发送"));
+  await waitFor(/** 普通自由对话也允许无素材。 */ () => expect(actions).toHaveLength(2));
+  expect(actions[1]).not.toHaveProperty("readOnly");
+});
+
+it("回复的时间只定位到当时点评的版本，可以继续点评但不会自动切换创作基础", /** 检查播放器定位和只读提交。 */ async () => {
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(/** 测试环境无解码器。 */ () => {});
+  const actions: StudioAction[] = [];
+  const state: StudioState = {...initial, session:{
+    id:"job",title:"新书预告",updatedAt:"2026-12-30",assets:[sources[0].asset],adoptedVersion:2,baseVersion:2,
+    versions:[1,2].map(/** 旧版本缺少编辑快照仍可点评。 */ version => ({
+      version, parentVersion:null, createdAt:"2026-12-30", url:"/v"+version, downloadUrl:"/d"+version,
+      width:720, height:1280, durationMs:5000, clips:[], subtitles:[], editable:version===2,
+    })),
+    turns:[{requestId:"review",createdAt:"2026-12-30",status:"completed",assetIds:[],version:null,baseVersion:2,
+      previewVersion:1,readOnly:true,prompt:"点评",reply:"[00:01.25] 开头稍慢，00:03 可以提前，00:08 超界。"}],
+  }};
+  vi.stubGlobal("fetch", /** 记录请求并模拟已保存对话。 */ async (_url:string, init?:RequestInit): Promise<Response> => {
+    if (init?.method === "POST") actions.push(studioActionSchema.parse(JSON.parse(String(init.body))));
+    return Response.json(state);
+  });
+  const page = render(<CreativeStudio shops={shops} cardId="BOOKS" sessionId="job"/>);
+  fireEvent.click(await screen.findByLabelText("定位第 1 版 00:01.25"));
+  expect(screen.queryByLabelText("定位第 1 版 00:08")).toBeNull();
+  const video = page.container.querySelector("video")!;
+  expect(video).toHaveAttribute("src","/v1");
+  fireEvent.loadedMetadata(video);
+  expect(video.currentTime).toBe(1.25);
+  expect(actions).toEqual([]);
+  fireEvent.click(screen.getByText("只点评"));
+  fireEvent.click(screen.getByLabelText("发送"));
+  await waitFor(/** 基础版未被改变。 */ () => expect(actions).toHaveLength(1));
+  expect(actions[0]).toMatchObject({action:"create",previewVersion:1,baseVersion:2,readOnly:true});
+  await waitFor(/** 回执后保持预览不变。 */ () => expect(screen.getByRole("textbox")).toHaveValue(""));
+  expect(page.container.querySelector("video")).toHaveAttribute("src","/v1");
 });
 
 it("从出片带入历史原片时只选对应任务；任务丢失时不能意外发送最近两条", /** 验证明确带入的优先级。 */ async () => {

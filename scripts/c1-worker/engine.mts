@@ -21,6 +21,8 @@ export interface Runtime {
 export interface Creation {
   outputDir: string;
   prompt: string;
+  readOnly?: boolean;
+  preview?: {path: string; version: number};
   selectedAssetIds: string[];
   assets: { id: string; name: string; path: string }[];
   generated?: (GeneratedItem & { path: string })[];
@@ -64,6 +66,7 @@ async function isolate(runtime: Runtime, request?: Creation): Promise<string[]> 
   const link = await readlink(python).catch(/** 解释器也可以直接安装在虚拟环境中。 */ () => "");
   if (link && !resolve(dirname(python), link).startsWith("/usr/"))
     dirs.add(dirname(dirname(resolve(dirname(python), link))));
+  if (request?.preview) dirs.add(request.preview.path);
   if (request?.baseDir) dirs.add(join(request.baseDir, "snapshot.json"));
   for (const ref of request?.versionRefs ?? []) dirs.add(join(ref.dir, "snapshot.json"));
   for (const asset of request?.assets ?? []) dirs.add(asset.path);
@@ -87,6 +90,7 @@ export async function checkEngine(runtime: Runtime): Promise<void> {
 
 /** 仅显示上游已经进入的步骤，空闲等待期间不虚构进度百分比。 */
 const progress = new Map<string, string>([
+  ["compute_python", "正在查看素材与计算…"],
   ["load_media", "正在读取已选素材…"],
   ["split_shots", "正在识别镜头…"],
   ["understand_clips", "正在查看画面…"],
@@ -150,6 +154,7 @@ export async function inspectOutput(request: Creation): Promise<{ reply: string;
   const path = join(request.outputDir, "result.json"), video = join(request.outputDir, "video.mp4");
   await regular(path, 2 * 1024 * 1024);
   const raw: unknown = JSON.parse(await readFile(path, "utf8"));
+  if (request.readOnly) return question.parse(raw);
   if (!request.approved) {
     const quote = estimate.safeParse(raw);
     if (quote.success) return quote.data;

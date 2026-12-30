@@ -4,6 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { generatedKind, type StudioQuote } from "../../domain/c1/studio.ts";
 import type { Job } from "./jobs.ts";
+import { turnInput } from "./storage.ts";
 
 /** 模型只描述意图，受限工具根据固定供应商规格计算本次上限。 */
 export const proposalSchema = z.object({
@@ -25,6 +26,7 @@ export function pendingQuote(db: DatabaseSync, session: string): { request: stri
 
 /** 同一内容账号下全部作品共同消耗配置的自动额度。未配置时为零，显式授权也计入累计。 */
 export function quoteJob(db: DatabaseSync, job: Job, proposal: z.infer<typeof proposalSchema>, budgetFen: number): void {
+  if (turnInput(job).readOnly) throw new Error("只读请求不允许报价");
   const id = randomUUID();
   const now = Date.now();
   db.exec("BEGIN IMMEDIATE");

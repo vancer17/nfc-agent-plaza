@@ -47,8 +47,8 @@ def stage_files(job: dict[str, Any], work: Path) -> dict[str, dict[str, str]]:
         name = f"m{index}{suffix}"
         shutil.copyfile(source, media / name)
         sources[name] = {"id": asset["id"], "name": asset["name"][:120]}
-    if not sources or len({source["id"] for source in sources.values()}) != len(sources):
-        raise ValueError("缺少素材或重复的素材标识")
+    if len({source["id"] for source in sources.values()}) != len(sources):
+        raise ValueError("重复的素材标识")
     return sources
 
 

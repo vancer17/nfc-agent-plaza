@@ -59,11 +59,12 @@ interface PlayerProps {
   header: ReactNode;
   zoom: () => void;
   reference?: StudioReference;
+  position?: {version: number; atMs?: number};
   quote: (item: StudioReference) => void;
 }
 
 /** 单击播放或暂停，可通过时间尺、键盘和相邻镜头按钮定位。 */
-export function StudioPlayer({media, header, zoomed, zoom, reference, quote}: PlayerProps): ReactElement {
+export function StudioPlayer({media, header, zoomed, zoom, reference, quote, position}: PlayerProps): ReactElement {
   const video = useRef<HTMLVideoElement>(null);
   const [time, setTime] = useState(0);
   const [playing, setPlaying] = useState(false);
@@ -76,6 +77,22 @@ export function StudioPlayer({media, header, zoomed, zoom, reference, quote}: Pl
   const label = "name" in media ? media.name : "第 " + media.version + " 版";
   const progress = Math.min(100, time / Math.max(1, length) * 100);
   const ticks = Math.max(1, Math.min(8, Math.round(length / 1000)));
+
+  useEffect(/** 点对话里的时间标记时，切到对应稿并停在该帧，等待跨版换源后的元数据。 */ () => {
+    const element = video.current;
+    const ms = position?.atMs;
+    if (!element || position?.version !== version?.version || ms === undefined || ms < 0 || ms >= length) return;
+    /** 桌面和移动端都沿用浏览器解码后的真实时间。 */
+    function locate(): void {
+      if (!element || ms === undefined) return;
+      element.pause();
+      element.currentTime = ms / 1000;
+      setTime(ms);
+    }
+    if (element.readyState >= HTMLMediaElement.HAVE_METADATA) locate();
+    else element.addEventListener("loadedmetadata", locate, {once:true});
+    return /** 换版时移除尚未执行的定位。 */ () => element.removeEventListener("loadedmetadata", locate);
+  }, [position, version?.version, length]);
 
   /** 显式播放，保留原片声音。暂停或换片中断播放请求不算媒体错误。 */
   function toggle(): void {

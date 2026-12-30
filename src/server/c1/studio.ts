@@ -53,7 +53,6 @@ function selectMaterials(db: DatabaseSync, scope: Scope, action: CreateTurn, sou
     insert.run(scope.session, id);
   }
   const rows = db.prepare("SELECT asset FROM c1_materials WHERE session=?").all(scope.session);
-  if (!rows.length) throw new RequestError(422, "请先选一条碰卡成片或上传素材。");
   if (rows.length > studioAssetLimit) throw new RequestError(422, `每个作品最多使用 ${studioAssetLimit} 份素材。`);
   for (const { asset } of rows) {
     const id = String(asset);
@@ -137,9 +136,11 @@ function update(db: DatabaseSync, scope: Scope, action: StudioAction, sources: S
     return session.id;
   }
   if (action.baseVersion !== session.base) throw new RequestError(409, "创作基础版已在其他页面更改，请刷新后再发。");
+  if (action.previewVersion !== undefined) checkedVersion(db, session.id, action.previewVersion);
   if (action.reference) {
     const ref = action.reference;
-    if (ref.version !== session.base) throw new RequestError(409, "请先选定要继续修改的版本。");
+    const target = action.readOnly ? action.previewVersion ?? session.base : session.base;
+    if (ref.version !== target) throw new RequestError(409, "请先选定要继续修改的版本。");
     const v = checkedVersion(db, session.id, ref.version);
     const parts = ref.kind === "generated" ? v.generated ?? [] : ref.kind === "subtitle" ? v.subtitles : v.clips;
     if (!parts.some(/** 确认当前版中存在所引用的片段。 */ part => part.id === ref.id))
@@ -167,7 +168,7 @@ function details(db: DatabaseSync, scope: Scope): StudioSession {
     const quote = pending?.request === row.request ? pending.quote : undefined;
     turns.push({ requestId: row.request, prompt: input.prompt, reply: row.reply, createdAt: row.created,
       status: quote ? "confirming" : row.status, quote, version: row.version, baseVersion: input.baseVersion,
-      reference: input.reference, assetIds: input.assetIds });
+      reference: input.reference, assetIds: input.assetIds, previewVersion: input.previewVersion, readOnly: input.readOnly });
     const result = renderInfo(row);
     if (!result || !row.version) continue;
     const params = new URLSearchParams({ cardId: scope.card, sessionId: session.id, version: String(row.version) });

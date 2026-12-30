@@ -155,7 +155,7 @@ it("只有所属账号可确认一次，生成配音按版本鉴权并可恢复�
 it("禁止匿名或跨店读写，无法猜测素材编号，离线时不接受收费任务", async () => {
   expect((await send(undefined,undefined,card,"")).status).toBe(401);
   expect((await send({...prompt(),assetIds:["usr_missing"]})).status).toBe(404);
-  expect((await send({...prompt(),assetIds:[]})).status).toBe(422);
+  expect((await send({...prompt(),assetIds:[],previewVersion:1})).status).toBe(404);
   expect((await read(send())).sessions).toEqual([]);
   const session = (await read(send(prompt()))).session!;
   const another = createStore("其他门店");
@@ -273,4 +273,41 @@ it("锁定工作台原片，移除本人已结束的作品后释放引用并保�
   insertAsset("content",{id:"usr_first",name:"新原片",width:180,height:320,frames:36,kind:"video",bytes:16});
   expect((await quoteVoice(40)).turn.status).toBe("confirming");
   expect(/** 第二件作品仍持有独立引用。 */ () => removeAsset("content","usr_first")).toThrow("内容工作台");
+});
+
+it("空白作品可以讨论创意，关闭再开仍能接着制作", /** 对话不要求原片也不占用版号。 */ async () => {
+  const request = {...prompt(), assetIds:[], prompt:"给我两个拍摄方向", readOnly:true};
+  const session = (await read(send(request))).session!;
+  const job = withLibrary(claimJob)!;
+  expect(withLibrary(/** 没有自动选择其他文件。 */ db => jobMaterials(db,job))).toEqual([]);
+  expect(() => withLibrary(/** 即使引擎误返回成片也不能写入。 */ db => finishJob(db,job,"成片",output))).toThrow("只读");
+  expect(() => withLibrary(/** 即使额度充足也不能报价。 */ db => quoteJob(db,job,{
+    kind:"voice",description:"示例",spec:{},currency:"CNY",costFen:1,
+  }, 100))).toThrow("只读");
+  withLibrary(/** 真实保存长脚本。 */ db => finishJob(db,job,"脚本".repeat(1500)));
+  const saved = (await read(send(undefined, session.id))).session!;
+  expect(saved.versions).toHaveLength(0);
+  expect(saved.turns[0]).toMatchObject({reply:"脚本".repeat(1500), readOnly:true});
+  expect((await read(send(prompt(), session.id))).session?.turns).toHaveLength(2);
+});
+
+it("点评历史稿使用正在看的版本，不修改当前基础稿", /** 授权工作进程定位只读文件和精确时间引用。 */ async () => {
+  const session = (await read(send(prompt()))).session!;
+  const first = withLibrary(claimJob)!;
+  withLibrary(/** 先出两版。 */ db => finishJob(db,first,"一",output));
+  await read(send({...prompt(),baseVersion:1},session.id));
+  const second = withLibrary(claimJob)!;
+  withLibrary(/** 第二版使用不同字幕。 */ db => finishJob(db,second,"二",{...output,subtitles:[]}));
+  const review = {...prompt(),baseVersion:2,previewVersion:1,readOnly:true,assetIds:[],
+    reference:{kind:"subtitle",version:1,id:"label"}};
+  expect((await send({...review,previewVersion:3},session.id)).status).toBe(404);
+  const state = await read(send(review,session.id));
+  expect(state.session?.turns.at(-1)?.previewVersion).toBe(1);
+  const job = withLibrary(claimJob)!;
+  const context = withLibrary(/** 快照不进入只读点评。 */ db => revisionContext(db,job));
+  expect(context.preview).toEqual({id:first.id,version:1});
+  expect(context.base).toBeUndefined();
+  expect(JSON.parse(context.reference!)).toMatchObject({version:1,text:"欢迎进店"});
+  withLibrary(/** 时间引用保留在回复中。 */ db => finishJob(db,job,"[00:00] 建议换个开头"));
+  expect((await read(send(undefined,session.id))).session).toMatchObject({baseVersion:2, adoptedVersion:null});
 });
