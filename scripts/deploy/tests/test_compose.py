@@ -111,8 +111,14 @@ class ComposeTests(unittest.TestCase):
         self.assertIn("no-new-privileges:true", worker["security_opt"])
         self.assertIn("seccomp=./config/b1-worker-seccomp.json", worker["security_opt"])
         self.assertIn("apparmor=plaza-b1-worker", worker["security_opt"])
-        self.assertTrue(all(item["read_only"] for item in worker["volumes"]))
-        self.assertEqual({Path(item["source"]).name for item in worker["volumes"]}, {"b1-worker.env", "b1-worker.json"})
+        volumes = {Path(item["source"]).name: item for item in worker["volumes"]}
+        self.assertEqual(set(volumes), {"b1-worker.env", "b1-worker.json", "b1-threads"})
+        self.assertTrue(all(volumes[name]["read_only"] for name in ("b1-worker.env", "b1-worker.json")))
+        threads = volumes["b1-threads"]
+        self.assertTrue(threads["source"].endswith("/shop-data/b1-threads"))
+        self.assertEqual(threads["target"], worker["environment"]["B1_THREAD_DIR"])
+        self.assertFalse(threads.get("read_only"))
+        self.assertFalse(threads["bind"]["create_host_path"])
         self.assertTrue(worker["healthcheck"])
         self.assertTrue(worker["depends_on"]["web"]["condition"] == "service_healthy")
         self.assertFalse({"b1-tunnel", "b1-snapshot"}.intersection(data["services"]))
