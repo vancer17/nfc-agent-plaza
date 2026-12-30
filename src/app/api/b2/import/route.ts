@@ -22,10 +22,10 @@ export function POST(request: Request): Promise<Response> {
     const shop = requireOwnedShop(owner, id);
     if (request.headers.get("content-type")?.startsWith("multipart/form-data;")) {
       const form = await uploadedForm(request);
-      const { reviews, summary } = await reviewWorkbook(shop, form.get("file"));
+      const { reviews, summary } = await reviewWorkbook(owner, shop, form.get("file"));
       if (!form.has("digest")) return b2Json(summary);
-      if (form.get("digest") !== summary.digest) throw new ShopError(409, "门店或表格已更改，请重新预览。");
-      return b2Json(importB2Reviews(owner, id, reviews), 201);
+      if (form.get("digest") !== summary.digest || !reviews.length) throw new ShopError(409, "门店、表格或重复情况已更改，请重新预览。");
+      return b2Json(importB2Reviews(owner, id, reviews, shop.version), 201);
     }
     const input = command.parse(await readB2Json(request));
     if (input.action === "resolve") return b2Json(await resolveOriginal(input.share, request.signal));

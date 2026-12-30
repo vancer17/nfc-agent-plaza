@@ -1175,7 +1175,7 @@ test("短栏目共用页底时，点击、后退和直达链接都高亮目标�
   await expect(current).toHaveText("本店项目");
 });
 
-test("评价回复角标只计待审核草稿，行内采用后反馈入口与历史同步",
+test("评价回复角标只计待审核草稿，详情采用后反馈入口与历史同步",
   /** 使用真实门店和内部反馈，手工保存草稿使审核过程独立于模型响应。 */
   async ({ page }): Promise<void> => {
     const shop = await registerStore(page, "回复审核");
@@ -1210,15 +1210,18 @@ test("评价回复角标只计待审核草稿，行内采用后反馈入口与�
     await expect(record.getByRole("link", { name: "确认回复" })).toBeVisible();
     await expect(page.getByRole("article").filter({ hasText: untouched }).getByRole("link", { name: "起草回复" })).toBeVisible();
     await nav.getByRole("link", { name: "评价回复", exact: true }).click();
-    await expect(page.getByRole("button", { name: "待处理 4" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "待处理", exact: true })).toContainText("4");
     const sensitive = page.getByRole("article").filter({ hasText: verify });
     await expect(sensitive).toContainText("需核实");
-    await expect(sensitive.getByRole("button", { name: "去核实" })).toBeVisible();
+    await expect(sensitive.getByRole("button")).toBeEnabled();
     await expect(sensitive.getByRole("checkbox")).toHaveCount(0);
-    await record.getByRole("button", { name: "采用", exact: true }).click();
+    await record.getByRole("button").click();
+    await expect(page.getByRole("region", { name: "顾客反馈原文" })).toContainText(selected);
+    await page.getByRole("button", { name: "更多", exact: true }).click();
+    await page.getByRole("button", { name: "只采用", exact: true }).click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
     await expect(nav.getByRole("status", { name: "2 条回复待审核" })).toBeVisible();
-    await expect(page.getByRole("button", { name: "待处理 3" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "待处理", exact: true })).toContainText("3");
     await expect(record).toHaveCount(0);
     await page.getByRole("button", { name: "历史记录" }).click();
     await expect(record).toContainText("已采用");
@@ -1228,5 +1231,5 @@ test("评价回复角标只计待审核草稿，行内采用后反馈入口与�
     await expect(nav.getByRole("status", { name: "2 条回复待审核" })).toBeVisible();
     await page.keyboard.press("Escape");
     await record.getByRole("link", { name: "查看回复" }).click();
-    await expect(page.getByRole("dialog", { name: "反馈详情" })).toContainText(selected);
+    await expect(page.getByRole("region", { name: "回复记录" })).toContainText(selected);
   });

@@ -13,7 +13,7 @@ const bufferSchema = z.object({
 /** 保存暂停的原因决定下一步可以读、核对或明确重试，均禁止自动补写。 */
 type Pause = "reading" | "offline" | "conflict" | "retry";
 /** 保存回执可推进本地基线，外部更新须重新核对，生成结果可撤销。 */
-type Origin = "save" | "generated" | "read" | "parent";
+type Origin = "save" | "read" | "parent" | { generatedFrom: B2Task };
 /** 本地编辑与正式任务分开保存，保留发生冲突之前的正文与版本。 */
 interface DraftState {
   task: B2Task;
@@ -31,6 +31,8 @@ interface DraftSync {
   saving: boolean;
   endpoint: string;
   editDraft: (value: string) => void;
+  matchesEdit: (base: B2Task, draft: string) => boolean;
+  keepEdit: (base: B2Task, draft: string) => void;
   takeServer: () => void;
   accept: (next: B2Task, origin?: Origin) => void;
   enqueue: <T>(operation: () => Promise<T>) => Promise<T>;
@@ -39,16 +41,27 @@ interface DraftSync {
   readLatest: () => Promise<void>;
 }
 
-/** 同一任务刷新后只恢复本标签页的暂存，版本变化或已做决定时必须先核对。 */
-function restore(key: string, task: B2Task): DraftState {
-  const clean = { task, edit: null };
+/** 列表和详情只读取本标签页可识别的手稿，浏览器禁用存储时保留内存中的编辑状态。 */
+function storedEdit(task: B2Task): DraftState["edit"] {
   try {
-    const stored = bufferSchema.safeParse(JSON.parse(sessionStorage.getItem(key) || "null"));
-    if (!stored.success || stored.data.value.trim() === task.draft) return clean;
-    const edit = stored.data;
-    const changed = task.decision || task.manuallyRepliedAt || edit.base !== task.draft || edit.revision !== task.revision;
-    return { task, edit, pause: changed ? "conflict" : edit.paused ? "retry" : undefined };
-  } catch { return clean; }
+    const value = sessionStorage.getItem("b2:unsaved-draft:" + task.id);
+    return value ? bufferSchema.safeParse(JSON.parse(value)).data ?? null : null;
+  } catch { return null; }
+}
+
+/** 列表也核对未打开任务的暂存。切换时的补存回执可能已经成功，读到同文即可解除暂停。 */
+export function localDraftStatus(task: B2Task): "pending" | "saved" | undefined {
+  const edit = storedEdit(task);
+  if (!edit) return undefined;
+  return edit.value.trim() === task.draft ? "saved" : "pending";
+}
+
+/** 同一任务刷新后只恢复本标签页的暂存，版本变化或已做决定时必须先核对。 */
+function restore(task: B2Task): DraftState {
+  const edit = storedEdit(task);
+  if (!edit || edit.value.trim() === task.draft) return { task, edit: null };
+  const changed = task.decision || task.manuallyRepliedAt || edit.base !== task.draft || edit.revision !== task.revision;
+  return { task, edit, pause: changed ? "conflict" : edit.paused ? "retry" : undefined };
 }
 
 /** 错误回执或延迟的读取只能提供当前门店、当前原评的有效版本。 */
@@ -64,9 +77,12 @@ function matches(task: B2Task, next?: B2Task): next is B2Task {
 function reconcile(state: DraftState, task: B2Task, origin?: Origin): DraftState {
   const { edit, previous } = state;
   if (!edit || edit.value.trim() === task.draft) {
-    const changed = task.draft !== state.task.draft;
-    const undo = changed && (origin === "generated" || state.task.run) && !edit ? state.task.draft : undefined;
-    return { task, edit: null, previous: changed ? undo || undefined : previous };
+    // 轮询可能先读到交付或另一窗口的编辑。仅本次成功 POST 能将提交前手稿与交付绑定。
+    const base = typeof origin === "object" ? origin.generatedFrom : undefined;
+    const undo = base && !edit && !task.decision && !task.manuallyRepliedAt && task.revision > base.revision &&
+      task.draftVersion > base.draftVersion && task.draft !== base.draft ? base.draft : undefined;
+    const sameDraft = state.task.draftVersion === task.draftVersion && state.task.draft === task.draft;
+    return { task, edit: null, previous: undo || (sameDraft ? previous : undefined) };
   }
   if (task.decision || task.manuallyRepliedAt) return { task, edit, pause: "conflict" };
   if (origin === "save") return { task, edit: { base: task.draft, revision: task.revision, value: edit.value } };
@@ -78,9 +94,10 @@ function reconcile(state: DraftState, task: B2Task, origin?: Origin): DraftState
 export function useTaskDraft(task: B2Task, onTask: (next: B2Task) => void, blocked: boolean): DraftSync {
   const key = "b2:unsaved-draft:" + task.id;
   const endpoint = "/api/b2/tasks/" + encodeURIComponent(task.id);
-  const [state, setState] = useState(/** 首次打开时与服务器正文核对。 */ (): DraftState => restore(key, task));
+  const [state, setState] = useState(/** 首次打开时与服务器正文核对。 */ (): DraftState => restore(task));
   const [saving, setSaving] = useState(false);
   const latest = useRef(state), live = useRef(true);
+  const lastSave = useRef<{ from: number; to: number } | null>(null);
   const rejectedRevision = useRef<number | undefined>(undefined);
   const writes = useRef<Promise<unknown>>(Promise.resolve());
 
@@ -92,7 +109,7 @@ export function useTaskDraft(task: B2Task, onTask: (next: B2Task) => void, block
       try {
         if (next.edit) sessionStorage.setItem(key, JSON.stringify({ ...next.edit, paused: Boolean(next.pause) }));
         else sessionStorage.removeItem(key);
-      } catch { /* 存储受限时仍保留抽屉内的编辑。 */ }
+      } catch { /* 存储受限时仍保留当前详情中的编辑。 */ }
     }, [key]);
 
   const accept = useCallback<DraftSync["accept"]>(/** 过滤迟到回执，向列表同步正式任务。 */
@@ -157,6 +174,7 @@ export function useTaskDraft(task: B2Task, onTask: (next: B2Task) => void, block
           method: "PATCH", body: JSON.stringify({ action: "save_draft", revision: base.revision, draft: edit.value }),
         });
         if (!matches(base, body.task) || body.task.draft !== edit.value.trim()) throw new Error("保存回执与提交正文不符。");
+        lastSave.current = { from: base.revision, to: body.task.revision };
         accept(body.task, "save");
         return latest.current.pause || latest.current.task.revision !== body.task.revision ? null : body.task;
       } catch (failure) {
@@ -199,10 +217,28 @@ export function useTaskDraft(task: B2Task, onTask: (next: B2Task) => void, block
     update({ ...current, previous: undefined, edit: { ...edit, value } });
   }
 
+  /** 决定和补记以点击时版本为准，只允许经过本地保存回执证明的版本推进。 */
+  function matchesEdit(base: B2Task, draft: string): boolean {
+    const current = latest.current, saved = lastSave.current;
+    const server = current.task;
+    if (!live.current || server.id !== base.id || server.shopId !== base.shopId || server.review.id !== base.review.id ||
+      (current.edit?.value ?? server.draft).trim() !== draft.trim()) return false;
+    return (server.revision === base.revision && server.draftVersion === base.draftVersion) ||
+      (saved?.from === base.revision && saved.to === server.revision);
+  }
+
+  /** 复制后发生冲突，即使本地稿刚刚保存过也保留点击时那份文字，供商家核对。 */
+  function keepEdit(base: B2Task, draft: string): void {
+    const current = latest.current;
+    if (!live.current || current.edit || current.task.draft === draft.trim()) return;
+    update({ task: current.task, edit: { value: draft, base: base.draft, revision: base.revision }, pause: "conflict" });
+  }
+
   /** 商家明确放弃本地编辑后直接使用已读取的快照，无需写服务器。 */
   function takeServer(): void {
     update({ task: latest.current.task, edit: null });
   }
 
-  return { state, latest, live, saving, endpoint, editDraft, takeServer, accept, enqueue, patch, saveDraft, readLatest };
+  return { state, latest, live, saving, endpoint, editDraft, matchesEdit, keepEdit,
+    takeServer, accept, enqueue, patch, saveDraft, readLatest };
 }
