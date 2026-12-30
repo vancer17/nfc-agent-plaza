@@ -115,7 +115,10 @@ export function storeFields(db: DatabaseSync, owner: string, shopId: string, { f
 }
 
 /** 先取商家样例，剩余额度再查同店同来源实际回复或旧确认稿。平台原评只参考同平台。 */
-export function replyExamples(db: DatabaseSync, owner: string, task: B2Task, input: ExamplesQuery): ReplyExample[] {
+export function replyExamples(
+  db: DatabaseSync, owner: string, task: B2Task, input: ExamplesQuery,
+  onApproval: (id: string, version: number) => void,
+): ReplyExample[] {
   const { limit } = examplesQuerySchema.parse(input);
   const { id, shopId, review } = task;
   const merchant = db.prepare(`SELECT sample.value AS body FROM b2_reply_preferences p, json_each(p.payload,'$.examples') sample
@@ -124,7 +127,8 @@ export function replyExamples(db: DatabaseSync, owner: string, task: B2Task, inp
   if (examples.length === limit) return examples;
   // 与任务回读共用旧版快照规则，显式空快照不能用后来的编辑补全。
   db.function("b2_legacy_reply", { deterministic: true }, legacyRepliedDraft);
-  const history = db.prepare(`SELECT json_extract(t.payload,'$.manuallyRepliedAt') IS NOT NULL AS replied,
+  const history = db.prepare(`SELECT t.id, json_extract(t.payload,'$.approvedVersion') AS version,
+    json_extract(t.payload,'$.manuallyRepliedAt') IS NOT NULL AS replied,
     CASE WHEN json_extract(t.payload,'$.manuallyRepliedAt') IS NULL THEN json_extract(t.payload,'$.draft')
       WHEN json_type(t.payload,'$.repliedDraft') IS NULL THEN b2_legacy_reply(json_extract(t.payload,'$.draft'),
         json_extract(t.payload,'$.draftVersion'),json_extract(t.payload,'$.repliedDraftVersion'))
@@ -135,7 +139,10 @@ export function replyExamples(db: DatabaseSync, owner: string, task: B2Task, inp
         AND json_extract(t.payload,'$.draftVersion')>0)) AND length(trim(body))>0
     ORDER BY t.updated DESC,t.rowid DESC LIMIT ?`)
     .all(owner, shopId, id, review.sourceKind, review.platform ?? null, limit - examples.length);
-  for (const row of history) examples.push({ source: row.replied ? "replied" : "approved", text: text(row.body) });
+  for (const row of history) {
+    if (!row.replied) onApproval(text(row.id), Number(row.version));
+    examples.push({ source: row.replied ? "replied" : "approved", text: text(row.body) });
+  }
   return examples;
 }
 

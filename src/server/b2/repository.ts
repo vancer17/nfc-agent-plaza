@@ -625,10 +625,16 @@ export function getB2GenerationContext(owner: string, task: B2Task): GenerationC
   if (!task.run) throw new ShopError(409, "请先启动本次回复生成。");
   const runId = task.run.id;
   const used: { query: StoreQuery; result: StoreContext }[] = [];
+  // 旧确认稿能够撤销，实际回复为独立快照。仅跟踪确实返回给模型的旧确认版本。
+  const approvals = new Map<string, number>();
   let checkedVersion: number | undefined;
 
   /** 配置版本变化时仅重查使用过的字段和筛选结果。未使用的点位、照片等变更不撤权。 */
   function verifyStore(db: DatabaseSync): B2StoreField[] | null {
+    for (const [sampleId, version] of approvals) {
+      const sample = findB2Task(db, owner, sampleId);
+      if (!sample || sample.shopId !== shopId || sample.approvedVersion !== version || sample.draftVersion !== version) return null;
+    }
     if (checkedVersion === undefined) return [];
     const version = storeVersion(db, owner, shopId);
     if (version !== checkedVersion) {
@@ -685,7 +691,10 @@ export function getB2GenerationContext(owner: string, task: B2Task): GenerationC
     /** 口吻样例使用本次原评的来源和平台，不能由工具参数指定。 */
     readExamples(query: ExamplesQuery): ReplyExample[] {
       return read(/** 从已授权门店取有限样例。 */ (db: DatabaseSync, current: B2Task): ReplyExample[] =>
-        replyExamples(db, owner, current, query));
+        replyExamples(db, owner, current, query,
+          /** 仅在服务端保留样例的身份与版本。 */
+          (sampleId: string, version: number): void => { approvals.set(sampleId, version); },
+        ));
     },
   };
   if (materials.review.sourceKind === "internal_feedback" && materials.merchantConversation.currentInput) {

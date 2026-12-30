@@ -176,3 +176,11 @@ it("Excel 原生日期时间按本地钟点处理，明确的 UTC 文本保留�
   ] });
   expect(await (await upload(file, summary.digest)).json()).toMatchObject({ added: 3 });
 });
+
+it("表格中不同原评编号不互补分店号，含缺号行的同表确认可重试", /** 分店号随每条原评原样保存。 */ async (): Promise<void> => {
+  const file = new File(["平台,评价内容,评价编号,门店编号\n美团,不错。,001,store\n美团,很好。,002,"], "不同编号.csv");
+  const summary = await (await upload(file)).json();
+  expect(summary).toMatchObject({ count: 2, suspected: 0 });
+  expect(await (await upload(file, summary.digest)).json()).toMatchObject({ added: 2 });
+  expect(await (await upload(file, summary.digest)).json()).toEqual({ added: 0, duplicates: 2 });
+});

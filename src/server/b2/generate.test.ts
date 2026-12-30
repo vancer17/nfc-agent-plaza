@@ -552,13 +552,13 @@ describe("B2 原生模型与工具调用", /** 隔离验证两阶段交付、资
       expect(reviewer.toolChoice).toEqual({ type: "tool", toolName: "submitReviewedDraft" });
     });
 
-  it("按请求引用截取本轮前的历史，真实输入与旧按钮同文也仅保留一次",
+  it("按请求引用只取本轮原话，真实输入与旧按钮同文也仅保留一次",
     /** 排除助手、错误、存量模板、超额和晚于本轮的消息。 */
     (): void => {
       const history = Array.from({ length: 25 },
-        /** 用可独立定位的商家补充验证最近 24 条总额。 */
+        /** 过去商家主动发出的要求也不能覆盖新稿。 */
         (_: unknown, index: number): B2Message => ({
-          id: crypto.randomUUID(), role: "user", kind: "message", content: "商家记录[" + index + "]", createdAt: task.createdAt,
+          id: crypto.randomUUID(), role: "user", kind: "message", source: "merchant", content: "商家记录[" + index + "]", createdAt: task.createdAt,
         }));
       const content = "请重试上一条尚未完成的回复请求，沿用已有资料和当前草稿。";
       const current = revision(content);
@@ -572,34 +572,30 @@ describe("B2 原生模型与工具调用", /** 隔离验证两阶段交付、资
         { id: "later", role: "user", kind: "message", content: "后来的另一条输入", createdAt: task.createdAt },
       ];
       const { merchantConversation } = replyMaterials(current, preferences);
-      expect(merchantConversation).toEqual({ action: "revise", currentInput: content,
-        history: history.slice(2).map(/** 取本轮之前最近的 23 条原话。 */ (entry: B2Message): string => entry.content) });
+      expect(merchantConversation).toEqual({ action: "revise", currentInput: content });
     });
 
-  it("长对话只舍弃最早的历史，保留原评、商家事实、本轮原话及最近完整记录",
-    /** 用多字节输入触发总量约束，不依赖具体预算值。 */
+  it("长对话不重放原话，保留原评、商家事实和本轮原话",
+    /** 用多字节输入验证历史不消耗本轮预算。 */
     (): void => {
       const content = "本轮要求" + "短".repeat(3900);
       const current = revision(content);
       current.review.text = "原评" + "好".repeat(3900);
       current.facts.verifiedFacts = "已经核实的事实";
       const history = Array.from({ length: 24 },
-        /** 避免仅因条数上限截断就通过总量测试。 */
+        /** 构造超过材料总预算的历史输入。 */
         (_: unknown, index: number): B2Message => ({
           id: crypto.randomUUID(), role: "user", kind: "message", content: index + "早".repeat(3998), createdAt: task.createdAt,
         }));
       current.messages.unshift(...history);
       const data = replyMaterials(current, preferences);
-      const kept = data.merchantConversation.history;
       expect(data.review.text).toBe(current.review.text);
       expect(data.facts.verifiedFacts).toBe(current.facts.verifiedFacts);
       expect(data.merchantConversation.currentInput).toBe(content);
-      expect(kept.length).toBeGreaterThan(0);
-      expect(kept.length).toBeLessThan(23);
-      expect(kept).toEqual(history.slice(-kept.length).map(/** 从末尾核对完整原话及顺序。 */ (entry: B2Message): string => entry.content));
+      expect(data.merchantConversation).not.toHaveProperty("history");
     });
 
-  it("没有历史可裁且必要资料超限时返回 422，不调用模型",
+  it("必要资料超限时返回 422，不调用模型",
     /** 各字段均在单项上限内，控制字符经 JSON 转义后使核心内容超过本轮总预算。 */
     async (): Promise<void> => {
       const text = "正文" + "\u0001".repeat(3998);

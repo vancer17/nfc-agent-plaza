@@ -654,7 +654,7 @@ it("仅本轮店内原话有权查询有限片段，其他任务、旧指令和�
     expect(/** 本轮永远不能替换店号。 */ (): void => { query(forged); }).toThrow();
     const delivered = finishB2Run("owner", task.id, context.runId, result(), context.verifyStore);
     const next = getB2GenerationContext("owner", startDraft(delivered));
-    expect(next.materials.merchantConversation.history).toEqual(["用短句。"]);
+    expect(next.materials.merchantConversation).not.toHaveProperty("history");
     expect(next.findRelatedFeedback).toBeUndefined();
     withShopDb(/** 模拟另一个进程变更门店所属经营者。 */ (db: DatabaseSync): void => {
       db.prepare("UPDATE shops SET owner=? WHERE id=?").run("new-owner", task.shopId);
@@ -1067,3 +1067,22 @@ it("若历史任务误关联到高分确认稿，无论通过详情、审核还�
     expect(/** 重复进入不覆盖旧数据，也不因唯一约束报数据库错误。 */ () => createB2Task("owner",
       { shopId: task.shopId, mode: "feedback", feedbackId: task.review.id })).toThrow(/不匹配/);
   });
+
+it("用作口吻样例的旧确认稿被替换后，读过它的运行不可继续或交付",
+  /** 未查询样例的运行不受影响，重新查询不会再返回已失效的版本。 */
+  (): void => {
+    const { store, task } = feedbackTask();
+    const saved = legacyConfirmed(generated(task));
+    const running = startDraft(anotherTask(store));
+    const context = getB2GenerationContext("owner", running);
+    const untouched = getB2GenerationContext("owner", startDraft(anotherTask(store, "窗边很舒服。")));
+    expect(context.readExamples({ limit: 4 })).toEqual([{ source: "approved", text: saved.draft }]);
+    patchB2Task("owner", saved.id, { action: "save_draft", revision: saved.revision, draft: "手动替换。" });
+    expect(context.isActive()).toBe(false);
+    expect(untouched.readExamples({ limit: 4 })).toEqual([]);
+    expect(/** 交付事务再次检查，不能依赖出站前检查。 */ (): void => {
+      finishB2Run("owner", running.id, context.runId, result(), context.verifyStore);
+    }).toThrow(/资料已有更新/);
+    expect(getB2Task("owner", running.id).draft).toBe("");
+  },
+);

@@ -107,7 +107,7 @@ export function B2ImportDialog({ shop, onDismiss, onImported }: ImportProps): Re
         <p className={styles.hint}>支持 1 MB 以内的 CSV 或 XLSX。首行需包含平台和评价内容，编号请用文本格式。</p>
         <a href={sample} download="平台评价导入模板.csv">下载空白表格</a>
         {preview && <section className={styles.preview} aria-label="导入预览">
-          <strong>可导入 {preview.count} 条，已排除 {preview.skipped} 条</strong>
+          <strong>待确认 {preview.count} 条，已排除 {preview.skipped} 条</strong>
           {(preview.suspected ?? 0) > 0 && <div className={styles.warning}>
             <strong>其中 {preview.suspected} 条疑似重复，本次不导入，请核对</strong>
             {preview.suspectedPreview?.map(/** 疑似重复与待导入行分开呈现。 */ (value, index): ReactElement =>

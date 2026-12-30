@@ -1,0 +1,143 @@
+/* 评价详情独立滚动，页眉、正文和底部决策区共用一列。 */
+.detail {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+  color: var(--ink);
+  background: var(--surface);
+  font-size: 14px;
+}
+.header, .stepper, .meta, .stars, .draftHead, .actions, .tools, .composer, .running, .decisions {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.header { flex: none; height: 58px; padding: 0 24px 0 28px; border-bottom: 1px solid var(--line); }
+.header h2 { font-size: 16px; font-weight: 650; white-space: nowrap; }
+.stepper { margin-left: auto; color: var(--muted); gap: 6px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.stepper span { margin-right: 6px; }
+.detail button, .origin {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  gap: 6px;
+  border-radius: 8px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.detail .back { display: none; }
+.stepper button, .copy { width: 32px; color: #50617b; }
+.stepper button, .secondary { border: 1px solid var(--line); }
+.secondary { padding: 0 12px; color: #41516c; background: var(--surface); }
+.detail button:hover:not(:disabled) { background: #eff4ff; color: var(--accent-deep); }
+.primary, .detail .send { background: var(--accent); color: #fff; }
+.detail :is(.primary, .send):hover:not(:disabled) { background: var(--accent-deep); color: #fff; }
+.textButton, .origin { font-size: 13px; color: var(--accent-deep); }
+.detail .textButton { padding: 0 5px; }
+.body { flex: 1; min-height: 0; overflow: auto; padding: 24px 28px 20px; line-height: 1.7; overflow-wrap: anywhere; }
+.original { padding-bottom: 21px; border-bottom: 1px solid var(--line); }
+.original blockquote, .memo, .replyNote, .snapshot, .disclosureBody p { white-space: pre-wrap; }
+.original blockquote { margin: 13px 0 0; font-size: 16px; font-weight: 500; line-height: 1.8; }
+.meta { flex-wrap: wrap; gap: 8px 12px; font-size: 13px; color: var(--muted); }
+.meta strong { color: #445570; font-weight: 600; }
+.origin { min-height: 22px; gap: 4px; }
+.origin:hover { text-decoration: underline; }
+.stars { gap: 2px; color: #dce3ef; }
+.rated { color: #f5a524; }
+.warning, .notice, .conflict { margin-top: 16px; padding: 12px 14px; border-radius: 10px; font-size: 13px; line-height: 1.6; }
+.warning, .conflict { background: #fff8eb; color: #8c4e11; border: 1px solid #f9e6c5; }
+.warning { display: flex; align-items: flex-start; gap: 9px; }
+.warning svg { flex: none; margin-top: 2px; }
+.error { color: #993f36; background: #fff3f2; }
+.body .toast { margin-top: 10px; font-size: 13px; color: #08735a; }
+.body :is(.memo, .replyNote) { margin-top: 12px; color: #5c7088; font-size: 13px; }
+.archive { margin-top: 20px; }
+.draftHead { margin: 20px 0 11px; min-height: 27px; }
+.body h3 { font-size: 15px; font-weight: 650; }
+.sync { margin-right: auto; font-size: 12px; color: var(--muted); }
+.body .snapshot { margin: 10px 0; font-size: 16px; line-height: 1.85; color: #273244; }
+.editor { border: 1px solid #dae1ed; border-radius: 12px; overflow: hidden; }
+.editor:focus-within, .composer:focus-within { border-color: #87a5ff; box-shadow: 0 0 0 3px #edf2ff; }
+.editor textarea, .composer textarea {
+  display: block;
+  width: 100%;
+  min-height: 98px;
+  height: clamp(154px, 22dvh, 234px);
+  padding: 18px 18px 12px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  resize: vertical;
+  font-size: 16px;
+  line-height: 1.9;
+  color: #273244;
+}
+.detail textarea::placeholder { color: #8490a4; }
+.tools { padding: 8px 14px 12px; gap: 7px; flex-wrap: wrap; }
+.tools small { margin-left: auto; color: var(--muted); }
+.shortcut { font-size: 13px; padding: 0 10px; background: #f3f6fb; color: #52637b; }
+.running { color: var(--muted); font-size: 13px; }
+.spinner { animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+.composer {
+  margin-top: 13px;
+  min-height: 54px;
+  padding: 8px 9px 8px 15px;
+  border: 1px solid #dce4ef;
+  border-radius: 13px;
+  gap: 10px;
+  box-shadow: 0 3px 10px #33499608;
+}
+.composer > svg { flex: none; color: var(--accent); }
+.composer textarea {
+  min-height: 28px;
+  max-height: 100px;
+  height: auto;
+  padding: 3px 0;
+  line-height: 1.55;
+  resize: none;
+  font-size: 14px;
+  field-sizing: content;
+}
+.composer .send { flex: none; width: 33px; height: 33px; border-radius: 10px; }
+.decisions { flex: none; flex-wrap: wrap; padding: 15px 28px; border-top: 1px solid var(--line); }
+.decisions button { min-height: 40px; padding: 0 16px; }
+.decisions .primary { margin-left: auto; }
+.disclosure { margin: 16px 0 8px; border-top: 1px solid var(--line); }
+.disclosure summary { display: flex; align-items: center; gap: 8px; padding: 12px 0; color: #53627b; }
+.disclosure summary svg:last-child { margin-left: auto; }
+.disclosureBody, .field { display: grid; gap: 10px; }
+.disclosureBody { font-size: 13px; }
+.field :is(textarea, select) { border: 1px solid var(--line); padding: 8px; border-radius: 8px; }
+
+@media (max-width: 825px) {
+  .header { gap: 10px; height: 52px; padding-inline: 14px; }
+  .detail .back { display: inline-flex; font-size: 13px; color: #52637b; }
+  .stepper { gap: 4px; }
+  .stepper span { margin-right: 3px; }
+  .body { padding: 16px; }
+  .editor textarea { height: clamp(125px, 22dvh, 202px); line-height: 1.74; padding: 13px 14px; }
+  .draftHead { margin-top: 17px; }
+  .body:has(.error) .editor textarea { height: 105px; }
+  .composer { margin-top: 12px; }
+  .composer textarea { font-size: 16px; }
+  .decisions { padding: 11px 16px max(env(safe-area-inset-bottom), 10px); }
+}
+@media (max-width: 374px) {
+  .stepper span, .sync { display: none; }
+  .draftHead h3 { margin-right: auto; }
+  .stepper { gap: 2px; }
+  .header h2 { font-size: 15px; }
+  .tools { padding-inline: 8px; }
+  .shortcut { font-size: 12px; padding-inline: 6px; }
+}
+@media (max-height: 790px) {
+  .editor textarea { height: 123px; }
+  .draftHead { margin: 14px 0 6px; }
+  .body:has(.error) .editor textarea { height: 98px; }
+}

@@ -173,7 +173,10 @@ export function saveImportedReviews(
       (link.platformReviewId && row.platformReviewId && link.platformReviewId !== row.platformReviewId))) {
       throw new ShopError(422, "原评价链接与当前平台、编号不匹配。");
     }
-    row.platformShopId = branches.get(platform);
+    // 表格保留预览时每行核实的分店归属，不能从另一编号的原评推断缺号行，重试时才会命中同一条。
+    row.platformShopId = row.rowKey ? row.platformShopId ?? merchant.reviewTargets.find(
+      /** 只有本店的已绑定平台门店可以补全缺号。 */ (target): boolean => target.platform === platform,
+    )?.poiId : branches.get(platform);
     row.platformReviewId = link?.platformReviewId ?? row.platformReviewId;
   }
   if (suspectedReviews(db, owner, shopId, rows).size) {
