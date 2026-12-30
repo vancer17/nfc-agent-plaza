@@ -31,7 +31,6 @@ from open_storyline.nodes.core_nodes.group_clips import GroupClipsNode
 from open_storyline.nodes.core_nodes.load_media import LoadMediaNode
 from open_storyline.nodes.core_nodes.plan_timeline_pro import PlanTimelineProNode
 from open_storyline.nodes.core_nodes.render_video import RenderVideoNode
-from open_storyline.nodes.core_nodes.split_shots import SplitShotsNode
 from open_storyline.nodes.core_nodes.understand_clips import UnderstandClipsNode
 from open_storyline.nodes.node_state import NodeState
 from open_storyline.storage.agent_memory import ArtifactStore
@@ -43,6 +42,7 @@ from layers import validate_layers
 from sound import has_foreground, prepare_sound
 from revisions import INLINE_INDEX_LIMIT, RevisionNode, StudioStore, timeline_index
 from run import save_json
+from shots import StudioShots, scene_times
 
 # 每次执行均使用进程隔离的媒体目录、MCP 套接字、会话与工作副本。
 SESSION = "draft"
@@ -189,7 +189,7 @@ class StudioRender(RenderVideoNode):
 
 
 # 明确列出允许模型使用的本地能力，禁止动态扫描第三方包和通用历史文件访问。
-NODES = (StudioMedia, SplitShotsNode, UnderstandClipsNode, FilterClipsNode,
+NODES = (StudioMedia, StudioShots, UnderstandClipsNode, FilterClipsNode,
          GroupClipsNode, StudioScript, StudioPlan, RevisionNode, StudioRender, ProposalNode)
 # 选镜与脚本变化使先前的导出失效，但这些步骤可以单独完成文字任务。
 VIDEO_TOOLS = {node.meta.name for node in (StudioPlan, RevisionNode, StudioRender)}
@@ -203,7 +203,7 @@ async def server_for(cfg: Settings, job: Data | None = None, sources: Sources | 
         if not sources:
             nodes = ()
         elif job.get("readOnly"):
-            nodes = (StudioMedia, SplitShotsNode, UnderstandClipsNode)
+            nodes = (StudioMedia, StudioShots, UnderstandClipsNode)
         elif job.get("baseDir") and job.get("reference"):
             # 明确选中成片对象时沿用已有工程。全片自动选镜、分组和重建时间线留给未限定选区的创作。
             nodes = (StudioMedia, RevisionNode, StudioRender, ProposalNode)
@@ -232,7 +232,9 @@ async def server_for(cfg: Settings, job: Data | None = None, sources: Sources | 
 
 
 async def check(cfg: Settings) -> None:
-    """安装就绪检查真实加载镜头识别权重、原生工具及中文字体，无需调用外部模型。"""
+    """在实际工作环境验证镜头检测、原生工具及中文字体，无需调用外部模型。"""
+    if scene_times(None) != [0.5]:
+        raise RuntimeError("FFmpeg 镜头检测不可用")
     server = await server_for(cfg)
     if {tool.name for tool in await server.list_tools()} != {COMPUTE, *(node.meta.name for node in NODES)}:
         raise RuntimeError("原生工具缺失")

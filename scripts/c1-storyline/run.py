@@ -87,14 +87,13 @@ def workspace() -> Iterator[Settings]:
         cfg.local_mcp_server.server_cache_dir = str(work / "cache")
         cfg.skills.skill_dir = work / "skills"
         cfg.recommend_text.font_info_path = work / "font.json"
-        cfg.split_shots.transnet_weights = (
-            ROOT / ".venv/lib/python3.11/site-packages/transnetv2_pytorch/transnetv2-pytorch-weights.pth"
-        )
         yield cfg
 
 
 def main() -> None:
     """装配运行配置。上游调试日志可能含工具内容，仅转发节点进度。"""
+    # 只限制当前执行进程及其子进程。MoviePy 与 FFmpeg 的自动线程数继承可用 CPU 范围。
+    os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:2])
     if sys.argv[1] == "--check":
         # 必须在实际的文件系统隔离环境中启动，宿主机可用不代表沙箱里的动态库齐全。
         for tool in ("ffmpeg", "ffprobe"):

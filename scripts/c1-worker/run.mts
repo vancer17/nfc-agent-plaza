@@ -1,4 +1,5 @@
 /** 商户创作队列进程。持有独占服务锁的单实例按顺序处理，不在 Web 请求中运行模型和 FFmpeg。 */
+import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { access, lstat, mkdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -27,7 +28,7 @@ const runtime: Runtime = {
   environment: {
     NODE_ENV: "production", PATH: "/usr/bin:/bin", LANG: "C.UTF-8", HOME: "/tmp", TMPDIR: "/tmp", PYTHONDONTWRITEBYTECODE: "1",
     OPENBLAS_NUM_THREADS: "2", OMP_NUM_THREADS: "2", C1_STORYLINE_HOME: home,
-    C1_MODEL_API_KEY: required("C1_MODEL_API_KEY"),
+    C1_MODEL_API_KEY: process.env.C1_MODEL_API_KEY?.trim() ?? "",
   },
 };
 for (const key of ["C1_MODEL", "C1_VISION_MODEL", "C1_MODEL_BASE_URL"]) {
@@ -44,6 +45,11 @@ const db = new DatabaseSync(join(root, "library.sqlite"));
 db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;");
 shops.exec("PRAGMA busy_timeout=5000");
 initializeStudio(db);
+const capabilities = {
+  assistant: !!runtime.environment.C1_MODEL_API_KEY,
+  localSpeech: ["zh","punc","vad"].every(name => existsSync(join(home,"c1-asr",name,"model_quant.onnx"))),
+};
+db.prepare("INSERT OR REPLACE INTO c1_capabilities(singleton,features) VALUES(1,?)").run(JSON.stringify(capabilities));
 await reconcileReceipts(db,folder);
 recoverInterrupted(db);
 const shutdown = new AbortController();

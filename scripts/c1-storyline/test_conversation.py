@@ -102,6 +102,18 @@ class ConversationTests(unittest.TestCase):
         self.assertFalse(video)
         self.assertEqual(result, {"reply": text})
 
+    def test_automatic_scenes(self) -> None:
+        """真实镜头检测、分组、编排与渲染保留同一原片的三个时间区间。"""
+        result, video = self.replay([
+            ("load_media", {}), ("split_shots", {"mode": "auto"}),
+            ("understand_clips", {"mode": "default"}), ("filter_clips", {"mode": "default"}),
+            ("group_clips", {"mode": "default"}), ("generate_script", {"mode": "default"}),
+            ("plan_timeline_pro", {"use_beats": False}), ("render_video", {"output_max_dimension_px": 360}),
+        ], "完成。")
+        self.assertTrue(video)
+        self.assertEqual([item["sourceStartMs"] for item in result["clips"]], [0, 4000, 8000])
+        self.assertEqual({item["assetId"] for item in result["clips"]}, {"sample"})
+
     def test_finish_valid_timeline(self) -> None:
         """成功生成时间线后遗漏导出，允许一次受控补交，不让模型重新规划或重复报价。"""
         result, video = self.replay([

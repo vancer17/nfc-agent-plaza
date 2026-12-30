@@ -13,7 +13,7 @@ import { RequestError } from "@/server/request";
 import { timedLines } from "./jobs";
 import { listStudioSources } from "./projects";
 import { decideQuote, pendingQuote, releaseQuotes } from "./charges";
-import { generationReceipt, generationMessage, turnExtras, generatedMedia, originTask, initializeStudio, readTurns, renderInfo, turnInput, workerReady, type CreateTurn,
+import { generationReceipt, generationMessage, turnExtras, generatedMedia, originTask, initializeStudio, readTurns, renderInfo, turnInput, studioCapabilities, workerReady, type CreateTurn,
   type SessionRow, type TurnRow } from "./storage";
 
 /** 每次请求重新核验门店身份。传入任何卡都不能改变账号。 */
@@ -103,6 +103,11 @@ function update(db: DatabaseSync, scope: Scope, action: StudioAction, sources: S
     const prior = priorRequest(db, scope, action);
     if (prior) return prior;
     if (!workerReady(db)) throw new RequestError(503, "创作助手暂时离线，已有作品仍可查看和下载。");
+    const features = studioCapabilities(db);
+    if (!action.sound && !action.speech && features?.assistant === false)
+      throw new RequestError(503,"尚未配置云端助手，仍可本地编辑。");
+    if (action.speech?.action === "transcribe" && features?.localSpeech === false)
+      throw new RequestError(503,"本机未安装口播识别组件。");
     if (!scope.session) {
       const id = randomUUID();
       db.prepare("INSERT INTO c1_sessions(id,owner,shop,title,updated) VALUES(?,?,?,?,?)")
@@ -274,7 +279,7 @@ export function studioState(request: Request, action?: StudioAction): StudioStat
       const sessions = rows.map(/** 仅暴露选择会话需要的字段。 */ row => ({
         id: String(row.id), title: String(row.title), updatedAt: String(row.updated),
       }));
-      return { sessions, sources, shopPhotos: scope.photos, ready: workerReady(db), session: id ? details(db, { ...scope, session: id }) : null };
+      return { sessions, sources, shopPhotos: scope.photos, ready: workerReady(db), capabilities:studioCapabilities(db), session: id ? details(db, { ...scope, session: id }) : null };
     });
   });
 }

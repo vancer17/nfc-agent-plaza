@@ -1,6 +1,6 @@
 /** C1 持久化契约。由 Web 和独立 Node 进程共用，不依赖 Next、模型或客户端。 */
 import type { DatabaseSync } from "node:sqlite";
-import type { StudioSubtitle, StudioPublication, StudioAction, StudioTurn, StudioVersion, StudioGenerated } from "../../domain/c1/studio.ts";
+import type { StudioCapabilities, StudioSubtitle, StudioPublication, StudioAction, StudioTurn, StudioVersion, StudioGenerated } from "../../domain/c1/studio.ts";
 
 /** 每轮请求的用户输入。 */
 export type CreateTurn = Extract<StudioAction, { action: "create" }>;
@@ -61,6 +61,7 @@ export function initializeStudio(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS c1_publications (
       session TEXT NOT NULL REFERENCES c1_sessions(id) ON DELETE CASCADE, version INTEGER NOT NULL,
       revision INTEGER NOT NULL, draft TEXT NOT NULL, PRIMARY KEY(session,version));
+    CREATE TABLE IF NOT EXISTS c1_capabilities (singleton INTEGER PRIMARY KEY CHECK(singleton=1), features TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS c1_worker (singleton INTEGER PRIMARY KEY CHECK(singleton=1), heartbeat INTEGER NOT NULL);
   `);
   const present = db.prepare("SELECT 1 FROM pragma_table_info('c1_generations') WHERE name='providerFailure'");
@@ -134,4 +135,10 @@ export function originTask(db: DatabaseSync, session: string, asset: string): st
   const row = db.prepare(`SELECT t.id FROM c1_turns t JOIN c1_charges q ON t.id=q.turn
     WHERE t.session=? AND t.version IS NOT NULL AND q.state='used' AND q.id=?`).get(session,asset.slice(2));
   return row && String(row.id);
+}
+
+/** 仅用于描述本机装配情况，实际操作还要检查工作进程心跳。 */
+export function studioCapabilities(db:DatabaseSync): StudioCapabilities | undefined {
+  const row = db.prepare("SELECT features FROM c1_capabilities WHERE singleton=1").get();
+  return row ? JSON.parse(String(row.features)) as StudioCapabilities : undefined;
 }
