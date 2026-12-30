@@ -1,7 +1,8 @@
 /** 碰卡店长的单轮工具。只读本次接待的公开资料，意向修改暂存在当前调用内，整轮成功才落库。 */
 import { tool } from "ai";
 import { z } from "zod";
-import { estimate, fenText, priceText } from "@/domain/a5/pricing";
+import { estimate } from "@/domain/a5/pricing";
+import { fenText, priceText } from "@/domain/catalog-price";
 import type { A5Action, A5Choice, A5Item, A5Reply } from "@/domain/a5/types";
 import { RequestError } from "@/server/request";
 import type { Conversation, Snapshot } from "./session";
