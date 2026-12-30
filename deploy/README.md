@@ -69,6 +69,64 @@ docker compose --env-file deploy/.env -f deploy/compose.yaml pull lianjing-db li
 docker compose --env-file deploy/.env -f deploy/compose.yaml run --rm --no-deps lianjing-check
 ```
 
+## 门店局域网入口
+
+门店没有域名时，可单独安装 [Caddy 网关](config/Caddyfile.edge)。手机连接门店 Wi-Fi 后直接输入 `http://<门店IP>/`，无需填写端口或修改路由器的域名解析。这里的 IP 指边缘设备在门店网段的 IPv4。手机上的 `localhost` 指向手机自己。
+
+| 入口 | 打开内容 |
+| --- | --- |
+| `http://<门店IP>/` | 本网段的顾客首页。即使是管理设备，HTTP 也只开放顾客功能。 |
+| `https://<门店IP>/` | 受信管理来源进入工作台，其他本网段设备进入顾客首页。两者均需信任门店证书。 |
+| `https://<门店IP>/admin` | 仅管理来源可跳转到工作台，仍须登录。 |
+| `https://localhost/`、`http://localhost:3189/` | 边缘设备本机工作台。 |
+
+Caddy 直接连接 `127.0.0.1:3189`，只在选定的内网 IP 上开放 TCP 80、443，并在回环地址提供 HTTPS。防火墙仅允许门店直连网段访问这两个端口，保留业务服务的回环绑定。不要配置公网端口转发、隧道或会把顾客流量改写成管理来源的代理。门店入口不依赖公网 DNS，外部模型、地图等服务仍可能需要联网。
+
+### 安装与切换
+
+先完成上面的应用部署准备。选择支持主机网络的 Linux Docker、systemd 和可访问 Docker 的 `deploy` 账户，确保该账户与 Web 使用相同的状态目录和文件访问身份。在项目根目录预览地址，核对网卡和网段，并提前拉取清单固定的镜像。网关启动时不会下载镜像。
+
+```bash
+python3 scripts/deploy/lan_gateway.py --check
+docker pull "$(awk '$1 == "image:" {print $2; exit}' deploy/compose.edge.yaml)"
+```
+
+默认选择首选路由对应的唯一可用私网 IPv4。多网卡或没有默认路由时，在 `/etc/nfc-agent-plaza/edge.env` 设置 `PLAZA_LAN_INTERFACE` 为门店网卡名。该文件由 systemd 读取，每行写一个 `名称=值`。命令行预览需另行导出相同变量。
+
+- `PLAZA_STATE_ROOT` 默认是 `/var/lib/nfc-agent-plaza`，自定义时须与原 `deploy/.env` 一致。
+- `PLAZA_LAN_ADMINS` 留空时仅本机能打开工作台。需要远程管理时，用空格分隔本网段内单个设备的 IPv4，整串加双引号。不要填写网段。管理设备宜保留固定租约，换机或切换网段后及时更新名单。
+
+在原 `deploy/.env` 设置 `PLAZA_CUSTOMER_LAN=1`，保留现场镜像版本和其他业务参数。使用自动地址时，清空固定的 `security.customerPublicOrigin` 和 `CUSTOMER_PUBLIC_ORIGIN`。按上文重新执行预检和应用发布，部署器自动叠加 [Web 只读挂载](compose.edge-web.yaml)。以下命令仅安装独立网关。先确认端口归属，若曾试用旧版，切换时执行 `sudo systemctl disable --now plaza-lan-https.service`，两套入口不能同时运行。
+
+```bash
+for file in deploy/compose.edge.yaml deploy/config/Caddyfile.edge scripts/deploy/lan_gateway.py; do
+  sudo install -D -m 0644 "$file" "/opt/nfc-agent-plaza-lan/$file"
+done
+sudo install -m 0644 deploy/config/plaza-lan-gateway.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start plaza-lan-gateway.service
+sudo systemctl enable --now plaza-lan-gateway.timer
+```
+
+### 验收与换网
+
+1. 查看 `journalctl -u plaza-lan-gateway.service -n 30` 和 `systemctl list-timers plaza-lan-gateway.timer`。服务每次执行后退出，约 30 秒后再次检查。网关就绪后才将当前 HTTP 地址写入状态目录的 `lan/public/origin`。无法确定地址时撤下分享地址并停止网关。
+2. 用同网段手机打开 HTTP 首页，再扫工作台新生成的门店二维码，核对门店和点位。访问 HTTP 的 `/admin` 应返回 404。连不上时核对 Wi-Fi 访客隔离、网段和主机防火墙。隔离回归可在备好测试镜像后运行 `python3 scripts/deploy/test_lan_gateway.py`，无需真实门店数据。
+3. DHCP 换址时仅更新网关，无需重启业务容器。重新打开分享面板，核对并替换已经发出的链接、印刷二维码和写入 NFC 的网址。旧 IP 可能被分给其他设备，长期张贴前建议给边缘设备保留 DHCP 租约。
+
+### 明文与证书
+
+默认分享的 HTTP 链接不加密，同网段通信存在被窃听或篡改的风险。仅在可信网络使用，避免通过明文提交个人信息或私密文件。麦克风等浏览器功能可能受限，参见 [AI 店长试用](../docs/a5-manager.md#局域网-https-试用)。
+
+HTTPS 使用本站 Caddy 的内部 CA。仅在受控设备上安装经核对的根证书，不要求普通顾客安装或忽略浏览器警告。在服务机导出公开证书，通过可信渠道核对指纹后再信任。切换旧网关时须重新核对证书。
+
+```bash
+docker exec plaza-lan-caddy-1 cat /data/caddy/pki/authorities/local/root.crt > Plaza-LAN-CA.crt
+openssl x509 -in Plaza-LAN-CA.crt -noout -fingerprint -sha256
+```
+
+证书卷保留本站 CA，勿导出私钥。停用时先执行 `sudo systemctl disable --now plaza-lan-gateway.timer`，确认当前检查已结束，再执行 `docker stop plaza-lan-caddy-1`。仅停定时器不会关闭端口。将 `PLAZA_CUSTOMER_LAN` 改回 `0` 并重新应用原部署，核对分享来源后再分发链接。按需恢复旧服务，并从测试设备移除不再使用的根证书。
+
 ## 经营诊断上线与回滚
 
 首次升级时，将原 `plaza.yaml` 中的 `b1` 和 `ai.b1` 按原层级移入同目录下权限为 0600 的 `b1.yaml`。若已单独部署工作台，先核对在线工作台和执行服务使用的模型与端点，以实际生效值为准。预检拒绝站点文件中的诊断专有设置。发布时，校验器将两份输入合成为仅供工作台挂载的 `generated/web.yaml`，从同一策略派生 `generated/b1-worker.json`。网关和设备管理器继续仅读取站点文件。变更诊断配置后重新执行发布，勿手动编辑生成文件。
