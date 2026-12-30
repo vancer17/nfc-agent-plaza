@@ -1,6 +1,7 @@
 /** 评价表的列映射、门店筛选及按渠道编号去重。原文主题交由经营诊断技能处理。 */
 import "server-only";
 import { createHash } from "node:crypto";
+import { businessTimestamp } from "@/domain/b1/evidence";
 import type { ReviewEvidence, ReviewRecord } from "@/domain/b1/reviews";
 import type { SheetCell } from "@/domain/b1/workbook";
 import { ShopError } from "@/server/shops/http";
@@ -48,13 +49,14 @@ function rating(value: SheetCell | undefined): number | null {
   const match = raw.match(/^([1-5](?:\.\d+)?)(?:\s*(?:星|分|\/\s*5))?$/);
   return match && Number(match[1])<=5 ? Number(match[1]) : null;
 }
+/** 带时区的评价按实际时刻归入经营日期，纯日期保留原日历日。 */
 function day(value: SheetCell | undefined): string | null {
   const raw = String(value ?? "").trim();
   if (!raw) return null;
   let timestamp: number | undefined;
   if (/^\d{10}(\d{3})?$/.test(raw)) timestamp = Number(raw) * (raw.length===10 ? 1000 : 1);
   else if (/^\d{4}-\d\d-\d\dT.*(Z|[+-]\d\d:\d\d)$/i.test(raw)) timestamp = Date.parse(raw);
-  if (timestamp!==undefined) return Number.isFinite(timestamp) ? new Date(timestamp + 8*3600000).toISOString().slice(0,10) : null;
+  if (timestamp !== undefined) return Number.isFinite(timestamp) ? businessTimestamp(timestamp).slice(0, 10) : null;
   const parts=raw.match(/^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})(?:日)?(?:$|[ T]\d{1,2}:\d{2}(?::\d{2})?$)/);
   if (!parts) return null;
   const date=[parts[1],parts[2].padStart(2,"0"),parts[3].padStart(2,"0")].join("-");

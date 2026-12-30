@@ -9,6 +9,7 @@ import { withShopDb } from "@/server/shops/store";
 import { exchange, readRun, writeChat, type Run } from "./chat-store";
 import { currentScope, isGroupScope } from "./group-scope";
 import { generateReport, reportLayout, reportSchema, type ReportInput, type ReportLayout, type ReportSource } from "./report-generate";
+import { nextResultVersion } from "./result-version";
 import { checkReceipt } from "./run-results";
 import { authorizedRun } from "./run-snapshot";
 import { insertWorkspaceItem, workspaceBytesIn, workspaceSchema } from "./workspace-store";
@@ -139,13 +140,9 @@ export async function prepareReport(
   return (db: DatabaseSync, run: Run): string => {
     workspaceSchema(db);
     if (registered(db, run.id)) return reportReceipt(db, run, input);
-    const highest = db.prepare(`SELECT MAX(version) n FROM (
-      SELECT version FROM b1_workspace_items WHERE owner=? AND shop=? AND origin LIKE 'b1-report/%' AND title IN (?,?)
-      UNION ALL SELECT p.version FROM b1_run_reports p JOIN b1_runs r ON r.id=p.run
-        WHERE r.owner=? AND r.scope=? AND json_extract(p.recipe,'$.title')=?)`)
-      .get(run.owner, run.scope, input.title + ".html", input.title + ".xlsx", run.owner, run.scope, input.title);
-    const version = Number(highest?.n ?? 0) + 1, htmlId = randomUUID();
+    const htmlId = randomUUID();
     const workbookId = output.workbook || output.workbookMissing ? randomUUID() : null;
+    const version = nextResultVersion(db, run, { reportTitle: input.title, workbook: workbookId !== null });
     storeFile(db, run, input, version, "html", htmlId, output.html);
     if (workbookId && output.workbook) storeFile(db, run, input, version, "xlsx", workbookId, output.workbook);
     const recipe = JSON.stringify({ ...input, layout: reportLayout });

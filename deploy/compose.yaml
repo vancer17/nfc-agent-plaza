@@ -223,6 +223,8 @@ services:
       A2_CUTOUT_RUNTIME: /opt/a2-cutout
       A2_OCC_CHROMIUM: /usr/bin/chromium
       B1_REPORT_CHROMIUM: /usr/bin/chromium
+      B1_PUBLIC_SEARCH: "${B1_PUBLIC_SEARCH:-1}"
+      B1_DISABLED_METHODS: "${B1_DISABLED_METHODS:-}"
     volumes:
       - type: bind
         # 仅工作台使用合并配置。网关和设备管理器继续只读站点配置。
@@ -238,6 +240,11 @@ services:
       - type: bind
         source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/shop-data
         target: /var/lib/plaza/shop-data
+      - type: bind
+        # 仅工作台能从门店目录下回收原生线程。共享门店数据的视觉服务不挂此卷。
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/b1-threads
+        target: /var/lib/plaza/shop-data/b1-threads
+        bind: { create_host_path: false }
       - type: bind
         source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/a2-data
         target: /var/lib/plaza/a2-data
@@ -494,8 +501,13 @@ services:
       TZ: ${PLAZA_TZ:-Asia/Shanghai}
       B1_EXECUTION_URL: http://127.0.0.1:3189
       B1_WORKER_CONFIG_FILE: /etc/plaza/b1-worker.json
+      B1_THREAD_DIR: /var/lib/plaza/b1-threads
       PLAZA_SECRET_ENV_FILE: /run/secrets/b1-worker.env
     volumes:
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/b1-threads
+        target: /var/lib/plaza/b1-threads
+        bind: { create_host_path: false }
       - type: bind
         source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/generated/b1-worker.env
         target: /run/secrets/b1-worker.env

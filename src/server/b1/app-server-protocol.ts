@@ -5,7 +5,7 @@
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { z } from "zod";
-import { executionLimits, type ProviderFailure } from "../../domain/b1/execution.ts";
+import { executionLimits, type Job, type ProviderFailure } from "../../domain/b1/execution.ts";
 
 /** 工具正文与主机资源提示分开传递，提示不参与业务结果的解析、引用或归档。 */
 export interface ToolReply {
@@ -16,6 +16,10 @@ export interface ToolReply {
 
 /** 本次运行的图文、临时工具清单及已绑定业务租约的回调。 */
 export interface AppServerTurn {
+  /** 只能由执行进程传入，业务指令、模型和外部调用均不能指定存储路径。 */
+  native?: NonNullable<Job["native"]> & { root: string };
+  /** 按尝试创建的隔离目录。缺少时保持原生只读模式，不下发执行工具。 */
+  workspace?: { input: string; work: string };
   model: string;
   prompt: string;
   /** Worker 按本次许可和文件版本取得的有序图块，仅用于原生用户输入。 */
@@ -23,6 +27,8 @@ export interface AppServerTurn {
   instructions: string;
   tools: { name: string; description: string; inputSchema: Record<string, unknown> }[];
   signal: AbortSignal;
+  /** 原生命令或图像操作实际启动时登记进度。 */
+  activity?(callId: string, operation: "exec_command" | "view_image"): Promise<void>;
   /** 确认内部线程和回合已持久化，成功后才允许首个模型请求出站。 */
   started(threadId: string, turnId: string): Promise<void>;
   /** 只投影明确标记为最终回答的增量正文。 */
@@ -42,9 +48,13 @@ const envelope = z.object({
 });
 const initialized = z.object({ userAgent: z.string().startsWith("plaza/0.180.0 ") });
 const threadStarted = z.object({
-  isolatedDynamicTools: z.literal(true), model: z.string(), modelProvider: z.literal("plaza"),
-  thread: z.object({ id: z.string().min(1), ephemeral: z.literal(true), environments: z.array(z.never()).length(0) }),
-  approvalPolicy: z.literal("never"), sandbox: z.object({ type: z.literal("readOnly"), networkAccess: z.literal(false) }),
+  isolatedDynamicTools: z.boolean().optional(), model: z.string(), modelProvider: z.literal("plaza"),
+  thread: z.object({ id: z.string().min(1), ephemeral: z.boolean(), environments: z.array(z.unknown()) }),
+  approvalPolicy: z.literal("never"), sandbox: z.discriminatedUnion("type", [
+    z.object({ type: z.literal("readOnly"), networkAccess: z.literal(false) }),
+    z.object({ type: z.literal("workspaceWrite"), writableRoots: z.tuple([]), networkAccess: z.literal(false),
+      excludeTmpdirEnvVar: z.literal(true), excludeSlashTmp: z.literal(true) }),
+  ]),
 });
 const turnStarted = z.object({ turn: z.object({ id: z.string().min(1), status: z.literal("inProgress") }) });
 const owned = z.object({ threadId: z.string(), turnId: z.string() });
@@ -141,7 +151,7 @@ class TurnAnswer {
   finish(items: z.infer<typeof item>[], tools: number): string {
     let terminal: z.infer<typeof item> | undefined;
     for (const event of items) {
-      if (event.type === "dynamicToolCall") terminal = undefined;
+      if (["dynamicToolCall", "commandExecution", "imageView"].includes(event.type)) terminal = undefined;
       if (event.type !== "agentMessage") {
         this.record(event, tools, true);
         continue;
@@ -255,6 +265,7 @@ export async function runTurn(
         }
         continue;
       }
+      if (error !== undefined && id === 2 && options.native?.resume) throw new ProviderError("context_changed");
       if (error !== undefined) throw new Error("经营分析进程拒绝了运行请求");
       if (!method && id !== undefined && id !== expected) throw new Error("经营分析进程返回了未知请求的回执");
       if (method && id !== undefined) {
@@ -293,18 +304,43 @@ export async function runTurn(
         send({ method: "initialized", params: {} });
         const dynamicTools = [];
         for (const tool of tools) dynamicTools.push({ type: "function", ...tool });
-        send({ id: 2, method: "thread/start", params: {
-          model, ephemeral: true, environments: [], isolatedDynamicTools: true, dynamicTools,
-          baseInstructions, developerInstructions: options.instructions,
-        } });
+        // 仅上传附件时没有店主原话，MCP 不授予笔记提案。原生线程的动态工具名只能在创建时注册。
+        // 只给单店持久线程预留名称。向模型公布的参数和实际可执行操作仍逐轮取自 MCP。
+        const names = new Set<string>();
+        for (const tool of tools) names.add(tool.name);
+        if (options.native && names.has("open_workspace_file") && names.has("get_store_overview") && !names.has("propose_operating_note")) {
+          dynamicTools.push({ type: "function", name: "propose_operating_note", description: "以当轮权限为准",
+            inputSchema: { type: "object", properties: {} } });
+        }
+        const setup = { model, baseInstructions, developerInstructions: options.instructions };
+        // 固定版本的隔离工具模式只支持临时线程。持久线程由代理收窄目录，执行入口再核对一次。
+        if (options.native?.resume) {
+          send({ id: 2, method: "thread/resume", params: {
+            ...setup, permissions: options.workspace ? "b1" : undefined, threadId: options.native.resume.threadId, excludeTurns: true,
+          } });
+        } else {
+          send({ id: 2, method: "thread/start", params: {
+            ...setup, ephemeral: !options.native, environments: options.workspace ? undefined : [], isolatedDynamicTools: options.native || options.workspace ? undefined : true, dynamicTools,
+          } });
+        }
       } else if (id === 2) {
         const started = checked(threadStarted, result);
+        const resume = options.native?.resume;
+        // resume 回执会列出默认环境，turn/start 再明确关闭。本地命令在上游返回时即被拦截。
+        if (started.thread.ephemeral !== !options.native || (!options.native && !options.workspace && !started.isolatedDynamicTools) ||
+            started.sandbox.type !== (options.workspace ? "workspaceWrite" : "readOnly") ||
+            (resume && started.thread.id !== resume.threadId) ||
+            (options.workspace ? !z.tuple([z.object({ environmentId: z.literal("local"), cwd: z.literal("/work"),
+              runtimeWorkspaceRoots: z.tuple([z.literal("/work")]) })]).safeParse(started.thread.environments).success
+              : !resume && started.thread.environments.length > 0)) {
+          throw new ProviderError("context_changed");
+        }
         if (started.model !== model) throw new Error("经营分析模型不匹配");
         expected = 3;
         threadId = started.thread.id;
         const content: ({ type: "text"; text: string } | { type: "image"; url: string })[] = [{ type: "text", text: options.prompt }];
         for (const url of options.images ?? []) content.push({ type: "image", url });
-        send({ id: 3, method: "turn/start", params: { threadId, input: content } });
+        send({ id: 3, method: "turn/start", params: { threadId, input: content, environments: options.native && !options.workspace ? [] : undefined } });
       } else if (id === 3) {
         expected = undefined;
         turnId = checked(turnStarted, result).turn.id;
@@ -320,6 +356,12 @@ export async function runTurn(
           continue;
         }
         if (!belongs(event)) throw new Error("经营分析消息不属于当前回合");
+        if (options.workspace && method === "item/started" && ["commandExecution", "imageView"].includes(event.item.type)) {
+          if (!calls.has(event.item.id) && options.activity) {
+            await cancellable(options.activity(event.item.id, event.item.type === "imageView" ? "view_image" : "exec_command"));
+          }
+          calls.add(event.item.id);
+        }
         answer.record(event.item, calls.size, method === "item/completed");
       } else if (method === "item/agentMessage/delta") {
         const event = checked(messageDelta, params);
@@ -327,6 +369,8 @@ export async function runTurn(
         const text = answer.append(event.itemId, event.delta);
         if (text) await cancellable(options.delta(text));
       } else if (method === "thread/tokenUsage/updated") {
+        // 恢复时会重放历史用量，持久线程只按本轮提供方的实际结算累计。
+        if (options.native) continue;
         const event = checked(usage, params);
         if (!belongs(event)) throw new Error("经营分析用量不属于当前回合");
         await cancellable(options.usage(event.tokenUsage.total.inputTokens, event.tokenUsage.total.outputTokens));

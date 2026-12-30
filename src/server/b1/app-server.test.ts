@@ -264,6 +264,36 @@ function packet(turn: AppServerTurn, images: string[], history: object[] = []): 
   };
 }
 
+it("派生页面必须来自已开放的通用计算，按真实图块计量并拒绝远程图片",
+  /** 将已授权的工具结果和伪装回执送到同一代理边界，测试跨轮及同轮出站。 */
+  (): void => {
+    const turn = turnOptions(new AbortController(), []);
+    turn.native = { root: tmpdir(), key: crypto.randomUUID() };
+    turn.workspace = { input: "/input", work: "/work" };
+    turn.tools = [];
+    /** 压缩请求没有工具目录，此时仍须逐个核验历史画面。 */
+    function compact(history: object[]): object {
+      return { ...packet(turnOptions(new AbortController(), []), [], history), tools: [] };
+    }
+    const url = "data:image/jpeg;base64,/9j/2Q==";
+    const call = { type: "function_call", call_id: "view1", name: "view_image", arguments: "{}" };
+    const block = { type: "input_image", image_url: url, detail: "high" };
+    const result = { type: "function_call_output", call_id: "view1", output: [block] };
+    const body = providerBody(compact([call, result]), turn);
+    expect(body.views).toEqual([{ callId: "view1", bytes: url.length }]);
+    expect(body.imageBytes).toBe(url.length);
+    for (const history of [
+      [result], [{ ...call, name: "get_records" }, result],
+      [call, { ...result, output: [{ ...block, image_url: "https://example.org/example.jpg" }] }],
+    ]) {
+      expect(
+        /** 未经计算沙箱确认的图块在出站前被拒绝。 */
+        (): unknown => providerBody(compact(history), turn),
+      ).toThrow(ImageInputError);
+    }
+  },
+);
+
 it.each(["ask_clarification", "request_user_input"])("交互工具 %s 仅允许原生拒绝回执参与续答",
   /** 已禁用的工具不会执行。验证原生回执能正常续答，无法夹带用户答复、错配编号或重放。 */
   (name: string): void => {
@@ -670,4 +700,82 @@ it.skipIf(!binary).each([
     }
   },
   15000,
+);
+
+it.skipIf(!binary)("持久线程跨进程恢复历史和工具，拒绝原生命令并隔离其他会话",
+  /** 真实沙箱连续重启，合成上游核对出站目录及历史。最后故意返回未授权工具。 */
+  async (): Promise<void> => {
+    if (!binary) throw new Error("未指定固定版本执行程序");
+    const root = await mkdtemp(join(tmpdir(), "b1-native-"));
+    const packets: string[] = [], ids: string[] = [];
+    const server = createServer(
+      /** 只在第一轮触发业务工具，第二轮检查原生历史是否跨进程保留。 */
+      async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
+        let body = "";
+        request.setEncoding("utf8");
+        for await (const chunk of request) body += chunk;
+        packets.push(body);
+        // 第八包由升级前的只读线程在恢复计算权限后发出。
+        if (packets.length === 8) {
+          respond(response, true, "exec_command", { cmd: "python3 -I -c 'print(67*91)'" }, "", "verify");
+          return;
+        }
+        // 第三包回报超过原生阈值的用量，下一轮先触发无工具的压缩请求。
+        const denied = packets.length === 7;
+        respond(response, packets.length === 1 || denied, denied ? "exec_command" : "get_records", {},
+          packets.length === 4 ? "压缩后的约定725" : "本期预约17笔。", "c", "complete", undefined, packets.length === 3 ? 46900 : 10);
+      },
+    );
+    try {
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("本机合成服务未启动");
+      const options: AppServerOptions = {
+        ...turnOptions(new AbortController(), []), binary, apiKey: "test-token", baseUrl: "http://127.0.0.1:" + address.port + "/v1",
+        /** 按轮保留实际线程号。 */
+        async started(id: string): Promise<void> { ids.push(id); },
+        /** 合成服务只记录出站顺序。 */
+        async beforeSend(): Promise<void> { expect(ids.length).toBeGreaterThan(0); },
+        /** 合成请求无需持久化。 */
+        async received(): Promise<void> { expect(packets.length).toBeGreaterThan(0); },
+        /** 仅确认提供方终帧。 */
+        async settled(): Promise<void> { expect(packets.length).toBeGreaterThan(0); },
+      };
+      const key = crypto.randomUUID();
+      options.tools.push({ name: "open_workspace_file", description: "只读资料", inputSchema: { type: "object", properties: {} } },
+        { name: "get_store_overview", description: "门店概览", inputSchema: { type: "object", properties: {} } });
+      await runAppServer({ ...options, prompt: "仅本会话可见的约定725", native: { root, key } });
+      expect(packets[0]).not.toContain("propose_operating_note");
+      options.tools.push({ name: "propose_operating_note", description: "笔记提案", inputSchema: { type: "object", properties: {} } });
+      const second = crypto.randomUUID();
+      await runAppServer({ ...options, native: { root, key: second, resume: { key, threadId: ids[0] } } });
+      expect(ids[1]).toBe(ids[0]);
+      expect(packets[2]).toContain("仅本会话可见的约定725");
+      expect(packets[2]).toContain("预约17笔");
+      expect(JSON.parse(packets[2]).tools).toEqual([
+        expect.objectContaining({ name: "get_records" }), expect.objectContaining({ name: "open_workspace_file" }),
+        expect.objectContaining({ name: "get_store_overview" }),
+        expect.objectContaining({ name: "propose_operating_note", description: "笔记提案" }),
+      ]);
+      await runAppServer({ ...options, native: { root, key: crypto.randomUUID(), resume: { key: second, threadId: ids[1] } } });
+      expect(ids[2]).toBe(ids[0]);
+      expect(JSON.parse(packets[3]).tools).toEqual([]);
+      expect(packets[4]).toContain("压缩后的约定725");
+      await runAppServer({ ...options, native: { root, key: crypto.randomUUID() } });
+      expect(ids[3]).not.toBe(ids[1]);
+      expect(packets[5]).not.toMatch(/约定725|预约17笔/);
+      await expect(runAppServer({ ...options, native: { root, key: crypto.randomUUID() } }))
+        .rejects.toMatchObject({ reason: "context_changed" });
+      // 升级前保存的只读线程应在显式选用新权限配置后自然接续。旧目录不直接作为工作目录。
+      const workspace = { input: await mkdtemp(join(root, "input-")), work: await mkdtemp(join(root, "work-")) };
+      await runAppServer({ ...options, workspace, native: {
+        root, key: crypto.randomUUID(), resume: { key, threadId: ids[0] },
+      } });
+      expect(ids.at(-1)).toBe(ids[1]);
+      expect(packets.at(-1)).toContain("6097");
+    } finally {
+      await server[Symbol.asyncDispose]();
+      await rm(root, { force: true, recursive: true });
+    }
+  }, 30000,
 );

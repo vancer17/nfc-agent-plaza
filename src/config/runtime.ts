@@ -313,6 +313,10 @@ export function getServerRuntimeConfig() {
     b1: {
       /** Web 和 B1 执行进程独享的服务身份，只取自密钥环境。 */
       workerToken: workerToken() ?? null,
+      /** 仅工作台可调用公开搜索，关闭后既有会话也不能发起检索和网页读取。 */
+      publicSearch: envBoolean("B1_PUBLIC_SEARCH", true),
+      /** 平台可按名称停用预装分析方法，星号暂停全部方法。 */
+      disabledMethods: new Set((env("B1_DISABLED_METHODS") ?? "").split(/\s*,\s*/u)),
       /** 受理时核对的主模型公开身份，缺少有效配置时关闭新问答。 */
       processor: execution ? processor(execution) : undefined,
       remeShopId: env("B1_REME_SHOP_ID") ?? file.b1.remeShopId ?? null,
@@ -405,7 +409,7 @@ function workerToken(): string | undefined {
 
 /** 独立执行入口只读取专属配置与凭据，挂载配置和本地开发环境互斥。 */
 export function getB1WorkerConfig(): {
-  origin: string; token: string; binary: string; processorId: string; concurrency: number; model: string; baseUrl: string; apiKey: string;
+  origin: string; token: string; threadDir: string; binary: string; processorId: string; concurrency: number; model: string; baseUrl: string; apiKey: string;
 } {
   const web = new URL(z.string().refine(validExecutionUrl).parse(env("B1_EXECUTION_URL")));
   const path = env("B1_WORKER_CONFIG_FILE");
@@ -416,6 +420,7 @@ export function getB1WorkerConfig(): {
   if (web.pathname !== "/") throw new Error("B1_EXECUTION_URL 应为工作台内部源站");
   return {
     origin: web.origin, token: z.string().parse(workerToken()),
+    threadDir: absolutePath(env("B1_THREAD_DIR"), join(absolutePath(env("SHOP_DATA_DIR"), ".shop-data"), "b1-threads")),
     binary: z.string().refine(isAbsolute).parse(env("B1_CODEX_BINARY")),
     ...settings, processorId: processor(settings).id, baseUrl: settings.baseUrl.replace(/\/+$/, ""),
     apiKey: z.string().min(1).parse(env("B1_RESPONSES_API_KEY")),

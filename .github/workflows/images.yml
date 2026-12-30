@@ -72,9 +72,28 @@ jobs:
           options=(--rm --network none --read-only --cap-drop ALL --pids-limit 512
             --security-opt no-new-privileges --security-opt seccomp=deploy/config/b1-worker-seccomp.json
             --security-opt apparmor=plaza-b1-worker --tmpfs "/tmp:rw,noexec,nosuid,size=256m")
-          # 先单独验证命名空间和挂载，失败时可定位宿主限制，无需输出业务进程的原生 stderr。
-          docker run "${options[@]}" --entrypoint /usr/bin/bwrap "$image" --unshare-all \
-            --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 --dev /dev -- /usr/bin/true
+          # 部分托管内核遇到 Docker 的 /proc 子挂载时拒绝创建新的 procfs。
+          # 只在本机合成自检中由 AppArmor 接管同类保护。没有业务挂载、凭证或网络。
+          check_proc() {
+            docker run "${options[@]}" --entrypoint /usr/bin/bwrap "$image" --unshare-all \
+              --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 --dev /dev --proc /proc -- /usr/bin/true
+          }
+          if ! check_proc 2>/tmp/b1-proc.log; then
+            cat /tmp/b1-proc.log >&2
+            grep -Fq "Can't mount proc on /proc: Operation not permitted" /tmp/b1-proc.log
+            docker info --format '{{json .SecurityOptions}}' | grep -q apparmor
+            sed '$d' deploy/config/b1-worker.apparmor > /tmp/b1-offline.apparmor
+            cat >> /tmp/b1-offline.apparmor <<'EOF'
+            deny /proc/{bus,fs,irq}/** wklx,
+            deny /proc/{asound,acpi,scsi}{,/**} rwklx,
+            deny /proc/{interrupts,keys,latency_stats,timer_list,timer_stats,sched_debug} rwklx,
+            deny /sys/{firmware,devices/virtual/powercap}{,/**} rwklx,
+          }
+          EOF
+            sudo apparmor_parser --replace /tmp/b1-offline.apparmor
+            options+=(--security-opt systempaths=unconfined)
+            check_proc
+          fi
           docker run "${options[@]}" "$image" --probe
       - name: 仅在沙箱验证成功后推送正式执行镜像
         if: matrix.service == 'b1-worker' && startsWith(github.ref, 'refs/tags/')

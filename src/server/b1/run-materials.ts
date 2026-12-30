@@ -4,17 +4,20 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { executionLimits } from "@/domain/b1/execution";
+import type { Job } from "@/domain/b1/execution";
 import { diagnosisWindows } from "@/domain/b1/evidence";
-import { workspaceKinds, workspaceMimes, type WorkspaceItem } from "@/domain/b1/workspace";
+import { workspaceFileLimit, workspaceKinds, workspaceMimes, isWorkspaceTable, type WorkspaceItem } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
 import { shopDataRoot, withShopDb } from "@/server/shops/store";
-import { contextSchema, type PreviousContext } from "./chat-input";
+import { activeMethods } from "./analysis-methods";
+import { publicSearchEnabled } from "./run-web";
+import { contextSchema } from "./chat-input";
 import { bindContextFile, finish, type Run } from "./chat-store";
 import { parseDatasets, queryDataset, type DatasetKind, type DatasetResult } from "./dataset";
 import { extractDocument } from "./document-text";
 import { currentMapLocation } from "./field-investigation";
 import { isGroupScope } from "./group-scope";
+import { hasMapCategorySearch } from "./map-investigation";
 import { recallOperatingNoteFiles } from "./notes";
 import { authorizedRun } from "./run-snapshot";
 import { searchWorkspaceForAgent, workspaceBytesIn, workspaceItemIn } from "./workspace-store";
@@ -27,7 +30,7 @@ export const searchSchema = z.strictObject({
 /** 同一份文件通过原始版本编号读取，文本偏移不适用于表格和现场资料。 */
 export const openSchema = z.strictObject({
   id: z.uuid().describe("选中文件或搜索结果中的版本编号。"),
-  offset: z.int().nonnegative().max(500000).optional().describe("仅用于续读文本，填上一次返回的 nextOffset。"),
+  offset: z.int().nonnegative().max(workspaceFileLimit).optional().describe("可按字符偏移定位，续读时填上一次返回的 nextOffset。"),
 });
 /** 一次查询使用的文件版本和可选页签。回执及缓存命中必须逐个复核这些标识。 */
 export const fileRef = z.object({
@@ -61,59 +64,52 @@ export function readFileMeta(db: DatabaseSync, run: Run, id: string): WorkspaceI
   return item;
 }
 
-/** 以一份工具回执的预算保留完整段落。超长单段不截断，避免丢失限定条件。 */
-function answerContext(answer: string): Pick<PreviousContext, "上次回答" | "上次回答有省略"> {
-  let size = 0, end = 0;
-  for (const paragraph of answer.split(/(?<=\n)/)) {
-    size += Buffer.byteLength(paragraph);
-    if (size > executionLimits.receiptBytes) break;
-    end += paragraph.length;
-  }
-  return { 上次回答: answer.slice(0, end).trim() || undefined, 上次回答有省略: end < answer.length || undefined };
-}
-
-/** 只在当前领取事务复用紧邻的可见问答。整轮来源复核通过后才绑定到新轮，供后续外发及下次续聊递归核验。 */
-export function previousContext(db: DatabaseSync, run: Run): PreviousContext {
+/** 领取时仅签发目录键和原生线程号。历史依赖的原件必须全部可用，压缩后也保留整条授权链。 */
+export function nativeTarget(db: DatabaseSync, run: Run): Job["native"] {
   const input = contextSchema.parse(JSON.parse(run.input));
-  if (input.replyTo) return {};
+  if (input.replyTo || input.location || input.captureText) return;
+  // 既有单次许可只读取上一轮的临时副本，不向后续轮次提交图片和回答。
+  const temporary = input.images && input.imageScope !== "session";
+  const key = randomUUID();
+  // 持久线程只能沿用注册时的工具目录。部署时改变可用能力，应从新线程开始。
+  const methods = [];
+  const store = input.evidenceScope === "store", single = !isGroupScope(run.scope);
+  if (single) for (const method of activeMethods()) methods.push(method.name);
+  const catalog = JSON.stringify([store && publicSearchEnabled(), store && single && hasMapCategorySearch(), methods]);
+  if (!temporary) db.prepare("INSERT OR REPLACE INTO b1_native_states(run,storage,catalog) VALUES(?,?,?)").run(run.id, key, catalog);
   // 派发前失租重领时，丢弃上次领取引入的依赖，保留本次明确选择的原件。
   if (run.attempt) db.prepare(`DELETE FROM b1_run_context_files WHERE run=? AND file NOT IN
     (SELECT value FROM json_each(?,'$.files'))`).run(run.id, run.input);
-  const last = db.prepare(`SELECT r.id,r.input,json_extract(r.visible,'$.answer') answer,c.files
+  // 只恢复终态事务保留的那一轮。允许中间有未领取的排队失败，不能跨过已领取的轮次或旧版待答记录。
+  const last = db.prepare(`SELECT r.thread,r.input,c.files,n.storage
     FROM b1_runs r JOIN b1_session_context c ON c.session=r.session AND c.run=r.id
+    JOIN b1_native_states n ON n.run=r.id AND n.catalog=?
     WHERE r.owner=? AND r.scope=? AND r.session=? AND r.status='done'
-      AND r.seq=(SELECT max(seq) FROM b1_runs WHERE session=? AND id<>?)`)
-    .get(run.owner, run.scope, run.session, run.session, run.id);
-  if (!last || typeof last.answer !== "string") return {};
+      AND NOT EXISTS(SELECT 1 FROM b1_runs later WHERE later.session=r.session AND later.seq>r.seq AND later.id<>?
+        AND (later.status<>'failed' OR later.attempt<>0 OR later.thread IS NOT NULL OR later.native_turn IS NOT NULL))`)
+    .get(catalog, run.owner, run.scope, run.session, run.id);
+  const fresh = temporary ? undefined : { key };
+  if (!last || typeof last.thread !== "string") return fresh;
   const prior = contextSchema.parse(JSON.parse(String(last.input)));
   if (prior.processorId !== input.processorId || prior.evidenceScope !== input.evidenceScope ||
-      (input.evidenceScope === "selectedFiles" && JSON.stringify(prior.files) !== JSON.stringify(input.files))) return {};
+      (input.evidenceScope === "selectedFiles" && JSON.stringify(prior.files) !== JSON.stringify(input.files))) return fresh;
 
-  const versions = new Map<string, WorkspaceItem>();
+  const versions: { item: WorkspaceItem; content: boolean }[] = [];
   try {
-    for (const row of db.prepare(`SELECT json_extract(value,'$.id') file,json_extract(value,'$.version') version
+    for (const row of db.prepare(`SELECT json_extract(value,'$.id') file,json_extract(value,'$.version') version,
+      json_extract(value,'$.content') content
       FROM json_each(?)`).iterate(last.files)) {
       const item = readFileMeta(db, run, String(row.file));
-      if (item.version !== row.version) return {};
-      versions.set(item.id, item);
+      if (item.version !== row.version) return fresh;
+      // 旧线程没有区分目录与正文，不能根据本次提示、当前文件列表或模型自报缩小其来源。
+      versions.push({ item, content: row.content !== 0 });
     }
   } catch (error) {
-    if (error instanceof ShopError) return {};
+    if (error instanceof ShopError) return fresh;
     throw error;
   }
-  for (const file of versions.values()) bindContextFile(db, run, file.id, file.version);
-  const sheets = [];
-  if (versions.size) {
-    const rows = db.prepare(`SELECT DISTINCT json_extract(receipt,'$.sourceRefs[0].fileId') file,
-      json_extract(receipt,'$.sourceRefs[0].sheet') sheet FROM b1_run_results WHERE run=?
-      AND operation IN ('describe_dataset','aggregate_dataset','compare_periods')
-      AND json_extract(receipt,'$.status')!='unavailable' ORDER BY rowid DESC LIMIT 3`).all(last.id);
-    for (const row of rows) {
-      const item = versions.get(String(row.file));
-      if (item?.kind === "upload") sheets.push({ id: item.id, title: item.title, version: item.version, sheet: String(row.sheet) });
-    }
-  }
-  return { 上次提问: prior.message, ...answerContext(last.answer), 上次核对的工作表: sheets.length ? sheets : undefined };
+  for (const { item, content } of versions) bindContextFile(db, run, item.id, item.version, content ? "content" : "catalog");
+  return { key, temporary: temporary || undefined, resume: { threadId: last.thread, key: String(last.storage) } };
 }
 
 /** 续包包含之前的工具回执。复核所有选入、检索或实读的版本，失效后在同一事务内撤权并终止。 */
@@ -198,7 +194,7 @@ export async function openMaterial(
     return { files, result: { status: "unavailable", summary, data: {}, coverage: {},
       limitations: [error.message], truncated: false } };
   }
-  if (item.mime === workspaceMimes[".xlsx"] || item.mime === workspaceMimes[".csv"]) {
+  if (isWorkspaceTable(item.mime)) {
     if (offset) throw new ShopError(422, "工作表请按页签编号查询。");
     let pages;
     try { pages = await parseDatasets(item.title, bytes, signal); }
@@ -234,12 +230,15 @@ export async function openMaterial(
   const limitations = [...doc.limitations];
   if (doc.truncated) limitations.push("超过提取上限，无法覆盖整份原件。");
   if (nextOffset || offset) limitations.push("仅返回指定片段，不代表全文。");
-  if (!text.trim()) limitations.push("原件没有可提取的正文。");
+  const hasText = Boolean(text.trim());
+  const pdf = item.mime === workspaceMimes[".pdf"];
+  if (!hasText && !pdf) limitations.push("原件没有可提取的正文。");
   return { files, result: {
-    status: !text.trim() ? "unavailable" : truncated || limitations.length ? "partial" : "ready",
-    summary: text.trim() ? "已读取第 " + (offset + 1) + " 至 " + end + " 个字符。" : "未取得正文。",
-    data: { text, nextOffset }, coverage: { units: doc.units, inspected: doc.inspected, offset, end,
-      unit: item.mime === workspaceMimes[".pdf"] ? "页" : item.mime === workspaceMimes[".docx"] ? "段" : "字节" },
+    status: !hasText ? "unavailable" : truncated || limitations.length ? "partial" : "ready",
+    summary: hasText ? "已读取第 " + (offset + 1) + " 至 " + end + " 个字符。" :
+      pdf ? "未取得 PDF 文字层内容，仍可渲染原件页面查看。" : "未取得正文。",
+    data: { text, nextOffset, characters: doc.text.length }, coverage: { units: doc.units, inspected: doc.inspected, offset, end,
+      unit: doc.unit },
     limitations, truncated,
   } };
 }

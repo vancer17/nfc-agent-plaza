@@ -2,10 +2,11 @@
 "use client";
 
 import { useContext, useEffect, useRef, useState, type ReactElement } from "react";
-import { Download, ExternalLink, FileChartColumn, FileSpreadsheet, X } from "lucide-react";
-import { reportDownloads, reportSchema, type ChatReport } from "@/domain/b1/chat";
+import { Download, ExternalLink, FileChartColumn, FileImage, FileSpreadsheet, FileText, Presentation, X } from "lucide-react";
+import { reportDownloads, reportSchema, type ChatReport, type ChatSource } from "@/domain/b1/chat";
 import { ReportPreviewContext } from "./detail-pane";
 import { diagnosisEndpoint } from "./diagnosis-scope";
+import { mediaEndpoint } from "./turn-media";
 import styles from "./report-card.module.css";
 
 /** 已获授权的单店报告按会话与业务轮次定位，同名新版本不改变旧下载入口。 */
@@ -109,4 +110,28 @@ export function ReportCard({ shopId, sessionId, turnId, report: initial, answer 
         }><X size={19}/></button></header>
       <iframe title={report.title} src={base + "&format=html"} sandbox="allow-scripts" referrerPolicy="no-referrer"/></dialog>}
   </section>;
+}
+
+/** 资料成果复用报告卡布局。预览和下载均按本轮不可变编号发起，服务端重新核验权限。 */
+export function AnalysisCards({ shopId, sessionId, sources }: {
+  shopId: string; sessionId: string; sources: readonly ChatSource[];
+}): ReactElement {
+  return <>{sources.map(
+    /** 不根据模型描述生成链接，只有已登记的成果能成为卡片。 */
+    (source: ChatSource): ReactElement | null => {
+      if (!source.generated || !source.fileId || !source.fileName) return null;
+      const base = mediaEndpoint(shopId) + "?" + new URLSearchParams({ sessionId, id: source.fileId });
+      const Icon = /\.(xlsx|csv)$/i.test(source.fileName) ? FileSpreadsheet : /\.pptx$/i.test(source.fileName)
+        ? Presentation : /\.(jpe?g|png)$/i.test(source.fileName) ? FileImage : FileText;
+      return <article key={source.id} className={styles.card}>
+        <a href={base + "&format=preview"} target="_blank" rel="noreferrer" className={styles.primary}>
+          <span className={styles.fileIcon}><Icon size={20} aria-hidden/></span>
+          <span className={styles.fileLabel}><strong title={source.fileName}>{source.fileName}</strong><small>预览 · 版本 {source.version}</small></span>
+        </a>
+        <a href={base + "&format=download"} download aria-label={"下载" + source.fileName} className={styles.exportButton}>
+          <Download size={18} aria-hidden/>
+        </a>
+      </article>;
+    },
+  )}</>;
 }

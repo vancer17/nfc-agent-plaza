@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 
 import yaml
 
-from scripts.deploy.apply import _profiles
+from scripts.deploy.apply import _prepare, _profiles
 
 
 class ComposeTests(unittest.TestCase):
@@ -54,6 +54,7 @@ class ComposeTests(unittest.TestCase):
                    "--profile", "*", "config", "--format", "json"]
         env = {key: value for key, value in os.environ.items() if not key.startswith("PLAZA_")}
         env["PLAZA_IMAGE_TAG"] = "1" * 40
+        env["PLAZA_STATE_ROOT"] = "/var/lib/plaza-test-state"
         original = json.loads(subprocess.check_output(command, cwd=self.root, env=env, timeout=20))["services"]
         env["PLAZA_WEB_IMAGE_TAG"] = "2" * 40
         new = json.loads(subprocess.check_output(command, cwd=self.root, env=env, timeout=20))["services"]
@@ -61,6 +62,24 @@ class ComposeTests(unittest.TestCase):
                          {"web", "deploy-config", "b1-worker"})
         self.assertEqual(new["web"]["image"], new["deploy-config"]["image"])
         self.assertTrue(new["web"]["image"].endswith(":" + env["PLAZA_WEB_IMAGE_TAG"]))
+        # 同时检查父目录挂载，防止其他服务通过共享卷间接访问持久线程。
+        threads = Path(env["PLAZA_STATE_ROOT"]) / "b1-threads"
+        readers = {name for name, spec in new.items() for mount in spec.get("volumes", [])
+                   if mount["type"] == "bind" and threads.is_relative_to(mount["source"])}
+        self.assertEqual(readers, {"web", "b1-worker"})
+
+    def test_thread_directory_is_private(self) -> None:
+        """发布预检创建独立线程目录，再次发布时也须验证其权限。"""
+        with TemporaryDirectory() as folder:
+            state, secrets = Path(folder) / "state", Path(folder) / "secrets"
+            _prepare(state, secrets)
+            threads = state / "b1-threads"
+            self.assertTrue(threads.is_dir())
+            self.assertEqual(threads.stat().st_mode & 0o777, 0o700)
+            self.assertFalse((state / "shop-data/b1-threads").exists())
+            threads.chmod(0o755)
+            with self.assertRaisesRegex(SystemExit, "b1-threads"):
+                _prepare(state, secrets)
 
     def test_execution_profile_follows_config(self) -> None:
         """使用真实站点配置核验执行服务的启停，避免手动 profile 暴露未配置的服务。"""
@@ -111,8 +130,17 @@ class ComposeTests(unittest.TestCase):
         self.assertIn("no-new-privileges:true", worker["security_opt"])
         self.assertIn("seccomp=./config/b1-worker-seccomp.json", worker["security_opt"])
         self.assertIn("apparmor=plaza-b1-worker", worker["security_opt"])
-        self.assertTrue(all(item["read_only"] for item in worker["volumes"]))
-        self.assertEqual({Path(item["source"]).name for item in worker["volumes"]}, {"b1-worker.env", "b1-worker.json"})
+        volumes = {Path(item["source"]).name: item for item in worker["volumes"]}
+        self.assertEqual(set(volumes), {"b1-worker.env", "b1-worker.json", "b1-threads"})
+        self.assertTrue(all(volumes[name]["read_only"] for name in ("b1-worker.env", "b1-worker.json")))
+        web = data["services"]["web"]
+        source = "${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/b1-threads"
+        for service, target in ((web, web["environment"]["SHOP_DATA_DIR"] + "/b1-threads"),
+                                (worker, worker["environment"]["B1_THREAD_DIR"])):
+            threads, = [mount for mount in service["volumes"] if mount["source"] == source]
+            self.assertEqual(threads["target"], target)
+            self.assertFalse(threads.get("read_only"))
+            self.assertFalse(threads["bind"]["create_host_path"])
         self.assertTrue(worker["healthcheck"])
         self.assertTrue(worker["depends_on"]["web"]["condition"] == "service_healthy")
         self.assertFalse({"b1-tunnel", "b1-snapshot"}.intersection(data["services"]))

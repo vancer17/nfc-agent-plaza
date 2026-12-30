@@ -9,7 +9,7 @@ export function respond(
   response: ServerResponse, first: boolean, toolName: string = "get_records",
   args: Record<string, unknown> = {}, answer: string = "本期预约17笔。", callId: string = "c",
   stream: "complete" | "dropBeforeCall" | "holdAfterCall" = "complete",
-  unphasedObservation?: string,
+  unphasedObservation?: string, inputTokens: number = 10,
 ): void {
   response.writeHead(200, { "Content-Type": "text/event-stream" });
   /** 每个事件都按真实 Responses 的命名事件与 JSON 数据行编码。 */
@@ -41,7 +41,7 @@ export function respond(
     if (stream === "holdAfterCall") return;
     output.push(tool);
   }
-  const usage = { input_tokens: 10, output_tokens: 5, total_tokens: 15 };
+  const usage = { input_tokens: inputTokens, output_tokens: 5, total_tokens: inputTokens + 5 };
   send("response.completed", { response: { id, status: "completed", output, usage } });
   response.end();
 }

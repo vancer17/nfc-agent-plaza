@@ -1,14 +1,12 @@
 /** B1 会话业务工具。凭证绑定单次运行，查询前、异步完成后及缓存命中时复查授权，禁止按问句推断权限。 */
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { businessTimestamp, diagnosisWindows, type B1Window } from "@/domain/b1/evidence";
+import { businessTimestamp, diagnosisTimeZone, diagnosisWindows, type B1Window } from "@/domain/b1/evidence";
 import { executionLimits } from "@/domain/b1/execution";
-import { workspaceMimes } from "@/domain/b1/workspace";
+import { isWorkspaceTable } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
 import { withShopDb } from "@/server/shops/store";
-import { calculateMetrics, calculationSchema } from "./calculate-metrics";
+import { readMethod, type methodSchema } from "./analysis-methods";
 import { contextSchema, hasSelectedTable } from "./chat-input";
 import { digest, finish, publish, writeChat, type Run } from "./chat-store";
 import { aggregateDatasetSchema, comparePeriodsSchema, describeDatasetSchema } from "./dataset";
@@ -24,19 +22,10 @@ import {
   analyzeMaterial, checkContextFiles, datasetRef, openMaterial, openSchema, readOriginal, searchMaterials, searchSchema,
 } from "./run-materials";
 import { analysisRevision, checkReceipt, citeSchema, citeSources, saveResult, searchResult } from "./run-results";
-import { finishComputation, reserveComputation, reserveTransfer, settleTransfer } from "./run-resources";
+import { finishComputation, reserveComputation, reserveTransfer, settleTransfer, trackTool } from "./run-resources";
 import { authorizedRun, prepareSnapshot } from "./run-snapshot";
+import { publicSearchEnabled, runPublicTool, type PublicTool } from "./run-web";
 import { runFiles, workspaceSchema } from "./workspace-store";
-
-/** 两份固定方法均为通用知识，不读取经营数据或执行文件中描述的动作。 */
-export const methodSchema = z.strictObject({
-  method: z.enum([
-    /** 渠道、增长与投放评估。 */
-    "b1-growth-pulse",
-    /** 评价样本、口碑与主题核对。 */
-    "b1-review-reputation",
-  ]),
-});
 
 /** 仅将目录所需能力送至注册层，不向模型交付凭证或任意门店标识。 */
 interface ToolScope {
@@ -69,12 +58,12 @@ export type RunTool = { name: string } & (
   | { kind: "describe_dataset"; input: z.infer<typeof describeDatasetSchema> }
   | { kind: "aggregate_dataset"; input: z.infer<typeof aggregateDatasetSchema> }
   | { kind: "compare_periods"; input: z.infer<typeof comparePeriodsSchema> }
-  | { kind: "calculate_metrics"; input: z.infer<typeof calculationSchema> }
   | { kind: "method"; input: z.infer<typeof methodSchema> }
   | { kind: "cite"; input: z.infer<typeof citeSchema> }
   | { kind: "proposal"; input: z.infer<typeof proposalSchema> }
   | { kind: "report"; input: ReportInput }
   | FieldTool
+  | PublicTool
 );
 
 const container = z.union([z.array(z.unknown()), z.record(z.string(), z.unknown())]);
@@ -90,7 +79,7 @@ function parameters(run: Run, tool: RunTool): object {
   function window(range: Pick<B1Window, "start" | "end">): Pick<B1Window, "start" | "end"> {
     return { start: new Date(range.start).toISOString(), end: new Date(range.end).toISOString() };
   }
-  const defaults = { ...datasetDefaults, timezone: "Asia/Shanghai" };
+  const defaults = { ...datasetDefaults, timezone: diagnosisTimeZone.iana };
   if (tool.kind === "aggregate_dataset") {
     const { window: range, ...fields } = tool.input;
     return { ...defaults, ...fields, window: range && window(range) };
@@ -107,6 +96,11 @@ type Commit = (db: DatabaseSync, run: Run) => string;
 async function compute(token: string, run: Run, tool: RunTool, signal: AbortSignal): Promise<Commit> {
   const { kind, name } = tool;
   const args = parameters(run, tool);
+  if (kind === "public_search" || kind === "public_page") {
+    const material = await runPublicTool(run, tool, signal);
+    /** 搜索结果仅在同轮可回查，正文不作为门店经营快照。 */
+    return (db: DatabaseSync, current: Run): string => saveResult(db, current, kind, name, args, material);
+  }
   if (kind === "report") return prepareReport(token, tool.input, signal);
   if (kind === "proposal") {
     /** 草案与可见卡片同事务发布，提交决定始终由商户登录入口处理。 */
@@ -120,27 +114,21 @@ async function compute(token: string, run: Run, tool: RunTool, signal: AbortSign
     /** 引用只记录实际已读来源，不触发读取。 */
     return (db: DatabaseSync, current: Run): string => citeSources(db, current, tool.input.ids);
   }
-  if (kind === "calculate_metrics") {
-    /** 纯算术使用本轮调用缓存和预算，不建立门店快照或可供报告引用的资料记录。 */
-    return (): string => calculateMetrics(tool.input);
-  }
   if (kind === "method") {
-    const { method } = methodSchema.parse(tool.input);
-    const path = join(process.cwd(), "scripts/b1-field-tools/methods", method, "SKILL.md");
-    const guide = await readFile(path, { encoding: "utf8", signal });
     /** 方法不冒充真实经营证据。 */
-    return (): string => guide;
+    return (): string => readMethod(tool.input);
   }
   if (kind === "search") {
     const ids = await searchMaterials(run, tool.input, signal);
     /** 只发布当前仍能访问的文件。 */
-    return (db: DatabaseSync, current: Run): string => searchResult(db, current, ids);
+    return (db: DatabaseSync, current: Run): string => searchResult(db, current, ids, tool.input.query);
   }
   if (kind === "store") {
     await prepareSnapshot(run, signal);
     signal.throwIfAborted();
     const result = storeResult.parse(JSON.parse(tool.execute()));
-    const coverage = { ...result.coverage, 时区: "北京时间", asOf: businessTimestamp(run.as_of) };
+    const coverage = { ...result.coverage, 时区: diagnosisTimeZone.label, 时区来源: diagnosisTimeZone.source,
+      asOf: businessTimestamp(run.as_of) };
     /** 原有经营快照回执补齐当前轮次的可核验结果编号。 */
     return (db: DatabaseSync, current: Run): string =>
       saveResult(db, current, tool.operation, name, args, { files: [], result: { ...result, coverage } });
@@ -165,8 +153,8 @@ async function compute(token: string, run: Run, tool: RunTool, signal: AbortSign
     return (db: DatabaseSync, current: Run): string => saveResult(db, current, kind, name, args, material);
   }
   const file = kind === "reviews" ? readOriginal(token, tool.input.id) : undefined;
-  if (file && file.item.mime !== workspaceMimes[".csv"] && file.item.mime !== workspaceMimes[".xlsx"]) {
-    throw new ShopError(415, "请使用 CSV 或 XLSX 评价表。");
+  if (file && !isWorkspaceTable(file.item.mime)) {
+    throw new ShopError(415, "请使用 CSV、XLS 或 XLSX 评价表。");
   }
   const { evidence, ...result } = await runField(run, tool, signal, token, file);
   const files = file ? [{ fileId: file.item.id, version: file.item.version }] : [];
@@ -180,17 +168,22 @@ function exhausted(db: DatabaseSync, run: Run): ShopError {
   return new ShopError(429, "本轮可用的处理额度不足。");
 }
 
-/** 一个地图动作可能拆成多个独立收费请求，每次实际发送前重新核权并登记。 */
-function mapMeter(token: string, callId: string): (sent: number, limit: number) => (received: number) => void {
+/** 地图、搜索与网页读取每次实际发送前重新核权并登记，跳转也占出站次数。 */
+function networkMeter(token: string, callId: string, web: boolean): (sent: number, limit: number) => (received: number) => void {
   let sequence = 0;
   /** 并行地图请求按出站顺序区分，响应可以乱序完成。 */
   return (sent: number, limit: number): (received: number) => void => {
-    const key = { operation: "map:" + callId, sequence: ++sequence };
+    const key = { operation: (web ? "public:" : "map:") + callId, sequence: ++sequence };
     const allowed = writeChat(
       /** 禁止在地图请求之间撤权后继续传输。 */
       (db: DatabaseSync): boolean | ShopError => {
         const run = authorizedRun(db, token);
         if (!checkContextFiles(db, run)) return new ShopError(403, "本轮资料已失效。");
+        if (web) {
+          if (!publicSearchEnabled()) return new ShopError(403, "已关闭公开检索。");
+          const count = db.prepare("SELECT count(*) n FROM b1_run_transfers WHERE run=? AND operation GLOB 'public:*'").get(run.id);
+          if (Number(count?.n) >= 12) return new ShopError(429, "本轮公开检索次数已用完，请基于已核实的资料回答。");
+        }
         return reserveTransfer(db, run, key, sent, limit) || exhausted(db, run);
       },
     );
@@ -203,17 +196,20 @@ function mapMeter(token: string, callId: string): (sent: number, limit: number) 
   };
 }
 
-/** 单轮同时进行的异步工具数，已完成的调用不占执行槽。 */
-const parallelTools = 4;
-
 /** 本轮工具调用按编号防重放，按不可变输入复用。目录搜索随可见资料变化，仅同一调用重试时复用。 */
 export async function runTool(token: string, callId: unknown, tool: RunTool, signal: AbortSignal): Promise<string> {
   if (typeof callId !== "string" || !callId.trim() || callId.length > 200) throw new ShopError(422, "缺少本轮工具调用标识。");
+  const web = tool.kind === "public_search" || tool.kind === "public_page";
+  if (web && !publicSearchEnabled()) throw new ShopError(403, "已关闭公开检索。");
   signal.throwIfAborted();
   const pending = writeChat(
     /** 每轮已有不可变范围、文件版本和快照，按租约代次隔离调用；进行中的查询拒绝并发重放。 */
     (db: DatabaseSync): Run | string | ShopError => {
       const run = authorizedRun(db, token);
+      if (tool.kind === "method") {
+        if (isGroupScope(run.scope)) throw new ShopError(403, "当前范围未开放分析方法。");
+        readMethod(tool.input);
+      }
       const operation = tool.kind === "store" ? tool.operation : tool.kind;
       const hash = digest(JSON.stringify([run.attempt, analysisRevision, operation, parameters(run, tool)]));
       const prior = db.prepare("SELECT digest,result FROM b1_run_tools WHERE run=? AND call_id=?").get(run.id, callId);
@@ -227,8 +223,7 @@ export async function runTool(token: string, callId: unknown, tool: RunTool, sig
         db.prepare("SELECT result FROM b1_run_tools WHERE run=? AND digest=? AND (result IS NULL OR result!='') LIMIT 1")
           .get(run.id, hash) : undefined);
       if (cached && !cached.result) throw new ShopError(409, "相同查询正在执行，请等待本轮结果。");
-      if (!prior) db.prepare("INSERT INTO b1_run_tools(run,call_id,digest,result) VALUES(?,?,?,?)")
-        .run(run.id, callId, hash, cached?.result ?? null);
+      if (!prior) trackTool(db, run, callId, hash, cached ? String(cached.result) : undefined);
       if (cached) {
         let text = String(cached.result);
         if (tool.kind === "cite") citeSources(db, run, tool.input.ids);
@@ -241,12 +236,10 @@ export async function runTool(token: string, callId: unknown, tool: RunTool, sig
           );
           if (!card) throw new ShopError(410, "草案已失效。");
           text = JSON.stringify({ proposalId, status: card.status });
-        } else if (tool.kind !== "method" && tool.kind !== "calculate_metrics") checkReceipt(db, run, text);
+        } else if (tool.kind !== "method") checkReceipt(db, run, text);
         if (!prior) finishComputation(db, run, callId, "cached", text);
         return text;
       }
-      const active = db.prepare("SELECT count(*) n FROM b1_run_tools WHERE run=? AND result IS NULL").get(run.id);
-      if (Number(active?.n) > parallelTools) throw new ShopError(429, "仍有多个查询在执行，请等待结果。");
       // 检索词只出现在本次对话中，异常日志沿用固定工具名。
       const text = tool.kind !== "area" ? "正在核对" + tool.name
         : "keyword" in tool.input ? "正在检索周边的「" + tool.input.keyword + "」" : "正在查找周边地点";
@@ -257,7 +250,7 @@ export async function runTool(token: string, callId: unknown, tool: RunTool, sig
   if (pending instanceof ShopError) throw pending;
   if (typeof pending === "string") return pending;
   try {
-    const commit = await mapTransfer.run(mapMeter(token, callId), compute, token, pending, tool, signal);
+    const commit = await mapTransfer.run(networkMeter(token, callId, web), compute, token, pending, tool, signal);
     signal.throwIfAborted();
     return writeChat(
       /** 停止、失租、转店或撤权均禁止发布。超限时整笔事务回滚，不留下半份依据。 */
@@ -265,7 +258,6 @@ export async function runTool(token: string, callId: unknown, tool: RunTool, sig
         const current = authorizedRun(db, token);
         const text = commit(db, current);
         finishComputation(db, current, callId, "completed", text);
-        db.prepare("UPDATE b1_run_tools SET result=? WHERE run=? AND call_id=?").run(text, current.id, callId);
         return text;
       },
     );
@@ -274,7 +266,6 @@ export async function runTool(token: string, callId: unknown, tool: RunTool, sig
       /** 失败仍保留调用编号和入参用量，释放未交付的回执空间。 */
       (db: DatabaseSync): void => {
         finishComputation(db, pending, callId, "failed", "");
-        db.prepare("UPDATE b1_run_tools SET result='' WHERE run=? AND call_id=? AND result IS NULL").run(pending.id, callId);
       },
     );
     throw error;

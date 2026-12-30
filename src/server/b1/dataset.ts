@@ -12,6 +12,7 @@ import { z } from "zod";
 import type { B1Window } from "@/domain/b1/evidence";
 import type { SheetCell } from "@/domain/b1/workbook";
 import { workspaceFileLimit } from "@/domain/b1/workspace";
+import { convertDocument } from "./document-conversion";
 import { ShopError } from "@/server/shops/http";
 import {
   aggregateDatasetSchema, comparePeriodsSchema, describeDatasetSchema,
@@ -82,10 +83,11 @@ async function run<T>(bytes: Buffer, job: DatasetJob, signal: AbortSignal,
 }
 
 /** 一次解析 CSV 或多页 XLSX，逐页返回仅用于同轮授权复用的缓存。 */
-export async function parseDatasets(title: string, bytes: Buffer, signal: AbortSignal): Promise<DatasetSheet[]> {
+export async function parseDatasets(title: string, bytes: Buffer, signal: AbortSignal, preview: boolean = false): Promise<DatasetSheet[]> {
   const extension = extname(title).toLowerCase();
-  if (extension !== ".xlsx" && extension !== ".csv") throw new ShopError(415, "表格分析支持 CSV 或 XLSX 文件。");
-  return run(bytes, { kind: "parse", format: extension === ".xlsx" ? "xlsx" : "csv" }, signal,
+  if (![".xlsx", ".xls", ".csv"].includes(extension)) throw new ShopError(415, "表格分析支持 CSV、XLS 或 XLSX 文件。");
+  if (extension === ".xls") bytes = await convertDocument("xls", bytes, signal);
+  return run(bytes, { kind: "parse", preview, format: extension === ".csv" ? "csv" : "xlsx" }, signal,
     /** 按子进程确认的顺序读取页，不将文件名和工作表名称解释为路径。 */
     async (dir: string, raw: unknown, deadline: AbortSignal): Promise<DatasetSheet[]> => {
       const pages = [];

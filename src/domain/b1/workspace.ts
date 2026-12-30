@@ -42,9 +42,17 @@ export const workspaceFileLimit = 16 * 1024 * 1024;
 export const workspaceMimes: Readonly<Record<string, string>> = {
   ".csv":"text/csv", ".xlsx":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   ".txt":"text/plain", ".md":"text/markdown", ".json":"application/json", ".pdf":"application/pdf",
+  /** 旧版 Office 原件只在隔离环境中转换。 */
+  ".doc":"application/msword", ".xls":"application/vnd.ms-excel", ".ppt":"application/vnd.ms-powerpoint",
+  /** 按演示文稿的关系表恢复显示顺序。 */
+  ".pptx":"application/vnd.openxmlformats-officedocument.presentationml.presentation",
   ".docx":"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   ".png":"image/png", ".jpg":"image/jpeg", ".jpeg":"image/jpeg", ".webp":"image/webp",
 };
+/** 统一资料空间、统计工具和评价样本入口的表格识别。 */
+export function isWorkspaceTable(mime: string): boolean {
+  return mime === workspaceMimes[".csv"] || mime === workspaceMimes[".xlsx"] || mime === workspaceMimes[".xls"];
+}
 export const workspaceAttachmentLimit = 8;
 /** 图片或文件单独发送时供模型读取的默认提问。 */
 export const attachmentOnlyPrompt="请查看本次所附资料。";

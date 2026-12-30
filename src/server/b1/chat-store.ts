@@ -8,8 +8,12 @@ import type { HistoryExchange } from "@/domain/b1/history";
 import { withShopDb } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
 import { historySchema, requestTitle, transaction } from "./history-store";
-import { lifetimeEnd, resourceSchema } from "./run-resources";
+import { finishComputation, lifetimeEnd, resourceSchema } from "./run-resources";
 import { currentScope } from "./group-scope";
+import { discardPendingExports } from "./workspace-purge";
+
+// 存量在途任务没有区分目录和内容。缺少记录时从严保留全部依赖，避免升级扩大既有授权。
+const contentColumn = "content INTEGER NOT NULL DEFAULT 1 CHECK(content IN (0,1))";
 
 /** 保留独立工作簿及管理表。业务会话不引用旧 Host 线程，也不导入旧任务。 */
 export function chatSchema(db: DatabaseSync): void {
@@ -40,7 +44,12 @@ export function chatSchema(db: DatabaseSync): void {
     -- 模型上下文包含的资料版本。原件消失时仍需据此阻断续发，不能级联删除此项或从引用状态反推。
     CREATE TABLE IF NOT EXISTS b1_run_context_files(
       run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, file TEXT NOT NULL, version INTEGER NOT NULL,
-      PRIMARY KEY(run,file,version));
+      ${contentColumn}, PRIMARY KEY(run,file,version));
+    -- 旧库在途任务会先续租再访问工作区，故在调用工作区权限查询前就建好成果依赖表。
+    -- 计算成果依赖在原件删除后仍须保留，缺失的原件将阻断所有派生成果的读取。
+    CREATE TABLE IF NOT EXISTS b1_analysis_sources(
+      item TEXT NOT NULL REFERENCES b1_workspace_items(id) ON DELETE CASCADE,
+      source TEXT NOT NULL,version INTEGER NOT NULL,PRIMARY KEY(item,source));
     -- 仅在实际采用门店位置时登记来源版本摘要，不复制坐标和地址。
     CREATE TABLE IF NOT EXISTS b1_run_locations(
       run TEXT PRIMARY KEY REFERENCES b1_runs(id) ON DELETE CASCADE, version TEXT NOT NULL);
@@ -48,6 +57,9 @@ export function chatSchema(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS b1_session_context(
       session TEXT PRIMARY KEY REFERENCES b1_sessions(id) ON DELETE CASCADE,
       run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, files TEXT NOT NULL);
+    -- 只有活动尝试或会话最后一次可续运行可持有原生状态。旧运行没有目录键。
+    CREATE TABLE IF NOT EXISTS b1_native_states(
+      run TEXT PRIMARY KEY REFERENCES b1_runs(id) ON DELETE CASCADE, storage TEXT UNIQUE NOT NULL, catalog TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS b1_run_receipts(
       run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, attempt INTEGER NOT NULL, event_key INTEGER NOT NULL,
       digest TEXT NOT NULL, PRIMARY KEY(run,attempt,event_key));
@@ -84,6 +96,15 @@ export function chatSchema(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS b1_run_citations(
       run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, source TEXT NOT NULL,
       PRIMARY KEY(run,source));`);
+  const hasContent = db.prepare("SELECT 1 FROM pragma_table_info('b1_run_context_files') WHERE name='content'");
+  if (!hasContent.get()) {
+    /** 兼容旧库，在已有写事务中或竞争取得写锁后复查，避免并发添加同一字段。 */
+    function upgrade(): void {
+      if (!hasContent.get()) db.exec("ALTER TABLE b1_run_context_files ADD COLUMN " + contentColumn);
+    }
+    if (db.isTransaction) upgrade();
+    else transaction(db, upgrade);
+  }
   resourceSchema(db);
 }
 
@@ -126,9 +147,13 @@ export function readRun(db: DatabaseSync, id: string): Run {
   return rowSchema.parse(row);
 }
 
-/** 在文件目录或工具内容交付时保存对应授权依赖。只记录版本，不持有原始资料。 */
-export function bindContextFile(db: DatabaseSync, run: Run, id: string, version: number): void {
-  db.prepare("INSERT OR IGNORE INTO b1_run_context_files(run,file,version) VALUES(?,?,?)").run(run.id, id, version);
+/** 目录项约束续聊。文件内容一旦进入模型或计算环境，还需约束后续成果，重复检索不得降级。 */
+export function bindContextFile(
+  db: DatabaseSync, run: Run, id: string, version: number, access: "catalog" | "content" = "catalog",
+): void {
+  db.prepare(`INSERT INTO b1_run_context_files(run,file,version,content) VALUES(?,?,?,?)
+    ON CONFLICT(run,file,version) DO UPDATE SET content=1 WHERE excluded.content=1 AND content=0`)
+    .run(run.id, id, version, Number(access === "content"));
 }
 
 /** 在途来源通过事件序号定位，禁止按资料标题或跨轮查找。 */
@@ -218,6 +243,19 @@ export function publish(db: DatabaseSync, run: Run, event: Extract<ChatEvent, { 
   }
 }
 
+/** 只豁免未取得位置、未发出请求且明确缺地址的空回执。在途、失败或来源不明时仍按临时地图资料处理。 */
+export function hasTemporaryMapData(db: DatabaseSync, run: Run): boolean {
+  return Boolean(db.prepare(`SELECT 1 FROM b1_run_locations WHERE run=:run
+    UNION ALL SELECT 1 FROM b1_run_transfers WHERE run=:run AND operation GLOB 'map:*'
+    UNION ALL SELECT 1 FROM b1_run_computations c
+      LEFT JOIN b1_run_tools t ON t.run=c.run AND t.call_id=c.call_id
+      WHERE c.run=:run AND c.operation IN ('locate','area','place','walk')
+        AND (c.operation NOT IN ('locate','area') OR c.ended_ms IS NULL OR
+          json_extract(nullif(t.result,''),'$.data.status') IS NOT 'needs_input' OR
+          json_extract(nullif(t.result,''),'$.data.locationIssue.code') IS NOT 'missing_address')
+    LIMIT 1`).get({ run: run.id }));
+}
+
 /** 新运行只能提交回答、失败或停止，历史追问只读。 */
 type Outcome =
   | { status: "done"; text: string }
@@ -237,6 +275,10 @@ export function finish(db: DatabaseSync, run: Run, outcome: Outcome): void {
     append(db, run.id, { type: "answer", text: visible.answer, turnId: run.turn_id });
     append(db, run.id, { type: "done", text: visible.answer, turnId: run.turn_id, report: visible.report });
   } else {
+    visible.sources = visible.sources?.filter(
+      /** 未提交的成果不会进入资料空间，保留已读的原件和经营依据。 */
+      (source: ChatSource): boolean => !source.generated,
+    );
     visible.error = outcome.status === "stopped" ? "已停止本轮诊断。" : outcome.text;
     visible.errorCode = outcome.status === "stopped" ? "user_stopped" : outcome.code;
     append(db, run.id, { type: "error", ...delivery, text: visible.error, code: visible.errorCode, partialText: visible.answer || undefined });
@@ -245,26 +287,33 @@ export function finish(db: DatabaseSync, run: Run, outcome: Outcome): void {
     WHERE id=? AND attempt=? AND status IN ('accepted','running','stopping')`)
     .run(outcome.status, JSON.stringify(visible), run.id, run.attempt);
   if (!result.changes) throw new ShopError(409, "本轮运行已结束。");
+  if (outcome.status !== "done") discardPendingExports(db, run.owner, run.scope, run.session, run.turn_id);
   db.prepare("UPDATE b1_sessions SET status=?,updated_at=?,pending=NULL WHERE id=?").run(
     outcome.status === "done" ? "done" : "interrupted", now.toISOString(), run.session,
   );
-  // 无法从正文剥离一次性材料或地图明细。失败、中断和不可续轮次同样替换上一轮，避免跳回更早的回答。
-  db.prepare("DELETE FROM b1_session_context WHERE session=?").run(run.session);
+  // 从未领取的排队超时没有接触原生线程，保留上一份成功状态和目录。停止、撤权及执行失败仍切断延续。
+  const unclaimedTimeout = outcome.status === "failed" && outcome.code === "queue_timeout" &&
+    run.status === "accepted" && run.attempt === 0 && run.thread === null && run.native_turn === null;
+  if (!unclaimedTimeout) db.prepare("DELETE FROM b1_session_context WHERE session=?").run(run.session);
   if (outcome.status === "done") {
     requestTitle(db, run.session, run.id, now.getTime());
     db.prepare(`INSERT INTO b1_session_context(session,run,files)
-      SELECT session,id,(SELECT json_group_array(json_object('id',file,'version',version))
+      SELECT session,id,(SELECT json_group_array(json_object('id',file,'version',version,'content',content))
         FROM b1_run_context_files WHERE run=r.id)
-      FROM b1_runs r WHERE id=? AND json_extract(input,'$.images') IS NULL
+      FROM b1_runs r WHERE id=? AND (json_extract(input,'$.images') IS NULL OR json_extract(input,'$.imageScope')='session')
         AND json_extract(input,'$.location') IS NULL AND json_extract(input,'$.replyTo') IS NULL
         AND json_extract(input,'$.captureText') IS NULL
         AND NOT EXISTS(SELECT 1 FROM b1_run_results WHERE run=r.id AND operation='supplement'
           AND json_extract(parameters,'$.saveToShop') IS NOT 1)
-        AND NOT EXISTS(SELECT 1 FROM b1_run_computations WHERE run=r.id AND operation IN ('locate','area','place','walk'))`).run(run.id);
+        AND NOT ?`).run(run.id, Number(hasTemporaryMapData(db, run)));
   }
   db.prepare("DELETE FROM b1_run_locations WHERE run=?").run(run.id);
   db.prepare("DELETE FROM b1_run_context_files WHERE run=?").run(run.id);
   db.prepare("DELETE FROM b1_active_sources WHERE run=?").run(run.id);
+  // 进程失联或取消时可能收不到最终回执。只释放经过工具预留的调用，不改写原生执行记录。
+  for (const row of db.prepare("SELECT call_id FROM b1_run_tools WHERE run=? AND result IS NULL").all(run.id)) {
+    finishComputation(db, run, String(row.call_id), "failed", "");
+  }
   db.prepare("DELETE FROM b1_run_tools WHERE run=?").run(run.id);
   db.prepare("DELETE FROM b1_run_datasets WHERE run=?").run(run.id);
 }

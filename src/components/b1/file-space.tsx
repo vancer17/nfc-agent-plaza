@@ -38,7 +38,7 @@ function reason(error:unknown){return error instanceof Error?error.message:"操�
 function ItemIcon({item,size}:{item:WorkspaceItem;size:number}){
   if(item.kind==="note")return <NotebookPen size={size}/>;
   if(item.mime.startsWith("image/"))return <ImageIcon size={size}/>;
-  if(/\.(csv|xlsx)$/i.test(item.title))return <FileSpreadsheet size={size}/>;
+  if(/\.(csv|xlsx?)$/i.test(item.title))return <FileSpreadsheet size={size}/>;
   return item.kind==="result"?<FileChartColumn size={size}/>:<FileText size={size}/>;
 }
 /** 选择器显示文件版本，资料管理行则进入详情。 */
@@ -339,7 +339,10 @@ export function FileSpace({endpoint,request,onClose,attach,compact=false}:{
       {detail.sourceNoteId?<NotePreview key={detail.id} endpoint={endpoint} item={detail}/>:detail.mime.startsWith("image/")?
         // eslint-disable-next-line @next/next/no-img-element
         <img className={styles.imagePreview} src={detail.url} alt={detail.title}/>:
-        detail.mime==="text/html"||detail.mime==="application/pdf"||/\.(csv|xlsx|docx)$/i.test(detail.title)?<iframe className={styles.frame} title={detail.title} src={detail.url} sandbox={detail.kind==="result"&&detail.mime==="text/html"?"allow-scripts":""} referrerPolicy="no-referrer"/>:
+        // Chromium 禁止在带 sandbox 属性的框架内加载 PDF 阅读器。仅静态成果交给浏览器查看，保留服务端的 CSP 和下载入口。
+        detail.kind==="result"&&detail.mime==="application/pdf"?
+          <iframe className={styles.frame} title={detail.title} src={detail.url} referrerPolicy="no-referrer"/>:
+        detail.mime==="text/html"||detail.mime==="application/pdf"||/\.(csv|xlsx?|docx?|pptx?)$/i.test(detail.title)?<iframe className={styles.frame} title={detail.title} src={detail.url} sandbox={detail.kind==="result"&&detail.mime==="text/html"?"allow-scripts":""} referrerPolicy="no-referrer"/>:
         /^(text\/|application\/json)/.test(detail.mime)||detail.kind==="note"?<TextPreview key={detail.id} item={detail}/>:<p className={styles.caption}>下载原件可查看完整文档。</p>}
       {detail.sourceIds.length>0&&<section><h4>关联依据</h4>{detail.sourceIds.map((id,i)=><button className={styles.sourceLink} key={id} onClick={()=>void openSource(id,detail.id)}>{items.find(x=>x.id===id)?.title||"查看依据 "+(i+1)} <ChevronRight size={13}/></button>)}</section>}{status}
     </div>;

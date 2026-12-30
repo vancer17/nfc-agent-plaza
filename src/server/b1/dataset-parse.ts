@@ -6,7 +6,11 @@ import { writeFile } from "node:fs/promises";
 import { crc32 } from "node:zlib";
 import AdmZip from "adm-zip";
 import { parse } from "csv-parse/sync";
+import { readSheet, type SheetData } from "read-excel-file/node";
+import { SaxesParser, type SaxesTagNS } from "saxes";
+import { decodeMaterial } from "./dataset-encoding.ts";
 import ExcelJS from "exceljs";
+import { diagnosisTimeZone } from "../../domain/b1/evidence.ts";
 import type { SheetCell } from "../../domain/b1/workbook.ts";
 import { workspaceFileLimit } from "../../domain/b1/workspace.ts";
 import { DatasetError, datasetLimits } from "./dataset-schema.ts";
@@ -53,7 +57,7 @@ function valueOf(cell: ExcelJS.Cell): SheetCell {
     // Excel 数值零点既可能是日期，也可能是精确到秒的时间戳。忽略引号、转义字符和地区标记中的字面量。
     const format = (cell.numFmt ?? "").replace(/"[^"]*"|\\.|[_*].|\[(?![hms]+\])[^\]]*\]/gi, "");
     const hasClock = /[hs]|\[m+\]|am\/pm/i.test(format);
-    return !hasClock && iso.endsWith("T00:00:00.000Z") ? iso.slice(0, 10) : iso.slice(0, -1) + "+08:00";
+    return !hasClock && iso.endsWith("T00:00:00.000Z") ? iso.slice(0, 10) : iso.slice(0, -1) + diagnosisTimeZone.offset;
   }
   if (typeof value === "object") {
     if ("richText" in value || "hyperlink" in value) return cell.text;
@@ -78,8 +82,86 @@ function* excelRows(sheet: ExcelJS.Worksheet): Generator<SheetCell[]> {
   }
 }
 
-/** 解析全部可用页并限制全簿大小。错误页可在目录中说明原因，超限则整份拒绝，绝不截取开头代算。 */
-export async function parseSheets(bytes: Buffer, format: "csv" | "xlsx"): Promise<SheetInfo[]> {
+/** 兼容严格 OOXML 或带命名空间前缀的工作簿。按关系表选页，在解析值前排除公式缓存、稀疏巨表等。 */
+async function readCompatibleSheets(
+  bytes: Buffer, append: (name: string, rows: Iterable<SheetCell[]>) => Promise<void>, sheets: SheetInfo[],
+): Promise<void> {
+  const zip = new AdmZip(bytes);
+  /** 只解析上一步已验过大小、校验和与路径的内部 XML，不解析外链。 */
+  function scan(path: string, visit: (tag: SaxesTagNS) => void): void {
+    const parser = new SaxesParser({ xmlns: true });
+    parser.on("opentag", visit);
+    parser.write(zip.readAsText(path)).close();
+  }
+  const targets = new Map<string, string>(), pages = new Map<string, string>();
+  scan("xl/_rels/workbook.xml.rels",
+    /** 关系编号只能指向本压缩包中的普通页。 */
+    (tag: SaxesTagNS): void => {
+      if (tag.local !== "Relationship" || tag.attributes.TargetMode?.value === "External") return;
+      const target = tag.attributes.Target.value;
+      targets.set(tag.attributes.Id.value, target.startsWith("/") ? target.slice(1) : "xl/" + target);
+    },
+  );
+  scan("xl/workbook.xml",
+    /** 保留来源名称及顺序，拒绝同名页造成的歧义。 */
+    (tag: SaxesTagNS): void => {
+      if (tag.local !== "sheet") return;
+      const name = tag.attributes.name.value;
+      if (pages.has(name)) throw new DatasetError("工作表名重复。");
+      if (pages.size >= datasetLimits.sheets) throw new DatasetError("工作簿超过 32 张表。", 413);
+      for (const attr of Object.values(tag.attributes)) {
+        if (attr.local === "id") pages.set(name, targets.get(attr.value) ?? "");
+      }
+    },
+  );
+  for (const [sheet, path] of pages) {
+    try {
+      if (!path.startsWith("xl/worksheets/") || !zip.getEntry(path)) throw new DatasetError("工作表关系无效。");
+      let rows = 0, columns = 0;
+      scan(path,
+        /** 原始页在按值读取前检查，公式和错误值不能被库悄悄替换为缓存值或空值。 */
+        (tag: SaxesTagNS): void => {
+          if (tag.local === "mergeCell") throw new DatasetError("存在合并单元格，请按原件确认表头。");
+          if (tag.local === "f" || tag.attributes.t?.value === "e") throw new DatasetError("含公式或错误单元格，未使用缓存值。");
+          if (tag.local !== "c") return;
+          const area = /^([A-Z]+)(\d+)$/.exec(tag.attributes.r?.value);
+          if (!area) throw new DatasetError("单元格地址无效。");
+          let index = 0;
+          for (const char of area[1]) index = index * 26 + char.charCodeAt(0) - 64;
+          rows = Math.max(rows, Number(area[2]));
+          columns = Math.max(columns, index);
+          if (rows > datasetLimits.rows + 1 || columns > datasetLimits.columns || columns * rows > datasetLimits.cells) {
+            throw new DatasetError("此页超出单页行列或单元格预算。", 413);
+          }
+        },
+      );
+      const table = await readSheet(bytes, sheet, { worker: false });
+      await append(sheet, compatibleRows(table));
+    } catch (error) {
+      sheets.push({ sheet, rows: 0, columns: 0, issue: error instanceof DatasetError ? error.message : "此页无法完整解析。" });
+    }
+  }
+}
+
+/** 和 ExcelJS 路径一致，保留原表日历时间和编号安全精度。 */
+function* compatibleRows(table: SheetData): Generator<SheetCell[]> {
+  for (const row of table) {
+    const values: SheetCell[] = [];
+    for (const value of row) {
+      if (typeof value === "number" && (!Number.isFinite(value) || Math.abs(value) > Number.MAX_SAFE_INTEGER)) {
+        throw new DatasetError("数值超出安全精度，长编号请保存为文本。");
+      }
+      if (value instanceof Date) {
+        const iso = value.toISOString();
+        values.push(iso.endsWith("T00:00:00.000Z") ? iso.slice(0, 10) : iso.slice(0, -1) + diagnosisTimeZone.offset);
+      } else values.push(value);
+    }
+    yield values;
+  }
+}
+
+/** 解析全部可用页。超出预算的页只保留错误原因，绝不截取开头代算。 */
+export async function parseSheets(bytes: Buffer, format: "csv" | "xlsx", preview: boolean = false): Promise<SheetInfo[]> {
   const sheets: SheetInfo[] = [];
   let cells = 0, total = 0;
 
@@ -87,8 +169,18 @@ export async function parseSheets(bytes: Buffer, format: "csv" | "xlsx"): Promis
   async function append(sheet: string, source: Iterable<SheetCell[]>): Promise<void> {
     const names: string[] = [], lines: string[] = [];
     let rows = 0;
+    const before = { cells, total };
     try {
       for (const row of source) {
+        if (preview) {
+          if (rows >= 31) break;
+          const line = JSON.stringify(row.slice(0, 40)) + "\n";
+          total += Buffer.byteLength(line);
+          if (total > workspaceFileLimit) throw new DatasetError("预览超出容量。", 413);
+          lines.push(line);
+          rows++;
+          continue;
+        }
         cells += row.length;
         if (cells > datasetLimits.cells) throw new DatasetError("表格超过 30 万个单元格。", 413);
         if (!names.length) {
@@ -126,13 +218,15 @@ export async function parseSheets(bytes: Buffer, format: "csv" | "xlsx"): Promis
       await writeFile("page-" + sheets.length, lines.join(""));
       sheets.push({ sheet, rows, columns: names.length });
     } catch (error) {
-      if (!(error instanceof DatasetError) || error.status === 413 || format === "csv") throw error;
+      if (!(error instanceof DatasetError) || format === "csv") throw error;
+      cells = before.cells;
+      total = before.total;
       sheets.push({ sheet, rows: 0, columns: 0, issue: error.message });
     }
   }
 
   if (format === "csv") {
-    const text = new TextDecoder("utf8", { fatal: true }).decode(bytes);
+    const text = decodeMaterial(bytes);
     const table = parse(text, {
       bom: true, skip_empty_lines: true, max_record_size: 131072,
       /** 解析时即限制行列，避免先展开超大表格或截断后按完整表处理。 */
@@ -145,8 +239,15 @@ export async function parseSheets(bytes: Buffer, format: "csv" | "xlsx"): Promis
     });
     await append("CSV", table);
   } else {
-    const book = new ExcelJS.Workbook();
-    await book.xlsx.load(boundedWorkbook(bytes), { ignoreNodes: ["dataValidations", "drawing", "picture"] });
+    let book = new ExcelJS.Workbook();
+    const safe = boundedWorkbook(bytes);
+    try {
+      await book.xlsx.load(safe, { ignoreNodes: ["dataValidations", "drawing", "picture"] });
+    } catch {
+      // 特定导出器使用带前缀的共享字符串及 ISO 日期，ExcelJS 无法处理。
+      book = new ExcelJS.Workbook();
+    }
+    if (!book.worksheets.length) await readCompatibleSheets(Buffer.from(safe), append, sheets);
     if (book.worksheets.length > datasetLimits.sheets) throw new DatasetError("工作簿超过 32 张表。", 413);
     for (const sheet of book.worksheets) await append(sheet.name, excelRows(sheet));
   }

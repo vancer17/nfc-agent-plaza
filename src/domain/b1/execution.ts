@@ -49,6 +49,12 @@ export const imageResponseSchema = imageRefSchema.extend({
 
 /** Web 按当前授权组装任务。工具仅使用独立的工具凭证，不能持有执行票据。 */
 export const jobSchema = lease.extend({
+  /** 持久轮次各写独立目录，恢复目标只来自上一轮已提交且仍获授权的关联。 */
+  native: z.strictObject({
+    /** 仅复制用于本轮，退出后销毁，不提交新的恢复键。 */
+    temporary: z.literal(true).optional(),
+    key: z.uuid(), resume: z.strictObject({ key: z.uuid(), threadId: z.string().min(1).max(160) }).optional(),
+  }).optional(),
   /** 绑定经营者提交时已核对的主模型接收方。 */
   processorId: z.string().regex(/^[0-9a-f]{64}$/),
   /** 任务不含图片内容，执行槽按代次另行领取。 */
@@ -83,7 +89,13 @@ export const reportSchema = z.discriminatedUnion("kind", [
     kind: z.literal("sending"), sequence: z.int().positive(), bodyBytes: z.int().positive(),
     imageBytes: z.int().nonnegative().max(executionLimits.imageBytes),
     images: z.array(imageRefSchema.extend({ digest: imageDigestSchema })),
+    /** 历史图块仅以实际出站摘要和长度核对。 */
+    priorImages: z.array(z.strictObject({ digest: imageDigestSchema, bytes: z.int().positive() })).max(256).optional(),
+    /** 沙箱派生画面按已完成的计算调用核验，不混入经营者授权的照片清单。 */
+    views: z.array(z.strictObject({ callId: z.string().min(1).max(200), bytes: z.int().positive() })).max(128).optional(),
   }),
+  /** 原生进程启动的计算或看图操作。应用不接收其内部命令或画面。 */
+  z.strictObject({ kind: z.literal("activity"), callId: z.string().min(1).max(200), operation: z.enum(["exec_command", "view_image"]) }),
   /** 上游已返回成功的事件流响应头，不代表已经理解图像。 */
   z.strictObject({ kind: z.literal("received"), sequence: z.int().positive() }),
   /** 单个上游请求的完整响应。供应商没有返回用量时不能把未知值当成零。 */

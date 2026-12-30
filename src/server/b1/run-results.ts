@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import type { FieldEvidence } from "@/domain/b1/chat";
+import type { ChatSource, FieldEvidence } from "@/domain/b1/chat";
 import { businessTimestamp } from "@/domain/b1/evidence";
 import { ShopError } from "@/server/shops/http";
 import { bindContextFile, digest, publish, readSource, type Run } from "./chat-store";
@@ -62,11 +62,12 @@ export function checkReceipt(
 export function citeSources(db: DatabaseSync, run: Run, ids: readonly string[]): string {
   const confirmed = new Set<string>();
   const invalid = new ShopError(403, "只能引用本轮已经读取的资料或可用的计算结果。");
-  const result = db.prepare("SELECT receipt FROM b1_run_results WHERE run=? AND id=?");
+  const result = db.prepare("SELECT operation,receipt FROM b1_run_results WHERE run=? AND id=?");
   const read = db.prepare("SELECT 1 FROM b1_workspace_turn_refs WHERE sessionId=? AND turnId=? AND item=?");
   for (const id of new Set(ids)) {
     const row = result.get(run.id, id);
     if (row) {
+      if (row.operation === "public_search") throw new ShopError(422, "检索清单仅供查找来源，请引用本轮已读取网页的 resultId。");
       const checked = checkReceipt(db, run, String(row.receipt));
       if (checked.resultId !== id || checked.status === "unavailable") throw invalid;
       for (const file of checked.ids) confirmed.add(file);
@@ -90,11 +91,14 @@ export function citeSources(db: DatabaseSync, run: Run, ids: readonly string[]):
 }
 
 /** 将目录查询转换为有限的模型回执，逐项复核实际可见版本，排除预览链接和内部来源。 */
-export function searchResult(db: DatabaseSync, run: Run, ids: readonly string[]): string {
+export function searchResult(db: DatabaseSync, run: Run, ids: readonly string[], query: string): string {
   const sourceRefs = [], items = [];
+  const titleMatch = db.prepare("SELECT 1 WHERE instr(lower(?),lower(?))>0");
   for (const id of ids.slice(0, 10)) {
     const { title, version, kind, mime, size } = readFileMeta(db, run, id);
-    bindContextFile(db, run, id, version);
+    // 笔记也可按正文或语义命中。标题不足以解释命中时，检索本身已透露与内容有关的信息。
+    const fromContent = kind === "note" && !titleMatch.get(title, query);
+    bindContextFile(db, run, id, version, fromContent ? "content" : "catalog");
     sourceRefs.push({ fileId: id, version });
     items.push({ id, title, version, kind, mime, size });
     const prior = readSource(db, run, id);
@@ -113,7 +117,8 @@ export function searchResult(db: DatabaseSync, run: Run, ids: readonly string[])
 
 /** 原子提交页签、读取事实、结果、现场证据与可见摘要。原文片段和文件目录只在运行期间暂存。 */
 export function saveResult(
-  db: DatabaseSync, run: Run, operation: string, name: string, parameters: object, material: Material, evidence?: FieldEvidence,
+  db: DatabaseSync, run: Run, operation: string, name: string, parameters: object,
+  material: Material & Pick<ChatSource, "publicLinks">, evidence?: FieldEvidence,
 ): string {
   const { result, files, sheets } = material;
   const { summary, limitations, truncated, details } = result;
@@ -125,7 +130,8 @@ export function saveResult(
   for (const ref of files) {
     verifyFile(db, run, ref);
     const item = readFileMeta(db, run, ref.fileId);
-    bindContextFile(db, run, item.id, item.version);
+    // 即使未达到“可引用正文”的标准，页签名、行数及解析缺口也取自原件。
+    bindContextFile(db, run, item.id, item.version, "content");
     fileName = item.title;
     if (read) db.prepare("INSERT OR IGNORE INTO b1_workspace_turn_refs(sessionId,turnId,item) VALUES(?,?,?)")
       .run(run.session, run.turn_id, item.id);
@@ -141,12 +147,15 @@ export function saveResult(
     if (page.datasetId) db.prepare("INSERT INTO b1_run_datasets(id,run,file_id,version,sheet) VALUES(?,?,?,?,?)")
       .run(page.datasetId, run.id, file.fileId, file.version, page.sheet);
   }
-  const sourceRefs = files.length || !persistent ? files : evidence ? [{ evidenceId: resultId }] :
+  const sourceRefs = files.length || !persistent ? files : evidence || material.publicLinks ? [{ evidenceId: resultId }] :
     [{ snapshot: digest(run.id + "-" + run.attempt), asOf: businessTimestamp(run.as_of) }];
   const text = JSON.stringify({ ...result, sourceRefs, resultId });
   if (resultId) {
     // 商业地点的评分、人均与营业时间只允许当轮查阅。持久化结果与历史共用同一份受限投影。
-    const archived = evidence?.kind === "map" && evidence.details
+    // 网页和检索清单仅作核实线索，业务存档保留访问日期和来源，不把外部正文写入报表。
+    const archived = material.publicLinks
+      ? JSON.stringify({ ...result, data: { links: material.publicLinks }, sourceRefs, resultId })
+      : evidence?.kind === "map" && evidence.details
       ? JSON.stringify({ ...result, data: { ...result.data, details: evidence.details }, sourceRefs, resultId }) : text;
     db.prepare("INSERT INTO b1_run_results(id,run,operation,revision,parameters,receipt) VALUES(?,?,?,?,?,?)")
       .run(resultId, run.id, operation, analysisRevision, JSON.stringify(parameters), archived);
@@ -159,7 +168,8 @@ export function saveResult(
       publish(db, run, { type: "evidence", text: summary, evidence });
     }
     publish(db, run, { type: "source", source: {
-      id: resultId, resultId, name, summary: summary.slice(0, 300), stage: result.status === "unavailable" ? "searched" : "read",
+      id: resultId, resultId, name, summary: summary.slice(0, 300), publicLinks: material.publicLinks,
+      stage: result.status === "unavailable" || operation === "public_search" ? "searched" : "read",
       fileId: file?.fileId, version: file?.version, sheet: file?.sheet, fileName, metric: result.metric, details, limitations, truncated,
     } });
   }

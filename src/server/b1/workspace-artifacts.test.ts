@@ -2,6 +2,7 @@
 /** B1 资料版本与共享报告。用独立门店库、业务受理和真实 HTTP 路由核对退役前后的授权范围。 */
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import sharp from "sharp";
 import ExcelJS from "exceljs";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { GET, PATCH, POST } from "@/app/api/merchant/shops/[id]/diagnosis/workspace/route";
@@ -12,6 +13,7 @@ import { fieldOwner as owner, fieldShop, finishField, startField } from "@/test/
 import { transaction } from "./history-store";
 import { deleteHistory } from "./history";
 import { purgeWorkspaceSession } from "./workspace-purge";
+import { runAnalysis } from "./run-analysis";
 import { insertWorkspaceItem, listWorkspace, runFiles, saveWorkspaceUpload, searchWorkspaceForAgent, workspaceSchema } from "./workspace-store";
 
 vi.mock("@/server/merchant-context",
@@ -349,5 +351,99 @@ it("旧库没有全部资料表时只清理指定会话留下的草稿关联",
       purgeWorkspaceSession(db, owner, shop, "first");
       expect(db.prepare("SELECT sessionId FROM b1_workspace_drafts").all()).toEqual([{ sessionId: "other" }]);
     } finally { db.close(); }
+  },
+);
+
+it.each(["浏览", "上传"])("新店没有任何会话表时可直接%s资料并在首问中检索",
+  /** 独立门店库不预先建表，检查首次请求的初始化顺序和作用域。 */
+  async (operation: string): Promise<void> => {
+    withShopDb(
+      /** 新门店尚未发起经营诊断。 */
+      (db: DatabaseSync): void => {
+        expect(db.prepare("SELECT name FROM sqlite_schema WHERE name IN ('b1_runs','b1_analysis_sources')").all()).toEqual([]);
+      },
+    );
+    const draftId = randomUUID();
+    if (operation === "浏览") expect(listWorkspace(owner, shop, { draftId }, "all", "清单")).toEqual([]);
+    const response = await stage(draftId, "清单.txt");
+    expect(response.status).toBe(201);
+    const { item }: { item: WorkspaceItem } = await response.json();
+    expect(listWorkspace(owner, shop, { draftId }, "session", "清单")).toMatchObject([{ id: item.id }]);
+    const job = startField(shop, { draftId, workspaceFileIds: [item.id] });
+    expect(searchWorkspaceForAgent(owner, shop, job.sessionId, "清单")).toMatchObject([{ id: item.id }]);
+    finishField(job);
+  },
+);
+
+/** 通过真实计算登记和导出生成同一轮的 PNG、XLSX，完成前任何一份都不能保存到本店。 */
+async function generatedFiles(fileIds: string[], draftId?: string): Promise<{ sessionId: string; chart: string; workbook: string }> {
+  const job = startField(shop, { workspaceFileIds: fileIds, draftId });
+  const command = { callId: randomUUID(), digest: "e".repeat(64), fileIds, bytes: 150 };
+  if (fileIds.length) {
+    await runAnalysis(job.access, { ...command, action: { op: "start" } });
+    await runAnalysis(job.access, { ...command, action: { op: "finish", result: { ok: true, output: "已装载" } } });
+  }
+  /** 每个最终文件使用独立授权和收据。 */
+  async function deliver(title: string, raw: Buffer): Promise<string> {
+    const call = { ...command, callId: randomUUID(), fileIds: [] };
+    const response = await runAnalysis(job.access, { ...call, action: { op: "deliver", title } }, undefined, raw);
+    return (await response.json()).data.artifacts[0].id;
+  }
+  const book = new ExcelJS.Workbook();
+  book.addWorksheet("库存").addRows([["批次", "数量"], ["周一", 10], ["周二", 20]]);
+  const chart = await deliver("库存.png", await sharp({ create: { width: 10, height: 20, channels: 3, background: "blue" } }).png().toBuffer());
+  const workbook = await deliver("库存.xlsx", Buffer.from(await book.xlsx.writeBuffer()));
+  expect((await share({ sessionId: job.sessionId, id: chart })).status).toBe(404);
+  finishField(job);
+  return { sessionId: job.sessionId, chart, workbook };
+}
+
+it("无文件依赖的成果保存到本店后删除原会话，只有显式保存的版本仍可下载",
+  /** 对照会话删除前后的同一原件字节、资料列表及未保存的同轮工作簿。 */
+  async (): Promise<void> => {
+    const { sessionId, chart, workbook } = await generatedFiles([]);
+    const response = await share({ sessionId, id: chart });
+    expect(response.status).toBe(200);
+    const { item } = await response.json();
+    const before = await GET(new Request(base + item.downloadUrl), context());
+    expect(before.status).toBe(200);
+    await deleteHistory(owner, shop, sessionId);
+    expect(listWorkspace(owner, shop, {}, "shop")).toMatchObject([{ id: chart, scope: "shop" }]);
+    const after = await GET(new Request(base + item.downloadUrl), context());
+    expect(after.status).toBe(200);
+    expect(Buffer.from(await after.arrayBuffer()).equals(Buffer.from(await before.arrayBuffer()))).toBe(true);
+    expect((await GET(new Request(base + "?id=" + workbook), context())).status).toBe(404);
+  },
+);
+
+it("删除原会话只保留已发布成果所需的私有来源，来源撤销后原成果与后续派生件一起失效",
+  /** 私有原件仍受控，不能借门店成果直接取得。新会话仅可复用已保存版本。 */
+  async (): Promise<void> => {
+    const draftId = randomUUID();
+    const { item: input } = await (await stage(draftId, "进货.txt")).json();
+    const first = await generatedFiles([input.id], draftId);
+    expect((await share({ sessionId: first.sessionId, id: first.workbook })).status).toBe(200);
+    await deleteHistory(owner, shop, first.sessionId);
+    const [saved] = listWorkspace(owner, shop, {}, "shop");
+    expect(saved).toMatchObject({ id: first.workbook, sourceIds: [] });
+    expect((await GET(new Request(base + saved.downloadUrl), context())).status).toBe(200);
+    expect((await GET(new Request(base + "?id=" + input.id + "&via=" + saved.id), context())).status).toBe(404);
+    expect((await share({ id: input.id, sessionId: first.sessionId })).status).toBe(404);
+    const next = await generatedFiles([saved.id]);
+    expect(searchWorkspaceForAgent(owner, shop, next.sessionId, "进货")).toHaveLength(0);
+    expect((await share({ sessionId: next.sessionId, id: next.chart })).status).toBe(200);
+    await deleteHistory(owner, shop, next.sessionId);
+    expect(listWorkspace(owner, shop, {}, "shop")).toHaveLength(2);
+    withShopDb(
+      /** 凭不可变编号撤销原件，依赖边不得因外键级联消失。 */
+      (db: DatabaseSync): void => {
+        const removed = db.prepare("DELETE FROM b1_workspace_items WHERE id=? AND scope='session' AND sessionId IS NULL").run(input.id);
+        expect(removed.changes).toBe(1);
+      },
+    );
+    expect(listWorkspace(owner, shop, {}, "shop")).toHaveLength(0);
+    for (const id of [first.workbook, next.chart]) {
+      expect((await GET(new Request(base + "?id=" + id + "&format=download"), context())).status).toBe(404);
+    }
   },
 );

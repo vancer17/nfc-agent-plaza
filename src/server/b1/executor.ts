@@ -3,6 +3,9 @@
  * 服务身份、运行票据、单轮工具授权和模型凭据分别用于各自的连接。
  */
 import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -15,6 +18,7 @@ import {
 } from "../../domain/b1/execution.ts";
 import { MissingAnswerError, type ToolReply } from "./app-server-protocol.ts";
 import { ImageInputError, isUserInputTool, ProviderError, runAppServer } from "./app-server.ts";
+import { analysisTool, analyzeFiles } from "./analysis-worker.ts";
 import { generateChatCopy } from "./chat-copy-worker.ts";
 
 /** 仅包含执行服务所需的已校验配置。 */
@@ -187,6 +191,7 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
   }
   const heartbeat = renew();
   let terminal: RunReport;
+  let directory: string | undefined;
   let preparing = Boolean(job.images);
   try {
     const prepared = await prepareInput(config, job, signal);
@@ -201,8 +206,24 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
       if (!description) throw new Error("经营工具缺少说明");
       tools.push({ name, description, inputSchema });
     }
+    const canRead = tools.some(
+      /** 沿用业务目录授予的原件读取权限。 */
+      (tool: { name: string }): boolean => tool.name === "open_workspace_file",
+    );
+    // 每次运行从空目录开始。跨店只开放离线计算，不注册任何资料装载和交付权限。
+    directory = await mkdtemp(join(tmpdir(), "b1-work-"));
+    const workspace = { input: join(directory, "input"), work: join(directory, "work") };
+    await mkdir(workspace.input);
+    await mkdir(workspace.work);
+    if (canRead) tools.push(analysisTool);
     const text = await runAppServer({
+      workspace,
+      /** 原生运行事件仅登记工具种类和标识，不上传程序、路径和标准输出。 */
+      async activity(callId: string, operation: "exec_command" | "view_image"): Promise<void> {
+        await report({ kind: "activity", callId, operation }, signal);
+      },
       binary: config.binary, model: config.model, baseUrl: config.baseUrl, apiKey: config.apiKey,
+      native: job.native && { ...job.native, root: config.threadDir },
       instructions: job.instructions, prompt: prepared.prompt, images: prepared.images, tools, signal,
       /** 按实际请求体逐包复查授权，停止或失租时不能继续外发。 */
       beforeSend: async (packet: { sequence: number; bodyBytes: number; imageBytes: number }): Promise<void> => {
@@ -230,6 +251,10 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
       call: async (callId: string, name: string, args: unknown): Promise<ToolReply> => {
         const input = z.record(z.string(), z.unknown()).safeParse(args);
         if (!input.success) return { success: false, text: "请使用对象形式的工具参数。" };
+        if (name === analysisTool.name) {
+          if (!canRead) return { success: false, text: "跨店计算不开放原件。" };
+          return { ...await analyzeFiles(config, job.access, callId, input.data, signal, workspace), resourceHint: control.resourceHint };
+        }
         let receipt: z.infer<typeof CallToolResultSchema>;
         try {
           receipt = CallToolResultSchema.parse(await client.callTool({
@@ -262,6 +287,7 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
   } finally {
     stop.abort();
     await heartbeat;
+    if (directory) await rm(directory, { force: true, recursive: true, maxRetries: 2 });
     await client.close();
     // 反向调用可能在中断的同时结束，等待已发送的回执完成有限重传后再确定终态。
     await Promise.allSettled([sending]);

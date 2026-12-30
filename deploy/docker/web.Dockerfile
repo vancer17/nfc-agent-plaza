@@ -15,6 +15,7 @@ FROM python:3.13-slim-bookworm AS runtime
 RUN apt-get update \
     && apt-get install --no-install-recommends -y \
         ca-certificates chromium curl ffmpeg fonts-noto-cjk tini tzdata \
+        libreoffice-writer-nogui libreoffice-impress-nogui libreoffice-calc-nogui python3-seccomp python3-olefile \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -38,7 +39,7 @@ COPY --from=builder /app/src/server/request.ts ./src/server/
 COPY --from=builder /app/src/server/b1/history-store.ts /app/src/server/b1/workspace-purge.ts /app/src/server/b1/workspace-storage.ts ./src/server/b1/
 # 多页资料由隔离的 Node 进程解析和统计，只携带固定查询入口、解析器和运行所需的契约。
 COPY --from=builder /app/src/domain/b1/workspace.ts ./src/domain/b1/
-COPY --from=builder /app/src/server/b1/dataset-worker.ts /app/src/server/b1/dataset-schema.ts /app/src/server/b1/dataset-parse.ts /app/src/server/b1/dataset-analysis.ts ./src/server/b1/
+COPY --from=builder /app/src/server/b1/dataset-worker.ts /app/src/server/b1/dataset-schema.ts /app/src/server/b1/dataset-parse.ts /app/src/server/b1/dataset-encoding.ts /app/src/server/b1/dataset-analysis.ts ./src/server/b1/
 COPY --from=builder /app/src/server/monitor/display.ts ./src/server/monitor/
 COPY --from=builder /app/src/server/a1/review-writing ./src/server/a1/review-writing
 COPY --from=builder /app/src/server/b2/review-reply ./src/server/b2/review-reply
