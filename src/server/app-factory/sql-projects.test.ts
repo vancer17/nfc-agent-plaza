@@ -123,12 +123,14 @@ it("只把操作列中的应用内完整路径呈现为可点击入口",
     const table = '<table><tr><th>\'/edit.sql?id=\' || id</th></tr><tr>' +
       '<td class="align-middle _col_取消">/cancel.sql?id&#x3D;12&amp;q=2</td>' +
       '<td class="_col_\'/edit.sql?id=\'_||_id">/edit.sql?id=12</td>' +
+      '<td class="_col_action">/view.sql?id=3</td>' +
       '<td class="_col_备注">/cancel.sql?id=12</td><td class="_col_详情">//outside.invalid/x.sql</td>' +
       '<td class="_col_查看">/other/secret.sql</td><td class="_col_操作">前缀 /foo.sql</td></tr></table>';
     const body = sqlDocument(table, "/index.sql", "/project", "");
     expect(body).toContain("<th>操作</th>");
     expect(body).toContain('<a href="/project/cancel.sql?id=12&amp;q=2">取消</a>');
     expect(body).toContain('<a href="/project/edit.sql?id=12">打开</a>');
-    expect(body.match(/<a href=/g)).toHaveLength(2);
+    expect(body).toContain('<a href="/project/view.sql?id=3">打开</a>');
+    expect(body.match(/<a href=/g)).toHaveLength(3);
     expect(body).toContain('class="_col_备注">/cancel.sql?id=12</td>');
   });

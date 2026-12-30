@@ -59,8 +59,9 @@ function tableLink(column: string, text: string, current: string, prefix: string
   const match = /(?:^|\s)_col_(\S+)(?:\s|$)/.exec(column);
   if (!match || !/^\/[a-zA-Z][\w-]*\.sql(?:\?[^\s"'<>]*)?$/.test(text)) return null;
   const name = match[1];
+  const action = /^(?:actions?|links?|url|view|details?|edit|manage|update|open)(?:_url|_link)?$/i.test(name);
   const label = /^(?:操作|链接|入口|详情|查看|编辑|修改|取消|处理|管理|更新|确认|打开)(?:详情|记录|预约)?$/.test(name)
-    ? name : null;
+    ? name : action ? "打开" : null;
   // 未起列别名时，SQLPage 将路径拼接表达式作为表头，要求路径与该表达式的常量前缀一致。
   const source = /^'(\/[a-zA-Z][\w-]*\.sql\?\w+=)'_*\|\|_*[\w.]+$/.exec(name);
   if (!label && !(source && text.startsWith(source[1]))) return null;
