@@ -5,7 +5,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { lstat, mkdtemp, realpath, rm, stat } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -81,10 +81,39 @@ const requestSchema = z.object({
   reasoning: z.strictObject({ summary: z.literal("auto") }).optional(), include: z.array(z.literal("reasoning.encrypted_content")).optional(),
 });
 
+// 原生压缩可替换整段对话和工具记录。验证协议和能力边界，不在代理中重建或截取历史。
+const nativeMessage = z.strictObject({
+  type: z.literal("message"), role: z.enum(["developer", "user"]), id: z.string().optional(), content: z.array(text),
+});
+const nativeRequest = requestSchema.extend({
+  input: z.array(z.union([nativeMessage, continuation])).nonempty(),
+  tools: z.array(z.object({ type: z.string(), name: z.string().optional() })),
+});
+
+/** 仅将本轮许可且已注册的业务工具暴露给模型。原生压缩没有工具，沿用空目录。 */
+function nativeBody(raw: unknown, options: AppServerTurn): ReturnType<typeof providerBody> {
+  const packet = nativeRequest.safeParse(raw);
+  if (!packet.success || packet.data.model !== options.model || options.images?.length) throw new ProviderError("context_changed");
+  const registered = new Set<string>();
+  for (const item of packet.data.tools) if (item.type === "function" && item.name) registered.add(item.name);
+  const tools = [];
+  if (packet.data.tools.length) {
+    for (const tool of options.tools) {
+      if (!registered.has(tool.name)) throw new ProviderError("context_changed");
+      tools.push({ type: "function", name: tool.name, description: tool.description, parameters: tool.inputSchema, strict: false });
+    }
+  }
+  const body = JSON.stringify({ ...packet.data, tools, max_output_tokens: executionLimits.maxOutputTokens });
+  const bodyBytes = Buffer.byteLength(body);
+  if (bodyBytes > executionLimits.requestBytes) throw new ProviderError("payload_too_large");
+  return { body, bodyBytes, imageBytes: 0, completed: new Map<string, string>() };
+}
+
 /** 逐包核对受信的图文清单及续答工具，剔除本地元数据后按实际序列化结果计量。 */
 export function providerBody(
   raw: unknown, options: AppServerTurn, previous?: ReadonlyMap<string, string>,
 ): { body: string; imageBytes: number; bodyBytes: number; completed: ReadonlyMap<string, string> } {
+  if (options.native) return nativeBody(raw, options);
   const parsed = requestSchema.safeParse(raw);
   const expected = options.images ?? [];
   if (!parsed.success) {
@@ -162,7 +191,7 @@ async function readPacket(request: IncomingMessage, budget: number): Promise<unk
   catch { throw new Error("模型请求格式无效"); }
 }
 
-const frameSchema = z.object({ type: z.string(), response: z.unknown().optional() });
+const frameSchema = z.object({ type: z.string(), item: z.unknown().optional(), response: z.unknown().optional() });
 const responseMeta = z.object({
   id: z.string().min(1), status: z.string(), usage: z.unknown().optional(),
   incomplete_details: z.object({ reason: z.string() }).nullish(),
@@ -180,9 +209,20 @@ function parseFrame(frame: string): z.infer<typeof frameSchema> | undefined {
   catch { throw new ProviderError("upstream_interrupted"); }
 }
 
+const responseItem = z.object({ type: z.string(), name: z.string().optional() });
+
+/** 持久线程带有原生内置工具。在模型输出进入 Codex 前拒绝非本轮工具及其他行动项。 */
+function checkAction(raw: unknown, allowed: ReadonlySet<string>): void {
+  const item = responseItem.safeParse(raw).data;
+  if (item?.type === "message" || item?.type === "reasoning") return;
+  if (item?.type === "function_call" && item.name && (allowed.has(item.name) || isUserInputTool(item.name))) return;
+  throw new ProviderError("context_changed");
+}
+
 /** 按原始字节限制单包响应，完整帧逐个流向本机。结算以提供方终帧为准，缺失时保留待核对的预留。 */
 export async function* responseFrames(
   body: ReadableStream<Uint8Array>, sequence: number, settled: AppServerOptions["settled"], signal: AbortSignal,
+  allowed?: ReadonlySet<string>,
 ): AsyncGenerator<string, void> {
   const reader = body.getReader(), decoder = new TextDecoder("utf-8", { fatal: true });
   const boundary = /\r?\n\r?\n/g;
@@ -202,6 +242,13 @@ export async function* responseFrames(
         pending = "";
         offset = boundary.lastIndex;
         const event = parseFrame(frame);
+        if (allowed && event) {
+          if (event.item !== undefined) checkAction(event.item, allowed);
+          if (event.response !== undefined) {
+            const output = z.object({ output: z.array(z.unknown()) }).safeParse(event.response).data;
+            for (const item of output?.output ?? []) checkAction(item, allowed);
+          }
+        }
         if (event?.type === "response.created") {
           const start = responseMeta.safeParse(event.response);
           if (id || !start.success) throw new ProviderError("upstream_interrupted");
@@ -247,7 +294,7 @@ export async function checkSandboxDirectory(directory: string): Promise<void> {
 }
 
 /** 在独立文件与网络命名空间启动唯一的 stdio 子进程，内部回环只连本轮 Unix 套接字。 */
-export function launchAppServer(binary: string, socket: string): ChildProcessWithoutNullStreams {
+export function launchAppServer(binary: string, socket: string, home?: string): ChildProcessWithoutNullStreams {
   return spawn("/usr/bin/bwrap", [
     "--unshare-all", "--die-with-parent", "--new-session",
     // 原生程序只需通过 readlink 定位自身。沙箱仅提供固定路径，不挂载 procfs 或暴露父进程信息。
@@ -256,17 +303,32 @@ export function launchAppServer(binary: string, socket: string): ChildProcessWit
     "--ro-bind-try", "/usr/lib64", "/usr/lib64", "--symlink", "usr/lib64", "/lib64",
     "--ro-bind", "/bin/sh", "/bin/sh", "--ro-bind", "/usr/bin/systemd-socket-activate", "/bin/listen",
     "--ro-bind", binary, "/bin/codex", "--ro-bind", socket, "/provider.sock",
-    "--dir", "/home/runner/.codex", "--dir", "/work", "--chdir", "/work",
+    ...(home ? ["--bind", home] : ["--dir"]), "/home/runner/.codex", "--dir", "/work", "--chdir", "/work",
     "--", "/bin/sh", "-ec",
     '/bin/listen -l 127.0.0.1:8080 /usr/lib/systemd/systemd-socket-proxyd /provider.sock </dev/null >&2 & exec /bin/codex app-server --listen stdio:// "$@"',
     "b1", "-c", 'model_provider="plaza"',
     "-c", 'model_providers.plaza={name="plaza",base_url="http://127.0.0.1:8080/v1",wire_api="responses",request_max_retries=0,stream_max_retries=0}',
     "-c", 'approval_policy="never"', "-c", 'sandbox_mode="read-only"',
+    ...(home ? ["-c", "model_auto_compact_token_limit=45000", "-c", "features.memories=false", "-c", "features.multi_agent=false"] : []),
     "-c", 'web_search="disabled"', "-c", "analytics.enabled=false", "-c", "check_for_update_on_startup=false",
   ], {
     env: { NODE_ENV: "production", PATH: "/bin", HOME: "/home/runner", CODEX_HOME: "/home/runner/.codex", LANG: "C.UTF-8" },
     timeout: executionLimits.lifetimeMs, killSignal: "SIGKILL",
   });
+}
+
+/** 只复制上次已提交的完整原生状态。独占新目录，崩溃或失租的写入永远不能污染已提交副本。 */
+async function threadHome(target: NonNullable<AppServerTurn["native"]>): Promise<string> {
+  const home = join(target.root, z.uuid().parse(target.key));
+  try {
+    await mkdir(target.root, { recursive: true, mode: 0o700 });
+    await mkdir(home, { mode: 0o700 });
+    if (target.resume) {
+      const source = join(target.root, z.uuid().parse(target.resume.key));
+      await cp(source, home, { recursive: true, verbatimSymlinks: true });
+    }
+    return home;
+  } catch { throw new ProviderError("context_changed"); }
 }
 
 /** 运行一次隔离的经营诊断。启动回执落库前阻止模型访问，只有终态确认且清理完成才交付纯文本。 */
@@ -285,6 +347,8 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
   const signal = AbortSignal.any([options.signal, stop.signal, AbortSignal.timeout(executionLimits.lifetimeMs)]);
   const ready = Promise.withResolvers<void>();
   const transfers = new Set<Promise<void>>();
+  const allowed = options.native ? new Set<string>() : undefined;
+  for (const tool of options.tools) allowed?.add(tool.name);
   let sequence = 0;
   let previous: ReadonlyMap<string, string> | undefined;
 
@@ -323,7 +387,7 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
       try {
         upstreamSignal.throwIfAborted();
         response.writeHead(200, { "Content-Type": "text/event-stream" });
-        for await (const frame of responseFrames(upstream.body, sequence, options.settled, upstreamSignal)) {
+        for await (const frame of responseFrames(upstream.body, sequence, options.settled, upstreamSignal, allowed)) {
           if (!response.write(frame)) await once(response, "drain", { signal: upstreamSignal });
         }
         response.end();
@@ -387,7 +451,7 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
       control.write(basename(dir));
       return await runTurn({ ...options, signal }, control, control, allowProvider);
     }
-    child = launchAppServer(endpoint.binary, socket);
+    child = launchAppServer(endpoint.binary, socket, options.native && await threadHome(options.native));
     child.on("error", brokenPipe);
     child.stdin.on("error", brokenPipe);
     child.stdout.on("error", brokenPipe);
@@ -396,7 +460,21 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
     const closed = Promise.withResolvers<void>();
     child.once("close", closed.resolve);
     exited = closed.promise;
-    return await runTurn({ ...options, signal }, child.stdin, child.stdout, allowProvider);
+    const answer = await runTurn({ ...options, signal }, child.stdin, child.stdout, allowProvider);
+    // 回合结束后交给 App Server 正常关闭原生存储，再允许 Web 发布下一轮恢复键。
+    if (options.native) {
+      child.stdin.end();
+      const grace = setTimeout(
+        /** 关闭失败则拒绝复用未确认的写入。 */
+        (): void => stop.abort(new ProviderError("context_changed")), 5000,
+      );
+      try {
+        await Promise.race([exited, once(signal, "abort")]);
+        signal.throwIfAborted();
+        if (child.exitCode !== 0) throw new ProviderError("context_changed");
+      } finally { clearTimeout(grace); }
+    }
+    return answer;
   } catch (error) {
     signal.throwIfAborted();
     throw error;

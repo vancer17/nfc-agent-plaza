@@ -78,6 +78,7 @@ function isMissing(error: unknown): boolean {
 
 /** 领取任务时回收失租或终结尝试的文件，包括异常退出遗留的临时库。不扫描业务资料目录。 */
 export async function cleanupSnapshots(): Promise<void> {
+  await cleanupNativeStates();
   const dir = join(shopDataRoot(), "b1-runs");
   let files: string[];
   try { files = await readdir(dir); }
@@ -98,4 +99,29 @@ export async function cleanupSnapshots(): Promise<void> {
     },
   );
   for (const file of expired) await rm(join(dir, file), { force: true, recursive: file.endsWith(".datasets") });
+}
+
+/** 先枚举目录再核对授权，避免与新领取并发时误删。丢失关联、删除会话和崩溃遗留都可重试清理。 */
+async function cleanupNativeStates(): Promise<void> {
+  const root = join(shopDataRoot(), "b1-threads");
+  let keys: string[];
+  try { keys = await readdir(root); }
+  catch (error) { if (isMissing(error)) return; throw error; }
+  if (!keys.length) return;
+  const expired = withShopDb(
+    /** 上一成功状态只读，当前尝试写入另一个新目录。事务提交前两者都必须保留。 */
+    (db: DatabaseSync): string[] => {
+      chatSchema(db);
+      const retained = db.prepare(`SELECT 1 FROM b1_native_states n JOIN b1_runs r ON n.run=r.id
+        WHERE n.storage=? AND (r.status IN ('running','stopping') OR EXISTS
+          (SELECT 1 FROM b1_session_context c WHERE c.run=r.id AND c.session=r.session))`);
+      const stale = [];
+      for (const key of keys) {
+        if (z.uuid().safeParse(key).success && !retained.get(key)) stale.push(key);
+        if (stale.length >= 32) break;
+      }
+      return stale;
+    },
+  );
+  for (const key of expired) await rm(join(root, key), { recursive: true, force: true, maxRetries: 2 });
 }

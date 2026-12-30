@@ -10,7 +10,7 @@ import { reserveGenerationIn } from "./private-inputs";
 import { executionInput } from "./chat-input";
 import { digest, expireRun, finish, publish, readRun, writeChat, type Run } from "./chat-store";
 import { currentImages, ProcessorChanged, recordPacket, requireDelivery } from "./run-images";
-import { checkContextFiles, previousContext } from "./run-materials";
+import { checkContextFiles, nativeTarget } from "./run-materials";
 import { cleanupSnapshots } from "./run-snapshot";
 import { pendingModel, recordProgress, resourceHint, runLimits, settleModel, startResources } from "./run-resources";
 
@@ -60,7 +60,7 @@ export function claimJob(): Job | null {
         return null;
       }
       let context;
-      try { context = executionInput(db, run, previousContext(db, run)); }
+      try { context = executionInput(db, run); }
       catch (error) {
         if (!(error instanceof ShopError)) throw error;
         finish(db, run, { status: "failed", code: "source_unavailable", text: error.message });
@@ -70,12 +70,16 @@ export function claimJob(): Job | null {
         finish(db, run, { status: "failed", code: "processor_changed", text: failureText.processor_changed });
         return null;
       }
+      const native = nativeTarget(db, run);
+      if (!native?.resume && db.prepare("SELECT 1 FROM b1_runs WHERE session=? AND id<>? LIMIT 1").get(run.session, run.id)) {
+        publish(db, run, { type: "progress", kind: "stage", text: "本轮从新上下文开始，原对话仍可查看。需要时请补充目标或重新选择资料。" });
+      }
       const ticket = randomBytes(32).toString("hex"), access = "run_" + randomBytes(32).toString("hex");
       const deadline = startResources(db, run, now);
       db.prepare(`UPDATE b1_runs SET status='running',attempt=attempt+1,ticket_hash=?,tool_hash=?,until_ms=?,deadline_ms=?
         WHERE id=?`).run(digest(ticket), digest(access), Math.min(now + runLimits.leaseMs, deadline), deadline, run.id);
       publish(db, run, { type: "progress", kind: "stage", text: "正在启动本轮经营诊断" });
-      return { ...context, runId: run.id, attempt: run.attempt + 1, ticket, access };
+      return { ...context, native, runId: run.id, attempt: run.attempt + 1, ticket, access };
     },
   );
 }

@@ -113,7 +113,7 @@ def _signature(spec: dict[str, Any], name: str, data: dict[str, Any]) -> str:
 
 def _prepare(state: Path, secrets: Path) -> None:
     """创建明确的可写卷并提示可选资源缺失，避免将空挂载误判为已安装。"""
-    folders = [state / name for name in ("runtime", "generated", "shop-data", "shop-data/monitor",
+    folders = [state / name for name in ("runtime", "generated", "shop-data", "shop-data/monitor", "shop-data/b1-threads",
                "a2-data", "models/monitor", "cache/web", "a2-occ", "a2-cutout",
                "lianjing/postgres", "lianjing/storage")]
     for folder in [state, *folders, secrets / "lianjing", secrets / "monitor/state", secrets / "monitor/devices"]:

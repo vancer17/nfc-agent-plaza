@@ -203,6 +203,7 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
     }
     const text = await runAppServer({
       binary: config.binary, model: config.model, baseUrl: config.baseUrl, apiKey: config.apiKey,
+      native: job.native && { ...job.native, root: config.threadDir },
       instructions: job.instructions, prompt: prepared.prompt, images: prepared.images, tools, signal,
       /** 按实际请求体逐包复查授权，停止或失租时不能继续外发。 */
       beforeSend: async (packet: { sequence: number; bodyBytes: number; imageBytes: number }): Promise<void> => {

@@ -49,6 +49,10 @@ export const imageResponseSchema = imageRefSchema.extend({
 
 /** Web 按当前授权组装任务。工具仅使用独立的工具凭证，不能持有执行票据。 */
 export const jobSchema = lease.extend({
+  /** 持久轮次各写独立目录，恢复目标只来自上一轮已提交且仍获授权的关联。 */
+  native: z.strictObject({
+    key: z.uuid(), resume: z.strictObject({ key: z.uuid(), threadId: z.string().min(1).max(160) }).optional(),
+  }).optional(),
   /** 绑定经营者提交时已核对的主模型接收方。 */
   processorId: z.string().regex(/^[0-9a-f]{64}$/),
   /** 任务不含图片内容，执行槽按代次另行领取。 */

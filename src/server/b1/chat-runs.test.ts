@@ -188,12 +188,12 @@ it("重复受理、断开恢复及重送回执只生成一次，终态提交立�
     expect(readdirSync(join(dir, "b1-runs"))).toEqual([]);
     const next = await accept({ ...question, sessionId: run.sessionId });
     expect(next.runId).not.toBe(run.runId);
-    expect(JSON.parse((await claim()).prompt)).toMatchObject({ 上次提问: question.message, 上次回答: done.text });
+    expect((await claim()).native?.resume?.threadId).toBe(started.thread);
   },
 );
 
 it("紧邻回答中的建议和自然提问可以接话，忽略反问换题不进入等待状态",
-  /** 按真实执行协议提交普通正文，确认只派发上一轮问答，历史展示不截断。 */
+  /** 按真实执行协议提交普通正文，确认只派发新的问题与恢复键，历史展示不截断。 */
   async (): Promise<void> => {
     const { sessionId } = await accept({ message: "给两条建议" });
     const first = await claim();
@@ -202,16 +202,19 @@ it("紧邻回答中的建议和自然提问可以接话，忽略反问换题不�
     await report(first, 2, { kind: "done", text: answer });
     await accept({ sessionId, message: "第二条怎么做？" });
     const second = await claim();
-    expect(JSON.parse(second.prompt)).toMatchObject({ 上次提问: "给两条建议", 上次回答: answer, 问题: "第二条怎么做？" });
+    expect(second.native?.resume).toEqual({ key: first.native?.key, threadId: started.thread });
+    expect(second.native?.key).not.toBe(first.native?.key);
+    expect(JSON.parse(second.prompt)).toMatchObject({ 问题: "第二条怎么做？" });
+    expect(second.prompt).not.toMatch(/上次回答|调整菜单|给两条建议/);
     await report(second, 1, started);
     const followup = "可以先错峰。\n" + "具体方案。".repeat(2400) + "现在晚市有几位店员？";
     await report(second, 2, { kind: "done", text: followup });
     expect(historyDetail(owner, shop, sessionId).turns.at(-1)?.answer).toBe(followup);
     await accept({ sessionId, message: "先看会员" });
     const third = await claim();
-    expect(JSON.parse(third.prompt)).toMatchObject({
-      上次提问: "第二条怎么做？", 上次回答: "可以先错峰。", 上次回答有省略: true, 问题: "先看会员",
-    });
+    expect(third.native?.resume).toEqual({ key: second.native?.key, threadId: started.thread });
+    expect(JSON.parse(third.prompt)).toMatchObject({ 问题: "先看会员" });
+    expect(third.prompt).not.toContain("可以先错峰");
     expect(third.prompt).not.toContain("调整菜单");
   },
 );
@@ -228,7 +231,9 @@ it("店主直接回复缺少的数字即可接着计算，聊天内容不成为�
     const message = "查了下，80 单。";
     await accept({ sessionId, message });
     const second = await claim();
-    expect(JSON.parse(second.prompt)).toMatchObject({ 上次提问: question, 上次回答: followup, 问题: message });
+    expect(second.native?.resume?.key).toBe(first.native?.key);
+    expect(JSON.parse(second.prompt)).toMatchObject({ 问题: message });
+    expect(second.prompt).not.toContain(followup);
     await report(second, 1, started);
     const computed = await tool(second.access, "calculate_metrics", {
       unit: "元/单", calculation: { operation: "divide", numerator: 12000, denominator: 80 },
@@ -277,7 +282,7 @@ it.each(["领取前", "外发前"])("来源在第三轮%s更正时，第二轮�
     await report(first, 2, { kind: "done", text: "这份说明有晚市安排。" });
     await accept({ sessionId, message: "展开说说" });
     const second = await claim();
-    expect(second.prompt).toContain("这份说明有晚市安排");
+    expect(second.native?.resume?.key).toBe(first.native?.key);
     await report(second, 1, started);
     await report(second, 2, { kind: "done", text: "旧资料衍生结论。" });
     await accept({ sessionId, message: "再说说" });
@@ -285,12 +290,13 @@ it.each(["领取前", "外发前"])("来源在第三轮%s更正时，第二轮�
     if (when === "领取前") seedNote(revision);
     const third = await claim();
     if (when === "领取前") {
+      expect(third.native?.resume).toBeUndefined();
       expect(third.prompt).not.toMatch(/旧资料衍生结论|展开说说/);
       await report(third, 1, started);
       await report(third, 2, done);
       expect(historyDetail(owner, shop, sessionId).status).toBe("done");
     } else {
-      expect(third.prompt).toContain("旧资料衍生结论");
+      expect(third.native?.resume?.key).toBe(second.native?.key);
       await report(third, 1, started);
       seedNote(revision);
       await report(third, 2, { kind: "sending", sequence: 1, bodyBytes: 100, imageBytes: 0, images: [] });
@@ -971,9 +977,8 @@ it("仅附件通过真实 MCP 核对第二页取消率，复用同轮结果并�
     const fresh = await claim();
     expect(fresh.prompt).not.toContain(resultId);
     expect(fresh.prompt).not.toContain(datasetId);
-    expect(JSON.parse(fresh.prompt)).toMatchObject({ 上次回答: answer, 上次核对的工作表: [
-      { id: file.id, version: 1, title: "预约.xlsx", sheet: "预约明细" },
-    ] });
+    expect(fresh.native?.resume?.threadId).toBe(started.thread);
+    expect(fresh.prompt).not.toMatch(/上次回答|上次核对的工作表/);
     await report(fresh, 1, started);
     expect(await tool(fresh.access, "describe_dataset", { datasetId })).toContain("本轮已打开");
     expect(await tool(fresh.access, "cite_sources", { ids: [resultId] })).toContain("只能引用");
