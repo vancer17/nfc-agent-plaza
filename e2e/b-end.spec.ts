@@ -1241,36 +1241,86 @@ test("碰卡 AI 店长的商家预览、发布、独立顾客入口和停用",
     const { shop: draft }: { shop: ShopConfig } = await created.json();
     const id = draft.merchant.id;
     test.info().annotations.push({ type: "createdShop", description: id });
-    const shop = await saveStore(page, { ...draft, status: "active", enabledApps: ["a1", "a2", "a3"], items: [
-      { id: "workshop", merchantId: id, name: "版画体验", type: "custom", typeLabel: "课程", description: "内部打标信息" },
-    ] });
+    const shop = await saveStore(page, {
+      ...draft, status: "active", enabledApps: ["a1", "a2", "a3"],
+      merchant: { ...draft.merchant, description: "手工版画与作品展览", address: "向日路 8 号", businessHours: "每日 10:00–18:00" },
+      items: [{
+        id: "workshop", merchantId: id, name: "版画体验", type: "custom", typeLabel: "课程", description: "内部打标信息",
+        publicDescription: "体验包含材料", price: { kind: "fixed", fen: 3950, unit: "人" },
+      }],
+    });
     let visits = 0;
     page.on("request", /** 预览期间禁止产生真实访问。 */ request => {
       if (request.method() === "POST" && request.url().includes("/api/shop-visits/")) visits++;
     });
     await page.goto("/agents/tap-manager?shop=" + id);
-    await page.getByLabel("经营内容").fill("手工版画与作品展览");
-    await page.getByRole("button", { name: "项目与价格" }).click();
-    await page.getByRole("button", { name: "编辑说明与价格 · 版画体验" }).click();
-    const drawer = page.getByRole("dialog", { name: "版画体验" });
-    await drawer.getByLabel("报价方式").selectOption("fixed");
-    await drawer.getByLabel("金额（元）").fill("39.50");
-    await drawer.getByLabel("计价单位").fill("人");
-    await drawer.getByRole("button", { name: "加入接待草稿" }).click();
+    const config = page.getByRole("group", { name: "接待配置" });
+    const hero = page.getByRole("complementary", { name: "小禾接待" });
+    /** 两栏都从同一行开始并在同一行结束，切换栏目和增加问答时仍然对齐。 */
+    async function checkCards(): Promise<void> {
+      const [left, right] = await Promise.all([config.boundingBox(), hero.boundingBox()]);
+      if (!left || !right) throw new Error("接待配置与预览卡片应同时可见");
+      expect(left.x + left.width).toBeLessThan(right.x);
+      expect(left.y).toBe(right.y);
+      expect(left.height).toBe(right.height);
+    }
+    const intro = config.getByLabel("经营内容");
+    await expect(intro).toHaveValue(shop.merchant.description);
+    await expect(config.getByRole("checkbox")).toHaveCount(0);
+    await expect(config.getByRole("button", { name: "项目与价格" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "发布并开通" })).toBeEnabled();
+    await checkCards();
+    await intro.fill("本周开放版画体验");
+    await config.getByRole("button", { name: "恢复沿用" }).click();
+    await expect(intro).toHaveValue(shop.merchant.description);
+    await intro.fill("临时介绍");
+    await intro.clear();
+    await intro.blur();
+    await expect(intro).toHaveValue(shop.merchant.description);
+    await expect(page.getByRole("button", { name: "保存草稿" })).toBeDisabled();
+    await config.getByRole("button", { name: "添加问答" }).click();
+    const dialog = page.getByRole("dialog", { name: "添加问答" });
+    await dialog.getByLabel("顾客的问题").fill("可以停车吗？");
+    await dialog.getByLabel("小禾的回答").fill("正门左侧有停车场。");
+    await dialog.getByRole("button", { name: "完成" }).click();
+    await expect(config.getByRole("button", { name: "可以停车吗？" })).toBeVisible();
+    await checkCards();
+    await hero.getByLabel("预览点位").selectOption("");
     await page.getByRole("button", { name: "点位指引" }).click();
+    await expect(config.getByText(/线上门店没有实体位置/)).toBeVisible();
+    await checkCards();
     await page.getByLabel("选择点位").selectOption(shop.cards[0].pointId);
     await page.getByLabel(/专属说明/).fill("按指示牌左转");
+    await checkCards();
+    await page.getByRole("button", { name: "接待资料" }).click();
+    await expect(hero.getByLabel("预览点位")).toHaveValue(shop.cards[0].pointId);
     await page.getByRole("button", { name: "预览接待" }).click();
     const preview = page.getByRole("dialog", { name: "预览小禾接待" });
     await preview.getByRole("button", { name: "打字聊" }).click();
     await preview.getByRole("button", { name: "门店资料" }).click();
     await expect(preview).toContainText("按指示牌左转");
+    await expect(preview).toContainText(shop.merchant.description);
+    await expect(preview).toContainText(shop.merchant.address);
+    await expect(preview).toContainText(shop.merchant.businessHours);
+    await expect(preview).toContainText("可以停车吗？");
+    await expect(preview).toContainText("体验包含材料");
+    await expect(preview).toContainText("39.5 元 / 人");
     await expect(preview).not.toContainText("内部打标信息");
     await preview.getByRole("button", { name: "关闭面板" }).click();
     await preview.getByRole("button", { name: "关闭预览" }).click();
     expect(visits).toBe(0);
     await page.getByRole("button", { name: "发布并开通" }).click();
     await expect(page.getByText("接待中", { exact: true })).toBeVisible();
+    await checkCards();
+    await page.setViewportSize({ width: 390, height: 844 });
+    const [mobileForm, mobileCard, greeting, picker] = await Promise.all([
+      config.boundingBox(), hero.boundingBox(),
+      hero.getByRole("heading", { name: "你好呀，我是小禾" }).boundingBox(), hero.getByLabel("预览点位").boundingBox(),
+    ]);
+    if (!mobileForm || !mobileCard || !greeting || !picker) throw new Error("移动端应保留形象、预览点位和接待配置");
+    expect(mobileCard.y + mobileCard.height).toBeLessThan(mobileForm.y);
+    expect(greeting.x + greeting.width).toBeLessThan(picker.x);
+    expect(mobileCard.x + mobileCard.width).toBeLessThanOrEqual(390);
     const guest = await browser.newContext({ baseURL, viewport: { width: 390, height: 844 } });
     try {
       const customer = await guest.newPage();
