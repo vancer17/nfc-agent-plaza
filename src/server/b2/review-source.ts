@@ -116,10 +116,20 @@ export function asReview(
 export interface B2ImportResult { added: number; duplicates: number; feedbackId?: string; importId?: string; }
 
 /** 同平台、原评编号相同但仅一侧有分店编号时，商家须先核对归属。两个明确不同的分店不合并。 */
-export function suspectedReviews(db: DatabaseSync, owner: string, shopId: string, rows: B2ImportRow[]): Set<B2ImportRow> {
+export function suspectedReviews(
+  db: DatabaseSync, owner: string, shopId: string, rows: B2ImportRow[], mixedRefs?: ReadonlySet<string>,
+): Set<B2ImportRow> {
   const suspected = new Set<B2ImportRow>();
   const ids = new Set<string>();
-  for (const row of rows) if (row.platformReviewId) ids.add(row.platformReviewId);
+  const withBranch = new Set<string>(), withoutBranch = new Set<string>();
+  // 表内行号和平台别名可能不同，链接也可能补出评价编号。按最终平台和原评编号核对整组。
+  for (const row of rows) {
+    if (!row.platformReviewId) continue;
+    ids.add(row.platformReviewId);
+    const key = row.platform + "/" + row.platformReviewId;
+    if (row.platformShopId) withBranch.add(key);
+    if (!row.platformShopId || (row.rowKey && mixedRefs?.has(row.rowKey))) withoutBranch.add(key);
+  }
   if (!ids.size) return suspected;
   const existing = db.prepare(`SELECT json_extract(payload,'$.platform') AS platform,
     json_extract(payload,'$.platformReviewId') AS reviewId,json_extract(payload,'$.platformShopId') AS branch
@@ -134,9 +144,11 @@ export function suspectedReviews(db: DatabaseSync, owner: string, shopId: string
   }
   for (const row of rows) {
     if (!row.platformReviewId) continue;
-    const stores = branches.get(row.platform + "/" + row.platformReviewId);
+    const key = row.platform + "/" + row.platformReviewId;
+    const stores = branches.get(key);
     const branch = row.platformShopId ?? "";
-    if (stores && !stores.has(branch) && (!branch || stores.has(""))) suspected.add(row);
+    const mixed = withBranch.has(key) && withoutBranch.has(key);
+    if (mixed || (stores && !stores.has(branch) && (!branch || stores.has("")))) suspected.add(row);
   }
   return suspected;
 }

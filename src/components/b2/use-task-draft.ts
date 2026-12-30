@@ -41,16 +41,27 @@ interface DraftSync {
   readLatest: () => Promise<void>;
 }
 
-/** 同一任务刷新后只恢复本标签页的暂存，版本变化或已做决定时必须先核对。 */
-function restore(key: string, task: B2Task): DraftState {
-  const clean = { task, edit: null };
+/** 列表和详情只读取本标签页可识别的手稿，浏览器禁用存储时保留内存中的编辑状态。 */
+function storedEdit(task: B2Task): DraftState["edit"] {
   try {
-    const stored = bufferSchema.safeParse(JSON.parse(sessionStorage.getItem(key) || "null"));
-    if (!stored.success || stored.data.value.trim() === task.draft) return clean;
-    const edit = stored.data;
-    const changed = task.decision || task.manuallyRepliedAt || edit.base !== task.draft || edit.revision !== task.revision;
-    return { task, edit, pause: changed ? "conflict" : edit.paused ? "retry" : undefined };
-  } catch { return clean; }
+    const value = sessionStorage.getItem("b2:unsaved-draft:" + task.id);
+    return value ? bufferSchema.safeParse(JSON.parse(value)).data ?? null : null;
+  } catch { return null; }
+}
+
+/** 列表也核对未打开任务的暂存。切换时的补存回执可能已经成功，读到同文即可解除暂停。 */
+export function localDraftStatus(task: B2Task): "pending" | "saved" | undefined {
+  const edit = storedEdit(task);
+  if (!edit) return undefined;
+  return edit.value.trim() === task.draft ? "saved" : "pending";
+}
+
+/** 同一任务刷新后只恢复本标签页的暂存，版本变化或已做决定时必须先核对。 */
+function restore(task: B2Task): DraftState {
+  const edit = storedEdit(task);
+  if (!edit || edit.value.trim() === task.draft) return { task, edit: null };
+  const changed = task.decision || task.manuallyRepliedAt || edit.base !== task.draft || edit.revision !== task.revision;
+  return { task, edit, pause: changed ? "conflict" : edit.paused ? "retry" : undefined };
 }
 
 /** 错误回执或延迟的读取只能提供当前门店、当前原评的有效版本。 */
@@ -83,7 +94,7 @@ function reconcile(state: DraftState, task: B2Task, origin?: Origin): DraftState
 export function useTaskDraft(task: B2Task, onTask: (next: B2Task) => void, blocked: boolean): DraftSync {
   const key = "b2:unsaved-draft:" + task.id;
   const endpoint = "/api/b2/tasks/" + encodeURIComponent(task.id);
-  const [state, setState] = useState(/** 首次打开时与服务器正文核对。 */ (): DraftState => restore(key, task));
+  const [state, setState] = useState(/** 首次打开时与服务器正文核对。 */ (): DraftState => restore(task));
   const [saving, setSaving] = useState(false);
   const latest = useRef(state), live = useRef(true);
   const lastSave = useRef<{ from: number; to: number } | null>(null);

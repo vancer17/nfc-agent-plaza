@@ -14,6 +14,7 @@ import { ReplyLaunch } from "./reply-launch";
 import { PreferencesDialog } from "./preferences-dialog";
 import { canSelectFeedback, FeedbackRow } from "./feedback-row";
 import { TaskEditor } from "./task-editor";
+import { localDraftStatus } from "./use-task-draft";
 import { B2ImportDialog } from "./import-dialog";
 import { ReviewFilters } from "./filters";
 import { keepPageOrder, useListPosition, useWideWorkspace } from "./list-position";
@@ -133,6 +134,7 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
   const [batchMode, setBatchMode] = useState(false);
   const [preferences, setPreferences] = useState(false);
   const [selected, setSelected] = useState(new Map<string, B2BatchItem>());
+  const [pendingDrafts, setPendingDrafts] = useState(new Set<string>());
   const { batches, remember, forget, recheck, sync } = useBatchProgress(shop.id);
   const [receipt, setReceipt] = useState<Receipt>();
   const [error, setError] = useState("");
@@ -153,7 +155,8 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
     row.review.id === current.review.id) : wide && rows.length ? 0 : -1;
   const preview = !current && wide ? rows[0]?.review : undefined;
   const position = index >= 0 ? (page - 1) * B2_PAGE_SIZE + index + 1 : undefined;
-  const eligible = tab !== "pending" ? [] : rows.filter(/** 排除只能逐条处理的稿件。 */ (row: QueueRow): boolean => canSelectFeedback(row.state));
+  const eligible = tab !== "pending" ? [] : rows.filter(/** 未同步的本地手稿不能沿用服务器旧稿的资格。 */ (row: QueueRow): boolean =>
+    !pendingDrafts.has(row.review.id) && canSelectFeedback(row.state));
   const checked = eligible.filter(/** 只处理所见版本。 */ (row: QueueRow): boolean => matches(selected, row.item));
   const toDraft = checked.filter(/** 无稿项只参与起草。 */ (row: QueueRow): boolean => row.state === "draft");
   const toReview = checked.flatMap(/** 采用与跳过使用相同的已审校集合。 */ (row: QueueRow): B2ReviewInput["items"] =>
@@ -162,6 +165,23 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
   const checkAll = toDraft.length > 0 && toDraft.length === draftable.length;
   const blocked = busy || refreshing;
   const loading = !data && refreshing;
+
+  const draftPending = useCallback(/** 一旦手改就撤销旧勾选。恢复或保存完成后也必须由商家重新选择。 */
+    (feedbackId: string, pending: boolean): void => {
+      setPendingDrafts(/** 仅由当前详情确认解除该条的暂停。 */ (previous: Set<string>): Set<string> => {
+        if (previous.has(feedbackId) === pending) return previous;
+        const next = new Set(previous);
+        if (pending) next.add(feedbackId);
+        else next.delete(feedbackId);
+        return next;
+      });
+      if (pending) setSelected(/** 不影响其他原评。 */ (previous: Map<string, B2BatchItem>): Map<string, B2BatchItem> => {
+        if (!previous.has(feedbackId)) return previous;
+        const next = new Map(previous);
+        next.delete(feedbackId);
+        return next;
+      });
+    }, []);
 
   /** 较迟完成的旧请求不能覆盖切页和审核后的队列。空白末页自动回退。 */
   const load = useCallback(async (target: Tab, number: number, quiet = false, next = applied.current, preservePosition = true): Promise<WorkspaceData | undefined> => {
@@ -180,12 +200,23 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
       const last = Math.max(1, Math.ceil(result.total / B2_PAGE_SIZE));
       if (result.page > last && !controller.signal.aborted) result = await getPage(last);
       if (controller.signal.aborted || !live.current) return;
+      const buffered = new Set<string>(), saved = new Set<string>();
+      for (const entry of result.tasks) {
+        const status = localDraftStatus(entry);
+        if (status === "pending") buffered.add(entry.review.id);
+        if (status === "saved") saved.add(entry.review.id);
+      }
+      if (buffered.size || saved.size) setPendingDrafts(/** 跨页保留其他未同步项。 */ (previous: Set<string>): Set<string> => {
+        const next = new Set([...previous, ...buffered]);
+        for (const id of saved) next.delete(id);
+        return next;
+      });
       setSelected(
         /** 翻页由显式导航清空，刷新仅剔除版本或资格失效的勾选。 */
         (previous: Map<string, B2BatchItem>): Map<string, B2BatchItem> => {
           const kept = new Map<string, B2BatchItem>();
           for (const { state, item } of pageItems(result)) {
-            if (canSelectFeedback(state) && matches(previous, item)) kept.set(item.feedbackId, item);
+            if (!buffered.has(item.feedbackId) && canSelectFeedback(state) && matches(previous, item)) kept.set(item.feedbackId, item);
           }
           return kept;
         },
@@ -344,6 +375,11 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
   async function advance(finished: B2Task): Promise<void> {
     const result = await load(tab, page);
     if (!live.current) return;
+    if (!result) {
+      // 决定已成功，只有下一条读取失败。保留回执中的快照，不能再展示可重复提交的旧稿。
+      update(finished);
+      return;
+    }
     const options = pageItems(result).filter(/** 跟进页中已采用的评价可能仍然存在。 */ (entry): boolean =>
       entry.review.id !== finished.review.id);
     const order = index < 0 ? [] : [...rows.slice(index + 1), ...rows.slice(0, index).reverse()];
@@ -441,6 +477,11 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
   /** 批量起草接受尚未建档的原评，决定和撤销始终按已核对的版本提交。 */
   async function batch(action: B2ReviewInput["action"] | "draft" | "cancel", progress?: B2BatchProgress): Promise<void> {
     if (blocked) return;
+    if (action === "draft" && progress?.retryItems?.some(/** 失败批次同样不能绕过手改。 */ (item: B2BatchItem): boolean =>
+      pendingDrafts.has(item.feedbackId))) {
+      setError("批次中有尚未同步的手稿，请先核对后再重试。");
+      return;
+    }
     request.current?.abort();
     setBusy(true);
     setError("");
@@ -577,7 +618,7 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
       {loading ? <div className={styles.empty} role="status"><LoaderCircle size={20} className={styles.spinner} />正在读取反馈…</div> :
         rows.map(/** 阅读位置与勾选独立。 */ (row: QueueRow, order: number): ReactElement =>
           <FeedbackRow key={row.review.id} review={row.review} index={order} task={row.task} current={order === index}
-            batchMode={batchMode} selected={matches(selected, row.item)}
+            batchMode={batchMode} selected={matches(selected, row.item)} draftPending={pendingDrafts.has(row.review.id)}
             disabled={blocked} onToggle={/** 切换所见版本。 */ (): void => toggle(row.item)}
             onOpen={/** 打开或建立当前反馈详情。 */ (): void => { void open(row.task?.id, row.review.id); }} />)}
       {data && !data.feedbacks.length && !error && !loadError && <div className={styles.empty}>
@@ -600,6 +641,8 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
     {current ? <TaskEditor task={current} onTask={update} onDismiss={dismiss} autoGenerate={!!task && autoGenerate}
       position={position} count={data?.total} onPrevious={previousEntry} onNext={nextEntry}
       onRecord={recorded} onDelivered={delivered}
+      onDraftPending={draftPending}
+      onActivate={task ? undefined : /** 首项一旦开始操作就固定，后台新评价不能调换输入中的详情。 */ (): void => setTask(current)}
       onReview={/** 详情提交前已串行保存最新草稿。 */ (action, saved, copied, copyUnsynced): Promise<void> =>
         submit(action, { scope: "single", items: [version(saved)] }, saved, copied, copyUnsynced)} /> :
       preview ? <section className={styles.preview} aria-label="评价详情">

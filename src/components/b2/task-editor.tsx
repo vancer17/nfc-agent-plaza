@@ -1,7 +1,7 @@
 /** B2 单条评价编辑。详情传递商家主动选择的意图，正式版本由保存队列和服务器回执确定。 */
 "use client";
 
-import { useEffect, useEffectEvent, useRef, useState, type ChangeEvent, type FocusEvent, type FormEvent, type KeyboardEvent, type ReactElement } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ChangeEvent, type FocusEvent, type FormEvent, type KeyboardEvent, type ReactElement } from "react";
 import { ArrowLeft, ArrowUp, Check, CheckCheck, ChevronLeft, ChevronRight, Copy, Ellipsis, FileClock, LoaderCircle, NotebookPen, RefreshCw, Scissors, ShieldAlert, Sparkles, Square, Star, Undo2 } from "lucide-react";
 import { copyText } from "@/lib/clipboard";
 import { RecordDialog, TaskDialog, type RecordAction } from "./task-editor-dialog";
@@ -32,6 +32,8 @@ interface TaskEditorProps {
   onPrevious?: () => void; onNext?: () => void;
   onRecord?: (next: B2Task) => void;
   onDelivered?: (next: B2Task) => void;
+  onActivate?: () => void;
+  onDraftPending?: (feedbackId: string, pending: boolean) => void;
   onReview?: (action: B2ReviewInput["action"], current: B2Task, copied?: boolean, copyUnsynced?: boolean) => Promise<void>;
 }
 
@@ -78,7 +80,8 @@ export function TaskEditor(props: TaskEditorProps): ReactElement {
 
 /** 保存、改写与处理记录共享服务器版本；复制不依赖保存或确认成功。 */
 function TaskEditorSession({
-  task: incoming, onTask, autoGenerate = false, onDismiss, onReview, onRecord, onDelivered, position, count, onPrevious, onNext,
+  task: incoming, onTask, autoGenerate = false, onDismiss, onReview, onRecord, onDelivered, onActivate, onDraftPending,
+  position, count, onPrevious, onNext,
 }: TaskEditorProps): ReactElement {
   const [busy, setBusy] = useState(""), [cancelling, setCancelling] = useState(false);
   const { state, latest, live, saving, endpoint, editDraft, matchesEdit, keepEdit, takeServer,
@@ -99,6 +102,10 @@ function TaskEditorSession({
   const risk = b2TaskRisk({ ...task, draft });
   const tip = risk && task.handlingStatus !== "resolved" ? merchantTips[risk] : "";
   const draftDirty = draft.trim() !== task.draft;
+  const draftPending = Boolean(draftDirty || saving || pause);
+  useLayoutEffect(/** 防抖期间立即让旧勾选失效。切换详情不代表上一个任务已经同步。 */ (): void => {
+    onDraftPending?.(task.review.id, draftPending);
+  }, [draftPending, onDraftPending, task.review.id]);
   const generating = busy === "send" || Boolean(task.run || task.automation);
   const disabled = Boolean(busy || generating || pause || uncertain);
   const editingBlocked = Boolean(busy || uncertain || (task.run && !task.automation));
@@ -385,7 +392,7 @@ function TaskEditorSession({
   const hasMore = canRecord || canMemo || hasSupplement;
   const recordOpen = overlay?.kind === "actual" || overlay?.kind === "memo";
   const navLocked = Boolean(busy) && busy !== "send";
-  return <section className={styles.detail} aria-label={title}>
+  return <section className={styles.detail} aria-label={title} onChangeCapture={onActivate} onClickCapture={onActivate}>
     <header className={styles.header}>
       {onDismiss && <button className={styles.back} type="button" disabled={navLocked}
         onClick={/** 回到刚才的列表位置。 */ (): void => navigate(onDismiss)}>

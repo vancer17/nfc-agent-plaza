@@ -123,10 +123,9 @@ export async function reviewWorkbook(owner: string, shop: ShopConfig, file: Form
   }
   if (!candidates.length) throw new ShopError(422, "没有可导入的评价原文，请检查表格。");
   const suspected = withB2Db(/** 重算本批与本店已有原评的重复关系。 */ (db: DatabaseSync): Set<B2ImportRow> =>
-    suspectedReviews(db, owner, merchant.id, candidates));
+    suspectedReviews(db, owner, merchant.id, candidates, mixed));
   const reviews: B2ImportRow[] = [];
   for (const row of candidates) {
-    if (row.rowKey && mixed.has(row.rowKey)) suspected.add(row);
     if (!suspected.has(row)) reviews.push(row);
   }
   const digest = createHash("sha256").update(JSON.stringify([merchant.id, shop.version, candidates, [...suspected]])).digest("hex");

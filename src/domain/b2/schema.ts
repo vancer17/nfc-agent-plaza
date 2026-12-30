@@ -161,6 +161,8 @@ export interface B2Task {
   messages: B2Message[]; revision: number;
   /** 自动任务与旧任务没有详情请求，成功、取消或被编辑取代后清除。 */
   request?: B2Request | null;
+  /** 疑似投诉曾起草失败，保留到成功交付。解决期间隐藏，独立于模型核实标记。 */
+  failedComplaint?: true;
   run: B2Run | null; runError: string | null; createdAt: string; updatedAt: string;
 }
 /** 列表、详情与复制共用登记时的正文。旧任务由仓储补齐快照，缺失时不能用新稿代替。 */

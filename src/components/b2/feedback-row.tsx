@@ -19,6 +19,7 @@ interface RowProps {
   current: boolean;
   batchMode: boolean;
   selected: boolean;
+  draftPending?: boolean;
   disabled: boolean;
   onToggle: () => void;
   onOpen: () => void;
@@ -40,14 +41,14 @@ function Rating({ score }: Pick<B2Review, "score">): ReactElement {
 
 /** 整行可打开详情。只对批量操作显示可选性，不把已采用误标为已解决。 */
 export function FeedbackRow({
-  review, task, index, current, batchMode, selected, disabled, onToggle, onOpen,
+  review, task, index, current, batchMode, selected, draftPending, disabled, onToggle, onOpen,
 }: RowProps): ReactElement {
   const status = b2Status(task);
   const risk = task ? b2ReviewFlag(task) : b2ContentFlag(review.text);
   const flag = task?.handlingStatus === "resolved" ? "已解决" : task?.handlingStatus === "in_progress" ? "处理中"
-    : risk || (status === "failed" && b2ComplaintSignal(review.text) ? "需跟进" : "");
+    : risk || (task?.failedComplaint || (status === "failed" && b2ComplaintSignal(review.text)) ? "需跟进" : "");
   const eligibility = b2BatchState(review, task);
-  const selectable = canSelectFeedback(eligibility);
+  const selectable = !draftPending && canSelectFeedback(eligibility);
   const description = useId();
   const title = "第 " + (index + 1) + " 条反馈";
   const generating = status === "running" || status === "queued";
@@ -57,7 +58,7 @@ export function FeedbackRow({
     failed: task?.draft ? "改写失败" : "起草失败",
     adopted: "已采用", skipped: "无需回复", replied: "已回复",
   };
-  const reason = flag || (status === "failed" && task?.draft ? "改写失败，请单独重试"
+  const reason = draftPending ? "手稿尚未同步" : flag || (status === "failed" && task?.draft ? "改写失败，请单独重试"
     : eligibility === "draft" ? "仅可批量起草" : eligibility === "single" ? "逐条处理" : labels[status]);
 
   return <article aria-label={title} className={styles.row} data-feedback-id={review.id}
@@ -83,7 +84,9 @@ export function FeedbackRow({
           flag && <span className={styles.flag}><CircleAlert size={13} aria-hidden />{flag}</span>}
         {batchMode ? !selectable && !flag && <span>逐条处理</span> : <ChevronRight size={15} aria-hidden />}
       </span>
-      {batchMode && task?.draft && <span className={styles.reply}>{task.draft}</span>}
+      {batchMode && (draftPending || task?.draft) && <span className={styles.reply}>
+        {draftPending ? "手稿尚未同步" : task?.draft}
+      </span>}
     </button>
   </article>;
 }

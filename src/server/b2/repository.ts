@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import {
-  B2_PAGE_SIZE, b2CanBatch, b2CreateTaskSchema, b2RequestMessage, b2RequestSchema, b2ReviewedDraftSchema, b2ReviewSchema,
+  B2_PAGE_SIZE, b2CanBatch, b2ComplaintSignal, b2CreateTaskSchema, b2RequestMessage, b2RequestSchema, b2ReviewedDraftSchema, b2ReviewSchema,
   b2SavePreferencesSchema, b2SendMessageSchema, b2Status, b2TaskPatchSchema, EMPTY_B2_FACTS, EMPTY_B2_PREFERENCES,
   type B2Filters, type B2ImportRow, type B2Message, type B2Preferences, type B2Request,
   type B2SendMessage, type B2StoreField, type B2Task, type B2Workspace,
@@ -70,8 +70,15 @@ export function withB2Db<T>(run: (db: DatabaseSync) => T): T {
   });
 }
 
+/** 起草错误可因重试、手改或跳过而清空，疑似投诉仍须在跟进中可见。 */
+function rememberFailedComplaint(task: B2Task): void {
+  if (task.runError && task.review?.text && b2ComplaintSignal(task.review.text)) task.failedComplaint = true;
+}
+
 /** 在持有写锁的事务中替换当前门店真实任务，拒绝错店或越权写入。 */
 export function saveTask(db: DatabaseSync, owner: string, task: B2Task, generated = false): void {
+  if (generated) delete task.failedComplaint;
+  else rememberFailedComplaint(task);
   const result = db.prepare(`UPDATE b2_reply_tasks SET payload=?,updated=?
     WHERE id=? AND owner=? AND shop=? AND source_key=?`)
     .run(JSON.stringify(task), task.updatedAt, task.id, owner, task.shopId, "feedback:" + task.review.id);
@@ -82,6 +89,8 @@ export function saveTask(db: DatabaseSync, owner: string, task: B2Task, generate
 /** 补齐历史任务的快照。缺失、损坏或指向其他任务的请求不具备重试资格。 */
 export function storedTask(payload: string): B2Task {
   const task = JSON.parse(payload) as B2Task;
+  // 旧任务只有 runError，须在接管或取消清空错误之前补齐。
+  rememberFailedComplaint(task);
   if (task.reviewedDraft != null && !b2ReviewedDraftSchema.safeParse(task.reviewedDraft).success) task.reviewedDraft = null;
   const request = task.request && b2RequestSchema.safeParse(task.request);
   if (!request?.success || ("messageId" in request.data && !b2RequestMessage(task)) ||
@@ -344,7 +353,9 @@ export function getB2Workspace(
       // 跟进按原评去重，跨待处理与历史。主动备注或已命中核实的原评在采用后仍然可见。
       const handling = "COALESCE(json_extract(t.payload,'$.handlingStatus'),'pending')";
       const follow = `(${handling}<>'resolved' AND (${handling}='in_progress' OR ${risk}
-        OR (t.id IS NOT NULL AND b2_complaint(json_extract(f.payload,'$.text')) AND b2_status(t.payload)='failed')))`;
+        OR json_extract(t.payload,'$.failedComplaint')=1
+        OR (t.id IS NOT NULL AND b2_complaint(json_extract(f.payload,'$.text'))
+          AND (COALESCE(json_extract(t.payload,'$.runError'),'')<>'' OR b2_status(t.payload)='failed'))))`;
       const counts = db.prepare(`SELECT COUNT(*) FILTER (WHERE NOT ${B2_HISTORY}) AS pending,
         COUNT(*) FILTER (WHERE ${follow}) AS follow, COUNT(*) FILTER (WHERE ${B2_HISTORY}) AS history ${base}`)
         .get(owner, id);

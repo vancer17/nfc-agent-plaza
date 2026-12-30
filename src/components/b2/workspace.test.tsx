@@ -604,6 +604,25 @@ it("采用并复制后切到原顺序下一条，撤销恢复原评价和位置"
   expect(writeText).toHaveBeenCalledOnce();
 });
 
+/** 决定已成功但下一页读取失败，当前快照不得重新成为可采用的稿件。 */
+it("桌面首条采用成功后刷新失败，显示已采用并保留原决定的撤销", async (): Promise<void> => {
+  vi.stubGlobal("matchMedia", /** 首条由宽屏自动选中。 */ () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  const adopted = { ...base, revision: 3, decision: { kind: "adopt", at: timestamp, draftVersion: 1, draft: base.draft } };
+  const api = respond(list([base]), Response.json({ task: { ...base, copiedAt: timestamp } }), Response.json({ tasks: [adopted] }),
+    Response.json({ error: "列表暂时离线" }, { status: 503 }));
+  const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
+  vi.stubGlobal("isSecureContext", true);
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  render(<B2Workspace shop={shop} shops={[shop]} />);
+  fireEvent.click(await screen.findByRole("button", { name: "采用并复制" }));
+  await screen.findByText("列表暂时离线");
+  expect(await screen.findByRole("heading", { name: "已采用" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "采用并复制" })).toBeNull();
+  expect(screen.getByRole("button", { name: "撤销" })).toBeEnabled();
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(base.draft);
+  expect(api).toHaveBeenCalledTimes(4);
+});
+
 /** 断网时只读核对，无法证明哪一窗口做出的同文决定，不能直接撤销。 */
 it("采用请求超时只回读一次，相同决定可继续，未收到直接回执时无撤销", async (): Promise<void> => {
   const adopted = { ...base, revision: 3, decision: { kind: "adopt", at: timestamp, draftVersion: 1, draft: base.draft } };
@@ -664,4 +683,95 @@ it("在起草失败中重试，手机详情不会随筛选刷新而关闭", asyn
   expect(query.has("status")).toBe(false);
   expect(query.get("source")).toBe("internal_feedback");
   expect(query.get("days")).toBe("7");
+});
+
+/** 桌面左右两栏可以同时操作。写入防抖窗口内也不能提交列表里的旧稿。 */
+it("批量勾选后在默认详情手改，立刻撤下采用和跳过，撤回文字不恢复旧勾选", async (): Promise<void> => {
+  vi.stubGlobal("matchMedia", /** 同时渲染审核列表和手稿。 */ () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  const api = respond(list([base]));
+  render(<B2Workspace shop={shop} shops={[shop]} />);
+  const editor = await screen.findByLabelText("回复草稿");
+  click("批量处理");
+  const select = screen.getByLabelText("选择第 1 条反馈");
+  fireEvent.click(select);
+  expect(screen.getByRole("button", { name: "采用所选 (1)" })).toBeEnabled();
+  fireEvent.change(editor, { target: { value: "刚刚补写的手稿。" } });
+  expect(select).toBeDisabled();
+  expect(select).not.toBeChecked();
+  expect(screen.queryByRole("button", { name: /采用所选|无需回复 \(/u })).toBeNull();
+  fireEvent.change(editor, { target: { value: base.draft } });
+  expect(select).toBeEnabled();
+  expect(select).not.toBeChecked();
+  expect(api).toHaveBeenCalledOnce();
+});
+
+/** 切换详情补存失败后，刷新列表和重新挂载均不能放行该原评的旧稿。 */
+it("切到别条并刷新后仍隔离未同步手稿，重新打开核对新版才能再选", async (): Promise<void> => {
+  vi.stubGlobal("matchMedia", /** 未主动选择时第一条即为编辑区。 */ () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  const other = { ...base, id: "other", review: { ...base.review, id: "other-review", text: "上菜很快。" } };
+  const server = { ...base, draft: "另一窗口生成的新版。", ...reviewedVersion(4, 2) };
+  const api = respond(list([base, other]), Response.json({ task: other }),
+    Response.json({ error: "保存失败" }, { status: 503 }), list([server, other]), list([other, server]), Response.json({ task: server }));
+  const view = render(<B2Workspace shop={shop} shops={[shop]} />);
+  const local = "商家在当前标签页的编辑。";
+  const editor = await screen.findByLabelText("回复草稿");
+  click("批量处理");
+  fireEvent.click(screen.getByLabelText("选择第 1 条反馈"));
+  fireEvent.click(screen.getByLabelText("选择第 2 条反馈"));
+  fireEvent.change(editor, { target: { value: local } });
+  expect(screen.getByLabelText("选择第 2 条反馈")).toBeChecked();
+  fireEvent.click(screen.getByRole("button", { name: /上菜很快/u }));
+  await waitFor(/** 等待旧任务卸载补存。 */ (): void => { expect(api).toHaveBeenCalledTimes(3); });
+  expect(api.mock.calls[2][1]?.method).toBe("PATCH");
+  click("刷新评价列表");
+  await waitFor(/** 后台版本已经更新，但本标签页的手稿尚在。 */ (): void => {
+    expect(screen.getByLabelText("选择第 2 条反馈")).toBeEnabled();
+  });
+  expect(screen.getByLabelText("选择第 1 条反馈")).toBeDisabled();
+  view.unmount();
+  render(<B2Workspace shop={shop} shops={[shop]} />);
+  await screen.findByLabelText("回复草稿");
+  click("批量处理");
+  const select = screen.getByLabelText("选择第 2 条反馈");
+  expect(select).toBeDisabled();
+  expect(select).not.toBeChecked();
+  fireEvent.click(screen.getByRole("button", { name: /等了很久/u }));
+  expect(await screen.findByLabelText("你的编辑")).toHaveValue(local);
+  click("使用服务器新版");
+  expect(screen.getByLabelText("回复草稿")).toHaveValue(server.draft);
+  expect(select).toBeEnabled();
+  expect(select).not.toBeChecked();
+});
+
+/** 默认首项在首次输入后应与显式点开的详情一致。 */
+it("桌面首条填写改写要求后新投诉排到前面，仍保留当前输入和对应原评", async (): Promise<void> => {
+  vi.stubGlobal("matchMedia", /** 模拟宽屏分栏。 */ () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  respond(list([base]), list([flagged, base]));
+  render(<B2Workspace shop={shop} shops={[shop]} />);
+  const input = await screen.findByLabelText("补充或修改要求");
+  fireEvent.change(input, { target: { value: "说明那天上菜慢的原因" } });
+  click("刷新评价列表");
+  await screen.findByText("2 / 2");
+  expect(screen.getByLabelText("补充或修改要求")).toHaveValue("说明那天上菜慢的原因");
+  expect(screen.getByLabelText("回复草稿")).toHaveValue(base.draft);
+});
+
+/** 关闭详情时补存成功，列表再读到同文版本即可取消暂停，不得重新勾选。 */
+it("切换后补存成功的空稿重新允许起草，旧版勾选保持清空", async (): Promise<void> => {
+  vi.stubGlobal("matchMedia", /** 模拟桌面分栏。 */ () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  const saved = { ...undrafted, revision: base.revision + 1, draftVersion: base.draftVersion + 1 };
+  const api = respond(list([base, flagged]), Response.json({ task: flagged }), Response.json({ task: saved }), list([saved, flagged]));
+  render(<B2Workspace shop={shop} shops={[shop]} />);
+  const editor = await screen.findByLabelText("回复草稿");
+  click("批量处理");
+  const select = screen.getByLabelText("选择第 1 条反馈");
+  fireEvent.click(select);
+  fireEvent.change(editor, { target: { value: "" } });
+  expect(select).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: /扫码后扣了两次款/u }));
+  await waitFor(/** 旧详情卸载时完成补存。 */ (): void => { expect(api).toHaveBeenCalledTimes(3); });
+  click("刷新评价列表");
+  await waitFor(/** 已有明确保存结果，商家可重新选择。 */ (): void => { expect(select).toBeEnabled(); });
+  expect(select).not.toBeChecked();
+  expect(select).toHaveAccessibleDescription("仅可批量起草");
 });

@@ -11,6 +11,7 @@ import { GET as workspace } from "@/app/api/b2/workspace/route";
 import { createShop, withShopDb } from "@/server/shops/store";
 import { originalReviewLink } from "@/lib/platform-review-link";
 import { checkedReview, resolveOriginal } from "./import";
+import { importB2Reviews } from "./repository";
 
 vi.mock("@/server/merchant-context", () => import("@/test/merchant-context"));
 const inspect = vi.hoisted(() => vi.fn());
@@ -184,3 +185,38 @@ it("表格中不同原评编号不互补分店号，含缺号行的同表确认�
   expect(await (await upload(file, summary.digest)).json()).toMatchObject({ added: 2 });
   expect(await (await upload(file, summary.digest)).json()).toEqual({ added: 0, duplicates: 2 });
 });
+
+it("同表链接补号、平台别名归一后，分店号不完整的原评整组排除",
+  /** 保留另一平台的同号评价，重复确认不会生成额外记录。 */
+  async (): Promise<void> => {
+    const file = new File([[
+      "平台,评价内容,评价编号,原评价链接,门店编号",
+      "大众点评,等太久,,https://www.dianping.com/review/ABC,",
+      "大众点评,等太久,,https://www.dianping.com/review/ABC,store",
+      "美团餐饮,等太久,001,,store",
+      "美团,等太久,001,,",
+      "小红书,味道很好,001,,",
+    ].join("\n")], "核对分店.csv");
+    const summary = await (await upload(file)).json();
+    expect(summary).toMatchObject({ count: 1, skipped: 4, suspected: 4, preview: [expect.stringContaining("味道很好")] });
+    expect(await (await upload(file, summary.digest)).json()).toMatchObject({ added: 1 });
+    expect(await (await upload(file, summary.digest)).json()).toMatchObject({ added: 0, duplicates: 1 });
+    const path = url.replace("/import?", "/workspace?");
+    expect(await (await workspace(new Request(path))).json()).toMatchObject({ total: 1, feedbacks: [{ platform: "xiaohongshu" }] });
+  });
+
+it("写事务复核表内原评链接补号后的混合分店，拒绝整批入库",
+  /** 直接提交未经过预览排除的清单，连同正常行一起回滚。 */
+  async (): Promise<void> => {
+    const id = new URL(url).searchParams.get("shop")!;
+    const row = { platform: "dianping", text: "等太久", score: 2 } as const;
+    expect(/** 原评链接提取的编号与显式编号同组。 */ (): void => {
+      importB2Reviews("import-owner", id, [
+        { ...row, rowKey: "a", platformReviewId: "OTHER" },
+        { ...row, rowKey: "b", originalUrl: "https://www.dianping.com/review/ABC" },
+        { ...row, rowKey: "c", platformReviewId: "ABC", platformShopId: "store" },
+      ]);
+    }).toThrow(expect.objectContaining({ status: 409 }));
+    const path = url.replace("/import?", "/workspace?");
+    expect(await (await workspace(new Request(path))).json()).toMatchObject({ total: 0 });
+  });
