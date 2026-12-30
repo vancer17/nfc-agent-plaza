@@ -136,7 +136,7 @@ export async function runEngine(runtime: Runtime, request: Creation, signal: Abo
       for (const line of lines) {
         const node = line.trim();
         // 先保存任务号，再更新可见进度，用户此时停止也能直接查询原任务。
-        if (node === "provider_task" && request.generateOnly) onProviderTask?.();
+        if (request.generateOnly && (node === "provider_task" || node === "provider_failure")) onProviderTask?.();
         const label = progress.get(node);
         if (label) report(label);
       }

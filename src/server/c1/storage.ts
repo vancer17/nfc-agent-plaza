@@ -29,6 +29,8 @@ export interface TurnRow {
 
 /** 任务与产物一对一。没有实际成片的追问、失败或停止不会分配版号。 */
 export function initializeStudio(db: DatabaseSync): void {
+  // 仅含供应商明确确认的失败终态。空值兼容旧任务、运行中和暂时无法核实的任务。
+  const failureColumn = "providerFailure TEXT CHECK(providerFailure IN ('FAILED','CANCELED'))";
   db.exec(`
     CREATE TABLE IF NOT EXISTS c1_sessions (
       id TEXT PRIMARY KEY, owner TEXT NOT NULL, shop TEXT NOT NULL, title TEXT NOT NULL,
@@ -49,7 +51,7 @@ export function initializeStudio(db: DatabaseSync): void {
       state TEXT NOT NULL CHECK(state IN ('waiting','declined','approved','used')), authorized INTEGER);
     CREATE TABLE IF NOT EXISTS c1_generations (
       charge TEXT PRIMARY KEY REFERENCES c1_charges(id) ON DELETE CASCADE,
-      providerTask TEXT, asset TEXT);
+      providerTask TEXT, asset TEXT, ${failureColumn});
     CREATE INDEX IF NOT EXISTS c1_cost ON c1_charges(owner,authorized);
     CREATE TABLE IF NOT EXISTS c1_past_cost (owner TEXT NOT NULL, cost INTEGER NOT NULL, authorized INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS c1_music (
@@ -61,6 +63,14 @@ export function initializeStudio(db: DatabaseSync): void {
       revision INTEGER NOT NULL, draft TEXT NOT NULL, PRIMARY KEY(session,version));
     CREATE TABLE IF NOT EXISTS c1_worker (singleton INTEGER PRIMARY KEY CHECK(singleton=1), heartbeat INTEGER NOT NULL);
   `);
+  const present = db.prepare("SELECT 1 FROM pragma_table_info('c1_generations') WHERE name='providerFailure'");
+  if (!present.get()) {
+    try { db.exec("ALTER TABLE c1_generations ADD COLUMN " + failureColumn); }
+    catch (error) {
+      // Web 和工作进程可能同时首次打开旧库。只接受另一进程已完成迁移的情形。
+      if (!present.get()) throw error;
+    }
+  }
 }
 
 /** 已验证的请求只在入库前解析用户输入，读回同一个应用版本写入的结构。 */
@@ -94,14 +104,27 @@ export function generatedMedia(kind: GeneratedItem["kind"]): { suffix:string; ty
 /** 已消费的授权只在原作品内可查，交付素材和供应商任务号独立于成片版本。 */
 export function generationReceipt(db: DatabaseSync, session: string, id: string) {
   if (!/^g-[0-9a-f-]{36}$/.test(id)) return;
-  const row = db.prepare(`SELECT t.id,t.input,t.status,t.request,q.proposal,r.providerTask,r.asset FROM c1_generations r
+  const row = db.prepare(`SELECT t.id,t.input,t.status,t.request,q.proposal,r.providerTask,r.providerFailure,r.asset FROM c1_generations r
     JOIN c1_charges q ON q.id=r.charge JOIN c1_turns t ON t.id=q.turn AND t.owner=q.owner
     WHERE t.session=? AND q.id=? AND q.state='used'`).get(session,id.slice(2));
   if (!row) return;
   const asset = row.asset ? JSON.parse(String(row.asset)) as GeneratedItem : undefined;
   if (asset && asset.id !== id) throw new Error("生成回执与授权不匹配");
-  return { asset, status:row.status, providerTask: row.providerTask ? String(row.providerTask) : undefined,
+  const providerTask = row.providerTask ? String(row.providerTask) : undefined;
+  const failure = !asset && (row.providerFailure === "FAILED" || row.providerFailure === "CANCELED")
+    ? row.providerFailure : undefined;
+  return { asset, status:row.status, providerTask, failure, resumable: !!asset || (!!providerTask && !failure),
     request: String(row.request), original: JSON.parse(String(row.input)) as CreateTurn, proposal: String(row.proposal) };
+}
+
+/** 失败、停止及重启后的历史轮次共享同一份回执说明，绝不暴露任务号或供应商原文。 */
+export function generationMessage(entry: ReturnType<typeof generationReceipt>): string | undefined {
+  if (entry?.asset) return "素材已保存，成片未完成。可直接使用这份素材重试剪辑。";
+  if (entry?.failure) {
+    const result = entry.failure === "CANCELED" ? "已取消" : "失败";
+    return "过渡镜头生成" + result + "，原任务已结束。如需重新生成，请发起新请求。费用以供应商账单为准。";
+  }
+  if (entry?.providerTask) return "已记录原视频任务，可以继续查询，无需重新生成。";
 }
 
 /** 独立生成目录与视频任务目录分开回收，兼容历史版本随稿存放的生成素材。 */

@@ -201,15 +201,28 @@ def checked_task_id(task: object) -> str:
     return task
 
 
-async def video_result(client: httpx.AsyncClient, key: str, task: str, output: Data | None = None) -> str:
+def record_video_status(directory: Path, task: str, output: Data, *, initial: bool) -> None:
+    """接单或明确失败时原子更新同一张回执，缺失编号及未知状态不能关闭原任务。"""
+    if output.get("task_id", task) != task:
+        raise ValueError("生成任务标识不匹配")
+    status = output.get("task_status")
+    if output.get("task_id") == task and status in ("FAILED", "CANCELED"):
+        save_json(directory / "provider.json", {"taskId": task, "failure": status})
+        print("provider_failure", file=sys.__stdout__, flush=True)
+    elif initial:
+        save_json(directory / "provider.json", {"taskId": task})
+        print("provider_task", file=sys.__stdout__, flush=True)
+
+
+async def video_result(client: httpx.AsyncClient, key: str, task: str, directory: Path,
+                       output: Data | None = None) -> str:
     """恢复时立即核对原任务，轮询和下载失败都不会重新发起生成。"""
     while output is None or output["task_status"] in {"PENDING", "RUNNING"}:
         if output is not None:
             await asyncio.sleep(5)
         poll = await client.get(f"{API}/tasks/{task}", headers={"Authorization": f"Bearer {key}"})
         output = poll.raise_for_status().json()["output"]
-        if output.get("task_id", task) != task:
-            raise ValueError("生成任务标识不匹配")
+        record_video_status(directory, task, output, initial=False)
     if output["task_status"] != "SUCCEEDED":
         raise ValueError("过渡镜头生成失败")
     return output["video_url"]
@@ -228,9 +241,8 @@ async def request_once(client: httpx.AsyncClient, key: str, body: Data, director
     if body["model"] == IMAGE:
         return output["choices"][0]["message"]["content"][0]["image"]
     task = checked_task_id(output["task_id"])
-    save_json(directory / "provider.json", {"taskId": task})
-    print("provider_task", file=sys.__stdout__, flush=True)
-    return await video_result(client, key, task, output)
+    record_video_status(directory, task, output, initial=True)
+    return await video_result(client, key, task, directory, output)
 
 
 async def download(client: httpx.AsyncClient, url: str, dest: Path) -> None:
@@ -312,7 +324,7 @@ async def generate_approved(job: Data, key: str, output: Path, cfg: Settings) ->
     try:
         async with asyncio.timeout(300), httpx.AsyncClient(timeout=120, trust_env=False, follow_redirects=False) as client:
             if task is not None:
-                url = await video_result(client, key, task)
+                url = await video_result(client, key, task, output)
             else:
                 url = await request_once(client, key, body, output)
             await download(client, url, temp)
