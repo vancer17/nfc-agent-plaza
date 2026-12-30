@@ -6,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { activeJob, authorizedShop, claimJob, failJob, finishJob, heartbeat, jobHistory,
   timedLines, previewMaterials, jobMaterials, originalBrief, shopContext, recoverInterrupted, reportJob, revisionContext, type Job } from "../../src/server/c1/jobs.ts";
 import { quoteJob, consumeAuthorization } from "../../src/server/c1/charges.ts";
-import { generationReceipt, generatedMedia, originTask, initializeStudio, turnInput } from "../../src/server/c1/storage.ts";
+import { generationReceipt, generationMessage, generatedMedia, originTask, initializeStudio, turnInput } from "../../src/server/c1/storage.ts";
 import { reconcileReceipts, supplyAsset } from "./receipts.mts";
 import { checkEngine, inspectOutput, runEngine, type Creation, type Runtime } from "./engine.mts";
 
@@ -170,13 +170,11 @@ async function execute(job: Job): Promise<void> {
   } catch (error) {
     if (!activeJob(db, job.id)) return;
     console.error("[C1] 本次任务未交付", job.id, error instanceof Error ? error.name : "异常");
-    const saved = charge && generationReceipt(db,job.session,charge);
-    failJob(db, job, saved && saved.asset ? "素材已保存，成片未完成。可直接使用这份素材重试剪辑。"
-      : saved && saved.providerTask ? "已记录原视频任务，可以继续查询，无需重新生成。"
-      : charge ? "生成未能交付，已发出的请求仍可能计费。请核对后再决定是否重新生成。"
+    const saved = charge && generationMessage(generationReceipt(db,job.session,charge));
+    failJob(db, job, saved || (charge ? "生成未能交付，已发出的请求仍可能计费。请核对后再决定是否重新生成。"
       : timeout.aborted ? "创作等待超时，请简化要求后再试。"
       : controller.signal.aborted ? "门店状态发生变化，请重新打开工作台。"
-      : "本次未能完成请求，已有作品未改变。请稍后重试。");
+      : "本次未能完成请求，已有作品未改变。请稍后重试。"));
   } finally {
     clearInterval(monitor);
     if (!retained) await rm(outputDir, { recursive: true, force: true });

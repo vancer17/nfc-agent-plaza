@@ -249,6 +249,56 @@ class GenerationTests(unittest.TestCase):
             self.assertEqual((folder / "edited/video.mp4").read_bytes(), video)
             self.assertEqual(json.loads((folder / "edited/result.json").read_text()), {"reply": "完成"})
 
+    def test_terminal_video_receipt(self) -> None:
+        """只有原任务明确失败或取消才关闭恢复，下载中断、未知状态及其他任务的失败不算。"""
+        with workspace() as cfg:
+            from generation import MediaRequest, generate_approved, quote
+
+            cfg.llm.base_url = "https://dashscope.aliyuncs.com"
+            sample_video()
+            source = {"id": "a", "name": "a", "path": str(Path.cwd() / "sample.mp4")}
+            request = MediaRequest(kind="transition", prompt="柔和衔接", before="a", after="a")
+            approved = {**quote(request), "assetId": "g-" + str(uuid4())}
+            cases = [
+                ("POST", "original", "FAILED", True),
+                ("GET", "original", "FAILED", True),
+                ("GET", "original", "CANCELED", True),
+                ("GET", "other", "FAILED", False),
+                ("GET", None, "FAILED", False),
+                ("GET", "original", "UNKNOWN", False),
+                ("GET", "original", "SUCCEEDED", False),
+            ]
+            for index, (method, returned, status, terminal) in enumerate(cases):
+                with self.subTest(method=method, task=returned, status=status):
+                    directory = Path.cwd() / str(index)
+                    directory.mkdir()
+                    ticket = directory / "provider.json"
+                    job: Data = {"approved": approved, "assets": [source]}
+                    if method == "GET":
+                        job.update(providerTaskId="original", assets=[])
+                        save_json(ticket, {"taskId": "original"})
+                    calls: list[str] = []
+                    notices = StringIO()
+
+                    def simulate(call: httpx.Request) -> httpx.Response:
+                        """供应商回复携带测试错误详情，模拟已生成视频的下载地址失效。"""
+                        calls.append(call.method)
+                        if call.url.host == BUCKET:
+                            return httpx.Response(403)
+                        result = {"task_status": status, "message": "保密详情", "video_url": f"https://{BUCKET}/test"}
+                        if returned:
+                            result["task_id"] = returned
+                        return httpx.Response(200, json={"output": result})
+
+                    client = httpx.AsyncClient(transport=httpx.MockTransport(simulate))
+                    with patch.object(sys, "__stdout__", notices), patch("httpx.AsyncClient", return_value=client), \
+                            self.assertRaises(RuntimeError):
+                        asyncio.run(generate_approved(job, "unused", directory, cfg))
+                    self.assertEqual(calls, [method, "GET"] if status == "SUCCEEDED" else [method])
+                    self.assertEqual(json.loads(ticket.read_text()), {"taskId": "original", "failure": status}
+                                     if terminal else {"taskId": "original"})
+                    self.assertEqual(notices.getvalue().splitlines(), ["provider_failure"] if terminal else [])
+
     def test_invalid_resume_never_submits(self) -> None:
         """拒绝错误任务标识、同步操作冒充恢复及未获授权的生成，绝不降级为新的付费生成。"""
         with workspace():

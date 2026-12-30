@@ -1,7 +1,7 @@
 // @vitest-environment node
 /** 在独立 SQLite 库中验证经营授权、队列幂等与受控媒体接口。 */
 import { DatabaseSync } from "node:sqlite";
-import { reconcileReceipts, supplyAsset } from "../../../scripts/c1-worker/receipts.mts";
+import { collectReceipt, reconcileReceipts, supplyAsset } from "../../../scripts/c1-worker/receipts.mts";
 import type { Creation } from "../../../scripts/c1-worker/engine.mts";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -515,7 +515,8 @@ it("独立素材先于成片保存，中断后重建回执并跨轮复用，删�
   } finally { db.close(); }
 });
 
-it("供应商编号只在服务端恢复，未知状态不重提也不向前端返回票据", /** 不模拟付费网络调用。 */ async () => {
+/** 通过原队列领取一次视频生成授权，建立可模拟中断及重启的独立回执目录。 */
+async function authorizeTransition() {
   const id = (await read(send(prompt()))).session!.id;
   const first = withLibrary(claimJob)!;
   withLibrary(/** 自动额度内登记测试任务。 */ db => quoteJob(db,first,{
@@ -525,14 +526,24 @@ it("供应商编号只在服务端恢复，未知状态不重提也不向前端�
   const paid = withLibrary(/** 这次授权只能使用一次。 */ db => consumeAuthorization(db,job))!;
   const dir = join(root,"c1","receipts",id,paid.assetId.slice(2));
   mkdirSync(dir,{recursive:true});
+  withLibrary(/** 模拟工作进程已进入生成步骤。 */ db => {
+    db.prepare("INSERT INTO c1_generations(charge) VALUES(?)").run(paid.assetId.slice(2));
+  });
+  return {id,job,paid,dir};
+}
+
+it("供应商编号只在服务端恢复，未知状态不重提也不向前端返回票据", /** 不模拟付费网络调用。 */ async () => {
+  const {id,job,paid,dir} = await authorizeTransition();
   const db = new DatabaseSync(join(root,"library.sqlite"));
   try {
-    db.prepare("INSERT INTO c1_generations(charge) VALUES(?)").run(paid.assetId.slice(2));
     recoverInterrupted(db);
     const retry = {...prompt(),resumeAssetId:paid.assetId};
     expect((await send(retry,id)).status).toBe(404);
     writeFileSync(join(dir,"provider.json"),JSON.stringify({taskId:"ticket-secret"}));
     await reconcileReceipts(db,join(root,"c1"));
+    // 已有任务的旧库没有失败列，升级时应保留原来的恢复能力。
+    db.exec("ALTER TABLE c1_generations DROP COLUMN providerFailure");
+    initializeStudio(db);
     const state = await read(send(undefined,id));
     expect(JSON.stringify(state)).not.toContain("ticket-secret");
     expect(state.session!.turns[0].recovery).toEqual({id:paid.assetId});
@@ -549,3 +560,59 @@ it("供应商编号只在服务端恢复，未知状态不重提也不向前端�
     expect((await send({...retry,baseVersion:1,requestId:randomUUID()},id)).status).toBe(409);
   } finally { db.close(); }
 });
+
+it.each(["FAILED","CANCELED"])("原视频任务明确 %s 后停止所有轮次的恢复，保留票据和已消费额度",
+  /** 验证停止、进程重启和已排队的旧请求都不能对失败任务发起新查询。 */ async failure => {
+    const {id,job,paid,dir} = await authorizeTransition();
+    const db = new DatabaseSync(join(root,"library.sqlite"));
+    const folder = join(root,"c1"), file = join(dir,"provider.json"), taskId = "original-secret";
+    try {
+      writeFileSync(file,JSON.stringify({taskId}));
+      await collectReceipt(db,folder,id,paid.assetId);
+      const stopped = await read(send({action:"stop",requestId:job.request},id));
+      expect(stopped.session!.turns[0].recovery).toEqual({id:paid.assetId});
+      const retry = {...prompt(),resumeAssetId:paid.assetId};
+      await read(send(retry,id));
+      const resumed = claimJob(db)!;
+      expect(consumeAuthorization(db,resumed)).toBeUndefined();
+      writeFileSync(file,JSON.stringify({taskId:"unrelated",failure}));
+      await expect(collectReceipt(db,folder,id,paid.assetId)).rejects.toThrow("生成任务不匹配");
+      expect(generationReceipt(db,id,paid.assetId)?.resumable).toBe(true);
+
+      writeFileSync(file,JSON.stringify({taskId,failure}));
+      if (failure === "CANCELED") {
+        await read(send({action:"stop",requestId:resumed.request},id));
+        await reconcileReceipts(db,folder);
+      }
+      const input: Creation = {outputDir:join(folder,resumed.id),prompt:"续剪",assets:[],selectedAssetIds:[],history:[]};
+      await expect(supplyAsset(db,folder,{home:"",scripts:"",environment:{NODE_ENV:"test"}},id,input,paid.assetId,
+        AbortSignal.timeout(2000),vi.fn())).rejects.toThrow("没有可恢复的生成任务");
+      recoverInterrupted(db);
+      // 迟到的旧版票据不能重新开放已结束的任务。
+      writeFileSync(file,JSON.stringify({taskId}));
+      await reconcileReceipts(db,folder);
+      expect(generationReceipt(db,id,paid.assetId)).toMatchObject({providerTask:taskId,failure,resumable:false});
+      const state = await read(send(undefined,id));
+      expect(JSON.stringify(state)).not.toContain(taskId);
+      expect(state.session!.turns).toHaveLength(2);
+      for (const turn of state.session!.turns) {
+        expect(turn.recovery).toBeUndefined();
+        expect(turn.reply).toContain(failure === "FAILED" ? "生成失败" : "已取消");
+      }
+      expect((await send({...retry,requestId:randomUUID()},id)).status).toBe(409);
+      expect(claimJob(db)).toBeNull();
+      expect(db.prepare("SELECT state,cost FROM c1_charges").all()).toEqual([{state:"used",cost:1}]);
+
+      // 如中断时本机已经交付完整媒体，恢复及下载仍以该文件为准。
+      const item = {id:paid.assetId,name:"过渡.mp4",kind:"transition",durationMs:5000};
+      mkdirSync(join(dir,"generated"));
+      writeFileSync(join(dir,"generated",item.id+".mp4"),"test-video");
+      writeFileSync(join(dir,"result.json"),JSON.stringify({generated:[item]}));
+      writeFileSync(file,JSON.stringify({taskId,failure}));
+      await reconcileReceipts(db,folder);
+      await reconcileReceipts(db,folder);
+      expect(generationReceipt(db,id,item.id)).toMatchObject({asset:item,resumable:true,providerTask:taskId});
+      const recovered = (await read(send(undefined,id))).session!.turns[0].recovery!;
+      expect(recovered.asset).toMatchObject(item);
+    } finally { db.close(); }
+  });

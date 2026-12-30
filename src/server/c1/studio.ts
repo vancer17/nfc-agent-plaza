@@ -13,7 +13,7 @@ import { RequestError } from "@/server/request";
 import { timedLines } from "./jobs";
 import { listStudioSources } from "./projects";
 import { decideQuote, pendingQuote, releaseQuotes } from "./charges";
-import { generationReceipt, turnExtras, generatedMedia, originTask, initializeStudio, readTurns, renderInfo, turnInput, workerReady, type CreateTurn,
+import { generationReceipt, generationMessage, turnExtras, generatedMedia, originTask, initializeStudio, readTurns, renderInfo, turnInput, workerReady, type CreateTurn,
   type SessionRow, type TurnRow } from "./storage";
 
 /** 每次请求重新核验门店身份。传入任何卡都不能改变账号。 */
@@ -149,7 +149,8 @@ function update(db: DatabaseSync, scope: Scope, action: StudioAction, sources: S
   const receipt = action.resumeAssetId && generationReceipt(db,session.id,action.resumeAssetId);
   if (action.resumeAssetId) {
     const entry = receipt;
-    if (!entry || (!entry.asset && !entry.providerTask)) throw new RequestError(404,"本作品没有可恢复的素材。");
+    if (entry && entry.failure) throw new RequestError(409, generationMessage(entry)!);
+    if (!entry || !entry.resumable) throw new RequestError(404,"本作品没有可恢复的素材。");
     if (action.speech || action.sound || action.publish || action.readOnly ||
       !!action.onlySelected !== !!entry.original.onlySelected ||
       JSON.stringify(action.assetIds) !== JSON.stringify(entry.original.assetIds))
@@ -228,17 +229,16 @@ function details(db: DatabaseSync, scope: Scope): StudioSession {
       const target = versions.find(/** 识别回执只属于被识别的成片。 */ v => v.version === input.previewVersion);
       if (target) target.transcript = extras.transcript;
     }
-    let recovery: StudioTurn["recovery"];
+    let recovery: StudioTurn["recovery"], reply = row.reply;
     const id = input.resumeAssetId ?? receipts.get(row.id);
     if (id && (row.status === "failed" || row.status === "stopped")) {
       const entry = generationReceipt(db,session.id,id);
-      if (entry?.asset || entry?.providerTask) {
+      reply = generationMessage(entry) ?? row.reply;
+      if (entry?.resumable) {
         const url = "/api/c1/studio/media?"+new URLSearchParams({cardId:scope.card,sessionId:session.id,receipt:id});
         recovery = {id, asset: entry.asset && {...entry.asset,url}};
       }
     }
-    const reply = recovery ? (recovery.asset ? "素材已保存，成片未完成。可直接使用这份素材重试剪辑。"
-      : "已记录原视频任务，可以继续查询，无需重新生成。") : row.reply;
     turns.push({ recovery, publication:extras.publication, speech:input.speech?.action, publish:input.publish, requestId: row.request, prompt: input.prompt, reply, createdAt: row.created,
       status: quote ? "confirming" : row.status, quote, version: row.version, baseVersion: input.baseVersion,
       onlySelected: input.onlySelected, transcriptVersion:input.transcriptVersion, reference: input.reference, assetIds: input.assetIds, previewVersion: input.previewVersion, readOnly: input.readOnly });
