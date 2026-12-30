@@ -361,6 +361,19 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
     }
   }
 
+  /** 本条成功后只去掉冲突的状态筛选。显式固定当前详情，避免新排序把手机用户送回列表。 */
+  function delivered(next: B2Task): void {
+    if (next.id !== current?.id || next.shopId !== shop.id || applied.current !== filters) return;
+    if (filters.status && filters.status !== b2Status(next)) {
+      setTask(next);
+      setSelected(new Map());
+      address(shop.id, next.id);
+      void load(tab, 1, false, { ...filters, status: undefined });
+    } else if (tab === "follow" || current.runError || current.analysis?.needsHuman !== next.analysis?.needsHuman) {
+      void load(tab, page, true);
+    }
+  }
+
   /** 已回复由商家主动登记。备注只有在退出跟进范围时才切换评价。 */
   function recorded(next: B2Task): void {
     const replied = !!next.manuallyRepliedAt && !current?.manuallyRepliedAt;
@@ -586,7 +599,7 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
     </section>
     {current ? <TaskEditor task={current} onTask={update} onDismiss={dismiss} autoGenerate={!!task && autoGenerate}
       position={position} count={data?.total} onPrevious={previousEntry} onNext={nextEntry}
-      onRecord={recorded}
+      onRecord={recorded} onDelivered={delivered}
       onReview={/** 详情提交前已串行保存最新草稿。 */ (action, saved, copied, copyUnsynced): Promise<void> =>
         submit(action, { scope: "single", items: [version(saved)] }, saved, copied, copyUnsynced)} /> :
       preview ? <section className={styles.preview} aria-label="评价详情">

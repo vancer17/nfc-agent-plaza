@@ -639,3 +639,29 @@ it("断网后回读不到相同决定时停留当前稿件，不自动重试", a
   expect(api.mock.calls[4][0]).toBe("/api/b2/tasks/first");
   expect(api.mock.calls[4][1]?.method).toBeUndefined();
 });
+
+/** 精确重试成功后保持本条，清除已不匹配的失败状态，并保留来源与时间。 */
+it("在起草失败中重试，手机详情不会随筛选刷新而关闭", async (): Promise<void> => {
+  const failed: B2Task = { ...undrafted, runError: "生成中断", request: { id: crypto.randomUUID(), action: "draft" } };
+  const updated = { ...base, ...reviewedVersion(4, 1) };
+  const api = respond(list([failed]), list([failed]), list([failed]), Response.json({ task: failed }),
+    Response.json({ task: updated }), list([flagged, updated]));
+  render(<B2Workspace shop={shop} shops={[shop]} />);
+  await screen.findByText("起草失败", { selector: "span" });
+  click("筛选");
+  fireEvent.change(screen.getByLabelText("来源"), { target: { value: "internal_feedback" } });
+  fireEvent.change(screen.getByLabelText("评价时间"), { target: { value: "7" } });
+  click("应用筛选");
+  const status = screen.getByLabelText("回复状态");
+  await waitFor(/** 等待弹层查询结束。 */ (): void => { expect(status).toBeEnabled(); });
+  fireEvent.change(status, { target: { value: "failed" } });
+  await waitFor(/** 确认读到失败范围。 */ (): void => { expect(status).toBeEnabled(); });
+  fireEvent.click(screen.getByRole("button", { name: /等了很久/u }));
+  fireEvent.click(await screen.findByRole("button", { name: "重试生成" }));
+  await waitFor(/** 状态恢复不限。 */ (): void => { expect(status).toHaveValue(""); });
+  expect(screen.getByLabelText("回复草稿")).toHaveValue(updated.draft);
+  const query = new URL(String(api.mock.calls.at(-1)?.[0]), "http://local.test").searchParams;
+  expect(query.has("status")).toBe(false);
+  expect(query.get("source")).toBe("internal_feedback");
+  expect(query.get("days")).toBe("7");
+});

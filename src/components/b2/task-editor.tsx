@@ -31,6 +31,7 @@ interface TaskEditorProps {
   position?: number; count?: number;
   onPrevious?: () => void; onNext?: () => void;
   onRecord?: (next: B2Task) => void;
+  onDelivered?: (next: B2Task) => void;
   onReview?: (action: B2ReviewInput["action"], current: B2Task, copied?: boolean, copyUnsynced?: boolean) => Promise<void>;
 }
 
@@ -77,7 +78,7 @@ export function TaskEditor(props: TaskEditorProps): ReactElement {
 
 /** 保存、改写与处理记录共享服务器版本；复制不依赖保存或确认成功。 */
 function TaskEditorSession({
-  task: incoming, onTask, autoGenerate = false, onDismiss, onReview, onRecord, position, count, onPrevious, onNext,
+  task: incoming, onTask, autoGenerate = false, onDismiss, onReview, onRecord, onDelivered, position, count, onPrevious, onNext,
 }: TaskEditorProps): ReactElement {
   const [busy, setBusy] = useState(""), [cancelling, setCancelling] = useState(false);
   const { state, latest, live, saving, endpoint, editDraft, matchesEdit, keepEdit, takeServer,
@@ -164,6 +165,7 @@ function TaskEditorSession({
         });
         if (!controller.signal.aborted) {
           accept(body.task, { generatedFrom: next });
+          if (live.current && latest.current.task.revision === body.task.revision) onDelivered?.(body.task);
           if (input && live.current) setComposer("");
         }
       } catch (failure) {
