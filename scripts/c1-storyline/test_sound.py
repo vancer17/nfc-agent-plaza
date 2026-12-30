@@ -90,6 +90,7 @@ class SoundTests(unittest.TestCase):
                     "style": {"output_max_dimension_px": 360, "include_video_audio": True}}
         save_json(folder / "snapshot.json", snapshot)
         info, mixed, path = await sound_request(cfg, job, sources)
+        self.assertFalse(info["hasForeground"])
         self.assertEqual(info["sound"], job["sound"])
         self.assertNotIn(str(folder), json.dumps(mixed))
         self.assertGreater(amplitude(path, 1.65, "anull"), 0.003)
@@ -103,6 +104,7 @@ class SoundTests(unittest.TestCase):
         save_json(folder / "snapshot.json", snapshot)
         job["sound"]["duck"] = True
         info, mixed, path = await sound_request(cfg, job, sources)
+        self.assertTrue(info["hasForeground"])
         high = "highpass=f=8000,highpass=f=8000"
         self.assertGreater(amplitude(path, 0.25, high), amplitude(path, 1.55, high) * 1.8)
         self.assertGreater(amplitude(path, 1.55, "lowpass=f=1500"), 0.04)
