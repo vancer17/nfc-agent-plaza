@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 from pathlib import Path
@@ -67,6 +68,9 @@ class ReplaceShot(BaseModel):
 class ReviseInput(BaseModel):
     """任何一条轨道均可省略，避免模型在只修改文字时重写底片。"""
 
+    revision: int | None = Field(default=None, ge=0, strict=True, description=(
+        "本轮工作时间线修订号，首次为 0 可省略。后续修改须传上次成功编排或修改回执中的 revision，按最新编号和时间定位"
+    ))
     deleteRanges: list[CutRange] | None = Field(default=None, min_length=1, max_length=500, description=(
         "只列要删的成片区间。使用操作前的成片毫秒，不得重叠或删除全片。其余内容自动保留并同步前移"
     ))
@@ -271,7 +275,7 @@ class RevisionNode(BaseNode):
             "可同时提交不相交的局部修改，不可与整轨操作混用。其余片段、图层及原速自动保留。"
             "不变的轨道必须省略，只改特效只传 effects，不要重写 video、subtitles。"
             "转场指向进入的镜头，例如第一、二镜头间叠化用 kind=dissolve、targetId=shot-2。"
-            "无需重新生成文案或分组。先 load_media，本工具成功后必须调用 render_video 导出。"
+            "先 load_media。继续修改时携带最新 revision，完成后调用 render_video 导出。"
         ),
         require_prior_kind=["load_media"], default_require_prior_kind=["load_media"],
         next_available_node=["render_video"],
@@ -312,10 +316,6 @@ class RevisionNode(BaseNode):
         if patch.sound is not None:
             edit_sound(tracks, patch.sound, inputs["layerInfo"])
         edit_layers(tracks, patch.voiceover, patch.decorations, inputs["layerInfo"], length)
-        node_state.node_summary.info_for_llm(
-            f"时间线共 {length} ms，{len(tracks['video'])} 个镜头，{len(tracks['subtitles'])} 条字幕，"
-            f"{len(tracks['effects'])} 个特效。尚未生成视频，下一步请直接调用 render_video 导出。"
-        )
         return {"tracks": tracks}
 
 
@@ -330,6 +330,20 @@ def read_snapshot(directory: str, aliases: dict[str, str]) -> Data:
     return data
 
 
+def timeline_index(tracks: Data) -> Data:
+    """草稿和交付版本共用编号与时间投影，只给出素材别名，不暴露原始路径。"""
+    clips = [{
+        "id": f"shot-{index}", "source": item["source"],
+        "startMs": item["timeline_window"]["start"], "endMs": item["timeline_window"]["end"],
+        "sourceStartMs": item["source_window"]["start"], "sourceEndMs": item["source_window"]["end"],
+    } for index, item in enumerate(tracks.get("video", []), 1)]
+    subtitles = [{
+        "id": f"text-{index}", "text": item["text"],
+        "startMs": item["timeline_window"]["start"], "endMs": item["timeline_window"]["end"],
+    } for index, item in enumerate(tracks.get("subtitles", []), 1)]
+    return {"durationMs": clips[-1]["endMs"] if clips else 0, "clips": clips, "subtitles": subtitles}
+
+
 class StudioStore(ArtifactStore):
     """用原生 ArtifactStore 收集本轮工具产物。历史版本只提供受限的可编辑轨道。"""
 
@@ -339,6 +353,8 @@ class StudioStore(ArtifactStore):
         self.shots: Data = {}
         self.snapshot: Data = {}
         self.pending_render: str | None = None
+        self.edit_lock = asyncio.Lock()
+        self.revision = 0
         self.edit_attempt = 0
         self.render_receipt: tuple[str, str] | None = None
         self.generated = layer_assets(job)
@@ -402,6 +418,10 @@ class StudioStore(ArtifactStore):
             track = "voiceover" if kind == "voice" else "decorations"
             return any(item["assetId"] == key for item in tracks.get(track, []))
         return any(item["source"] == self.aliases[key] for item in tracks["video"])
+
+    def draft(self) -> Data:
+        """读取本轮实际生效的工作稿，修订号独立于商户看到的成片版号。"""
+        return {"revision": self.revision, **timeline_index(self.current_tracks())}
 
     def plan_time(self) -> float:
         """比较工具产物更新时间，避免修改文案后又把上一次时间线导出。"""

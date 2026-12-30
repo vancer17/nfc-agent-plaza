@@ -41,7 +41,8 @@ class ConversationTests(unittest.TestCase):
                 "load_media", "compute_python", "revise_timeline", "propose_media", "render_video",
             })
 
-    def replay(self, calls: list[tuple[str, dict[str, Any]]], final: str) -> tuple[dict[str, Any], bool]:
+    def replay(self, calls: list[tuple[str, dict[str, Any]]], final: str,
+               expected: dict[int, str] | None = None) -> tuple[dict[str, Any], bool]:
         """按序回放模型请求，实际运行每个节点。若产品在最后一条回复后又唤起模型，测试直接失败。"""
         questions = {"previewVersion": 3, "reference": {"id": "shot-2", "kind": "clip", "version": 3}}
         job = {
@@ -66,6 +67,8 @@ class ConversationTests(unittest.TestCase):
                 self.assertEqual(json.loads(prior.content)["当时的选择"], questions)
             else:
                 self.assertIsInstance(messages[-1], ToolMessage)
+                if expected and step in expected:
+                    self.assertIn(expected[step], messages[-1].content)
                 if calls[step - 1][0] != "revise_timeline":
                     self.assertEqual(messages[-1].status, "success", messages[-1].content)
             if step < len(calls):
@@ -107,11 +110,29 @@ class ConversationTests(unittest.TestCase):
         self.assertTrue(video)
         self.assertAlmostEqual(result["durationMs"], 500, delta=80)
 
+    def test_revision_feedback(self) -> None:
+        """模型能收到冲突回执、通过沙箱读取最新草稿，并在新修订号上继续。"""
+        code = """import json
+d = json.load(open('/input/draft.json'))
+print(d['revision'], d['durationMs'], d['subtitles'][0]['text'])
+"""
+        result, video = self.replay([
+            ("load_media", {}),
+            ("revise_timeline", {"video": [{"source": "m1.mp4", "endMs": 1000}], "subtitles": [
+                {"startMs": 0, "endMs": 500, "text": "甲"}, {"startMs": 500, "endMs": 1000, "text": "乙"}]}),
+            ("revise_timeline", {"revision": 1, "deleteRanges": [{"startMs": 0, "endMs": 500}]}),
+            ("revise_timeline", {"revision": 1, "updateSubtitles": [{"id": "text-1", "text": "错"}]}),
+            ("compute_python", {"code": code}),
+            ("revise_timeline", {"revision": 2, "updateSubtitles": [{"id": "text-1", "text": "乙改"}]}),
+        ], "修改完成。", {2: "revision=1", 3: "revision=2", 4: "修订号不匹配", 5: "2 500 乙", 6: "revision=3"})
+        self.assertTrue(video)
+        self.assertEqual([item["text"] for item in result["subtitles"]], ["乙改"])
+
     def test_invalid_revision(self) -> None:
         """最后一次编辑失败时，禁止退回上一次成功的时间线或把模型自报视为已导出。"""
         result, video = self.replay([
             ("load_media", {}), ("revise_timeline", {"video": [{"source": "m1.mp4", "endMs": 500}]}),
-            ("revise_timeline", {"video": [{"source": "absent.mp4"}]}),
+            ("revise_timeline", {"revision": 1, "video": [{"source": "absent.mp4"}]}),
         ], "已导出！")
         self.assertFalse(video)
         self.assertIn("没能生成新视频", result["reply"])
