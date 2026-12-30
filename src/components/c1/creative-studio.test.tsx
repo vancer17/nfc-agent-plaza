@@ -318,3 +318,31 @@ it("按建议改稿时还原点评对象，允许发送前查看引用", /** 验
     action:"create",prompt:"按刚才的建议改一版。",reference,assetIds:["film0"],previewVersion:1,baseVersion:1,
   }));
 });
+
+it("附口播稿只传当轮预览版号，不传正文也不自动沿用", /** 校验主动附上、移除和发送后复位。 */ async () => {
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(/** 测试环境没有解码器。 */ () => {});
+  const actions: StudioAction[] = [];
+  const state: StudioState = {...initial,session:{
+    id:"job",title:"书评",updatedAt:"2026-12-30",assets:[sources[0].asset],adoptedVersion:null,baseVersion:1,turns:[],
+    versions:[{version:1,parentVersion:null,createdAt:"2026-12-30",url:"/v",downloadUrl:"/d",width:720,height:1280,
+      durationMs:5000,clips:[],subtitles:[],transcript:[{id:"speech-1",text:"转写正文",startMs:0,endMs:900}],editable:true}],
+  }};
+  vi.stubGlobal("fetch", /** 模拟已完成本地识别的预览版。 */ async (_url:string, init?:RequestInit): Promise<Response> => {
+    if (init?.method === "POST") actions.push(studioActionSchema.parse(JSON.parse(String(init.body))));
+    return Response.json(state);
+  });
+  render(<CreativeStudio shops={shops} cardId="BOOKS" sessionId="job"/>);
+  fireEvent.click(await screen.findByText("附口播稿"));
+  fireEvent.click(screen.getByLabelText("移除口播稿"));
+  fireEvent.click(screen.getByText("附口播稿"));
+  fireEvent.change(screen.getByRole("textbox"), {target:{value:"润色一下"}});
+  fireEvent.click(screen.getByLabelText("发送"));
+  await screen.findByText("附口播稿");
+  expect(actions[0]).toMatchObject({transcriptVersion:1,previewVersion:1});
+  expect(JSON.stringify(actions)).not.toContain("转写正文");
+  fireEvent.click(screen.getByText("只点评"));
+  fireEvent.click(screen.getByLabelText("发送"));
+  await waitFor(/** 两次提交分别核对。 */ () => expect(actions).toHaveLength(2));
+  expect(actions[1]).not.toHaveProperty("transcriptVersion");
+});

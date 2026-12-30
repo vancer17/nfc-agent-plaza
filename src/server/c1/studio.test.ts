@@ -19,7 +19,7 @@ import { SESSION_COOKIE } from "@/server/merchant-context";
 import { insertPhotoFile } from "@/server/shops/photo-files";
 import { createShop, getShopByCard, saveShop, withShopDb } from "@/server/shops/store";
 import { consumeAuthorization, quoteJob } from "./charges";
-import { authorizedShop, claimJob, finishJob, heartbeat, jobHistory, jobMaterials, recoverInterrupted, revisionContext } from "./jobs";
+import { authorizedShop, claimJob, finishJob, heartbeat, jobHistory, jobMaterials, previewMaterials, recoverInterrupted, revisionContext } from "./jobs";
 import { generationReceipt, initializeStudio, type RenderInfo } from "./storage";
 
 let root: string, card: string, cookie: string;
@@ -393,6 +393,7 @@ it("转写不改变版号，删句仅接受这版原顺序的句子标识", /** 
   withLibrary(/** 原片无独立字幕。 */ db => finishJob(db,first,"一",{...output,subtitles:[]}));
   const preview = {...prompt(),baseVersion:1,previewVersion:1,assetIds:[]};
   const ask = {...preview,readOnly:true,speech:{action:"transcribe"}};
+  expect((await send({...preview,transcriptVersion:1},id)).status).toBe(422);
   await read(send(ask,id));
   const job = withLibrary(claimJob)!;
   const transcript = [{id:"speech-1",text:"大家好",startMs:20,endMs:520},{id:"speech-2",text:"来看看",startMs:630,endMs:998}];
@@ -403,6 +404,21 @@ it("转写不改变版号，删句仅接受这版原顺序的句子标识", /** 
   const file = await media(new Request(origin+session.versions[0].url+"&format=srt",{headers:{cookie}}));
   expect(await file.text()).toContain("00:00:00,630 --> 00:00:00,998");
   expect((await send({...ask,requestId:randomUUID()},id)).status).toBe(409);
+  expect((await send({...preview,transcriptVersion:2,requestId:randomUUID()},id)).status).toBe(422);
+  expect((await send({...prompt(),baseVersion:1,onlySelected:true,transcriptVersion:1},id)).status).toBe(422);
+  await read(send({...preview,readOnly:true,requestId:randomUUID(),transcriptVersion:1},id));
+  const attached = withLibrary(claimJob)!;
+  withLibrary(/** 只有当轮选定的版本可以携带转写。 */ db => {
+    expect(previewMaterials(db,attached)).toMatchObject({transcript,timeline:{clips:output.clips,subtitles:[]}});
+    finishJob(db,attached,"口播已读");
+  });
+  await read(send({...preview,readOnly:true,requestId:randomUUID()},id));
+  const discuss = withLibrary(claimJob)!;
+  withLibrary(/** 历史只有对话，未授权的本地识别正文不能随上下文重发。 */ db => {
+    expect(previewMaterials(db,discuss)?.transcript).toBeUndefined();
+    expect(JSON.stringify(jobHistory(db,discuss))).not.toContain("大家好");
+    finishJob(db,discuss,"这次只看时间线");
+  });
   /** 只传改动后的文字和删除状态。 */
   const edit = (lines:object[]) => send({...preview,requestId:randomUUID(),speech:{action:"edit",lines}},id);
   const one = {id:"speech-1",text:"大家好",deleted:true}, two = {id:"speech-2",text:"来看一看"};

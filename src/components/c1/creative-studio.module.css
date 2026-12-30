@@ -297,6 +297,7 @@
 .actions { margin-top: 7px; gap: 4px; }
 .actions button { padding: 5px; border-radius: 50%; height: 28px; width: 28px; }
 .actions span { font-size: 11px; color: var(--dim); }
+.actions .attach { width: auto; border-radius: 7px; background: var(--bar); font-size: 12px; white-space: nowrap; }
 .actions .go { color: #171a1b; background: var(--aqua); margin-left: auto; }
 .frame .go:hover:not(:disabled) { background: #75efe7; color: #171a1b; }
 .actions .go:disabled { background: #35383f; color: #888e99; opacity: 1; }
