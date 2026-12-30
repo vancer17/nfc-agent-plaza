@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import aclosing
 from pathlib import Path
+import json
 import re
 import sys
 import os
@@ -343,6 +344,10 @@ RESULT_HOSTS = frozenset({
 MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
 
 
+class TemporaryDownloadError(ValueError):
+    """仅网络中断、上游限流或暂时不可用允许自动重查，错误不包含签名地址。"""
+
+
 def result_url(url: str) -> httpx.URL:
     """解析百炼回执，先校验原始主机以拒绝会被客户端归一化的端口和空凭据，再将旧配音地址升级为 HTTPS。"""
     match = re.match(r"https?://([a-z0-9.-]+)/[^/?]", url, re.ASCII | re.I) if isinstance(url, str) else None
@@ -360,6 +365,8 @@ async def download(client: httpx.AsyncClient, url: str, dest: Path) -> None:
     request = httpx.Request("GET", result_url(url), headers={"Accept-Encoding": "identity"})
     try:
         async with aclosing(await client.send(request, auth=None, stream=True, follow_redirects=False)) as response:
+            if response.status_code in (408, 429) or 500 <= response.status_code < 600:
+                raise TemporaryDownloadError("生成结果暂时无法下载")
             if response.status_code != 200 or response.headers.get("content-encoding", "identity").lower() != "identity":
                 raise ValueError("生成结果下载失败")
             length = response.headers.get("content-length")
@@ -376,6 +383,8 @@ async def download(client: httpx.AsyncClient, url: str, dest: Path) -> None:
                 except BaseException:
                     dest.unlink(missing_ok=True)
                     raise
+    except httpx.TransportError:
+        raise TemporaryDownloadError("生成结果下载中断") from None
     except (httpx.HTTPError, httpx.InvalidURL):
         raise ValueError("生成结果下载失败") from None
 
@@ -527,23 +536,29 @@ async def cloud_result(job: Data, key: str, output: Path, api: str) -> Data | No
                 response = await client.post(f"{api}/services/{route}", headers=headers, json=body)
                 if 400 <= response.status_code < 500:
                     pending = False
+            if stage == "query" and not response.is_success:
+                response.raise_for_status()
             data = response.json()
+            # 先保存任务号。非必需的计量字段或诊断文件异常不能丢失已接单的凭证。
+            if response.is_success and model != EFFECT:
+                result = data["output"]
+                initial = task is None
+                task = task or checked_task_id(result["task_id"])
+                record_video_status(output, task, result, initial=initial)
+                pending = result.get("task_status") not in ("SUCCEEDED", "FAILED", "CANCELED")
             trace = {"stage": stage, "status": response.status_code}
             if re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", str(data.get("request_id", ""))):
                 trace["requestId"] = data["request_id"]
             if re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", str(data.get("code", ""))):
                 trace["code"] = data["code"]
-            usage = data.get("usage") or {}
+            usage = data["usage"] if isinstance(data.get("usage"), dict) else {}
             units = ("input_tokens", "output_tokens", "duration", "input_video_duration", "output_video_duration",
                      "input_image_count", "output_image_count", "image_count")
             trace["usage"] = {k: v for k, v in usage.items() if k in units and isinstance(v, (int, float))}
             save_json(output / (stage + ".json"), trace)
-            result = response.raise_for_status().json()["output"]
+            response.raise_for_status()
+            result = data["output"]
             if model != EFFECT:
-                old = task
-                task = task or checked_task_id(result["task_id"])
-                record_video_status(output, task, result, initial=not old)
-                pending = result.get("task_status") not in ("SUCCEEDED", "FAILED", "CANCELED")
                 if result.get("task_status") in ("PENDING", "RUNNING", "QUEUED"):
                     return None
                 if result.get("task_status") != "SUCCEEDED":
@@ -573,7 +588,18 @@ async def cloud_result(job: Data, key: str, output: Path, api: str) -> Data | No
             name = "提取的讲话" if separated else label + " · " + spec["prompt"][:22]
             return {"id": asset_id, "kind": kind, "name": f"{name}.{suffix}", **meta}
     except Exception as exc:
-        save_json(output / "failure.json", {"stage": stage, "reason": type(exc).__name__})
+        failure = output / "failure.json"
+        reason = {"stage": stage, "reason": type(exc).__name__}
+        # 交回队列后只凭原任务号 GET。计数保存在原回执目录，进程重启不会重置次数。
+        status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else 0
+        temporary = isinstance(exc, (httpx.TransportError, TemporaryDownloadError, TimeoutError))
+        if (task and job.get("generateOnly") and stage in ("query", "download")
+                and (temporary or status in (408, 429) or 500 <= status < 600)):
+            retries = json.loads(failure.read_text()).get("retries", 0) if failure.exists() else 0
+            if retries < 2:
+                save_json(failure, {**reason, "retries": retries + 1})
+                return None
+        save_json(failure, reason)
         raise RuntimeError("生成结果未交付") from None
     finally:
         raw.unlink(missing_ok=True)

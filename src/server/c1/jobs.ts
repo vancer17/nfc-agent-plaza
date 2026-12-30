@@ -13,8 +13,25 @@ export interface Material { id: string; name: string; kind: string; bytes: numbe
 export function recoverInterrupted(db: DatabaseSync): void {
   db.exec("BEGIN IMMEDIATE");
   try {
-    db.exec(`UPDATE c1_turns SET status='queued',reply='已恢复原生成任务，等待查询…'
-    WHERE status='running' AND EXISTS(SELECT 1 FROM c1_polls p WHERE p.turn=c1_turns.id)`);
+    // 接单与首次排队之间也可能中断。只恢复同作品已消费的原单，已有轮询保留原截止时间。
+    // 素材到手后不重放创作模型，纯预览可由本地回执直接完成。
+    const now = Date.now();
+    db.exec("DELETE FROM c1_polls WHERE turn IN (SELECT id FROM c1_turns WHERE status NOT IN ('queued','running'))");
+    const running = db.prepare(`SELECT t.id,t.session,q.id AS charge,q.proposal FROM c1_turns t
+      JOIN c1_charges q ON q.owner=t.owner AND q.state='used'
+      JOIN c1_turns original ON original.id=q.turn AND original.session=t.session AND original.owner=t.owner
+      WHERE t.status='running' AND (q.turn=t.id OR t.input->>'$.resumeAssetId'='g-'||q.id)`).all();
+    for (const row of running) {
+      const entry = generationReceipt(db,String(row.session),"g-"+row.charge);
+      if (!entry?.resumable) continue;
+      if (entry.asset ? JSON.parse(String(row.proposal)).spec.previewOnly !== true :
+        !/^[a-zA-Z0-9_-]{1,128}$/.test(entry.providerTask ?? "")) continue;
+      db.prepare(`INSERT INTO c1_polls(turn,charge,due,deadline) VALUES(?,?,?,?)
+        ON CONFLICT(turn) DO NOTHING`).run(row.id,row.charge,now,now+1800000);
+      db.prepare(`UPDATE c1_turns SET status='queued',reply='已恢复原生成任务，等待查询…'
+        WHERE id=? AND EXISTS(SELECT 1 FROM c1_polls WHERE turn=? AND charge=?)`).run(row.id,row.id,row.charge);
+    }
+    db.exec("DELETE FROM c1_polls WHERE turn IN (SELECT id FROM c1_turns WHERE status='running')");
     const rows = db.prepare(`UPDATE c1_turns SET status='failed',reply=CASE WHEN EXISTS
     (SELECT 1 FROM c1_charges WHERE turn=c1_turns.id AND state='used')
     THEN '创作服务已重启。已发出的生成请求仍可能计费，请核对后再试。' ELSE '创作服务已重启，请重新发送要求。' END

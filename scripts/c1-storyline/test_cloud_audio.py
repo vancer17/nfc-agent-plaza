@@ -49,7 +49,7 @@ class AudioTests(unittest.TestCase):
             order = {**quote(request), "assetId": "g-" + str(uuid4())}
             self.assertEqual(order["costFen"], 20)
             cfg.llm.base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-            job = {"assets": [], "approved": order}
+            job = {"assets": [], "approved": order, "generateOnly": True}
             original = Path.cwd() / "silence.mp3"
             subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=d=12", str(original)], check=True)
             folder = Path.cwd() / "receipt"
@@ -66,31 +66,62 @@ class AudioTests(unittest.TestCase):
                     self.assertEqual(req.url.raw_path, signed_path.encode())
                     self.assertNotIn("cookie", req.headers)
                     self.assertNotIn("authorization", req.headers)
+                    if actions.count("GET") == 3:
+                        raise httpx.ReadTimeout("模拟下载中断")
                     return httpx.Response(200, content=original.read_bytes())
                 self.assertEqual(req.url.host, "llm-mock.cn-beijing.maas.aliyuncs.com")
                 if req.method == "POST":
                     self.assertEqual(set(json.loads(req.content)["input"]), {"prompt"})
                     self.assertTrue(req.url.path.endswith("/music-synthesis"))
                     self.assertEqual(req.headers["X-DashScope-Async"], "enable")
-                    return httpx.Response(200, json={"output": {"task_id": "original", "task_status": "PENDING"}})
+                    return httpx.Response(200, json={"output": {"task_id": "original", "task_status": "PENDING"},
+                                                      "usage": ["malformed"]})
                 self.assertTrue(req.url.path.endswith("/tasks/original"))
+                if actions.count("GET") == 1:
+                    return httpx.Response(503, text="unavailable")
                 return httpx.Response(200, json={"output": {"task_id": "original", "task_status": "SUCCEEDED",
                                                          "audio_url": "https://" + MUSIC_BUCKET + signed_path}})
 
-            for attempt in range(2):
+            for attempt in range(4):
                 client = httpx.AsyncClient(transport=httpx.MockTransport(serve), cookies={"session": "private"},
                                            headers={"Authorization": "Bearer private"})
                 with patch("httpx.AsyncClient", return_value=client):
                     result = asyncio.run(generate_approved(job, "test", folder, cfg))
-                if not attempt:
+                if attempt < 3:
                     self.assertIsNone(result)
                     shutil.rmtree(folder / "generated")
                     job["providerTaskId"] = json.loads((folder / "provider.json").read_text())["taskId"]
-            self.assertEqual(actions, ["POST", "GET", "GET"])
+            self.assertEqual(actions, ["POST"] + ["GET"] * 5)
             self.assertTrue((folder / "generated" / (order["assetId"] + ".m4a")).exists())
             self.assertAlmostEqual(result["durationMs"], 12000, delta=60)
             for receipt in folder.glob("*.json"):
                 self.assertNotIn("Signature", receipt.read_text())
+
+    def test_query_retry_limit(self):
+        """连续临时失败只延后两次，拒绝访问不会自动重试，查单永远不发 POST。"""
+        with workspace() as cfg, patch.dict(os.environ, {"C1_BAILIAN_WORKSPACE_ID": "llm-mock"}):
+            from generation import MediaRequest, generate_approved, quote
+            cfg.llm.base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+            order = {**quote(MediaRequest(kind="music", prompt="器乐", seconds=12)), "assetId": "g-" + str(uuid4())}
+            job = {"assets": [], "approved": order, "generateOnly": True, "providerTaskId": "original"}
+            actions = []
+            replies = iter([429, 502, 503, 403])
+
+            def serve(req: httpx.Request) -> httpx.Response:
+                """模拟连续限流、暂时失败和权限拒绝。"""
+                actions.append((req.method, req.url.path))
+                return httpx.Response(next(replies))
+
+            for attempt in range(4):
+                client = httpx.AsyncClient(transport=httpx.MockTransport(serve))
+                with patch("httpx.AsyncClient", return_value=client):
+                    if attempt < 2:
+                        self.assertIsNone(asyncio.run(generate_approved(job, "test", Path.cwd(), cfg)))
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            asyncio.run(generate_approved(job, "test", Path.cwd(), cfg))
+                shutil.rmtree("generated")
+            self.assertEqual(actions, [("GET", "/api/v1/tasks/original")] * 4)
 
     def test_foreground(self):
         with workspace():
