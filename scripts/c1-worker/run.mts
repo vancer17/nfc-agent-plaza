@@ -68,7 +68,8 @@ async function refresh():Promise<void> {
   runtime.environment.C1_BAILIAN_WORKSPACE_ID = workspace;
   while (!shutdown.signal.aborted) {
     try {
-      const models = await authorizedModels(workspace,runtime.environment.C1_MODEL_API_KEY,shutdown.signal);
+      const models = await authorizedModels(workspace,runtime.environment.C1_MODEL_API_KEY,shutdown.signal,
+        process.env.C1_BAILIAN_DEFAULT_MODELS);
       Object.assign(capabilities,cloudOptions(models,staging));
       db.prepare("UPDATE c1_capabilities SET features=? WHERE singleton=1").run(JSON.stringify(capabilities));
       console.info("[C1] 已核对专属域名模型权限",capabilities.generation?.length ?? 0);
