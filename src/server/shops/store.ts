@@ -235,6 +235,10 @@ export function saveShop(owner: string, id: string, input: unknown): ShopConfig 
     const prev = owned(db, owner, id);
     if (next.merchant.id !== id || next.merchant.category !== prev.merchant.category) throw new ShopError(422, "门店标识与登记业态不可更换。");
     if (next.version !== prev.version) throw new ShopError(409, "门店资料已更新，请重新载入后再保存。");
+    // 接待资料与店长开关只能同事务发布，旧客户端也不能通过整店保存意外关闭接待。
+    if (next.enabledApps.includes("a5") !== prev.enabledApps.includes("a5")) {
+      throw new ShopError(422, "请在碰卡 AI 店长中发布或暂停接待。");
+    }
     // 线上入口由服务端维护；管理配置不得伪造、接管或覆盖其卡号与点位。
     const storefront = readStorefrontCard(db, id);
     if (next.cards.some(card => card.pointType === "online" ||

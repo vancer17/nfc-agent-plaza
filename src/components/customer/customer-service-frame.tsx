@@ -30,6 +30,8 @@ export function CustomerServiceFrame({ shop, card, app, homeHref, title, childre
 }) {
   const pointLabel = card.pointType === "online" ? undefined : card.pointLabel;
   if (!isShopAppOpen(shop, app)) return <CustomerServiceUnavailable shop={shop} homeHref={homeHref} title={title} wide={wide} pointLabel={pointLabel} />;
+  // 小禾自带店名和返回控件，通话占满可视区，仍沿用统一门禁和访问统计。
+  if (app === "a5") return <main className="b-site h-dvh" aria-label={title}><TapRecorder card={card} />{children}</main>;
   return <CustomerShell shopName={shop.merchant.name} homeHref={homeHref} title={title} wide={wide} pointLabel={pointLabel}>
     <TapRecorder card={card} />{children}
   </CustomerShell>;

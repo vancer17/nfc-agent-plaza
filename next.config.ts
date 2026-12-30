@@ -8,7 +8,7 @@ import type { NextConfig } from "next";
 const nextConfig: NextConfig = {
   agentRules: false,
   devIndicators: false,
-  serverExternalPackages: ["@antv/ava", "read-excel-file", "@duckdb/node-api", "playwright-core", "docx", "exceljs", "@modelcontextprotocol/sdk"],
+  serverExternalPackages: ["ws", "@antv/ava", "read-excel-file", "@duckdb/node-api", "playwright-core", "docx", "exceljs", "@modelcontextprotocol/sdk"],
   outputFileTracingIncludes: {
     "/api/generate": ["./src/server/a1/review-writing/*.md"],
     "/api/b2/tasks/*/messages": ["./src/server/b2/review-reply/**/*"],

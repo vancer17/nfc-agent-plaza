@@ -74,12 +74,13 @@ describe("已保存的顾客分享与商家体验", /** 检查访问来源、真
     expect(experience).toHaveAttribute("href", "/merchant/stores/shop-one/experience/member");
   });
 
-  it("点位三种应用和首页共享实体卡，商家同窗体验，顾客分享同步切换", /** 覆盖商家与顾客的两套目标。 */ async () => {
+  it("点位各应用和首页共享实体卡，商家同窗体验，顾客分享同步切换", /** 覆盖商家与顾客的两套目标。 */ async () => {
     const cases = [
       ["", "门店首页", "/merchant/stores/shop-one/experience/point/TABLE1", ""],
       ["a1", "到店评价", "/agents/experience-assistant?from=workspace&shop=shop-one&card=TABLE1", "/experience"],
       ["a2", "碰卡出片", "/agents/tap-video?shop=shop-one&card=TABLE1", "/video"],
       ["a3", "碰入会", "/agents/tap-member?shop=shop-one&card=TABLE1", "/member"],
+      ["a5", "碰卡 AI 店长", "/merchant/stores/shop-one/experience/point/TABLE1/manager", "/manager"],
     ];
     const fetch = vi.fn();
     const endpoint = "/api/stores/entry/TABLE1";
@@ -87,8 +88,12 @@ describe("已保存的顾客分享与商家体验", /** 检查访问来源、真
       url: "https://customer.example/t/TABLE1" + path, qrUrl: endpoint + "/qr" + (app ? "?app=" + app : ""),
     }));
     vi.stubGlobal("fetch", fetch);
-    render(<Form changed={vi.fn()} />);
+    const changed = vi.fn();
+    render(<Form initial={{ ...saved, enabledApps: [...saved.enabledApps, "a5"] }} changed={changed} />);
+    expect(screen.queryByRole("checkbox", { name: "碰卡 AI 店长" })).toBeNull();
+    expect(screen.getByRole("link", { name: "管理接待" })).toHaveAttribute("href", "/agents/tap-manager?shop=shop-one");
     fireEvent.click(screen.getByRole("checkbox", { name: "碰入会" }));
+    expect(changed).toHaveBeenCalledWith(expect.objectContaining({ enabledApps: ["a1", "a2", "a5"] }));
     expect(screen.getByText("待关闭")).toBeInTheDocument();
     expect(fetch).not.toHaveBeenCalled();
     click("分享点位 · 一号桌");

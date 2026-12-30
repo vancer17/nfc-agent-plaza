@@ -36,7 +36,7 @@ export default async function HomePage({ searchParams }: HomePageProps) {
     <main className="b-site">
       <TopNavigation user={user} />
       <AgentMarketplace guest={!user}
-        scenarioTerms={{ a1: publicSearchTerms("a1"), a2: publicSearchTerms("a2"), a3: publicSearchTerms("a3") }}
+        scenarioTerms={{ a1: publicSearchTerms("a1"), a2: publicSearchTerms("a2"), a3: publicSearchTerms("a3"), a5: publicSearchTerms("a5") }}
         initialFilters={{
           query: getSingleParam(params.q),
         }}
