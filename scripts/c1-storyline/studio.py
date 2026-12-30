@@ -41,7 +41,8 @@ from effects import EffectsPipeline, edit_effects
 from generation import ProposalNode, proposal_for
 from layers import validate_layers
 from sound import has_foreground, prepare_sound
-from revisions import RevisionNode, StudioStore
+from revisions import RevisionNode, StudioStore, timeline_index
+from run import save_json
 
 # 每次执行均使用进程隔离的媒体目录、MCP 套接字、会话与工作副本。
 SESSION = "draft"
@@ -218,7 +219,7 @@ async def server_for(cfg: Settings, job: Data | None = None, sources: Sources | 
     if job and job.get("preview"):
         files["preview.mp4"] = Path(job["preview"]["path"])
     for name, data in (job or {}).get("documents", {}).items():
-        if name not in {"timeline.json", "versions.json", "transcript.json"}:
+        if name not in {"timeline.json", "versions.json", "transcript.json", "draft.json"}:
             raise ValueError("未知的工作资料")
         path = Path(cfg.project.media_dir).parent / name
         with path.open("x", encoding="utf-8") as output:
@@ -283,7 +284,24 @@ def validate_keys(value: Any) -> None:
             validate_keys(item)
 
 
+def draft_summary(draft: Data) -> str:
+    """短稿直接给出最新选区，大稿通过本次会话的只读资料查看完整索引。"""
+    info = (f"当前工作稿 revision={draft['revision']}，时长 {draft['durationMs']} ms，"
+            f"{len(draft['clips'])} 个镜头、{len(draft['subtitles'])} 条字幕。"
+            "后续修改须用本修订号及对应编号和时间。")
+    index = json.dumps(draft, ensure_ascii=False, separators=(",", ":"))
+    return info + (index if len(index) <= 4000 else "完整索引请用 compute_python 读取 /input/draft.json。")
+
+
 async def restricted(request: MCPToolCallRequest, handler: Any) -> Any:
+    """串行执行时间线写入，使校验、写入和回执针对同一修订，其他依赖仍由原生节点调度。"""
+    if request.name in {StudioPlan.meta.name, RevisionNode.meta.name}:
+        async with request.runtime.store.edit_lock:
+            return await execute_tool(request, handler)
+    return await execute_tool(request, handler)
+
+
+async def execute_tool(request: MCPToolCallRequest, handler: Any) -> Any:
     """先按公开 schema 过滤模型输入，随后让原生拦截器注入可信的依赖和文件。"""
     store: StudioStore = request.runtime.store
     # 任何后续工具尝试（包括校验失败）都取消前一个剪辑步骤的自动收尾资格。
@@ -314,6 +332,9 @@ async def restricted(request: MCPToolCallRequest, handler: Any) -> Any:
     if node is StudioPlan:
         args.update(basis=store.current_tracks())
     if node is RevisionNode:
+        revision = args.pop("revision", None)
+        if revision != store.revision and not (revision is None and store.revision == 0):
+            raise ValueError("时间线修订号不匹配，本次未修改。" + draft_summary(store.draft()))
         args.update(basis=store.current_tracks(), historyShots=store.shots, layerInfo=store.layer_info)
     if node is StudioRender:
         plan = store.current_tracks()
@@ -333,10 +354,17 @@ async def restricted(request: MCPToolCallRequest, handler: Any) -> Any:
     before = store.plan_time() if edit else 0
     after = partial(ToolInterceptor.save_media_content_after, handler=handler)
     response = await ToolInterceptor.inject_media_content_before(request.override(args=args), after)
+    if edit and store.plan_time() > before:
+        store.revision += 1
+        draft = store.draft()
+        # 原子发布新索引，预览成片的 timeline.json 始终指向原版本。
+        save_json(Path(request.runtime.context.media_dir).parent / "draft.json", draft)
+        if attempt == store.edit_attempt:
+            store.pending_render = request.runtime.tool_call_id
+        return ToolMessage(content="时间线已更新，尚未导出。" + draft_summary(draft),
+                           tool_call_id=request.runtime.tool_call_id, additional_kwargs={"mcp_raw_text": True})
     if attempt != store.edit_attempt:
         return response
-    if edit and store.plan_time() > before:
-        store.pending_render = request.runtime.tool_call_id
     if node is StudioRender:
         exported = store.get_latest_meta(session_id=SESSION, node_id=request.name)
         if exported and exported != prior_render:
@@ -365,6 +393,8 @@ def documents_for(job: Data, store: StudioStore) -> Data:
         }
     if preview.get("transcript"):
         files["transcript.json"] = {"version": preview["version"], "lines": preview["transcript"]}
+    if store.aliases and not job.get("readOnly"):
+        files["draft.json"] = store.draft()
     if store.context:
         files["versions.json"] = store.context
     return files
@@ -425,6 +455,7 @@ def messages_for(job: Data, sources: Sources, store: StudioStore) -> list[BaseMe
         "本轮可用的只读资料（用 compute_python 读取，时间单位毫秒）": [
             "/input/" + name for name in job.get("documents", {})
         ],
+        "可编辑工作稿（随修改更新，区别于预览成片）": "/input/draft.json" if "draft.json" in job.get("documents", {}) else None,
         "预览成片": "/input/preview.mp4" if job.get("preview") else None,
         "预览时长毫秒": (job.get("preview") or {}).get("durationMs"),
         "当前预览版": (job.get("preview") or {}).get("version"), "引用": part, "本次要求": job["prompt"],
@@ -444,22 +475,14 @@ def delivery(render: Data, reply: str, sources: Sources) -> tuple[Data, Data | N
         duration = round(media.duration / 1000)
     snapshot = render["snapshot"]
     tracks = snapshot["tracks"]
-    clips = []
-    for index, item in enumerate(tracks["video"], 1):
-        source = sources[item["source"]]
+    result = timeline_index(tracks)
+    for clip, item in zip(result["clips"], tracks["video"], strict=True):
+        source = sources[clip.pop("source")]
         item["assetId"] = source["id"]
         item.pop("source")
-        clips.append({
-            "id": f"shot-{index}", "assetId": source["id"], "label": source["name"],
-            "startMs": item["timeline_window"]["start"], "endMs": item["timeline_window"]["end"],
-            "sourceStartMs": item["source_window"]["start"], "sourceEndMs": item["source_window"]["end"],
-        })
-    subtitles = [{
-        "id": f"text-{index}", "text": item["text"],
-        "startMs": item["timeline_window"]["start"], "endMs": item["timeline_window"]["end"],
-    } for index, item in enumerate(tracks["subtitles"], 1)]
-    result = {"reply": reply or "成片已生成。", "durationMs": duration, "width": frame.width,
-              "height": frame.height, "clips": clips, "subtitles": subtitles, "effects": tracks.get("effects", [])}
+        clip.update(assetId=source["id"], label=source["name"])
+    result.update(reply=reply or "成片已生成。", durationMs=duration, width=frame.width,
+                  height=frame.height, effects=tracks.get("effects", []))
     logos = {s["id"] for s in sources.values() if s["id"].startswith("photo_")}
     used = {item["assetId"] for item in tracks.get("decorations", []) if item["assetId"] in logos}
     if len(used) > 1:

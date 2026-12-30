@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 import json
 from pathlib import Path
 import sys
@@ -15,6 +16,7 @@ from run import save_json, stage_files, workspace
 
 if TYPE_CHECKING:
     from open_storyline.config import Settings
+    from revisions import StudioStore
 
 MEDIA = Path(__file__).resolve().parents[2] / "public/a2"
 
@@ -48,6 +50,85 @@ class StudioTests(unittest.TestCase):
         with workspace() as cfg:
             asyncio.run(self.exercise(cfg))
 
+    async def check_revision_state(self, store: StudioStore, invoke: Callable[..., Awaitable[str]]) -> None:
+        """用同一轮真实 MCP 回执续改，验证删除和分割后，旧位置不能静默指向其他对象。"""
+        await invoke("load_media")
+        self.assertEqual(store.revision, 0)
+        windows = [{"startMs": i * 500, "endMs": (i + 1) * 500} for i in range(3)]
+        first = await invoke("revise_timeline", video=[{"source": "m1.mp4", **w} for w in windows],
+                             subtitles=[{"text": text, **w} for text, w in zip("甲乙丙", windows)])
+        self.assertIn("revision=1", first)
+        self.assertIn("shot-3", first)
+        self.assertIn("text-3", first)
+        deleted = await invoke("revise_timeline", revision=1, deleteRanges=[windows[0]])
+        before = store.current_tracks()
+        self.assertEqual([item["text"] for item in before["subtitles"]], ["乙", "丙"])
+        replies = [deleted]
+        for stale in (
+            {"updateSubtitles": [{"id": "text-2", "text": "乙改"}]},
+            {"revision": 1, "replaceShots": [{"id": "shot-2", "source": "m2.mp4"}]},
+            {"revision": 1, "deleteRanges": [windows[0]]},
+            {"effects": [{"targetId": "shot-2", "kind": "zoom_in"}]},
+        ):
+            with self.assertRaises(ValueError) as conflict:
+                await invoke("revise_timeline", **stale)
+            replies.append(str(conflict.exception))
+            self.assertEqual(store.revision, 2)
+            self.assertEqual(store.current_tracks(), before)
+            self.assertIsNone(store.pending_render)
+        for reply in replies:
+            for token in ("revision=2", "shot-1", "shot-2", "text-1", "text-2", "乙", "丙"):
+                self.assertIn(token, reply)
+            for token in ("shot-3", "text-3", "甲"):
+                self.assertNotIn(token, reply)
+
+        changed = await invoke("revise_timeline", revision=2,
+                               updateSubtitles=[{"id": "text-1", "text": "乙改"}],
+                               replaceShots=[{"id": "shot-1", "source": "m2.mp4"}])
+        self.assertIn("revision=3", changed)
+        self.assertIn("乙改", changed)
+        tracks = store.current_tracks()
+        self.assertEqual([item["text"] for item in tracks["subtitles"]], ["乙改", "丙"])
+        self.assertEqual([item["source"] for item in tracks["video"]], ["m2.mp4", "m1.mp4"])
+        self.assertEqual(tracks["video"][1], before["video"][1])
+
+        # 把第一个镜头从中间切开，旧 shot-2 仍然存在，但现在表示第一个镜头的后半段。
+        split = await invoke("revise_timeline", revision=3, deleteRanges=[{"startMs": 100, "endMs": 400}])
+        self.assertIn("revision=4", split)
+        self.assertIn("shot-3", split)
+        self.assertNotIn("text-3", split)
+        with self.assertRaisesRegex(ValueError, "revision=4"):
+            await invoke("revise_timeline", revision=3, replaceShots=[{"id": "shot-2", "source": "m2.mp4"}])
+        await invoke("revise_timeline", revision=4, replaceShots=[{"id": "shot-3", "source": "m2.mp4"}])
+        shots = store.current_tracks()["video"]
+        self.assertEqual([(s["source"], s["source_window"]["start"], s["source_window"]["end"]) for s in shots],
+                         [("m2.mp4", 0, 100), ("m2.mp4", 400, 500), ("m2.mp4", 0, 500)])
+
+        # 同一稿上并发的两次改字只有一次生效，另一份请求收到的索引必须反映胜出的修改。
+        outcomes = await asyncio.gather(*(
+            invoke("revise_timeline", revision=5, updateSubtitles=[{"id": "text-1", "text": text}])
+            for text in ("初春", "盛夏")
+        ), return_exceptions=True)
+        self.assertEqual(sum(isinstance(result, ValueError) for result in outcomes), 1)
+        self.assertEqual(sum(isinstance(result, str) for result in outcomes), 1)
+        winner = store.current_tracks()["subtitles"][0]["text"]
+        self.assertIn(winner, ("初春", "盛夏"))
+        for result in outcomes:
+            self.assertIn("revision=6", str(result))
+            self.assertIn(winner, str(result))
+
+        # 大稿回执引导读取只读索引，验证文件已发布最新修订和真实的末段时间。
+        long_edit = await invoke("revise_timeline", revision=6, video=[
+            {"source": "m1.mp4", "startMs": i * 100, "endMs": (i + 1) * 100} for i in range(60)
+        ])
+        self.assertIn("/input/draft.json", long_edit)
+        draft = json.loads(Path("draft.json").read_text())
+        self.assertEqual(draft["revision"], 7)
+        self.assertEqual(draft["clips"][-1], {
+            "id": "shot-60", "source": "m1.mp4", "startMs": 5900, "endMs": 6000,
+            "sourceStartMs": 5900, "sourceEndMs": 6000,
+        })
+
     async def exercise(self, cfg: Settings) -> None:
         """用私有套接字复用生产工具，离线端点不可访问，执行中无需凭据。"""
         import av
@@ -72,8 +153,8 @@ class StudioTests(unittest.TestCase):
         async with private_server(cfg):
             _, context = await connect(cfg, store)
 
-            async def invoke(name: str, *, succeeds: bool = True, **kwargs: Any) -> None:
-                """直接驱动已注册工具。输入仍需经过生产参数校验与依赖注入。"""
+            async def invoke(name: str, *, succeeds: bool = True, **kwargs: Any) -> str:
+                """直接驱动已注册工具，经生产参数校验与依赖注入，返回模型可见的工具消息。"""
                 runtime = ToolRuntime(state={}, context=context, config={}, stream_writer=print,
                                       tool_call_id=name, store=store)
                 tool = context.node_manager.get_tool(name)
@@ -81,6 +162,7 @@ class StudioTests(unittest.TestCase):
                 result = await tool.arun({"runtime": runtime, **kwargs})
                 current = store.get_latest_meta(session_id=SESSION, node_id=name)
                 self.assertEqual(bool(current and current != prior), succeeds, str(result)[:1200])
+                return str(result.content if isinstance(result, ToolMessage) else result.update["messages"][-1].content)
 
             await invoke("load_media")
             await invoke("revise_timeline", video=[
@@ -145,7 +227,7 @@ class StudioTests(unittest.TestCase):
                 {"targetId": "shot-2", "kind": "fade_out", "durationMs": 150},
                 {"targetId": "text-1", "kind": "text_rise", "durationMs": 200},
             ]
-            await invoke("revise_timeline", effects=effects)
+            await invoke("revise_timeline", revision=1, effects=effects)
             await invoke("render_video")
             c, styled, path = delivery(latest(store, "render_video"), "", sources)
             self.assertEqual(c["effects"], effects)
@@ -162,7 +244,7 @@ class StudioTests(unittest.TestCase):
             await invoke("revise_timeline", subtitles=[{"text": "尝鲜", "startMs": 0, "endMs": 500}])
             self.assertEqual(store.current_tracks()["effects"], effects)
             for direction in ("wipe_left", "wipe_right"):
-                await invoke("revise_timeline", effects=[
+                await invoke("revise_timeline", revision=store.revision, effects=[
                     {"targetId": "shot-2", "kind": direction, "durationMs": 400},
                     {"targetId": "text-1", "kind": "text_fade"},
                     {"targetId": "shot-1", "kind": "zoom_out"},
@@ -176,7 +258,7 @@ class StudioTests(unittest.TestCase):
                 left, right = diff[:, :40].mean(), diff[:, -40:].mean()
                 changed, held = (right, left) if direction == "wipe_left" else (left, right)
                 self.assertGreater(changed, held * 2)
-            await invoke("revise_timeline", effects=[])
+            await invoke("revise_timeline", revision=3, effects=[])
             self.assertEqual(store.current_tracks()["effects"], [])
             self.assertEqual(store.current_tracks()["subtitles"][0]["text"], "尝鲜")
             messages = [
@@ -214,11 +296,14 @@ class StudioTests(unittest.TestCase):
             self.assertFalse(current_render(store))
             self.assertFalse(await render_pending(messages, store, context))
 
+            store = StudioStore(Path.cwd() / "revision-state", SESSION, {}, sources)
+            await self.check_revision_state(store, invoke)
+
             # 原片仅有一个镜头且无字幕，剪去其中一段也必须保留后面的画面和原速。
             store = StudioStore(Path.cwd() / "local-cut", SESSION, {}, sources)
             await invoke("load_media")
             await invoke("revise_timeline", video=[{"source": "m1.mp4", "endMs": 12000}])
-            await invoke("revise_timeline", deleteRanges=[{"startMs": 1000, "endMs": 3000}])
+            await invoke("revise_timeline", revision=1, deleteRanges=[{"startMs": 1000, "endMs": 3000}])
             await invoke("render_video", output_max_dimension_px=360)
             excerpt, draft, _ = delivery(latest(store, "render_video"), "", sources)
             self.assertEqual([(v["sourceStartMs"], v["sourceEndMs"]) for v in excerpt["clips"]],
@@ -252,7 +337,7 @@ class StudioTests(unittest.TestCase):
             ], effects=[{"kind": "zoom_in", "targetId": "shot-2"}])
             with self.assertRaises(ValueError):
                 await invoke("render_video")
-            await invoke("revise_timeline", voiceover=[{"assetId": "g-voice", "startMs": 100}],
+            await invoke("revise_timeline", revision=1, voiceover=[{"assetId": "g-voice", "startMs": 100}],
                          decorations=[{"assetId": "g-art", "position": "top_left"}])
             await invoke("render_video", output_max_dimension_px=360)
             _, with_layers, movie_path = delivery(latest(store, "render_video"), "", sources)
@@ -277,7 +362,7 @@ class StudioTests(unittest.TestCase):
                     self.assertGreater(max(abs(f.to_ndarray()).max() for f in movie.decode(audio=0)), 0.005)
 
             # 通过真正的 MCP 工具删去图片及配音中间一段，再重开局部改字和等时替换。
-            await invoke("revise_timeline", deleteRanges=[{"startMs": 200, "endMs": 300}])
+            await invoke("revise_timeline", revision=1, deleteRanges=[{"startMs": 200, "endMs": 300}])
             await invoke("render_video")
             cut, saved, cut_path = delivery(latest(store, "render_video"), "", sources)
             self.assertAlmostEqual(cut["durationMs"], 900, delta=60)
