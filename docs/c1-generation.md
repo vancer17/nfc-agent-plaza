@@ -22,7 +22,7 @@
 
 ## 北京业务空间与本机配置
 
-工作进程的私有配置文件中可设置 `C1_BAILIAN_WORKSPACE_ID`。工作进程在后台定期[查询推理权限](https://help.aliyun.com/zh/model-studio/list-model-permissions)，按已授权的确切型号展示新增能力。查询失败时隐藏相关入口，继续使用本机编辑和原有通用域名。配置密钥、业务空间和模型授权互相独立。
+工作进程的私有配置文件中可设置 `C1_BAILIAN_WORKSPACE_ID`。工作进程在后台定期[查询推理权限](https://help.aliyun.com/zh/model-studio/list-model-permissions)，按已授权的确切型号展示新增能力。网络中断、限流或上游暂不可用时，每页只读查询最多再试两次。明确拒绝、响应格式错误或重试后仍失败时隐藏相关入口，继续使用本机编辑和原有通用域名。配置密钥、业务空间和模型授权互相独立。
 
 [默认业务空间](https://help.aliyun.com/zh/model-studio/permission-management-overview)可能返回空授权清单。请在控制台核对北京地域的服务开通状态、模型调用授权和密钥范围。仅对核实过的默认空间，在工作进程私有配置中设置 `C1_BAILIAN_DEFAULT_MODELS=llm-example:happyshrimp-2.0`，将示例 ID 替换为实际业务空间 ID，多个型号用逗号分隔。空间不匹配、通配符和查询异常不会启用补充名单。服务停用或密钥范围变更后请同步更新配置并重启工作进程。模型目录和限流数据都不能证明有调用权限。实际调用仍由百炼鉴权，并遵守工作台原有的报价和确认流程。
 
