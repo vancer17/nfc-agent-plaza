@@ -17,7 +17,8 @@ import { areaSchema, categorySchema, discoverSchema, locateSchema, placeSchema, 
 import { openSchema, searchSchema } from "@/server/b1/run-materials";
 import { citeSchema } from "@/server/b1/run-results";
 import { publicPageSchema, publicSearchEnabled, publicSearchSchema } from "@/server/b1/run-web";
-import { methodSchema, runTool, toolScope, type RunTool } from "@/server/b1/run-tools";
+import { activeMethods } from "@/server/b1/analysis-methods";
+import { runTool, toolScope, type RunTool } from "@/server/b1/run-tools";
 import { ShopError } from "@/server/shops/http";
 import {
   businessRecords, compareTraffic, compareRangeSchema, entranceFlow, overviewSchema, recordsRangeSchema, storeOverview,
@@ -164,13 +165,22 @@ export async function POST(request: Request): Promise<Response> {
     /** 模型不能指定路径或工作区。 */
     (input: z.infer<typeof openSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
       reply(extra, { kind: "file", name: "资料原件", input }));
-    server.registerTool("get_analysis_method", {
-      description: "按需查阅方法。b1-growth-pulse 适用于渠道、转化和增长，b1-review-reputation 适用于评价样本及主题。方法本身不提供门店事实。",
-      inputSchema: methodSchema, annotations: { readOnlyHint: true },
-    },
-    /** 静态方法不计作数据来源。 */
-    (input: z.infer<typeof methodSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
-      reply(extra, { kind: "method", name: "分析方法", input }));
+    const methods = activeMethods();
+    if (methods.length) {
+      const names: typeof methods[number]["name"][] = [], descriptions: string[] = [];
+      for (const guide of methods) {
+        names.push(guide.name);
+        descriptions.push(guide.name + " " + guide.description);
+      }
+      const inputSchema = z.strictObject({ method: z.enum(names) });
+      server.registerTool("get_analysis_method", {
+        description: "按需查阅预装方法，方法本身不提供门店事实或额外权限。\n" + descriptions.join("\n"),
+        inputSchema, annotations: { readOnlyHint: true },
+      },
+      /** 静态方法不计作数据来源。 */
+      (input: z.infer<typeof inputSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
+        reply(extra, { kind: "method", name: "分析方法", input }));
+    }
   }
   if (scope.tables) {
     server.registerTool("describe_dataset", {

@@ -1,6 +1,4 @@
 /** B1 会话业务工具。凭证绑定单次运行，查询前、异步完成后及缓存命中时复查授权，禁止按问句推断权限。 */
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { businessTimestamp, diagnosisWindows, type B1Window } from "@/domain/b1/evidence";
@@ -8,6 +6,7 @@ import { executionLimits } from "@/domain/b1/execution";
 import { isWorkspaceTable } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
 import { withShopDb } from "@/server/shops/store";
+import { readMethod, type methodSchema } from "./analysis-methods";
 import { calculateMetrics, calculationSchema } from "./calculate-metrics";
 import { contextSchema, hasSelectedTable } from "./chat-input";
 import { digest, finish, publish, writeChat, type Run } from "./chat-store";
@@ -28,16 +27,6 @@ import { finishComputation, reserveComputation, reserveTransfer, settleTransfer 
 import { authorizedRun, prepareSnapshot } from "./run-snapshot";
 import { publicSearchEnabled, runPublicTool, type PublicTool } from "./run-web";
 import { runFiles, workspaceSchema } from "./workspace-store";
-
-/** 两份固定方法均为通用知识，不读取经营数据或执行文件中描述的动作。 */
-export const methodSchema = z.strictObject({
-  method: z.enum([
-    /** 渠道、增长与投放评估。 */
-    "b1-growth-pulse",
-    /** 评价样本、口碑与主题核对。 */
-    "b1-review-reputation",
-  ]),
-});
 
 /** 仅将目录所需能力送至注册层，不向模型交付凭证或任意门店标识。 */
 interface ToolScope {
@@ -132,11 +121,8 @@ async function compute(token: string, run: Run, tool: RunTool, signal: AbortSign
     return (): string => calculateMetrics(tool.input);
   }
   if (kind === "method") {
-    const { method } = methodSchema.parse(tool.input);
-    const path = join(process.cwd(), "scripts/b1-field-tools/methods", method, "SKILL.md");
-    const guide = await readFile(path, { encoding: "utf8", signal });
     /** 方法不冒充真实经营证据。 */
-    return (): string => guide;
+    return (): string => readMethod(tool.input);
   }
   if (kind === "search") {
     const ids = await searchMaterials(run, tool.input, signal);
@@ -228,6 +214,10 @@ export async function runTool(token: string, callId: unknown, tool: RunTool, sig
     /** 每轮已有不可变范围、文件版本和快照，按租约代次隔离调用；进行中的查询拒绝并发重放。 */
     (db: DatabaseSync): Run | string | ShopError => {
       const run = authorizedRun(db, token);
+      if (tool.kind === "method") {
+        if (isGroupScope(run.scope)) throw new ShopError(403, "当前范围未开放分析方法。");
+        readMethod(tool.input);
+      }
       const operation = tool.kind === "store" ? tool.operation : tool.kind;
       const hash = digest(JSON.stringify([run.attempt, analysisRevision, operation, parameters(run, tool)]));
       const prior = db.prepare("SELECT digest,result FROM b1_run_tools WHERE run=? AND call_id=?").get(run.id, callId);

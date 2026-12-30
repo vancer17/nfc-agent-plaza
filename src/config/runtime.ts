@@ -315,6 +315,8 @@ export function getServerRuntimeConfig() {
       workerToken: workerToken() ?? null,
       /** 仅工作台可调用公开搜索，关闭后既有会话也不能发起检索和网页读取。 */
       publicSearch: envBoolean("B1_PUBLIC_SEARCH", true),
+      /** 平台可按名称停用预装分析方法，星号暂停全部方法。 */
+      disabledMethods: new Set((env("B1_DISABLED_METHODS") ?? "").split(/\s*,\s*/u)),
       /** 受理时核对的主模型公开身份，缺少有效配置时关闭新问答。 */
       processor: execution ? processor(execution) : undefined,
       remeShopId: env("B1_REME_SHOP_ID") ?? file.b1.remeShopId ?? null,
