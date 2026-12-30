@@ -51,12 +51,12 @@ export function jobMaterials(db: DatabaseSync, job: Job): Material[] {
       throw new Error("原始素材不可用");
     inputs.push({ id: String(row.id), name: String(row.name), kind: String(row.kind), bytes: Number(row.bytes) });
   }
-  if (!inputs.length) throw new Error("没有获准使用的素材");
   return inputs;
 }
 
 /** 真正生成且仍未被停止的成片才能更新续改基础，已采用版由用户单独决定。 */
 export function finishJob(db: DatabaseSync, job: Job, reply: string, result?: RenderInfo): boolean {
+  if (result && turnInput(job).readOnly) throw new Error("只读请求不能新建版本");
   db.exec("BEGIN IMMEDIATE");
   try {
     const number = result ? Number(db.prepare("SELECT max(version) AS n FROM c1_turns WHERE session=?")
@@ -96,6 +96,7 @@ export function jobHistory(db: DatabaseSync, job: Job): { prompt: string; reply:
 
 /** 工作进程按同一会话内的稳定编号读取改稿上下文，外部指令不能指定路径。 */
 export function revisionContext(db: DatabaseSync, job: Job): {
+  preview?: {version: number; id: string};
   base?: {version: number; id: string}; reference?: string;
   generated: GeneratedItem[]; previous: {version: number; id: string}[];
 } {
@@ -103,26 +104,29 @@ export function revisionContext(db: DatabaseSync, job: Job): {
   const previous: {version: number; id: string}[] = [];
   const generated: GeneratedItem[] = [];
   const parts = readTurns(db, job.session).reverse();
+  let preview: {version: number; id: string} | undefined;
   let base: {version: number; id: string} | undefined, reference: string | undefined;
   for (const row of parts) {
     if (!row.version || row.status !== "completed") continue;
     const info = renderInfo(row);
-    if (!info?.editable) continue;
+    if (!info) continue;
     const version = {version: row.version, id: row.id};
-    if (row.version !== input.baseVersion) {
-      previous.push(version);
-      continue;
-    }
-    base = version;
-    generated.push(...info.generated ?? []);
+    if (row.version === input.previewVersion) preview = version;
     const ref = input.reference;
-    if (ref) {
-      const items = ref.kind === "generated" ? generated : ref.kind === "clip" ? info.clips : info.subtitles;
+    if (ref?.version === row.version) {
+      const items = ref.kind === "generated" ? info.generated ?? [] : ref.kind === "clip" ? info.clips : info.subtitles;
       const part = items.find(/** 稳定编号来自服务端记录。 */ item => item.id === ref.id);
-      if (!part || base.version !== ref.version) throw new Error("版本引用不可用");
-      reference = JSON.stringify({ ...part, kind: ref.kind, version: ref.version });
+      if (part) reference = JSON.stringify({ ...part, kind: ref.kind, version: ref.version });
+    }
+    if (!info.editable || input.readOnly) continue;
+    if (row.version !== input.baseVersion) previous.push(version);
+    else {
+      base = version;
+      generated.push(...info.generated ?? []);
     }
   }
-  if (input.baseVersion !== null && !base) throw new Error("不能读取续改版本");
-  return { base, previous, reference, generated };
+  if (input.reference && !reference) throw new Error("版本引用不可用");
+  if (input.previewVersion && !preview) throw new Error("预览版本不可用");
+  if (!input.readOnly && input.baseVersion !== null && !base) throw new Error("不能读取续改版本");
+  return { base, preview, previous, reference, generated };
 }

@@ -55,8 +55,10 @@ async function prepare(job: Job, outputDir: string): Promise<Creation> {
     if (!info.isFile() || info.size !== asset.bytes) throw new Error("素材不可用");
     assets.push({ id: asset.id, name: asset.name, path });
   }
-  const { prompt, assetIds } = turnInput(job);
-  const { base, previous, reference, generated: records } = revisionContext(db, job);
+  const { prompt, assetIds, readOnly } = turnInput(job);
+  const { base, previous, reference, generated: records, preview } = revisionContext(db, job);
+  const film = preview && {version: preview.version, path: join(folder, preview.id, "video.mp4")};
+  if (film && !(await lstat(film.path)).isFile()) throw new Error("预览成片不可用");
   const generated: NonNullable<Creation["generated"]> = [];
   for (const item of records) {
     const task = originTask(db, job.session, item.id);
@@ -73,7 +75,7 @@ async function prepare(job: Job, outputDir: string): Promise<Creation> {
     if (snapshot?.isFile()) versionRefs.push({ version: item.version, dir });
   }
   return {
-    outputDir, prompt, assets, generated, selectedAssetIds: assetIds, history: jobHistory(db, job),
+    outputDir, prompt, assets, generated, readOnly, preview: film, selectedAssetIds: assetIds, history: jobHistory(db, job),
     reference, versionRefs, baseVersion: base?.version, baseDir: base ? join(folder, base.id) : undefined,
   };
 }
@@ -122,7 +124,7 @@ async function execute(job: Job): Promise<void> {
     failJob(db, job, charged ? "生成未能交付，已发出的请求仍可能计费。请核对后再决定是否重新生成。"
       : timeout.aborted ? "创作等待超时，请简化要求后再试。"
       : controller.signal.aborted ? "门店状态发生变化，请重新打开工作台。"
-      : "本次未生成可用的成片，已有作品未改变。可以重新发送或更换素材。");
+      : "本次未能完成请求，已有作品未改变。请稍后重试。");
   } finally {
     clearInterval(monitor);
     if (!retained) await rm(outputDir, { recursive: true, force: true });

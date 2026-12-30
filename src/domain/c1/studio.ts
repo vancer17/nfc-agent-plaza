@@ -23,6 +23,8 @@ export const studioActionSchema = z.discriminatedUnion("action", [
     assetIds: z.array(z.string().min(1).max(180)).max(studioAssetLimit),
     baseVersion: z.number().int().positive().nullable(),
     reference: referenceSchema.optional(),
+    readOnly: z.boolean().optional(),
+    previewVersion: z.number().int().positive().optional(),
   }).strict(),
   z.object({action: z.literal("approve"), requestId: z.uuid(), quoteId: z.uuid()}).strict(),
   z.object({action: z.literal("decline"), requestId: z.uuid(), quoteId: z.uuid()}).strict(),
@@ -70,6 +72,7 @@ export interface StudioTurn {
   status: "queued" | "running" | "confirming" | "stopped" | "failed" | "completed";
   version: number | null; baseVersion: number | null; assetIds: string[];
   reference?: StudioReference;
+  readOnly?: boolean; previewVersion?: number;
 }
 /** 当前门店的项目入口。 */
 export interface StudioSummary { id: string; title: string; updatedAt: string }

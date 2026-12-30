@@ -410,6 +410,10 @@
 .agentHead :is(a,button) { padding-inline: 4px; color: var(--dim); }
 .ask small { margin: 0 0 4px; color: #a0efe9; }
 .answer button { display: flex; margin-top: 7px; padding: 5px 8px; border: 1px solid #50545d; color: var(--dim); font-size: 12px; }
+.answer .stamp, .answer .revise { color: var(--aqua); background: #203b3c; border: 0; }
+.answer .stamp { display: inline-flex; margin: 0 4px 0 0; min-height: 22px; padding: 2px 6px; font-variant-numeric: tabular-nums; }
+.quick { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+.quick button { font-size: 12px; color: #dfe1e8; background: var(--bar); }
 .answer button svg { margin: 0; color: inherit; }
 .actions .branch { width: auto; padding-inline: 7px; background: #204041; color: #60ece1; font-size: 12px; border-radius: 5px; }
 .modal .history { flex: 1; min-width: 0; justify-content: space-between; gap: 12px; padding: 12px 7px; }

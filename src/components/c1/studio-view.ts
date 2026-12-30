@@ -19,9 +19,9 @@ export function studioUrl(cardId: string, sessionId?: string): string {
 
 /** 恢复作品不重复附加素材。指定原片找不到时不能回退成其他视频。 */
 export function initialSelection(state: StudioState, jobId?: string): string[] {
-  if (state.session) return [];
-  const rows = jobId ? state.sources.filter(/** 只引用出片页指定的任务。 */ item => item.jobId === jobId) : state.sources.slice(0, 2);
-  return rows.map(/** 仅把素材标识带入输入框。 */ row => row.asset.id);
+  if (state.session || !jobId) return [];
+  const source = state.sources.find(/** 只引用出片页指定的任务。 */ item => item.jobId === jobId);
+  return source ? [source.asset.id] : [];
 }
 
 /** 会话里已有的素材和刚上传的素材都可回看，同一份原片仅展示一次。 */
