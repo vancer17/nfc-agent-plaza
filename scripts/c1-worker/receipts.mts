@@ -14,6 +14,25 @@ const provider = z.object({
 }).strict();
 const receipt = z.object({generated:z.tuple([generatedFile])}).strict();
 
+/** 只将已确认的接单拒绝转成可公开提示，不向用户透传供应商原文或请求号。 */
+export class GenerationDenied extends Error {
+  readonly model:string;
+
+  constructor(model:string, message:string) {
+    super(message);
+    this.model = model;
+  }
+}
+
+/** 只在新请求未接单时判定。查单或下载的拒绝不能覆盖原任务的可恢复状态。 */
+export function submissionDenial(model:unknown, trace:unknown): GenerationDenied | undefined {
+  const parsed = z.object({stage:z.literal("submit"),status:z.number(),code:z.string().optional()}).safeParse(trace);
+  if (typeof model !== "string" || !parsed.success || ![401,403].includes(parsed.data.status)) return;
+  return new GenerationDenied(model,parsed.data.code === "AccessDenied.Unpurchased" ?
+    "百炼尚未为当前账号开通这项生成服务，请联系管理员核对北京地域的模型开通状态。" :
+    "百炼拒绝了这次生成请求，请联系管理员核对密钥和业务空间的模型调用权限。");
+}
+
 /** 编号均由服务端签发。保留按授权分开的目录，即使尚无可用成片也能下载或恢复。 */
 function location(folder:string, session:string, id:string): string {
   if (!/^[a-f0-9-]{36}$/.test(session) || !/^g-[a-f0-9-]{36}$/.test(id)) throw new Error("回执编号无效");
@@ -135,6 +154,12 @@ export async function supplyAsset(db:DatabaseSync, folder:string, runtime:Runtim
           try { recordProviderTask(db,dir,id,approved.kind,entry.providerTask); }
           catch { console.error("[C1] 退出时需核对任务回执",id); }
         });
+    } catch (error) {
+      if (fresh && !signal.aborted && !readReceipt(join(dir,"provider.json"))) {
+        const denial = submissionDenial(approved.spec.model,readReceipt(join(dir,"submit.json")));
+        if (denial) throw denial;
+      }
+      throw error;
     } finally {
       await rm(join(dir,"request.json"),{force:true});
       await collectReceipt(db,folder,session,id);
