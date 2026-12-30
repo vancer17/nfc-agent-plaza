@@ -724,7 +724,8 @@ async def create_turn(cfg: Settings, job: Data, sources: Sources,
                 if store.pending_render:
                     finished = await render_pending(messages, store, context)
                     if finished:
-                        return delivery(finished, "", sources)
+                        render = finished
+                        break
                 failure = events.incomplete(messages, bool(store.approved_id or store.variant))
                 if not failure:
                     break
@@ -742,7 +743,13 @@ async def create_turn(cfg: Settings, job: Data, sources: Sources,
         finally:
             reset_mcp_log_sink(token)
         final = messages[-1]
-        reply = final.content if isinstance(final, AIMessage) and isinstance(final.content, str) else ""
+        content = final.content if isinstance(final, AIMessage) else ""
+        # 只读用户可见的文字块，忽略工具、推理及其他结构化内容。
+        reply = content if isinstance(content, str) else "\n".join(
+            part if isinstance(part, str) else part["text"]
+            for part in content if isinstance(part, str) or (
+                isinstance(part, dict) and part.get("type") in ("text", "output_text")
+                and isinstance(part.get("text"), str)))
         reply = re.sub(r"\S*[/\\]\S*\.mp4", "", reply).strip()
         # 浏览器按 UTF-16 码元计数。极长脚本显示续写提示，避免中途静默消失或整份交付失败。
         encoded = reply.encode("utf-16-le")
@@ -750,4 +757,7 @@ async def create_turn(cfg: Settings, job: Data, sources: Sources,
             reply = encoded[:31_900].decode("utf-16-le", errors="ignore") + "\n\n本轮篇幅已满，可以让我从这里继续写。"
         if not render and not reply and not store.candidates and not job.get("readOnly"):
             return {"failure": {"stage": "assistant", "reason": "incomplete"}}, None, None
-        return delivery(render, reply, sources)
+        result, snapshot, video = delivery(render, reply, sources)
+        if video and reply:
+            result["creativeNote"] = reply
+        return result, snapshot, video

@@ -71,6 +71,8 @@ const track = z.object({
   logoId: z.string().regex(/^photo_[a-f0-9-]{36}$/).optional(),
   generated: z.never().optional(),
   reply: z.string().max(16000),
+  // 只在模型参与的成片上保留说明。说明缺失或格式不对不能影响已验收的作品。
+  creativeNote: z.string().trim().min(1).max(16000).optional().catch(undefined),
   width: z.number().int().positive(), height: z.number().int().positive(),
   durationMs: z.number().int().positive(),
   effects: z.array(z.object({
@@ -84,6 +86,11 @@ const track = z.object({
 });
 const estimate = z.object({ reply: z.string().max(16000), proposal: proposalSchema }).strict();
 const question = z.object({ reply: z.string().min(1).max(16000) }).strict();
+
+/** 纯本地任务不使用创作模型，隔离执行和验收说明共用同一判断。 */
+function localEdit(request: Creation): boolean {
+  return !!(request.speech || request.sound || (request.variant && !request.variant.creative));
+}
 
 /** 子进程使用私有进程、临时目录和只读的运行环境，不能发现其他顾客的素材或配置。 */
 async function isolate(runtime: Runtime, request?: Creation): Promise<string[]> {
@@ -105,7 +112,7 @@ async function isolate(runtime: Runtime, request?: Creation): Promise<string[]> 
     "--proc", "/proc", "--dev", "/dev", "--size", "1073741824", "--tmpfs", "/tmp",
     "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64"];
   for (const path of dirs) args.push("--ro-bind", path, path);
-  if (request?.speech || request?.sound || (request?.variant && !request.variant.creative)) args.push("--unshare-net");
+  if (request && localEdit(request)) args.push("--unshare-net");
   if (request) args.push("--bind", request.outputDir, request.outputDir);
   args.push("--chdir", "/tmp", "--", python,
     join(runtime.scripts, "run.py"), request ? join(request.outputDir, "request.json") : "--check");
@@ -147,7 +154,7 @@ export async function runEngine(runtime: Runtime, request: Creation, signal: Abo
   signal.throwIfAborted();
   await new Promise<void>(/** 等待沙箱进程完全退出，之后才能删除工作目录。 */ (accept, reject) => {
     const env = {...runtime.environment};
-    if (request.speech || request.sound || (request.variant && !request.variant.creative)) env.C1_MODEL_API_KEY = "";
+    if (localEdit(request)) env.C1_MODEL_API_KEY = "";
     if (request.generateOnly && request.approved?.spec.source &&
       (request.approved.kind === "effect" || request.approved.spec.model === "wan2.7-videoedit")) {
       for (const k of ["C1_AUDIO_OSS_ID", "C1_AUDIO_OSS_SECRET", "C1_AUDIO_OSS_BUCKET"]) env[k] = process.env[k];
@@ -276,7 +283,7 @@ export async function inspectOutput(request: Creation): Promise<{ reply: string;
     const text = question.safeParse(payload);
     if (text.success) return {...text.data,extras};
   }
-  const { voiceCount, effectCount, computedIds = [], generatedIds, ...data } = track.omit({reply:true}).parse(payload);
+  const { voiceCount, effectCount, computedIds = [], generatedIds, creativeNote, ...data } = track.omit({reply:true}).parse(payload);
   const aspect = request.variant?.aspect;
   if (aspect) {
     const [width,height] = aspect.split(":").map(Number);
@@ -301,7 +308,7 @@ export async function inspectOutput(request: Creation): Promise<{ reply: string;
     /** 不把预览过的计算候选错误标记成已入片。 */ item => (generatedIds === undefined && item.id.startsWith("g-")) || included.has(item.id));
   if ([...included].some(/** 不能引入其他轮次中未授权的素材。 */ id => !generated.some(
     /** 与已归档的候选或完成检查的本轮产物核对。 */ item => item.id === id))) throw new Error("未授权的计算素材");
-  const info = { ...data, generated };
+  const info = { ...data, generated, creativeNote: localEdit(request) ? undefined : creativeNote };
   await regular(video, 256 * 1024 * 1024);
   const media = await promisify(execFile)("ffprobe", ["-v", "error", "-protocol_whitelist", "file",
     "-f", "mov", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration",

@@ -12,7 +12,7 @@ export type CreateTurn = Extract<StudioAction, { action: "create" }> & {
 /** 只持久化工程和视频元数据。可访问的链接按请求身份生成。 */
 export type GeneratedItem = Omit<StudioGenerated, "url">;
 /** 生成素材通过报价关联到唯一的原始任务，后续版本无需重复拷贝。 */
-export type RenderInfo = Pick<StudioVersion, "durationMs" | "width" | "height" | "clips" | "subtitles" | "editable" | "effects" | "logoId" | "sound" | "hasForeground"> & { generated?: GeneratedItem[] };
+export type RenderInfo = Pick<StudioVersion, "durationMs" | "width" | "height" | "clips" | "subtitles" | "editable" | "effects" | "logoId" | "sound" | "hasForeground" | "creativeNote"> & { generated?: GeneratedItem[] };
 /** 只接受工作进程预定义的失败类别，不接收上游原始文本、参数或堆栈。 */
 export const creationFailure = z.object({
   stage:z.enum(["plan_timeline_pro","revise_timeline","render_video","assistant"]),

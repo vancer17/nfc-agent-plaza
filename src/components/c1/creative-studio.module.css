@@ -287,6 +287,9 @@
 .turn { display: flex; flex-direction: column; gap: 14px; overflow-wrap: anywhere; white-space: pre-wrap; }
 .ask { align-self: flex-end; max-width: 92%; padding: 9px 12px; background: #3b3e45; border-radius: 12px 12px 3px 12px; }
 .answer svg { color: var(--aqua); margin-right: 5px; vertical-align: middle; display: inline; }
+.creativeNote { margin-top: 4px; }
+.filmInfo { margin-top: 8px; padding-left: 9px; border-left: 2px solid #555b66; color: var(--dim); font-size: 12px; }
+.filmInfo strong { margin-right: 4px; color: var(--txt); }
 .answer[data-failed="true"], .issue { color: #ffbda9; }
 .issue { max-height: 74px; overflow: auto; overflow-wrap: anywhere; font-size: 12px; margin-bottom: 8px; }
 .compose { padding: 0 var(--in) var(--in); margin-top: 4px; }
@@ -374,6 +377,7 @@
   .issue { max-height: 40px; }
 }
 @container editing (max-width: 350px) {
+  .filmInfo strong { display: block; }
   .tools button[aria-pressed] svg, .tools strong svg { display: none; }
   .bar { gap: 1px; padding-inline: 4px; }
   .bar :is(a,button) { padding-inline: 4px; }

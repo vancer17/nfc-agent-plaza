@@ -192,7 +192,10 @@ export function jobHistory(db: DatabaseSync, job: Job) {
         "上次未交付新稿。若用户继续，沿用原目标，按当前授权核实已有素材，不重购。上次结果 · " + row.reply;
       return {prompt:input.prompt,reply,context:{...context,status:row.status,failure:turnExtras(row).failure}};
     }
-    return {prompt:input.prompt, reply:row.version ? "第 " + row.version + " 版 · " + row.reply : row.reply, context};
+    const note = renderInfo(row)?.creativeNote;
+    const receipt = row.version ? "第 " + row.version + " 版 · " + row.reply : row.reply;
+    const reply = note ? "AI 创作说明（仅供参考）\n" + note + "\n系统核验的成片信息\n" + receipt : receipt;
+    return {prompt:input.prompt, reply, context};
   });
 }
 
@@ -207,11 +210,16 @@ export function revisionContext(db: DatabaseSync, job: Job): {
   const generated: GeneratedItem[] = [];
   if (input.onlySelected) return { previous, generated };
   const parts = readTurns(db, job.session).reverse();
+  const siblings = new Set<string>();
   let preview: {version: number; id: string; durationMs: number} | undefined;
   let base: {version: number; id: string} | undefined, reference: string | undefined;
   for (const row of parts) {
+    // 同批次可能只交付计算候选，没有版号。按来源任务隔离，仍计入作品总额度。
+    if (input.batch && turnInput(row).batch?.plan.requestId === input.batch.plan.requestId) {
+      siblings.add(row.id);
+      continue;
+    }
     if (!row.version || row.status !== "completed") continue;
-    if (input.batch && turnInput(row).batch?.plan.requestId === input.batch.plan.requestId) continue;
     const info = renderInfo(row);
     if (!info) continue;
     const version = {version: row.version, id: row.id};
@@ -230,7 +238,8 @@ export function revisionContext(db: DatabaseSync, job: Job): {
   }
   if (!input.readOnly && !input.speech && !input.sound) {
     const ids = new Set(generated.map(/** 避免重复挂载已在基础版本的文件。 */ item => item.id));
-    for (const {asset} of computedItems(db,job.session)) {
+    for (const {turn,asset} of computedItems(db,job.session)) {
+      if (siblings.has(turn)) continue;
       if (!ids.has(asset.id)) generated.push(asset);
       if (input.candidateId === asset.id) reference = JSON.stringify(asset);
     }

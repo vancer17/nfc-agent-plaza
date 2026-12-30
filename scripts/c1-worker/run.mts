@@ -265,7 +265,8 @@ async function execute(job: Job): Promise<void> {
       return;
     }
     const previousMix = turnInput(job).soundPreview && latestMix(db,job.session);
-    const savedProgress = extras?.failure && await preserveProgress(input,!!extras.candidates?.length);
+    // 新候选会加入后续素材清单，旧分析已不再覆盖全部输入。此时只保留候选。
+    const savedProgress = extras?.failure && !extras.candidates?.length && await preserveProgress(input);
     if (!savedProgress) await rm(join(outputDir,"checkpoint.json"),{force:true});
     check();
     signal.throwIfAborted();
@@ -294,7 +295,7 @@ async function execute(job: Job): Promise<void> {
       failJob(db,job,error.message);
       return;
     }
-    if (currentInput && !controller.signal.aborted && !charge && await preserveProgress(currentInput,false).catch(() => false)) {
+    if (currentInput && !controller.signal.aborted && !charge && await preserveProgress(currentInput).catch(() => false)) {
       check();
       if (!controller.signal.aborted && !shutdown.signal.aborted) {
         retained = finishJob(db,job,`${stage || "正在创作"}${timeout.aborted ? "等待超时" : "处理时中断"}。已保留分析结果，可以继续上次的剪辑。`,

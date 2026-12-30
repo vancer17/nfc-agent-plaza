@@ -34,6 +34,7 @@ export async function bindProgress(db:DatabaseSync,folder:string,job:Job,input:C
   }
   const key = createHash("sha256").update(JSON.stringify({
     session:job.session,owner:job.owner,shop:job.shop,revision,base:input.baseDir,preview:input.preview?.version,
+    transcript:input.preview?.transcript,
     materials,music:input.music?.map(/** 当前可选曲目。 */ item=>item.id),
     layers:input.generated?.map(/** 含独立音效和装饰。 */ item=>item.id),
   })).digest("hex");
@@ -47,12 +48,12 @@ export async function bindProgress(db:DatabaseSync,folder:string,job:Job,input:C
   if (await compatible(dir,key)) input.resumeCheckpoint = join(dir,filename);
 }
 
-/** 失败轮次在删除临时文件之前，仅保留可校验的分析结果以及已验收的独立候选。 */
-export async function preserveProgress(input:Creation,hasCandidates:boolean):Promise<boolean> {
+/** 失败轮次在删除临时文件之前，仅保留可校验的分析结果。 */
+export async function preserveProgress(input:Creation):Promise<boolean> {
   const dir = input.outputDir;
   if (!input.checkpointKey || !await compatible(dir,input.checkpointKey)) return false;
   for (const entry of await readdir(dir)) {
-    if (entry === filename || (hasCandidates && entry === "generated")) continue;
+    if (entry === filename) continue;
     await rm(join(dir,entry),{recursive:true,force:true});
   }
   return true;

@@ -1,6 +1,7 @@
 // @vitest-environment node
 /** 在独立 SQLite 库中验证经营授权、队列幂等与受控媒体接口。 */
 import { DatabaseSync } from "node:sqlite";
+import { execFileSync } from "node:child_process";
 import { collectReceipt, reconcileReceipts, supplyAsset } from "../../../scripts/c1-worker/receipts.mts";
 import { bindProgress, preserveProgress } from "../../../scripts/c1-worker/checkpoints.mts";
 import { inspectOutput, type Creation } from "../../../scripts/c1-worker/engine.mts";
@@ -22,7 +23,7 @@ import { insertPhotoFile } from "@/server/shops/photo-files";
 import { createShop, getShopByCard, saveShop, withShopDb } from "@/server/shops/store";
 import { consumeAuthorization, quoteJob } from "./charges";
 import { authorizedShop, claimJob, failJob, finishJob, heartbeat, jobHistory, jobMaterials, previewMaterials, recoverInterrupted, revisionContext } from "./jobs";
-import { generationReceipt, initializeStudio, type RenderInfo } from "./storage";
+import { computedItems, generationReceipt, initializeStudio, type RenderInfo } from "./storage";
 
 let root: string, card: string, cookie: string;
 const origin = "http://127.0.0.1";
@@ -819,6 +820,72 @@ it("等待云端期间允许别的作品出队，重启只查原任务，试听�
   } finally {db.close();}
 });
 
+it("创作说明随成片和对话保留，不能改变实际入轨或付费状态", /** 通过真实验片、任务提交和会话读取核对两类信息。 */ async () => {
+  const session = (await read(send(prompt()))).session!.id;
+  const job = withLibrary(claimJob)!;
+  const outputDir = join(root,"c1",job.id);
+  mkdirSync(outputDir,{recursive:true});
+  execFileSync("ffmpeg",["-nostdin","-v","error","-f","lavfi","-i","color=s=180x320:d=1.2",
+    "-c:v","libx264","-threads","1",join(outputDir,"video.mp4")]);
+  writeFileSync(join(outputDir,"snapshot.json"),"{}");
+  const request:Creation = {outputDir,assets:[{id:"usr_first",name:"外景",path:"sample.mp4"}],
+    history:[],prompt:"做个门店短片",selectedAssetIds:["usr_first"]};
+  const creativeNote = "从 [00:00] 的外景引出店内，留出片尾加配乐的空间。";
+  const result = {...output,reply:"已购买配乐并加入视频。",creativeNote};
+  writeFileSync(join(outputDir,"result.json"),JSON.stringify(result));
+  const {reply,info} = await inspectOutput(request);
+  expect(reply).toBe("1 个镜头 · 1 条字幕 · 无独立配乐");
+  expect(info?.creativeNote).toBe(creativeNote);
+  const sound = {denoise:false,normalize:false,duck:false,volume:0};
+  expect((await inspectOutput({...request,sound})).info?.creativeNote).toBeUndefined();
+  writeFileSync(join(outputDir,"result.json"),JSON.stringify({...result,creativeNote:{cost:1}}));
+  expect((await inspectOutput(request)).info?.creativeNote).toBeUndefined();
+  withLibrary(/** 保存验收通过的创作说明和真实回执。 */ db => finishJob(db,job,reply,info));
+  const saved = (await read(send(undefined,session))).session!;
+  expect(saved.versions[0].creativeNote).toBe(creativeNote);
+  expect(saved.turns[0].reply).toBe(reply);
+  expect(saved.turns[0].quote).toBeUndefined();
+  await read(send({...prompt(),baseVersion:1,prompt:"按刚才的想法继续"},session));
+  withLibrary(/** 后续创作能理解先前思路，不能依据模型自报认定配乐已经购买。 */ db => {
+    const next = claimJob(db)!;
+    const history = jobHistory(db,next);
+    expect(history[0].reply).toContain(creativeNote);
+    expect(history[0].reply).toContain(reply);
+    expect(history[0].reply).not.toContain(result.reply);
+    expect(db.prepare("SELECT 1 FROM c1_charges").get()).toBeUndefined();
+  });
+});
+
+it("同批多稿不读取彼此的计算候选，已交付的候选仍计入总数且批次结束后可复用", /** 同时覆盖仅生成候选和带候选成片。 */ async () => {
+  const id = (await read(send(prompt()))).session!.id;
+  const common = {id:"c-"+randomUUID(),kind:"illustration" as const,name:"通用插图"};
+  const promo = {...common,id:"c-"+randomUUID(),name:"促销插图"};
+  const quality = {...common,id:"c-"+randomUUID(),name:"品质插图"};
+  const base = withLibrary(claimJob)!;
+  withLibrary(/** 制作母稿时同时交付一个共用候选。 */ db => finishJob(db,base,"母稿",output,{candidates:[common]}));
+  await read(send({action:"variants",requestId:randomUUID(),baseVersion:1,
+    items:[{direction:"促销"},{direction:"品质"},{direction:"介绍门店"}]},id));
+  withLibrary(/** 真实串行队列只让每一稿看到之前的共同素材。 */ db => {
+    const first = claimJob(db)!;
+    expect(revisionContext(db,first).generated).toEqual([common]);
+    finishJob(db,first,"先看促销图",undefined,{candidates:[promo]});
+    const second = claimJob(db)!;
+    expect(revisionContext(db,second).generated).toEqual([common]);
+    finishJob(db,second,"品质稿",{...output,creativeNote:"品质方向",generated:[quality]},{candidates:[quality]});
+    const third = claimJob(db)!;
+    expect(revisionContext(db,third)).toMatchObject({generated:[common],previous:[]});
+    expect(jobHistory(db,third)).toHaveLength(1);
+    expect(computedItems(db,id)).toHaveLength(3);
+    finishJob(db,third,"门店版",output);
+  });
+  await read(send({...prompt(),assetIds:[],baseVersion:1,candidateId:promo.id},id));
+  withLibrary(/** 普通续作能显式选择同一作品先前各稿中的候选。 */ db => {
+    const next = revisionContext(db,claimJob(db)!);
+    expect(next.generated).toEqual([common,promo,quality]);
+    expect(JSON.parse(next.reference!)).toEqual(promo);
+  });
+});
+
 it("同父稿串行制作，失败继续，采用和续改独立，停止整组后忽略晚到结果", /** 真正操作任务表和接口。 */ async () => {
   const id = (await read(send(prompt()))).session!.id;
   const base = withLibrary(claimJob)!;
@@ -938,7 +1005,7 @@ it("下一轮继续只读回同店同作品紧邻失败的进度，改选、换�
       const file = join(dir,"checkpoint.json");
       writeFileSync(file,JSON.stringify({checkpointKey:input.checkpointKey,nodes:{load_media:{}}}));
       writeFileSync(join(dir,"request.json"),"private");
-      expect(await preserveProgress(input,false)).toBe(true);
+      expect(await preserveProgress(input)).toBe(true);
       expect(existsSync(join(dir,"request.json"))).toBe(false);
       finishJob(db,first,"未交付",undefined,{failure:{stage:"plan_timeline_pro",reason:"execution"}});
       await read(send({...prompt(),prompt:"继续",assetIds:[]},id));
