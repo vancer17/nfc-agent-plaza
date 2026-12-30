@@ -23,11 +23,11 @@ const factors = [
 
 /** 自定义关键词必须来自本轮明确的公开查询，不能任意拼接文件正文、数字或 URL。 */
 export const publicSearchSchema = z.strictObject({
-  topic: z.string().trim().min(2).max(28).describe("公开主题。主动排查可选" + factors.join("、")
+  topic: z.string().trim().min(2).max(28).describe("公开主题。常规查询必须逐字选一个分类，不附加修饰词。可选" + factors.join("、")
     + "。其他公开主题只接受店主本轮明确指定的完整联网检索词，如“请联网搜索「3C产品补贴政策」”中的“3C产品补贴政策”。不能截取姓名或私有数据。"),
   city: z.string().trim().min(2).max(30).optional().describe("可选行政区划名称，如杭州市。仅用于地方性问题。"),
   district: z.string().trim().min(2).max(30).optional().describe("可选区县，只能使用标准区县名，不传详细地址。"),
-  date: z.iso.date().optional().describe("需要核实的北京时间日期，格式 YYYY-MM-DD。"),
+  date: z.iso.date().optional().describe("要核实的事件发生日期，按北京时间 YYYY-MM-DD 填写。未知时省略。"),
 });
 
 /** 网页读取仅接收检索回执及其来源序号，不接收任意网址。 */
@@ -58,7 +58,7 @@ export function publicQuery(input: z.infer<typeof publicSearchSchema>, message: 
     const explicit = /^(?:请|麻烦)?(?:帮我)?(?:在网上|上网|联网|网上|公开)(?:搜索|检索|查询|查找|搜|查)(?:一下|下|一搜|一查)?[ ：:]*[「“"]?([\p{Script=Han}a-zA-Z0-9 ]{2,28})[」”"]?[。？！?!]?$/u;
     const privateTerm = /会员|客户|顾客|姓名|电话|手机号|住址|密码|密钥|订单|流水|收入|营收|金额|账号|身份证|门牌|楼栋|本店|我店|联系人|消费记录|名单|地址|明细|验证码|token|secret|password|\d{3}|[a-z\d]{16}/iu;
     if (explicit.exec(message.trim())?.[1].trim() !== topic || privateTerm.test(topic)) {
-      throw new ShopError(422, "仅可检索通用公开因素或店主明确指定的完整联网关键词。请勿转发私有信息。");
+      throw new ShopError(422, "该词未获准外发。可改用下列单个主题重试，将地区和事件日期分开传入。" + factors.join("、"));
     }
   }
   const area = resolveMapArea({ province: "", city, district });

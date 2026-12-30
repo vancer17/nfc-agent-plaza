@@ -306,6 +306,14 @@ export async function runTurn(
         send({ method: "initialized", params: {} });
         const dynamicTools = [];
         for (const tool of tools) dynamicTools.push({ type: "function", ...tool });
+        // 仅上传附件时没有店主原话，MCP 不授予笔记提案。原生线程的动态工具名只能在创建时注册。
+        // 只给单店持久线程预留名称。向模型公布的参数和实际可执行操作仍逐轮取自 MCP。
+        const names = new Set<string>();
+        for (const tool of tools) names.add(tool.name);
+        if (options.native && names.has("open_workspace_file") && names.has("get_store_overview") && !names.has("propose_operating_note")) {
+          dynamicTools.push({ type: "function", name: "propose_operating_note", description: "以当轮权限为准",
+            inputSchema: { type: "object", properties: {} } });
+        }
         const setup = { model, baseInstructions, developerInstructions: options.instructions };
         // 固定版本的隔离工具模式只支持临时线程。持久线程由代理收窄目录，执行入口再核对一次。
         if (options.native?.resume) {

@@ -3,7 +3,11 @@ import { z } from "zod";
 import { workspaceAttachmentLimit } from "./workspace.ts";
 
 const fileIds = z.array(z.uuid()).max(workspaceAttachmentLimit);
-const outputName = z.string().trim().regex(/^[^/\\<>:"|?*\p{Cc}]{1,64}\.(xlsx|png)$/u);
+// 多模态服务会用另一种正则引擎解析工具的 JSON Schema，Unicode 属性检查仅在本地执行。
+const outputName = z.string().trim().regex(/^[^/\\<>:"|?*]{1,64}\.(xlsx|png)$/u).refine(
+  /** 拒绝 C0、C1 以及 DEL，上传和发布成果时使用相同校验。 */
+  (name): boolean => !/\p{Cc}/u.test(name),
+);
 /** 成果只接收普通标量组成的数据表。禁止上传二进制、公式对象、嵌入式内容或路径。 */
 export const exportTable = z.array(z.array(z.union([z.string().max(2048), z.number(), z.boolean(), z.null()]))
   .min(1).max(40)).min(2).max(8193).refine(

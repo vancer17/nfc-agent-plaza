@@ -102,7 +102,7 @@ test("无模型时仍可回看业务附件、原件与报告，旧续传键与�
 );
 
 test("广场导航和诊断历史独立开合，跨越桌面断点保留两组入口",
-  /** 在真实工作台中确认侧栏数量、当前页、抽屉互斥和键盘关闭，不依赖模型服务。 */
+  /** 在真实工作台中确认原有入口、当前页、抽屉互斥和键盘关闭，不依赖模型服务。 */
   async ({ page }: { page: Page }): Promise<void> => {
     const created = await page.request.post("/api/merchant/shops", {
       data: { name: "西街门店-" + randomUUID().slice(0, 4), category: "restaurant" },
@@ -120,7 +120,11 @@ test("广场导航和诊断历史独立开合，跨越桌面断点保留两组�
     const drawer = page.getByRole("dialog", { name: "本店会话" });
     /** 折叠诊断历史、打开广场抽屉等操作均不减损原有导航。 */
     async function verifyNavigation(): Promise<void> {
-      await expect(navigation.getByRole("link")).toHaveCount(11);
+      // 逐一核对原有入口和顺序，允许工作台继续增加应用。
+      await expect(navigation.getByRole("link")).toContainText([
+        "到店评价", "碰卡出片", "碰入会", "经营诊断", "评价回复", "内容工作台",
+        "经营总览", "门店管理", "门店监控", "顾客反馈", "数据触点",
+      ]);
       await expect(navigation.getByRole("link", { name: "经营诊断" })).toHaveAttribute("aria-current", "page");
     }
     if (desktop) {

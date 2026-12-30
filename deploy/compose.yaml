@@ -241,6 +241,11 @@ services:
         source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/shop-data
         target: /var/lib/plaza/shop-data
       - type: bind
+        # 仅工作台能从门店目录下回收原生线程。共享门店数据的视觉服务不挂此卷。
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/b1-threads
+        target: /var/lib/plaza/shop-data/b1-threads
+        bind: { create_host_path: false }
+      - type: bind
         source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/a2-data
         target: /var/lib/plaza/a2-data
       - type: bind
@@ -500,7 +505,7 @@ services:
       PLAZA_SECRET_ENV_FILE: /run/secrets/b1-worker.env
     volumes:
       - type: bind
-        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/shop-data/b1-threads
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/b1-threads
         target: /var/lib/plaza/b1-threads
         bind: { create_host_path: false }
       - type: bind

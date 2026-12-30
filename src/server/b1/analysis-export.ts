@@ -8,7 +8,7 @@ import type { analysisResult } from "@/domain/b1/analysis";
 import { workspaceFileLimit, workspaceMimes } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
 import { publish, type Run } from "./chat-store";
-import { insertWorkspaceItem } from "./workspace-storage";
+import { insertWorkspaceItem, workspaceStorageSchema } from "./workspace-storage";
 
 type Table = NonNullable<z.infer<typeof analysisResult>["artifact"]>;
 /** 仅由本模块生成，提交时重新核对本轮权限、大小及所有来源。 */
@@ -72,6 +72,8 @@ export function storeExports(db: DatabaseSync, run: Run, products: Product[]): {
     OR json_extract(input,'$.location') IS NOT NULL OR json_extract(input,'$.captureText') IS NOT NULL
     OR json_extract(input,'$.replyTo') IS NOT NULL OR EXISTS(SELECT 1 FROM b1_run_computations
        WHERE run=r.id AND operation IN ('locate','area','place','walk')))`).get(run.id)) throw new ShopError(403, "本轮包含临时资料，不能导出。");
+  // 首次对话可直接依据口述数字生成成果，此时尚未上传或浏览过任何资料。
+  workspaceStorageSchema(db);
   const records = [];
   for (const { title, mime, bytes } of products) {
     if (!bytes.length || bytes.length > workspaceFileLimit) throw new ShopError(413, "成果文件过大。");

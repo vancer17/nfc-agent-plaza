@@ -17,6 +17,7 @@ import { parseDatasets, queryDataset, type DatasetKind, type DatasetResult } fro
 import { extractDocument } from "./document-text";
 import { currentMapLocation } from "./field-investigation";
 import { isGroupScope } from "./group-scope";
+import { hasMapCategorySearch } from "./map-investigation";
 import { recallOperatingNoteFiles } from "./notes";
 import { authorizedRun } from "./run-snapshot";
 import { searchWorkspaceForAgent, workspaceBytesIn, workspaceItemIn } from "./workspace-store";
@@ -70,8 +71,9 @@ export function nativeTarget(db: DatabaseSync, run: Run): Job["native"] {
   const key = randomUUID();
   // 持久线程只能沿用注册时的工具目录。部署时改变可用能力，应从新线程开始。
   const methods = [];
-  if (!isGroupScope(run.scope)) for (const method of activeMethods()) methods.push(method.name);
-  const catalog = JSON.stringify([input.evidenceScope === "store" && !isGroupScope(run.scope) && publicSearchEnabled(), methods]);
+  const store = input.evidenceScope === "store", single = !isGroupScope(run.scope);
+  if (single) for (const method of activeMethods()) methods.push(method.name);
+  const catalog = JSON.stringify([store && publicSearchEnabled(), store && single && hasMapCategorySearch(), methods]);
   db.prepare("INSERT OR REPLACE INTO b1_native_states(run,storage,catalog) VALUES(?,?,?)").run(run.id, key, catalog);
   // 派发前失租重领时，丢弃上次领取引入的依赖，保留本次明确选择的原件。
   if (run.attempt) db.prepare(`DELETE FROM b1_run_context_files WHERE run=? AND file NOT IN

@@ -732,13 +732,21 @@ it.skipIf(!binary)("持久线程跨进程恢复历史和工具，拒绝原生命
         async settled(): Promise<void> { expect(packets.length).toBeGreaterThan(0); },
       };
       const key = crypto.randomUUID();
+      options.tools.push({ name: "open_workspace_file", description: "只读资料", inputSchema: { type: "object", properties: {} } },
+        { name: "get_store_overview", description: "门店概览", inputSchema: { type: "object", properties: {} } });
       await runAppServer({ ...options, prompt: "仅本会话可见的约定725", native: { root, key } });
+      expect(packets[0]).not.toContain("propose_operating_note");
+      options.tools.push({ name: "propose_operating_note", description: "笔记提案", inputSchema: { type: "object", properties: {} } });
       const second = crypto.randomUUID();
       await runAppServer({ ...options, native: { root, key: second, resume: { key, threadId: ids[0] } } });
       expect(ids[1]).toBe(ids[0]);
       expect(packets[2]).toContain("仅本会话可见的约定725");
       expect(packets[2]).toContain("预约17笔");
-      expect(JSON.parse(packets[2]).tools).toEqual([expect.objectContaining({ name: "get_records" })]);
+      expect(JSON.parse(packets[2]).tools).toEqual([
+        expect.objectContaining({ name: "get_records" }), expect.objectContaining({ name: "open_workspace_file" }),
+        expect.objectContaining({ name: "get_store_overview" }),
+        expect.objectContaining({ name: "propose_operating_note", description: "笔记提案" }),
+      ]);
       await runAppServer({ ...options, native: { root, key: crypto.randomUUID(), resume: { key: second, threadId: ids[1] } } });
       expect(ids[2]).toBe(ids[0]);
       expect(JSON.parse(packets[3]).tools).toEqual([]);
