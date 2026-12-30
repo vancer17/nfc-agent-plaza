@@ -34,7 +34,7 @@ export interface Creation {
   approved?: Authorization;
   generateOnly?: boolean;
   providerTaskId?: string;
-  history: { prompt: string; reply: string }[];
+  history: { prompt: string; reply: string; context?: Record<string,unknown> }[];
   baseDir?: string;
   baseVersion?: number;
   reference?: string;

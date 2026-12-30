@@ -19,7 +19,7 @@ import { SESSION_COOKIE } from "@/server/merchant-context";
 import { insertPhotoFile } from "@/server/shops/photo-files";
 import { createShop, getShopByCard, saveShop, withShopDb } from "@/server/shops/store";
 import { consumeAuthorization, quoteJob } from "./charges";
-import { authorizedShop, claimJob, finishJob, heartbeat, jobMaterials, recoverInterrupted, revisionContext } from "./jobs";
+import { authorizedShop, claimJob, finishJob, heartbeat, jobHistory, jobMaterials, recoverInterrupted, revisionContext } from "./jobs";
 import { generationReceipt, initializeStudio, type RenderInfo } from "./storage";
 
 let root: string, card: string, cookie: string;
@@ -317,6 +317,11 @@ it("点评历史稿使用正在看的版本，不修改当前基础稿", /** 授
   expect(JSON.parse(context.reference!)).toMatchObject({version:1,text:"欢迎进店"});
   withLibrary(/** 时间引用保留在回复中。 */ db => finishJob(db,job,"[00:00] 建议换个开头"));
   expect((await read(send(undefined,session.id))).session).toMatchObject({baseVersion:2, adoptedVersion:null});
+  await read(send({...prompt(),baseVersion:2,previewVersion:2},session.id));
+  const next = withLibrary(claimJob)!;
+  expect(withLibrary(/** 只恢复历史点评当时的字幕，不会把旧版选区套到本轮。 */ db => jobHistory(db,next)).at(-1))
+    .toMatchObject({context:{previewVersion:1,baseVersion:2,reference:{kind:"subtitle",version:1,id:"label",text:"欢迎进店",startMs:100}}});
+  expect(withLibrary(/** 本轮未引用任何片段。 */ db => revisionContext(db,next)).reference).toBeUndefined();
 });
 
 it("店照复用当前出片授权，撤权后旧引用不能再次送入引擎", /** 只选本轮不会携带历史稿。 */ async () => {
@@ -336,6 +341,7 @@ it("店照复用当前出片授权，撤权后旧引用不能再次送入引擎"
   expect(state.session?.assets).toHaveLength(2);
   const job = withLibrary(claimJob)!;
   expect(withLibrary(/** 限定输入不读原快照。 */ db => revisionContext(db,job)).base).toBeUndefined();
+  expect(withLibrary(/** 只选本轮时不带先前点评或引用。 */ db => jobHistory(db,job))).toEqual([]);
   /** 以独立队列和门店库还原实际获准文件。 */
   function files() {
     return withLibrary(/** 获取作品范围。 */ db => withShopDb(/** 获取当前用途。 */ shops => jobMaterials(db,job,shops)));

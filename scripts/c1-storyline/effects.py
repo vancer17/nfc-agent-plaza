@@ -71,6 +71,24 @@ def edit_effects(patch: list[Effect] | None, prior: Data, tracks: Data) -> list[
     return list(result.values())
 
 
+def retarget(items: list[Data], shots: dict[int, list[int]], texts: dict[int, list[int]], tracks: Data) -> list[Data]:
+    """首尾效果跟随成片，文字动效跟随原句，缩放覆盖保留的镜头，转场仅保留一次。"""
+    updated: list[Effect] = []
+    for item in items:
+        effect = Effect.model_validate(item)
+        prefix, ordinal = effect.targetId.split("-")
+        targets = (texts if prefix == "text" else shots).get(int(ordinal), [])
+        if effect.kind == "fade_in":
+            targets = [1]
+        elif effect.kind == "fade_out":
+            targets = [len(tracks["video"])]
+        elif effect.kind in ("dissolve", "wipe_left", "wipe_right"):
+            targets = targets[:1] if targets and targets[0] > 1 else []
+        for target in targets:
+            updated.append(effect.model_copy(update={"targetId": f"{prefix}-{target}"}))
+    return edit_effects(updated, {}, tracks)
+
+
 def motion(clip: VideoClip, items: list[Data], effects: list[Data], fps: float) -> VideoClip:
     """在原生画面上做中心缩放，转场叠入前镜末帧，保持原始音轨、切点和总时长不变。"""
     starts = [item["timeline_window"]["start"] / 1000 for item in items]
