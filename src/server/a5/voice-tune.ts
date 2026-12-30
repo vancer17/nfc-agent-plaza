@@ -89,7 +89,7 @@ export async function tuneVoice(pcm: Buffer, signal: AbortSignal): Promise<Buffe
     const child = spawn("ffmpeg", [
       "-hide_banner", "-nostdin", "-nostats", "-threads", "1", "-filter_threads", "1", "-f", "s16le",
       "-ar", "24000", "-ac", "1", "-i", "-", "-af", chain.join(","), "-f", "s16le", "-",
-    ], { signal, timeout: 5000, env: { PATH: process.env.PATH } });
+    ], { signal, timeout: 5000, env: { PATH: process.env.PATH, NODE_ENV: process.env.NODE_ENV } });
     const audio: Buffer[] = [];
     let log = "";
     child.stdout.on("data", (chunk: Buffer) => audio.push(chunk));

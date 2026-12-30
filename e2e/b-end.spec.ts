@@ -46,7 +46,7 @@ test("搜索支持能力与已配置的门店场景", async ({ page }) => {
   const keyword = registered.merchant.name;
   await page.goto("/");
   const input = page.getByRole("textbox", { name: "搜索 Agent" });
-  await expect(page.getByRole("article")).toHaveCount(8);
+  await expect(page.getByRole("article")).toHaveCount(9);
   await expect(page.getByRole("heading", { name: "A1 到店评价" })).toBeVisible();
   await input.fill("经营诊断");
   await input.press("Enter");
@@ -69,7 +69,7 @@ test("搜索支持能力与已配置的门店场景", async ({ page }) => {
   await page.getByRole("button", { name: "清空搜索" }).click();
   await expect(page).toHaveURL("/");
   await expect(input).toHaveValue("");
-  await expect(page.getByRole("article")).toHaveCount(8);
+  await expect(page.getByRole("article")).toHaveCount(9);
   await input.fill("面馆");
   await input.press("Enter");
   await expect(page).toHaveURL((url) => url.searchParams.get("q") === "面馆");
@@ -407,7 +407,7 @@ test("草稿按当前表单预览，仅开出片时仍能浏览已发布项目",
   }
 });
 
-test("工作台两组导航覆盖十一个入口，高亮随切换、刷新和后退更新",
+test("工作台两组导航覆盖全部入口，高亮随切换、刷新和后退更新",
   /** 预置门店，验证诊断页补齐会话地址后，进入回复页仍能沿用同一经营范围。 */
   async ({ page }): Promise<void> => {
   const registered = await registerStore(page, "工作台导航");
@@ -415,7 +415,7 @@ test("工作台两组导航覆盖十一个入口，高亮随切换、刷新和�
   await page.getByRole("link", { name: "工作台", exact: true }).click();
   await expect(page).toHaveURL("/merchant");
   const nav = page.getByRole("navigation", { name: "工作台导航" });
-  const labels = ["到店评价", "碰卡出片", "碰入会", "经营诊断", "评价回复", "内容工作台", "经营总览", "门店管理", "门店监控", "顾客反馈", "数据触点"];
+  const labels = ["到店评价", "碰卡出片", "碰入会", "碰卡 AI 店长", "经营诊断", "评价回复", "内容工作台", "经营总览", "门店管理", "门店监控", "顾客反馈", "数据触点"];
   await expect(nav.getByRole("link")).toHaveCount(labels.length);
   // 待确认数量与栏目名称分开读取。
   for (const [index, label] of labels.entries()) await expect(nav.getByRole("link").nth(index)).toHaveAccessibleName(label);
@@ -430,6 +430,7 @@ test("工作台两组导航覆盖十一个入口，高亮随切换、刷新和�
     ["门店监控", "/merchant/monitor"],
     ["碰卡出片", "/agents/tap-video"],
     ["碰入会", "/agents/tap-member"],
+    ["碰卡 AI 店长", "/agents/tap-manager"],
     ["经营诊断", "/agents/operation-diagnosis"],
     ["评价回复", "/agents/review-reply"],
     ["内容工作台", "/agents/content-workspace"],
@@ -587,7 +588,7 @@ test("手机仅有一套工作台菜单，切换、收起和当前项均可用",
   await expect(menu).toBeHidden();
   await toggle.click();
   await expect(menu).toHaveCount(1);
-  await expect(menu.getByRole("link")).toHaveCount(11);
+  await expect(menu.getByRole("link")).toHaveCount(12);
   await expect(menu.locator('a[aria-current="page"]')).toHaveText("经营总览");
   await menu.getByRole("link", { name: "内容工作台" }).click();
   await expect(page).toHaveURL("/agents/content-workspace");

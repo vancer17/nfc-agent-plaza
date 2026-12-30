@@ -74,6 +74,7 @@ export default async function MerchantExperience({ params, searchParams }: Props
           a1: merchantExperienceHref(id, cardId, "a1"),
           a2: merchantExperienceHref(id, cardId, "a2"),
           a3: merchantExperienceHref(id, cardId, "a3"),
+          a5: merchantExperienceHref(id, cardId, "a5"),
         }} />
     </div>;
   }
@@ -101,6 +102,8 @@ export default async function MerchantExperience({ params, searchParams }: Props
       } else if (app === "a2") {
         content = <VideoStudio surface="tap" cardId={code} merchantName={name} merchantId={id}
           basePath={basePath} initialJobId={source.job} />;
+      } else if (app === "a5") {
+        content = <Link className="b-button-secondary" href={workspaceAppHref("a5", id)}>管理小禾接待资料</Link>;
       } else {
         content = <MemberFlow surface="workspace" cardId={code} shopId={id} shopName={name}
           pointLabel={card.pointLabel} hidePoint={card.pointType === "online"} homeHref={workspaceAppHref("a3", id)} />;

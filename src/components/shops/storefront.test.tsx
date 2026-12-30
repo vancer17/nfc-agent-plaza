@@ -64,9 +64,9 @@ it("服务地址按来源生成，商家体验优先使用指定路径，后台�
   rerender(<Storefront shop={shop} card={card} basePath="/s/store" />);
   expect(hrefs()).toEqual(["/s/store/experience", "/s/store/video", "/s/store/member"]);
   const path = "/merchant/stores/store/experience";
-  const serviceHrefs = { a1: path + "/review", a2: path + "/video", a3: path + "/member" };
+  const serviceHrefs = { a1: path + "/review", a2: path + "/video", a3: path + "/member", a5: path + "/manager" };
   rerender(<Storefront shop={shop} card={card} basePath={path} serviceHrefs={serviceHrefs} />);
-  expect(hrefs()).toEqual(Object.values(serviceHrefs));
+  expect(hrefs()).toEqual([serviceHrefs.a1, serviceHrefs.a2, serviceHrefs.a3]);
   rerender(<Storefront shop={shop} card={card} serviceHrefs={serviceHrefs} preview />);
   expect(screen.queryByRole("link")).not.toBeInTheDocument();
   expect(button("AI 帮我出片")).toBeDisabled();
