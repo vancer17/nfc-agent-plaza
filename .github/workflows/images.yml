@@ -68,7 +68,7 @@ jobs:
           image="${IMAGE_REPOSITORY}/plaza-sqlpage:${GITHUB_SHA}"
           docker run --rm --network none --read-only --cap-drop ALL --entrypoint /opt/sqlpage "$image" --version | grep -F '0.48.0'
           docker run --rm --read-only --network none --cap-drop ALL --security-opt no-new-privileges \
-            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --tmpfs /tmp:rw,noexec,nosuid,size=512m \
             -v "$PWD/deploy/app-factory/runtime/test_runtime.py:/app/test_runtime.py:ro" \
             --entrypoint python "$image" -B -m unittest test_runtime
       - name: 在无外网、无密钥的执行镜像中验证原生沙箱和工具续答
