@@ -43,6 +43,9 @@ class Decoration(BaseModel):
     endMs: int | None = Field(default=None, gt=0, description="在作品内结束的毫秒数，默认到片尾")
     position: Literal["top_left", "top_right", "bottom_left", "bottom_right", "center"] = "top_right"
     widthPercent: int = Field(default=25, ge=5, le=100)
+    xPercent: int | None = Field(default=None, ge=0, le=100, description="覆盖水平预设，左侧 0、右侧 100，图层保持在画面内")
+    yPercent: int | None = Field(default=None, ge=0, le=100, description="覆盖垂直预设，顶部 0、底部 100")
+    opacityPercent: int | None = Field(default=None, ge=1, le=100, description="在原透明度上保留的百分比，默认不变")
 
 
 def layer_assets(job: Data) -> Data:
@@ -88,7 +91,7 @@ def edit_layers(tracks: Data, voices: list[Voice] | None, decorations: list[Deco
             tracks[track].append(layer)
     if decorations is not None:
         tracks["decorations"] = [{
-            "assetId": item.assetId, "position": item.position, "widthPercent": item.widthPercent,
+            **item.model_dump(exclude={"startMs", "endMs"}, exclude_none=True),
             "timeline_window": {"start": item.startMs, "end": item.endMs or length},
         } for item in decorations]
     validate_layers(tracks, assets, length)
@@ -132,6 +135,12 @@ def decoration_clip(item: Data, canvas: tuple[int, int]) -> ImageClip:
             x = horizontal - x
         if position.startswith("bottom_"):
             y = vertical - y
+    if "xPercent" in item:
+        x = round(horizontal * item["xPercent"] / 100)
+    if "yPercent" in item:
+        y = round(vertical * item["yPercent"] / 100)
+    if "opacityPercent" in item:
+        layer = layer.with_opacity(item["opacityPercent"] / 100)
     window = item["timeline_window"]
     return layer.with_start(window["start"] / 1000).with_end(window["end"] / 1000).with_position((x, y))
 

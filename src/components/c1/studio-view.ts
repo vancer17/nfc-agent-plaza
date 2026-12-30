@@ -51,6 +51,12 @@ export function aspect({width, height}: A2Asset | StudioVersion): string {
 
 /** 仅翻译已经应用到视频里的效果，不在浏览器模拟工程的渲染。 */
 const effectNames: Record<string, string> = {
+  /** 当前镜头单独调整了裁切、焦点或放大倍率。 */
+  framing: "局部构图",
+  /** 只调整当前镜头的画面颜色。 */
+  tone: "局部调色",
+  /** 仅这句字幕使用独立排版或关键词强调。 */
+  caption_style: "字幕样式",
   /** 片首显现。 */
   fade_in: "淡入",
   /** 片尾消隐。 */
@@ -71,7 +77,7 @@ const effectNames: Record<string, string> = {
   text_rise: "字幕上浮",
 };
 
-/** 镜头和字幕只提示当前版本内绑定到自身的动效。 */
+/** 镜头和字幕只提示当前版本内绑定到自身的效果和样式。 */
 export function effectLabel(version: StudioVersion | undefined, id: string): string {
   return version?.effects?.filter(/** 只读取所选轨道项目。 */ item => item.targetId === id)
     .map(/** 未知类型不展示内部代码。 */ item => Object.hasOwn(effectNames, item.kind) ? effectNames[item.kind] : "动效")

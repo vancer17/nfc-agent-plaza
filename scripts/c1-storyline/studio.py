@@ -38,13 +38,14 @@ from open_storyline.storage.agent_memory import ArtifactStore
 from open_storyline.utils.register import NODE_REGISTRY
 from computation import COMPUTE, compute, register_compute
 from effects import EffectsPipeline, edit_effects
-from generation import MediaRequest, ProposalNode, proposal_for, quote
+from generation import MediaRequest, ProposalNode, media_capability, proposal_for, quote
 from layers import validate_layers, mix_effects
 from outputs import MAX_ITEMS, RawMedia
 from sound import has_foreground, prepare_sound
 from revisions import INLINE_INDEX_LIMIT, RevisionNode, StudioStore, timeline_index
 from run import save_json
 from shots import StudioShots, scene_times
+from visuals import visual_labels
 
 # 每次执行均使用进程隔离的媒体目录、MCP 套接字、会话与工作副本。
 SESSION = "draft"
@@ -177,9 +178,9 @@ class StudioRender(RenderVideoNode):
         }
         mix = prepare_sound(params, generated)
         foreground = has_foreground(params)
-        if tracks.get("effects") or tracks.get("decorations"):
+        if tracks.get("effects") or tracks.get("decorations") or visual_labels(tracks):
             pipeline = EffectsPipeline(self._pipeline, ready, style)
-            if any(fx["kind"].startswith("text_") for fx in tracks.get("effects", [])):
+            if pipeline.draw_titles:
                 # 动效字幕与静态字幕一起按原有层级绘制，避免原生流程再次绘制同一条。
                 ready["subtitles"] = []
             output = await pipeline.render(node_state=node_state, inputs=params)
@@ -372,9 +373,10 @@ async def execute_tool(request: MCPToolCallRequest, handler: Any) -> Any:
     args = schema.model_validate(request.args).model_dump(exclude_unset=True)
     if node is ProposalNode and store.candidates:
         raise ValueError("请先交付本轮已制作素材，后续再单独报价")
-    if node is ProposalNode and store.capabilities is not None:
-        capability = "separation" if args.get("source") else args["kind"]
-        if capability not in store.capabilities:
+    if node is ProposalNode:
+        capability = media_capability(args)
+        allowed = store.capabilities if store.capabilities is not None else ("illustration", "decoration", "transition", "voice")
+        if capability not in allowed:
             raise ValueError("本轮未配置该类生成，请使用已有素材或请用户提供，不得改用其他付费用途。")
     if node is ProposalNode and (store.approved_id or latest(store, "render_video")):
         raise ValueError("本轮只交付已确认的作品，不能追加付费生成")
@@ -482,11 +484,16 @@ def messages_for(job: Data, sources: Sources, store: StudioStore) -> list[BaseMe
         instruction += (
             "用户要求剪辑且素材足够时直接制作预览稿。按依赖逐个调用工具，先 load_media。"
             "局部修改用 revise_timeline，只提交改动项，优先使用删段、改字、换镜头操作。"
+            "按镜头构图调色用 updateShots，独立字幕排版和关键词强调用 updateSubtitles。"
+            "可先用通用计算对照构图和配色，避免切掉或遮住商品、价格、标志。"
             "沿用续改基础版，保留未涉及的原声和图层。时间线完成后用 render_video 导出。"
             "只用授权素材和配乐。优先复用已有图层，本轮已生成的素材须入片。"
             "只有 sound.musicId 绑定了实际曲目且音量大于零才有独立配乐。素材自带音频可能已混音，不能从音量或音频流推断内容。"
             "换配乐先看现有曲目，只改声音请保持原镜头字幕。当清单含 music 可用文字按需生成一首原创纯音乐，先听用 previewOnly。缺能力说明可上传，不能虚构曲目。"
             "separation 仅在需要从混音提取讲话时用 effect 加 source 和精确区间，默认试听。保留现场声可能受损。"
+            "rgba 可用时，透明贴纸用 decoration 加 rgba=true，参考图改画另加图片别名 source。"
+            "videoedit 可用时，视频改画用 transition 加单个原片 source 及 2–10 秒原片区间，先给候选。"
+            "改画只处理用户明确要求的素材或选区，用常规剪辑即可完成时不发起生成。"
             "配音只用于朗读实际文稿，绝不能用来替代音乐或音效。缺能力时直接说明，不为无关素材报价。"
             "生成新素材用 propose_media 报价后结束本轮。费用授权只认系统回执。创意说明与建议交给你，实际入轨结果由系统展示。"
         )
@@ -559,7 +566,7 @@ def delivery(render: Data, reply: str, sources: Sources) -> tuple[Data, Data | N
         item.pop("source")
         clip.update(assetId=source["id"], label=source["name"])
     result.update(reply=reply or "成片已生成。", durationMs=duration, width=frame.width,
-                  height=frame.height, effects=tracks.get("effects", []))
+                  height=frame.height, effects=[*tracks.get("effects", []), *visual_labels(tracks)])
     logos = {s["id"] for s in sources.values() if s["id"].startswith("photo_")}
     used = {item["assetId"] for item in tracks.get("decorations", []) if item["assetId"] in logos}
     if len(used) > 1:

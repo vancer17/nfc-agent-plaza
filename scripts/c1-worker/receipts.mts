@@ -56,6 +56,15 @@ export async function collectReceipt(db:DatabaseSync, folder:string, session:str
   if (item.id !== id || item.kind !== order.kind || !(await lstat(join(dir,"generated"))).isDirectory())
     throw new Error("生成回执与授权不符");
   await regular(join(dir,"generated",id+generatedMedia(item.kind).suffix),100 * 1024 * 1024);
+  if (order.spec.model === "wan2.7-videoedit" || order.spec.model === "qwen-image-3.5") {
+    const data = readReceipt(join(dir,"query.json")) ?? readReceipt(join(dir,"submit.json"));
+    const receipt = z.object({usage:z.record(z.string(),z.number().nonnegative())}).safeParse(data);
+    const usage = receipt.data?.usage;
+    const seconds = (usage?.input_video_duration ?? 0) + (usage?.output_video_duration ?? 0);
+    const measured = order.spec.model === "wan2.7-videoedit" && usage?.input_video_duration && usage.output_video_duration;
+    db.prepare("INSERT OR IGNORE INTO c1_usage(charge,units,estimatedNano) VALUES(?,?,?)")
+      .run(id.slice(2),JSON.stringify(usage ?? {}),measured ? Math.round(seconds*600000000) : order.costFen*10000000);
+  }
   if (item.kind === "music" || item.kind === "effect") {
     const log = readReceipt(join(dir,order.spec.model === "qwen-audio-3.1-tts-next" ? "submit.json" : "query.json"));
     const audit = z.object({usage:z.object({input_tokens:z.number().int().nonnegative(),output_tokens:z.number().int().nonnegative()})}).safeParse(log);

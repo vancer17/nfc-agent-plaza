@@ -6,6 +6,10 @@ code=$(cd "$(dirname "$0")" && pwd)
 home=${C1_STORYLINE_HOME:-"$HOME/.local/share/c1-storyline"}
 [[ $(uname -sm) == 'Linux x86_64' ]] || { echo '目前基础包仅支持 Linux x86_64' >&2; exit 1; }
 
+# 只有使用 OSS 中转的部署需要显式启用。离线构建与安装时均指定 C1_INSTALL_OSS=1。
+oss=${C1_INSTALL_OSS:-0}
+[[ "$oss" == 0 || "$oss" == 1 ]] || { echo 'C1_INSTALL_OSS 必须为 0 或 1' >&2; exit 1; }
+
 # 在临时目录内校验固定来源后打补丁，失败时保留原有安装。
 prepare_firered_source() {
   local target=$1 rev=c9e945215586f45c12a61c1951ee9a8e9c43a027
@@ -33,6 +37,15 @@ if [[ ${1:-} == --prepare ]]; then
   rm -rf -- "$temp/runtime"
   "$temp/cpython/bin/python3.11" -IBm pip --disable-pip-version-check download \
     --require-hashes --only-binary=:all: --dest "$temp/wheels" -r "$code/requirements.txt"
+  if [[ "$oss" == 1 ]]; then
+    # oss2、crcmod 仅发布源码包。在构建机核对源包并编译，门店不需编译器或在线构建依赖。
+    cp "$code/requirements-oss.txt" "$temp/worker/scripts/c1-storyline/"
+    "$temp/cpython/bin/python3.11" -IBm pip --disable-pip-version-check wheel --no-deps \
+      --require-hashes --wheel-dir "$temp/oss-wheels" -r "$code/requirements-oss.txt"
+    # 编译后的 wheel 与源包摘要不同，单独锁定离线包，用于拒绝目录里额外放入的包。
+    (cd "$temp/oss-wheels" && sha256sum ./*.whl |
+      awk '{split(substr($2,3),pkg,"-"); print pkg[1] "==" pkg[2] " --hash=sha256:" $1}' > requirements.txt)
+  fi
   if [[ $# == 3 ]]; then
     # 可选传入同版目标系统的 dpkg 状态文件，只下载缺少的系统依赖，不改动任何机器。
     test -f "$3"
@@ -54,6 +67,10 @@ if [[ ${1:-} == --offline ]]; then
   [[ $# == 2 && "$home" == /* && ! -e "$home" && ! -L "$home" ]]
   (cd "$bundle" && sha256sum --quiet -c SHA256SUMS)
   cmp "$code/requirements.txt" "$bundle/worker/scripts/c1-storyline/requirements.txt"
+  if [[ "$oss" == 1 ]]; then
+    test -d "$bundle/oss-wheels" || { echo '离线包未包含 OSS SDK，请用 C1_INSTALL_OSS=1 重新打包' >&2; exit 1; }
+    cmp "$code/requirements-oss.txt" "$bundle/worker/scripts/c1-storyline/requirements-oss.txt"
+  fi
   mkdir -p "$(dirname "$home")"
   mkdir "$home"
   cp -a "$bundle"/{upstream,cpython} "$home/"
@@ -63,6 +80,11 @@ if [[ ${1:-} == --offline ]]; then
   ln -sfn "$python" "$home/.venv/bin/python"
   "$python" -IBm pip --isolated --python "$home/.venv/bin/python" --disable-pip-version-check install \
     --no-index --find-links "$bundle/wheels" --require-hashes --only-binary=:all: --no-compile -r "$code/requirements.txt"
+  if [[ "$oss" == 1 ]]; then
+    "$python" -IBm pip --isolated --python "$home/.venv/bin/python" --disable-pip-version-check install \
+      --no-index --find-links "$bundle/oss-wheels" --require-hashes --only-binary=:all: --no-compile \
+      --no-deps -r "$bundle/oss-wheels/requirements.txt"
+  fi
 else
   [[ $# == 0 ]] || { echo '用法: install.sh [--prepare 目录 [dpkg状态文件] | --offline 目录]' >&2; exit 1; }
   mkdir -p "$home"
@@ -74,6 +96,12 @@ else
   fi
   test -x "$home/.venv/bin/python" || uv venv --python 3.11 "$home/.venv"
   UV_HTTP_TIMEOUT=300 uv pip install --python "$home/.venv/bin/python" --require-hashes --only-binary=:all: -r "$code/requirements.txt"
+  if [[ "$oss" == 1 ]]; then
+    UV_HTTP_TIMEOUT=300 uv pip install --python "$home/.venv/bin/python" --require-hashes --no-deps -r "$code/requirements-oss.txt"
+  fi
+fi
+if [[ "$oss" == 1 ]]; then
+  "$home/.venv/bin/python" -IBc 'from oss2 import Auth, Bucket'
 fi
 patch --dry-run --silent --batch -d "$home/upstream" -R -p1 < "$code/agent.patch"
 export C1_STORYLINE_HOME

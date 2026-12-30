@@ -130,7 +130,17 @@ def extract_speech(stems: Path, dest: Path, info: Data) -> None:
 
 
 def staging(key: str, source: Path | None = None, begin: int = 0, stop: int = 0) -> str:
-    """使用可选 OSS SDK 和私有临时桶。对象名由回执 ID 固定，可跨重启回收。"""
+    """分离只发送获准区间的单声道文件，保留原先的回收入口。"""
+    if source is None:
+        return temporary_object(key, "wav")
+    with tempfile.TemporaryDirectory() as temp:
+        audio = Path(temp) / "speech.wav"
+        convert(source, audio, "-ss", str(begin/1000), "-t", str((stop-begin)/1000), "-ac", "1", "-ar", "24000")
+        return temporary_object(key, "wav", audio)
+
+
+def temporary_object(key: str, suffix: str, file: Path | None = None) -> str:
+    """使用同一个私有中转桶传递受限的音视频片段，按回执 ID 删除，凭据只在执行进程读取。"""
     import os
     import oss2
 
@@ -139,14 +149,13 @@ def staging(key: str, source: Path | None = None, begin: int = 0, stop: int = 0)
         raise ValueError("临时存储配置无效")
     auth = oss2.Auth(os.environ["C1_AUDIO_OSS_ID"], os.environ["C1_AUDIO_OSS_SECRET"])
     bucket = oss2.Bucket(auth, "https://oss-cn-beijing.aliyuncs.com", bucket_name, connect_timeout=15)
-    object_name = f"c1-temporary/{key}.wav"
-    if source is None:
+    if suffix not in ("wav", "mp4"):
+        raise ValueError("临时对象类型无效")
+    object_name = f"c1-temporary/{key}.{suffix}"
+    if file is None:
         bucket.delete_object(object_name)
         return ""
-    with tempfile.TemporaryDirectory() as temp:
-        audio = Path(temp) / "speech.wav"
-        convert(source, audio, "-ss", str(begin/1000), "-t", str((stop-begin)/1000), "-ac", "1", "-ar", "24000")
-        bucket.put_object_from_file(object_name, str(audio), headers={"x-oss-object-acl": "private"})
+    bucket.put_object_from_file(object_name, str(file), headers={"x-oss-object-acl": "private"})
     return bucket.sign_url("GET", object_name, 3600)
 
 

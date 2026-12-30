@@ -70,7 +70,7 @@ const track = z.object({
   durationMs: z.number().int().positive(),
   effects: z.array(z.object({
     kind: z.string().min(1).max(40), targetId: z.string().min(1).max(180), durationMs: z.number().int().nonnegative(),
-  })).max(1000).optional(),
+  })).max(2500).optional(),  // 至多 1000 个动效、500 组构图和调色、500 条字幕排版。
   clips: z.array(interval.extend({
     assetId: z.string().min(1).max(180), label: z.string().max(240),
     sourceStartMs: z.number().int().nonnegative(), sourceEndMs: z.number().int().nonnegative(),
@@ -140,7 +140,8 @@ export async function runEngine(runtime: Runtime, request: Creation, signal: Abo
   await new Promise<void>(/** 等待沙箱进程完全退出，之后才能删除工作目录。 */ (accept, reject) => {
     const env = {...runtime.environment};
     if (request.speech || request.sound) env.C1_MODEL_API_KEY = "";
-    if (request.generateOnly && request.approved?.spec.source && request.approved.kind === "effect") {
+    if (request.generateOnly && request.approved?.spec.source &&
+      (request.approved.kind === "effect" || request.approved.spec.model === "wan2.7-videoedit")) {
       for (const k of ["C1_AUDIO_OSS_ID", "C1_AUDIO_OSS_SECRET", "C1_AUDIO_OSS_BUCKET"]) env[k] = process.env[k];
     }
     const child = spawn("bwrap", args, { env, stdio: ["ignore", "pipe", "ignore"], detached: true });
