@@ -2,12 +2,12 @@
 import Image from "next/image";
 import { useEffect, useRef, useState, type ChangeEvent, type ReactElement, type ReactNode } from "react";
 import {
-  ChevronDown, ChevronUp, Download, GalleryHorizontalEnd, Maximize, MessageSquarePlus, Minimize, Pause, Play, SkipBack,
+  ChevronDown, ChevronUp, Download, GalleryHorizontalEnd, Maximize, MessageSquarePlus, Minimize, Pause, Play, SkipBack, Sparkles,
   SkipForward, Type, Volume2, VolumeX,
 } from "lucide-react";
 import type { A2Asset } from "@/domain/a2/model";
 import type { StudioReference, StudioVersion } from "@/domain/c1/studio";
-import { aspect, clock, durationMs } from "./studio-view";
+import { aspect, clock, durationMs, effectLabel } from "./studio-view";
 import s from "./creative-studio.module.css";
 
 /** 复用一个视频解码器，按真实镜头的入点顺序提取缩略图，避免每个镜头单独加载整部成片。 */
@@ -164,22 +164,29 @@ export function StudioPlayer({media, header, zoomed, zoom, reference, quote}: Pl
         {slider}
         <div className={s.clips}>
           <Filmstrip version={version}/>
-          {version.clips.map(/** 真实输出区间决定镜头条的位置和宽度。 */ (clip, index) =>
-            <button key={clip.id} title={clip.label} aria-label={"镜头 " + (index + 1) + " " + clip.label}
+          {version.clips.map(/** 真实输出区间决定镜头条的位置和宽度。 */ (clip, index) => {
+            const effect = effectLabel(version, clip.id);
+            const name = "镜头 " + (index + 1) + " " + clip.label + (effect ? " · " + effect : "");
+            return <button key={clip.id} title={name} aria-label={name}
               aria-pressed={reference?.kind === "clip" && reference.id === clip.id}
               onClick={/** 直接引用镜头。 */ () => pick("clip", clip.id, clip.startMs)}
               style={{left: clip.startMs / length * 100 + "%", width: (clip.endMs - clip.startMs) / length * 100 + "%"}}>
+              {effect && <Sparkles className={s.effect} aria-hidden/>}
               <span>{clip.label || "镜头 " + (index + 1)} · {Number(((clip.endMs - clip.startMs) / 1000).toFixed(1))}s</span>
-            </button>)}
+            </button>;
+          })}
         </div>
         {version.subtitles.length > 0 && <div className={s.subtitles}>
-          {version.subtitles.map(/** 仅显示工程内额外添加的字幕。 */ subtitle =>
-            <button key={subtitle.id} title={subtitle.text}
+          {version.subtitles.map(/** 仅显示工程内额外添加的字幕。 */ subtitle => {
+            const effect = effectLabel(version, subtitle.id);
+            const name = subtitle.text + (effect ? " · " + effect : "");
+            return <button key={subtitle.id} title={name} aria-label={name}
               aria-pressed={reference?.kind === "subtitle" && reference.id === subtitle.id}
               onClick={/** 指定某一条字幕。 */ () => pick("subtitle", subtitle.id, subtitle.startMs)}
               style={{left: subtitle.startMs / length * 100 + "%", width: (subtitle.endMs - subtitle.startMs) / length * 100 + "%"}}>
-              <Type/><span>{subtitle.text}</span>
-            </button>)}
+              {effect ? <Sparkles aria-hidden/> : <Type/>}<span>{subtitle.text}</span>
+            </button>;
+          })}
         </div>}
         <span className={s.headMark} style={{left: progress + "%"}}/>
       </div>}

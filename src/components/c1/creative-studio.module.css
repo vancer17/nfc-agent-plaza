@@ -261,6 +261,10 @@
 }
 .clips button { background: linear-gradient(0deg,#05111da8,transparent 65%); align-items: end; }
 .clips button span { padding: 4px 6px; color: white; font-weight: 550; text-shadow: 0 1px 3px #131517cc; }
+.clips .effect { position: absolute; top: 3px; left: 4px; color: #fff; filter: drop-shadow(0 1px 2px #000a); }
+@media (max-height: 710px), (max-width: 640px) {
+  .clips .effect { position: static; margin-left: 4px; align-self: center; }
+}
 .subtitles { position: relative; height: 22px; margin-top: 4px; }
 .subtitles button { padding-inline: 6px; background: #674988; color: #f7edff; gap: 4px; }
 .cutField button:hover, .cutField button[aria-pressed="true"] { outline: 2px solid var(--aqua); outline-offset: -2px; }

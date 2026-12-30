@@ -49,10 +49,40 @@ export function aspect({width, height}: A2Asset | StudioVersion): string {
   return a > 0 && width / a < 100 && height / a < 100 ? width / a + ":" + height / a : width + "×" + height;
 }
 
+/** 仅翻译已经应用到视频里的效果，不在浏览器模拟工程的渲染。 */
+const effectNames: Record<string, string> = {
+  /** 片首显现。 */
+  fade_in: "淡入",
+  /** 片尾消隐。 */
+  fade_out: "淡出",
+  /** 相邻画面交叠过渡。 */
+  dissolve: "叠化",
+  /** 前镜头向左移出。 */
+  wipe_left: "向左擦除",
+  /** 前镜头向右移出。 */
+  wipe_right: "向右擦除",
+  /** 推近画面。 */
+  zoom_in: "推近",
+  /** 拉远画面。 */
+  zoom_out: "拉远",
+  /** 字幕渐显渐隐。 */
+  text_fade: "字幕淡入淡出",
+  /** 字幕上浮出现。 */
+  text_rise: "字幕上浮",
+};
+
+/** 镜头和字幕只提示当前版本内绑定到自身的动效。 */
+export function effectLabel(version: StudioVersion | undefined, id: string): string {
+  return version?.effects?.filter(/** 只读取所选轨道项目。 */ item => item.targetId === id)
+    .map(/** 未知类型不展示内部代码。 */ item => Object.hasOwn(effectNames, item.kind) ? effectNames[item.kind] : "动效")
+    .join("、") ?? "";
+}
+
 /** 同一引用在待发输入框与历史记录中使用同一条真实轨道信息。 */
 export function referenceName(reference: StudioReference, versions: StudioVersion[]): string {
   const version = versions.find(/** 仅翻译引用自己的版本。 */ item => item.version === reference.version);
-  const prefix = "第 " + reference.version + " 版 · ";
+  const effect = effectLabel(version, reference.id);
+  const prefix = "第 " + reference.version + " 版 · " + (effect ? effect + " · " : "");
   if (reference.kind === "subtitle") {
     const cue = version?.subtitles.find(/** 查找真实追加的文字。 */ item => item.id === reference.id);
     return prefix + "字幕" + (cue ? "「" + cue.text + "」" : "");

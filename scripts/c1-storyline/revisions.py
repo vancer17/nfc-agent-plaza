@@ -12,6 +12,7 @@ from open_storyline.nodes.core_nodes.base_node import BaseNode, NodeMeta
 from open_storyline.nodes.node_state import NodeState
 from open_storyline.storage.agent_memory import ArtifactMeta, ArtifactStore
 from open_storyline.utils.register import NODE_REGISTRY
+from effects import Effect, edit_effects
 
 Data = dict[str, Any]
 
@@ -40,6 +41,9 @@ class ReviseInput(BaseModel):
 
     video: list[Shot] | None = Field(default=None, min_length=1, max_length=500, description="按播放顺序提交新镜头列表，省略保留画面")
     subtitles: list[Caption] | None = Field(default=None, max_length=500, description="新字幕列表，省略保留现有字幕，空数组清空")
+    effects: list[Effect] | None = Field(default=None, max_length=1000, description=(
+        "整份特效列表，省略继承，[] 撤掉全部。镜头可同时有一种缩放和一种转场。局部修改时保留其他效果"
+    ))
 
 
 def revision_shots(items: list[Shot], old: Data, files: Data) -> list[Data]:
@@ -85,7 +89,7 @@ class RevisionNode(BaseNode):
     meta = NodeMeta(
         name="revise_timeline", node_id="revise_timeline", node_kind="plan_timeline", priority=1,
         description=(
-            "精确修改或新建时间线。改字、指定片段时长、替换或复用旧镜头时优先用此工具，"
+            "精确修改或新建时间线。改字、加减特效、指定片段时长、替换或复用旧镜头时优先用此工具，"
             "无需重新生成文案或分组。先 load_media，成功后直接调用 render_video。"
         ),
         require_prior_kind=["load_media"], default_require_prior_kind=["load_media"],
@@ -116,7 +120,11 @@ class RevisionNode(BaseNode):
             window = item["timeline_window"]
             if not 0 <= window["start"] < window["end"] <= length:
                 raise ValueError(f"字幕需在成片范围内，当前总时长为 {length} ms")
-        node_state.node_summary.info_for_llm(f"时间线已更新，共 {length} ms。请直接调用 render_video。")
+        tracks["effects"] = edit_effects(patch.effects, inputs.get("basis") or {}, tracks)
+        node_state.node_summary.info_for_llm(
+            f"时间线共 {length} ms，{len(tracks['video'])} 个镜头，{len(tracks['subtitles'])} 条字幕，"
+            f"{len(tracks['effects'])} 个特效。完成编辑后调用 render_video。"
+        )
         return {"tracks": tracks}
 
 
@@ -166,7 +174,7 @@ class StudioStore(ArtifactStore):
                             item["source_window"]["end"], item["timeline_window"]["duration"]])
         texts = [[item["text"], item["timeline_window"]["start"], item["timeline_window"]["end"]]
                  for item in tracks["subtitles"]]
-        self.context[f"第{version}版"] = {"镜头": outline, "字幕": texts}
+        self.context[f"第{version}版"] = {"镜头": outline, "字幕": texts, "特效": tracks.get("effects", [])}
 
     def plan_time(self) -> float:
         """比较工具产物更新时间，避免修改文案后又把上一次时间线导出。"""
