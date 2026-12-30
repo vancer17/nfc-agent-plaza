@@ -101,7 +101,7 @@ function toolViews(input: z.infer<typeof nativeRequest>["input"], options: AppSe
   const calls = new Set<string>(), views: Views = [];
   let bytes = 0;
   for (const item of input) {
-    if (item.type === "function_call" && (item.name === "analyze_files" || (options.workspace && item.name === "view_image"))) calls.add(item.call_id);
+    if (item.type === "function_call" && options.workspace && item.name === "view_image") calls.add(item.call_id);
     if (item.type !== "function_call_output" || typeof item.output === "string") continue;
     let size = 0;
     for (const block of item.output) {
@@ -117,10 +117,6 @@ function toolViews(input: z.infer<typeof nativeRequest>["input"], options: AppSe
       bytes += size;
     }
   }
-  if (views.length && !options.workspace && !options.tools.some(
-    /** 禁止不具备通用计算权限的其他应用、跨店范围或已停用的调用携带图像。 */
-    (tool: AppServerTurn["tools"][number]): boolean => tool.name === "analyze_files",
-  )) throw new ImageInputError();
   return { views: views.length ? views : undefined, bytes };
 }
 
@@ -410,10 +406,7 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
   let budget = executionLimits.requestBytes;
   for (const url of options.images ?? []) budget += Buffer.byteLength(url);
   if (budget > executionLimits.requestBytes + executionLimits.imageBytes) throw new ImageInputError();
-  if (options.workspace || options.tools.some(
-    /** 本地计算可返回额外图块，正文和全部图像仍在逐包解析后分别计量。 */
-    (tool: AppServerTurn["tools"][number]): boolean => tool.name === "analyze_files",
-  )) budget = executionLimits.requestBytes + executionLimits.imageBytes;
+  if (options.workspace) budget = executionLimits.requestBytes + executionLimits.imageBytes;
   // 地址与可执行路径由 getB1WorkerConfig 验证，不使用沙箱请求指定的主机和端口。
   const target = options.baseUrl + "/responses";
   const binary = await realpath(options.binary);

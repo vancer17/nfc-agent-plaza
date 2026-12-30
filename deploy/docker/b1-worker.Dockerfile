@@ -31,7 +31,6 @@ RUN python3 -m zipfile -e /tmp/pdf.whl /usr/lib/python3/dist-packages && rm /tmp
     && python3 -m zipfile -e /tmp/pptx.whl /usr/lib/python3/dist-packages && rm /tmp/pptx.whl \
     && python3 -c 'import pandas,openpyxl,xlrd,docx,pptx,PyPDF2,PIL,sqlite3,pypdfium2'
 WORKDIR /app
-COPY scripts/b1-worker/analysis.py ./scripts/b1-worker/
 COPY src/domain/b1/analysis.ts src/domain/b1/workspace.ts ./src/domain/b1/
 COPY src/server/b1/analysis-worker.ts ./src/server/b1/
 COPY --from=dependencies /app/node_modules ./node_modules

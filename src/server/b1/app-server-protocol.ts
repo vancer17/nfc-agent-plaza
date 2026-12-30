@@ -12,8 +12,6 @@ export interface ToolReply {
   success: boolean;
   text: string;
   resourceHint?: string;
-  /** 仅通用计算沙箱可返回重新编码的本地图像，不接受外部 URL。 */
-  images?: readonly string[];
 }
 
 /** 本次运行的图文、临时工具清单及已绑定业务租约的回调。 */
@@ -29,6 +27,8 @@ export interface AppServerTurn {
   instructions: string;
   tools: { name: string; description: string; inputSchema: Record<string, unknown> }[];
   signal: AbortSignal;
+  /** 原生命令或图像操作实际启动时登记进度。 */
+  activity?(callId: string, operation: "exec_command" | "view_image"): Promise<void>;
   /** 确认内部线程和回合已持久化，成功后才允许首个模型请求出站。 */
   started(threadId: string, turnId: string): Promise<void>;
   /** 只投影明确标记为最终回答的增量正文。 */
@@ -293,15 +293,7 @@ export async function runTurn(
         if (!receipt || signal.aborted) continue;
         const bytes = Buffer.byteLength(receipt.text);
         if (bytes > executionLimits.receiptBytes) throw new Error("经营工具回执超过本轮上限");
-        const contentItems: ({ type: "inputText"; text: string } | { type: "inputImage"; imageUrl: string })[] = [
-          { type: "inputText", text: receipt.text },
-        ];
-        for (const imageUrl of receipt.images ?? []) {
-          if (call.tool !== "analyze_files" || !receipt.success || !imageUrl.startsWith("data:image/jpeg;base64,")) {
-            throw new ProviderError("context_changed");
-          }
-          contentItems.push({ type: "inputImage", imageUrl });
-        }
+        const contentItems = [{ type: "inputText", text: receipt.text }];
         if (receipt.resourceHint && bytes + Buffer.byteLength(receipt.resourceHint) <= executionLimits.receiptBytes) {
           contentItems.push({ type: "inputText", text: receipt.resourceHint });
         }
@@ -365,6 +357,9 @@ export async function runTurn(
         }
         if (!belongs(event)) throw new Error("经营分析消息不属于当前回合");
         if (options.workspace && method === "item/started" && ["commandExecution", "imageView"].includes(event.item.type)) {
+          if (!calls.has(event.item.id) && options.activity) {
+            await cancellable(options.activity(event.item.id, event.item.type === "imageView" ? "view_image" : "exec_command"));
+          }
           calls.add(event.item.id);
         }
         answer.record(event.item, calls.size, method === "item/completed");

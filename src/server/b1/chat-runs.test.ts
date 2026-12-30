@@ -1873,7 +1873,9 @@ it("隔离计算的每次取件和输出都受本轮授权、调用标识与文�
     expect((await invoke(finish)).status).toBe(409);
     const sending = { kind: "sending", images: [], imageBytes: 100, sequence: 1, bodyBytes: 200 } as const;
     await report(job, 2, { ...sending, images: [], views: [{ callId: randomUUID(), bytes: 100 }] }, 409);
-    await report(job, 2, { ...sending, images: [], views: [{ callId: command.callId, bytes: 100 }] });
+    const callId = randomUUID();
+    await report(job, 2, { kind: "activity", operation: "view_image", callId });
+    await report(job, 3, { ...sending, images: [], views: [{ callId, bytes: 100 }] });
     command.callId = randomUUID();
     expect((await invoke(start)).status).toBe(204);
     seedNote({ ...note, revision: 2, markdown: "新版" });

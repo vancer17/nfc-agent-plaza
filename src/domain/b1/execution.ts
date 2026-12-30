@@ -94,6 +94,8 @@ export const reportSchema = z.discriminatedUnion("kind", [
     /** 沙箱派生画面按已完成的计算调用核验，不混入经营者授权的照片清单。 */
     views: z.array(z.strictObject({ callId: z.string().min(1).max(200), bytes: z.int().positive() })).max(128).optional(),
   }),
+  /** 原生进程启动的计算或看图操作。应用不接收其内部命令或画面。 */
+  z.strictObject({ kind: z.literal("activity"), callId: z.string().min(1).max(200), operation: z.enum(["exec_command", "view_image"]) }),
   /** 上游已返回成功的事件流响应头，不代表已经理解图像。 */
   z.strictObject({ kind: z.literal("received"), sequence: z.int().positive() }),
   /** 单个上游请求的完整响应。供应商没有返回用量时不能把未知值当成零。 */

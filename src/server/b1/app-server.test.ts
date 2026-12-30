@@ -269,12 +269,17 @@ it("派生页面必须来自已开放的通用计算，按真实图块计量并�
   (): void => {
     const turn = turnOptions(new AbortController(), []);
     turn.native = { root: tmpdir(), key: crypto.randomUUID() };
-    turn.tools[0].name = "analyze_files";
+    turn.workspace = { input: "/input", work: "/work" };
+    turn.tools = [];
+    /** 压缩请求没有工具目录，此时仍须逐个核验历史画面。 */
+    function compact(history: object[]): object {
+      return { ...packet(turnOptions(new AbortController(), []), [], history), tools: [] };
+    }
     const url = "data:image/jpeg;base64,/9j/2Q==";
-    const call = { type: "function_call", call_id: "view1", name: "analyze_files", arguments: "{}" };
+    const call = { type: "function_call", call_id: "view1", name: "view_image", arguments: "{}" };
     const block = { type: "input_image", image_url: url, detail: "high" };
     const result = { type: "function_call_output", call_id: "view1", output: [block] };
-    const body = providerBody(packet(turn, [], [call, result]), turn);
+    const body = providerBody(compact([call, result]), turn);
     expect(body.views).toEqual([{ callId: "view1", bytes: url.length }]);
     expect(body.imageBytes).toBe(url.length);
     for (const history of [
@@ -283,7 +288,7 @@ it("派生页面必须来自已开放的通用计算，按真实图块计量并�
     ]) {
       expect(
         /** 未经计算沙箱确认的图块在出站前被拒绝。 */
-        (): unknown => providerBody(packet(turn, [], history), turn),
+        (): unknown => providerBody(compact(history), turn),
       ).toThrow(ImageInputError);
     }
   },
