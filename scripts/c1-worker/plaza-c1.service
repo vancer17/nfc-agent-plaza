@@ -1,0 +1,32 @@
+# 内容工作台独立创作进程。由 Web 同一部署用户消费私有 SQLite 队列，无监听端口。
+[Unit]
+Description=Agent Plaza C1 video creation
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=deploy
+Group=deploy
+WorkingDirectory=/var/lib/nfc-agent-plaza/c1-engine/current
+EnvironmentFile=/var/lib/nfc-agent-plaza/c1-engine/worker.env
+Environment=A2_DATA_DIR=/var/lib/nfc-agent-plaza/a2-data
+Environment=SHOP_DATA_DIR=/var/lib/nfc-agent-plaza/shop-data
+Environment=C1_STORYLINE_HOME=/home/deploy/.local/share/c1-storyline
+ExecStart=/usr/bin/flock -F -n /var/lib/nfc-agent-plaza/a2-data/c1.lock ./node scripts/c1-worker/run.mts
+Restart=on-failure
+RestartSec=8
+TimeoutStopSec=20
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+# SQLite 只读打开门店库时仍可能需要同目录的 WAL 共享内存。
+ReadWritePaths=/var/lib/nfc-agent-plaza/a2-data /var/lib/nfc-agent-plaza/shop-data
+MemoryMax=3G
+CPUQuota=300%
+TasksMax=384
+
+[Install]
+WantedBy=multi-user.target

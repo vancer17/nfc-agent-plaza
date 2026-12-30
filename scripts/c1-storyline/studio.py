@@ -17,6 +17,8 @@ import uvicorn
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langchain_mcp_adapters.interceptors import MCPToolCallRequest
 from mcp.server.fastmcp import FastMCP
+from pydantic import Field
+from open_storyline.nodes.node_schema import RenderVideoInput
 from open_storyline.agent import ClientContext, build_agent
 from open_storyline.config import Settings
 from open_storyline.mcp.hooks.node_interceptors import ToolInterceptor
@@ -95,17 +97,24 @@ class StudioPlan(PlanTimelineProNode):
         return plan
 
 
+class StudioRenderInput(RenderVideoInput):
+    """旧稿的画幅、声音和字幕样式按需调整，普通内容续改默认保持既有渲染设置。"""
+
+    include_video_audio: bool = Field(default=True, description="保留原视频声音，除非用户要求静音")
+    change_settings: bool = Field(default=False, description="仅在用户指定更改原稿画幅、画面样式、字幕样式或声音时启用")
+
+
 @NODE_REGISTRY.register()
 class StudioRender(RenderVideoNode):
     """只渲染本任务核验过的素材，绑定本机中文字体，保留原生的画幅、声音与渲染。"""
 
+    input_schema = StudioRenderInput
     kinds = ["load_media", "plan_timeline"]
     meta = replace(RenderVideoNode.meta, require_prior_kind=kinds, default_require_prior_kind=kinds)
 
     async def process(self, node_state: NodeState, inputs: Data) -> Data:
         """限制资源与画幅参数，把真正用于渲染的原生轨道和样式随成片一起返回。"""
-        style = self.input_schema.model_validate(inputs).model_dump(mode="json")
-        style["include_video_audio"] = inputs.get("include_video_audio", True)
+        style = self.input_schema.model_validate(inputs).model_dump(mode="json", exclude={"change_settings"})
         if style["aspect_ratio"] not in {None, "9:16", "16:9", "3:4", "4:3", "1:1"}:
             raise ValueError("画幅不受支持")
         style["output_max_dimension_px"] = max(360, min(1280, style["output_max_dimension_px"] or 1080))
@@ -220,7 +229,9 @@ async def restricted(request: MCPToolCallRequest, handler: Any) -> Any:
             changed = store.get_latest_meta(session_id=SESSION, node_id=upstream)
             if changed and changed.created_at > store.plan_time():
                 raise ValueError("文案或选镜已改变，但时间线尚未更新。请重建时间线后渲染。")
-        args = {**store.snapshot.get("style", {}), **args}
+        previous = store.snapshot.get("style")
+        if previous:
+            args = {**previous, **args} if args.get("change_settings") else previous.copy()
     print(request.name, file=sys.__stdout__, flush=True)
     return await handler(request.override(args=args))
 
@@ -252,7 +263,7 @@ def messages_for(job: Data, cfg: Settings, sources: Sources, store: StudioStore)
         part["source"] = store.aliases[part.pop("assetId")]
     messages.append(HumanMessage(content=json.dumps({
         "素材名称": names, "本次指定素材（顺序有效）": [{name: names[name]} for name in selected],
-        "续改基础版": job.get("baseVersion"), "旧稿": store.context,
+        "续改基础版": job.get("baseVersion"), "旧稿": store.context, "原剪辑设置": store.snapshot.get("style"),
         "引用": part, "本次要求": job["prompt"],
     }, ensure_ascii=False)))
     return messages
@@ -290,15 +301,21 @@ def delivery(render: Data, reply: str, sources: Sources) -> tuple[Data, Data | N
     return result, snapshot, video
 
 
+async def connect(cfg: Settings, store: StudioStore) -> tuple[Any, ClientContext]:
+    """通过原生客户端绑定会话存储、MCP 拦截器和受限的工作区。"""
+    hooks = [restricted, ToolInterceptor.inject_media_content_before, ToolInterceptor.save_media_content_after]
+    agent, manager = await build_agent(cfg, SESSION, store, hooks, httpx_client_factory=client)
+    context = ClientContext(cfg=cfg, session_id=SESSION, media_dir=cfg.project.media_dir,
+                            bgm_dir=cfg.project.bgm_dir, outputs_dir=cfg.project.outputs_dir,
+                            node_manager=manager, chat_model_key=cfg.llm.model, vlm_model_key=cfg.vlm.model)
+    return agent, context
+
+
 async def create(cfg: Settings, job: Data, sources: Sources) -> tuple[Data, Data | None, Path | None]:
     """运行单轮原生 Agent。服务端取消或关闭任务时由父进程终止整个独立进程组。"""
     store = StudioStore(cfg.project.outputs_dir, SESSION, job, sources)
-    hooks = [restricted, ToolInterceptor.inject_media_content_before, ToolInterceptor.save_media_content_after]
     async with private_server(cfg):
-        agent, manager = await build_agent(cfg, SESSION, store, hooks, httpx_client_factory=client)
-        context = ClientContext(cfg=cfg, session_id=SESSION, media_dir=cfg.project.media_dir,
-                                bgm_dir=cfg.project.bgm_dir, outputs_dir=cfg.project.outputs_dir,
-                                node_manager=manager, chat_model_key=cfg.llm.model, vlm_model_key=cfg.vlm.model)
+        agent, context = await connect(cfg, store)
         result = await agent.ainvoke({"messages": messages_for(job, cfg, sources, store)}, context=context,
                                      config={"recursion_limit": 46})
         render = latest(store, "render_video")
