@@ -1283,7 +1283,10 @@ test("碰卡 AI 店长的商家预览、发布、独立顾客入口和停用",
       await expect(sheet).toContainText("按指示牌左转");
       await sheet.getByRole("button", { name: "添加版画体验" }).click();
       await sheet.getByRole("button", { name: "已选 1 项" }).click();
-      await expect(customer.getByRole("dialog", { name: "我的选择" })).toContainText("预计 39.5 元");
+      const choices = customer.getByRole("dialog", { name: "我的选择" });
+      await expect(choices).toContainText("预计 39.5 元");
+      // 连续点击时，面板动效和控件聚焦不能把整个顾客通话画面滚出屏幕。
+      await expect.poll(async () => (await choices.boundingBox())?.x).toBe(0);
       await customer.goto("/s/" + id + "/manager");
       await customer.getByRole("button", { name: "打字聊" }).click();
       await customer.getByRole("button", { name: "门店资料" }).click();
