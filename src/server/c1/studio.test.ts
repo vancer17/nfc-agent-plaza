@@ -19,7 +19,7 @@ import { SESSION_COOKIE } from "@/server/merchant-context";
 import { insertPhotoFile } from "@/server/shops/photo-files";
 import { createShop, getShopByCard, saveShop, withShopDb } from "@/server/shops/store";
 import { consumeAuthorization, quoteJob } from "./charges";
-import { authorizedShop, claimJob, finishJob, heartbeat, jobHistory, jobMaterials, previewMaterials, recoverInterrupted, revisionContext } from "./jobs";
+import { authorizedShop, claimJob, failJob, finishJob, heartbeat, jobHistory, jobMaterials, previewMaterials, recoverInterrupted, revisionContext } from "./jobs";
 import { generationReceipt, initializeStudio, type RenderInfo } from "./storage";
 
 let root: string, card: string, cookie: string;
@@ -80,7 +80,7 @@ async function quoteVoice(budgetFen = 0) {
   const job = withLibrary(claimJob)!;
   withLibrary(/** 金额及调用参数来自受控的后端工具。 */ db => quoteJob(db, job, {
     kind:"voice", description:"欢迎进店", costFen:40, currency:"CNY", spec:{voice:"test"},
-  }, budgetFen));
+  }, budgetFen, "voice"));
   const turn = (await read(send(undefined,id))).session!.turns[0];
   return { id, job, turn };
 }
@@ -521,7 +521,7 @@ async function authorizeTransition() {
   const first = withLibrary(claimJob)!;
   withLibrary(/** 自动额度内登记测试任务。 */ db => quoteJob(db,first,{
     kind:"transition",costFen:1,currency:"CNY",description:"测试衔接",spec:{},
-  },1));
+  },1,"transition"));
   const job = withLibrary(claimJob)!;
   const paid = withLibrary(/** 这次授权只能使用一次。 */ db => consumeAuthorization(db,job))!;
   const dir = join(root,"c1","receipts",id,paid.assetId.slice(2));
@@ -616,3 +616,19 @@ it.each(["FAILED","CANCELED"])("原视频任务明确 %s 后停止所有轮次�
       expect(recovered.asset).toMatchObject(item);
     } finally { db.close(); }
   });
+
+it("失败后继续能看到原换曲要求，自动额度不支付其他用途", async () => {
+  const id = (await read(send({...prompt(),prompt:"换首配乐，别动镜头"}))).session!.id;
+  const failed = withLibrary(claimJob)!;
+  withLibrary(db => failJob(db,failed,"未能交付"));
+  await read(send({...prompt(),prompt:"继续"},id));
+  const next = withLibrary(claimJob)!;
+  expect(withLibrary(db => jobHistory(db,next))).toMatchObject([
+    {prompt:"换首配乐，别动镜头",context:{status:"failed"},reply:expect.stringContaining("未交付")},
+  ]);
+  withLibrary(db => quoteJob(db,next,{
+    kind:"voice", description:"朗读文稿",costFen:1,currency:"CNY",spec:{},
+  },1000,"decoration"));
+  expect(withLibrary(claimJob)).toBeNull();
+  expect((await read(send(undefined,id))).session!.turns.at(-1)?.status).toBe("confirming");
+});

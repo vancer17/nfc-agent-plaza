@@ -50,6 +50,7 @@ export const generatedFile = z.object({
   durationMs: z.number().int().positive().optional(),
 }).strict();
 const track = z.object({
+  voiceCount:z.number().int().nonnegative().optional(), effectCount:z.number().int().nonnegative().optional(),
   hasForeground: z.boolean().optional(), sound: soundSchema.optional(),
   logoId: z.string().regex(/^photo_[a-f0-9-]{36}$/).optional(),
   generated: z.never().optional(),
@@ -203,7 +204,7 @@ export async function inspectOutput(request: Creation): Promise<{ reply: string;
     const text = question.safeParse(raw);
     if (text.success) return text.data;
   }
-  const { reply, ...data } = track.parse(raw);
+  const { voiceCount, effectCount, ...data } = track.omit({reply:true}).parse(raw);
   if (data.sound?.musicId && !request.music?.some(/** 仅接受本次提供的授权音轨。 */ item => item.id === data.sound?.musicId)) throw new Error("配乐未获授权");
   if (data.logoId && !request.assets.some(/** 标志只能来自本轮授权原件。 */ a => a.logo && a.id === data.logoId))
     throw new Error("门店标志不在授权范围");
@@ -242,5 +243,12 @@ export async function inspectOutput(request: Creation): Promise<{ reply: string;
   const snapshot = join(request.outputDir, "snapshot.json");
   const editable = await regular(snapshot, 16 * 1024 * 1024)
     .then(/** 已有快照，可以继续创作。 */ () => true, /** 缺快照的历史成片仍允许导出。 */ () => false);
-  return { reply: reply || "短片已经生成，请查看预览。", info: { ...info, editable } };
+  // 交付说明依据本次渲染的真实轨道，模型对曲目或工具结果的猜测不进入交付回执。
+  const music = data.sound?.volume && data.sound.musicId
+    ? request.music?.find(/** 只显示已验证的曲目名称。 */ item => item.id === data.sound?.musicId) : undefined;
+  const summary = [data.clips.length + " 个镜头", data.subtitles.length + " 条字幕",
+    music ? "配乐《" + music.name + "》 " + data.sound?.volume + "%" : "无独立配乐"];
+  if (voiceCount) summary.push(voiceCount + " 段配音");
+  if (effectCount) summary.push(effectCount + " 段音效");
+  return { reply: summary.join(" · "), info: { ...info, editable } };
 }

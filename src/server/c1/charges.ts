@@ -25,7 +25,7 @@ export function pendingQuote(db: DatabaseSync, session: string): { request: stri
 }
 
 /** 同一内容账号下全部作品共同消耗配置的自动额度。未配置时为零，显式授权也计入累计。 */
-export function quoteJob(db: DatabaseSync, job: Job, proposal: z.infer<typeof proposalSchema>, budgetFen: number): void {
+export function quoteJob(db: DatabaseSync, job: Job, proposal: z.infer<typeof proposalSchema>, budgetFen: number, purpose?: StudioQuote["kind"]): void {
   if (turnInput(job).readOnly) throw new Error("只读请求不允许报价");
   const id = randomUUID();
   const now = Date.now();
@@ -36,7 +36,8 @@ export function quoteJob(db: DatabaseSync, job: Job, proposal: z.infer<typeof pr
     const charged = db.prepare(`SELECT coalesce(sum(cost),0) AS total FROM (
       SELECT cost FROM c1_charges WHERE owner=? AND state IN ('approved','used') AND authorized>=?
       UNION ALL SELECT cost FROM c1_past_cost WHERE owner=?)`).get(job.owner, since, job.owner);
-    const automatic = Number(charged?.total) + proposal.costFen <= budgetFen;
+    // 仅允许由商户明确选定用途的操作消费自动额度。纯对话中的模型分类不授予消费权限。
+    const automatic = purpose === proposal.kind && Number(charged?.total) + proposal.costFen <= budgetFen;
     const changed = db.prepare(`UPDATE c1_turns SET status=?,reply=? WHERE id=? AND status='running'`)
       .run(automatic ? "queued" : "completed", automatic ? "已在额度内安排生成…" : "这项生成有额外费用，请确认后继续。", job.id);
     if (changed.changes) {
