@@ -37,6 +37,10 @@ class Decoration(BaseModel):
 def layer_assets(job: Data) -> Data:
     """逐个校验服务端交付的生成素材，绝对路径只供渲染使用。"""
     assets: Data = {}
+    # 经营者已授权的 Logo 使用已有装饰轨，复用原图落位，禁止将本店标识当成生成素材。
+    for item in job.get("assets") or []:
+        if item.get("logo"):
+            assets[item["id"]] = {**item, "kind": "decoration"}
     for item in job.get("generated") or []:
         source = Path(item["path"])
         if not source.is_absolute() or source.is_symlink() or not source.is_file() or item["id"] in assets:

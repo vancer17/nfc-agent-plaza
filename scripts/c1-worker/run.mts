@@ -4,7 +4,7 @@ import { access, lstat, mkdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { activeJob, authorizedShop, claimJob, failJob, finishJob, heartbeat, jobHistory,
-  jobMaterials, recoverInterrupted, reportJob, revisionContext, type Job } from "../../src/server/c1/jobs.ts";
+  jobMaterials, originalBrief, shopContext, recoverInterrupted, reportJob, revisionContext, type Job } from "../../src/server/c1/jobs.ts";
 import { quoteJob, consumeAuthorization } from "../../src/server/c1/charges.ts";
 import { generatedMedia, originTask, initializeStudio, turnInput } from "../../src/server/c1/storage.ts";
 import { checkEngine, inspectOutput, runEngine, type Creation, type Runtime } from "./engine.mts";
@@ -37,7 +37,8 @@ for (const path of [join(home, ".venv/bin/python"), join(runtime.scripts, "run.p
 await checkEngine(runtime);
 const folder = join(root, "c1");
 await mkdir(folder, { recursive: true });
-const shops = new DatabaseSync(join(resolve(required("SHOP_DATA_DIR")), "shops.sqlite"), {readOnly:true});
+const shopRoot = resolve(required("SHOP_DATA_DIR"));
+const shops = new DatabaseSync(join(shopRoot, "shops.sqlite"), {readOnly:true});
 const db = new DatabaseSync(join(root, "library.sqlite"));
 db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;");
 shops.exec("PRAGMA busy_timeout=5000");
@@ -49,11 +50,13 @@ for (const signal of ["SIGINT","SIGTERM"]) process.once(signal, /** 正常重启
 /** 从媒体仓储还原受控路径，排除非正规文件和截断的输入。 */
 async function prepare(job: Job, outputDir: string): Promise<Creation> {
   const assets: Creation["assets"] = [];
-  for (const asset of jobMaterials(db, job)) {
-    const path = join(root, "media", asset.id + (asset.kind === "video" ? ".mp4" : ".webp"));
+  for (const asset of jobMaterials(db, job, shops)) {
+    const photo = asset.logo !== undefined;
+    const path = photo ? join(shopRoot,"photos",asset.id,"detail.webp") : join(root, "media", asset.id + (asset.kind === "video" ? ".mp4" : ".webp"));
     const info = await lstat(path);
-    if (!info.isFile() || info.size !== asset.bytes) throw new Error("素材不可用");
-    assets.push({ id: asset.id, name: asset.name, path });
+    if (!info.isFile() || !info.size || (!photo && info.size !== asset.bytes)) throw new Error("素材不可用");
+    const brief = !photo && !asset.id.startsWith("usr_") ? originalBrief(db,shops,job,asset.id) : undefined;
+    assets.push({ id: asset.id, name: asset.name, path, brief, logo: asset.logo });
   }
   const { prompt, assetIds, readOnly } = turnInput(job);
   const { base, previous, reference, generated: records, preview } = revisionContext(db, job);
@@ -87,16 +90,23 @@ async function execute(job: Job): Promise<void> {
   const timeout = AbortSignal.timeout(600_000);
   const signal = AbortSignal.any([controller.signal, timeout, shutdown.signal]);
   let retained = false, charged = false;
+  let revision: number | undefined;
   /** 在创作期间复查授权，停止操作不必等待模型结束。 */
   function check(): void {
-    if (!activeJob(db, job.id) || !authorizedShop(shops, job)) controller.abort();
+    try {
+      if (!activeJob(db, job.id) || !authorizedShop(shops, job)
+        || (revision !== undefined && shopContext(shops, job).revision !== revision)) controller.abort();
+    } catch { controller.abort(); }
   }
   const monitor = setInterval(check, 1000);
   try {
     check();
     signal.throwIfAborted();
     await mkdir(outputDir);
+    const { revision: current, ...shop } = shopContext(shops, job);
+    revision = current;
     const input = await prepare(job, outputDir);
+    if (!turnInput(job).onlySelected) input.shop = shop;
     check();
     signal.throwIfAborted();
     input.approved = consumeAuthorization(db, job);

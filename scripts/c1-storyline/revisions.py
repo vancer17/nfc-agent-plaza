@@ -53,7 +53,7 @@ class ReviseInput(BaseModel):
         "完整画外音轨，用已生成 voice 的 id，不接收音频文件名。省略继承，[] 清空"
     ))
     decorations: list[Decoration] | None = Field(default=None, max_length=50, description=(
-        "叠在镜头上的完整贴纸列表，用已生成 decoration 的 id。省略继承，[] 清空"
+        "叠在镜头上的完整贴纸列表，用已获准的 decoration 或门店标识 id。省略继承，[] 清空"
     ))
 
 

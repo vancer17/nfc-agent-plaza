@@ -27,7 +27,7 @@ export function initialSelection(state: StudioState, jobId?: string): string[] {
 /** 会话里已有的素材和刚上传的素材都可回看，同一份原片仅展示一次。 */
 export function studioMedia(state: StudioState, files: A2Asset[]): A2Asset[] {
   const sources = state.sources.map(/** 从出片记录读取原片。 */ row => row.asset);
-  const all = [...sources, ...files, ...(state.session?.assets ?? [])];
+  const all = [...sources, ...files, ...(state.session?.assets ?? []), ...(state.shopPhotos ?? [])];
   return [...new Map(all.map(/** 同一标识以最近一次服务端回传为准。 */ asset => [asset.id, asset])).values()];
 }
 

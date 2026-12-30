@@ -24,7 +24,8 @@ export interface Creation {
   readOnly?: boolean;
   preview?: {path: string; version: number};
   selectedAssetIds: string[];
-  assets: { id: string; name: string; path: string }[];
+  shop?: { name: string; address: string; hours: string; description: string };
+  assets: { id: string; name: string; path: string; logo?: boolean; brief?: {intent: string; plan: string} }[];
   generated?: (GeneratedItem & { path: string })[];
   approved?: Authorization;
   history: { prompt: string; reply: string }[];
@@ -42,6 +43,7 @@ const generatedFile = z.object({
   durationMs: z.number().int().positive().optional(),
 }).strict();
 const track = z.object({
+  logoId: z.string().regex(/^photo_[a-f0-9-]{36}$/).optional(),
   generated: z.array(generatedFile).max(1).optional(),
   reply: z.string().max(16000),
   width: z.number().int().positive(), height: z.number().int().positive(),
@@ -162,6 +164,8 @@ export async function inspectOutput(request: Creation): Promise<{ reply: string;
     if (text.success) return text.data;
   }
   const { reply, ...data } = track.parse(raw);
+  if (data.logoId && !request.assets.some(/** 标志只能来自本轮授权原件。 */ a => a.logo && a.id === data.logoId))
+    throw new Error("门店标志不在授权范围");
   const added = data.generated?.[0];
   if (added || request.approved) {
     if (!added || added.id !== request.approved?.assetId || added.kind !== request.approved.kind)

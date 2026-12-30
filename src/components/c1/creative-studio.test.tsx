@@ -109,6 +109,43 @@ it("从出片带入历史原片时只选对应任务；任务丢失时不能意�
   expect(screen.getByLabelText("发送")).toBeDisabled();
 });
 
+it("区分当前版本实际出处与可选店照，只用所选时不传旧版信息", /** 预览店照和版本资料都不自动授权。 */ async () => {
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  const photo = {kind:"image" as const, durationFrames:null, width:640, height:480};
+  const sign = {...photo,id:"logo1",logo:true,url:"/sign.png",name:"书店标识"};
+  const shop = {...photo,id:"shop1",logo:false,url:"/hall.jpg",name:"阅读大厅"};
+  const actions: StudioAction[] = [];
+  const state: StudioState = {...initial, shopPhotos:[shop,sign], session:{
+    id:"job",title:"新书",updatedAt:"2026-12-30",assets:[sources[0].asset,sign],adoptedVersion:1,baseVersion:1,turns:[],
+    versions:[{version:1, parentVersion:null, createdAt:"2026-12-30",url:"/v1",downloadUrl:"/d1",width:720,height:1280,
+      durationMs:5000, subtitles:[], editable:true, logoId:sign.id,
+      clips:[{id:"shot-1",assetId:"film0",startMs:0,endMs:5000,sourceStartMs:0,sourceEndMs:5000,label:"门口"}]}],
+  }};
+  vi.stubGlobal("fetch", /** 模拟本店已经提交过授权成片。 */ async (_url:string, init?:RequestInit): Promise<Response> => {
+    if (init?.method === "POST") actions.push(studioActionSchema.parse(JSON.parse(String(init.body))));
+    return Response.json(state);
+  });
+  render(<CreativeStudio shops={shops} cardId="BOOKS" sessionId="job"/>);
+  const dialog = await screen.findByLabelText<HTMLDialogElement>("成片资料来源",{selector:"dialog"});
+  dialog.showModal = /** 测试环境不支持原生模态框。 */ () => { dialog.open = true; };
+  dialog.close = /** 测试环境不支持原生关闭。 */ () => { dialog.open = false; };
+  fireEvent.click(screen.getByText("用到的资料"));
+  expect(dialog).toHaveTextContent("碰卡出片 · 镜头 1");
+  expect(dialog).toHaveTextContent("书店标识");
+  expect(dialog).not.toHaveTextContent("阅读大厅");
+  fireEvent.click(screen.getByLabelText("关闭资料来源"));
+  fireEvent.click(screen.getByLabelText("预览 阅读大厅"));
+  expect(screen.queryByLabelText("移除引用 阅读大厅")).toBeNull();
+  fireEvent.click(screen.getByLabelText("引用 阅读大厅"));
+  fireEvent.click(screen.getByText("只用所选"));
+  fireEvent.change(screen.getByRole("textbox"), {target:{value:"做一条阅读环境短片"}});
+  fireEvent.click(screen.getByLabelText("发送"));
+  await waitFor(/** 显式限制助手可看到的素材。 */ () => expect(actions).toHaveLength(1));
+  expect(actions[0]).toMatchObject({action:"create",assetIds:[shop.id],onlySelected:true,baseVersion:1});
+  expect(actions[0]).not.toHaveProperty("previewVersion");
+  expect(actions[0]).not.toHaveProperty("reference");
+});
+
 it("删除作品须二次确认，活跃任务不可删，删除其他作品保留当前创作", /** 只有确认后发送指定作品的删除请求。 */ async () => {
   const current = {id:"active",title:"片头",updatedAt:"2026-12-30"};
   const state: StudioState = {...initial, sessions:[current,{...current,id:"old",title:"旧稿"}], session:{

@@ -10,7 +10,8 @@ import type { StudioState } from "@/domain/c1/studio";
 import { insertAsset, removeAsset, withLibrary } from "@/server/a2/library";
 import { register } from "@/server/auth/accounts";
 import { SESSION_COOKIE } from "@/server/merchant-context";
-import { createShop, saveShop, withShopDb } from "@/server/shops/store";
+import { insertPhotoFile } from "@/server/shops/photo-files";
+import { createShop, getShopByCard, saveShop, withShopDb } from "@/server/shops/store";
 import { consumeAuthorization, quoteJob } from "./charges";
 import { authorizedShop, claimJob, finishJob, heartbeat, jobMaterials, recoverInterrupted, revisionContext } from "./jobs";
 import { initializeStudio, type RenderInfo } from "./storage";
@@ -310,4 +311,31 @@ it("点评历史稿使用正在看的版本，不修改当前基础稿", /** 授
   expect(JSON.parse(context.reference!)).toMatchObject({version:1,text:"欢迎进店"});
   withLibrary(/** 时间引用保留在回复中。 */ db => finishJob(db,job,"[00:00] 建议换个开头"));
   expect((await read(send(undefined,session.id))).session).toMatchObject({baseVersion:2, adoptedVersion:null});
+});
+
+it("店照复用当前出片授权，撤权后旧引用不能再次送入引擎", /** 只选本轮不会携带历史稿。 */ async () => {
+  const store = getShopByCard(card)!;
+  const photo = {id:"photo_"+randomUUID(),uploadedAt:new Date().toISOString(),visible:false,cover:false,
+    category:"other",itemId:null,caption:"门店图标",takenOn:"",a2Enabled:true,a2Role:"logo"};
+  withShopDb(/** 完整走授权和配置保存。 */ db => insertPhotoFile(db,store.merchant.id,photo.id,400,photo.uploadedAt));
+  const next = saveShop("owner",store.merchant.id,{...store,photos:[photo]});
+  expect((await read(send())).shopPhotos).toMatchObject([{logo:true,id:photo.id}]);
+  expect((await send({...prompt(),assetIds:[photo.id]},undefined,createStore("分店"))).status).toBe(404);
+  const id = (await read(send(prompt()))).session!.id;
+  const first = withLibrary(claimJob)!;
+  withLibrary(/** 先提交已用其他原片的版本。 */ db => finishJob(db,first,"第一版",output));
+  const input = {...prompt(),onlySelected:true,assetIds:[photo.id],baseVersion:1};
+  expect((await send({...input,previewVersion:1},id)).status).toBe(422);
+  const state = await read(send(input,id));
+  expect(state.session?.assets).toHaveLength(2);
+  const job = withLibrary(claimJob)!;
+  expect(withLibrary(/** 限定输入不读原快照。 */ db => revisionContext(db,job)).base).toBeUndefined();
+  /** 以独立队列和门店库还原实际获准文件。 */
+  function files() {
+    return withLibrary(/** 获取作品范围。 */ db => withShopDb(/** 获取当前用途。 */ shops => jobMaterials(db,job,shops)));
+  }
+  expect(files()).toMatchObject([{id:photo.id,logo:true}]);
+  saveShop("owner",store.merchant.id,{...next,photos:[{...photo,a2Enabled:false}]});
+  expect(files).toThrow("撤回");
+  expect((await read(send(undefined,id))).session?.assets).toHaveLength(1);
 });
