@@ -161,6 +161,7 @@ class StudioStore(ArtifactStore):
         super().__init__(folder, session)
         self.shots: Data = {}
         self.snapshot: Data = {}
+        self.pending_render: str | None = None
         self.generated = layer_assets(job)
         self.approved_id = (job.get("approved") or {}).get("assetId")
         self.layer_info = {

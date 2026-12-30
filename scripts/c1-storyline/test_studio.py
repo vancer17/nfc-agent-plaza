@@ -53,9 +53,10 @@ class StudioTests(unittest.TestCase):
         import av
         import numpy as np
         from langchain.tools import ToolRuntime
+        from langchain_core.messages import AIMessage, ToolMessage
         from generation import proposal_for
         from revisions import StudioStore
-        from studio import SESSION, connect, delivery, latest, private_server
+        from studio import SESSION, connect, delivery, latest, private_server, render_pending
 
         for model in (cfg.llm, cfg.vlm):
             model.api_key = "unused"
@@ -167,6 +168,16 @@ class StudioTests(unittest.TestCase):
             await invoke("revise_timeline", effects=[])
             self.assertEqual(store.current_tracks()["effects"], [])
             self.assertEqual(store.current_tracks()["subtitles"][0]["text"], "尝鲜")
+            messages = [
+                AIMessage(content="", tool_calls=[{"name": "revise_timeline", "args": {}, "id": "revise_timeline"}]),
+                ToolMessage(content="已更新", tool_call_id="revise_timeline"),
+                AIMessage(content="等待渲染"),
+            ]
+            failed = [*messages, ToolMessage(content="未生效", status="error", tool_call_id="revise_timeline")]
+            self.assertFalse(await render_pending(failed, store, context))
+            with self.assertRaises(ValueError):
+                await invoke("revise_timeline", unauthorized=True)
+            self.assertFalse(await render_pending(messages, store, context))
 
             # 未授权时仅允许报价，不会触发生成或渲染。
             store = StudioStore(Path.cwd() / "quote", SESSION, {}, sources)
@@ -201,9 +212,12 @@ class StudioTests(unittest.TestCase):
             save_json(fifth / "snapshot.json", with_layers)
             store = StudioStore(Path.cwd() / "sixth", SESSION, {**job, "baseDir": str(fifth), "baseVersion": 5}, sources)
             await invoke("load_media")
+            self.assertFalse(await render_pending(messages, store, context))
             await invoke("revise_timeline", subtitles=[{"text": "续改", "startMs": 100, "endMs": 700}])
-            await invoke("render_video")
-            _, reopened, next_path = delivery(latest(store, "render_video"), "", sources)
+            finished = await render_pending(messages, store, context)
+            self.assertTrue(finished)
+            self.assertFalse(await render_pending(messages, store, context))
+            _, reopened, next_path = delivery(finished, "", sources)
             for track in ("video", "decorations", "voiceover", "effects"):
                 self.assertEqual(with_layers["tracks"][track], reopened["tracks"][track])
             for output in (movie_path, next_path):
