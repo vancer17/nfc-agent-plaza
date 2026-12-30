@@ -1249,7 +1249,7 @@ it.each([false, true])("主模型接收方在受理和领取时复核，变更�
   async (allSelected: boolean): Promise<void> => {
     vi.stubEnv("B1_RESPONSES_MODEL", "fixture-model");
     vi.stubEnv("B1_RESPONSES_URL", "https://fixture.test/first");
-    const processorId = diagnosisCapabilities(shop).processor?.id;
+    const processorId = diagnosisCapabilities().processor?.id;
     const draftId = randomUUID();
     const question = { message: "分析授权的本店资料", processorId, ...(allSelected ? {
       draftId, workspaceFileIds: [await uploadPicture(draftId, "red")], imageConsent: "allSelected",

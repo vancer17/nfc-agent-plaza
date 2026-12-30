@@ -250,7 +250,7 @@ it.skipIf(!binary).each([
       const origin = "http://127.0.0.1:" + address.port;
       vi.stubEnv("B1_RESPONSES_URL", origin + "/v1/");
       vi.stubEnv("B1_RESPONSES_MODEL", scenario === "接收方不符" ? "other" : "qwen3.5-plus");
-      const processorId = diagnosisCapabilities(shop).processor?.id;
+      const processorId = diagnosisCapabilities().processor?.id;
       if (pictured) {
         for (const background of broken ? ["red"] : ["red", "blue"]) {
           const bytes = (broken || (partial && background === "red")) ? Buffer.from("损坏的合成图片")

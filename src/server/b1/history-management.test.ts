@@ -1,5 +1,5 @@
 // @vitest-environment node
-/** 在临时门店库中通过实际历史路由验证业务会话、跨店范围、独立工作簿与删除后的资料边界。 */
+/** 在临时门店库中通过实际历史路由验证业务会话、跨店范围、历史工作簿与删除后的资料边界。 */
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,28 +8,19 @@ import type { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DELETE, GET, PATCH } from "@/app/api/merchant/shops/[id]/diagnosis/chat/history/route";
 import { DELETE as removeGroup, GET as getGroup, PATCH as changeGroup } from "@/app/api/merchant/diagnosis/chat/history/route";
+import type { HistoryDetail } from "@/domain/b1/history";
 import { seedLegacyWaiting } from "./legacy-waiting.fixture";
 import { fixtureProcessorId } from "@/test/b1-processor";
 import { acceptChatRun } from "./chat-runs";
 import { createShop, withShopDb } from "@/server/shops/store";
 import { finish, readRun, writeChat } from "./chat-store";
 import { chatContext, currentScope, groupPageScope } from "./group-scope";
-import { deleteHistory, historyDetail, lookupWorkbookSubmission, saveWorkbookHistory } from "./history";
+import { deleteHistory, historyDetail } from "./history";
 import { getWorkspaceItem, saveWorkspaceUpload, shareWorkspaceItem } from "./workspace-store";
 
 vi.mock("@/server/merchant-context",
   /** 从测试环境取得当前经营者，保留真实门店归属查询。 */
   (): Promise<typeof import("@/test/merchant-context")> => import("@/test/merchant-context"),
-);
-
-type NameModel = (input: { prompt: string }) => Promise<{ text: string }>;
-const generate = vi.hoisted(
-  /** 提供可控的独立单表命名响应，测试手工改名和异步命名竞争。 */
-  (): ReturnType<typeof vi.fn<NameModel>> => vi.fn<NameModel>(),
-);
-vi.mock("ai",
-  /** 仅替换外部模型，不替换数据库或历史服务。 */
-  (): { generateText: NameModel } => ({ generateText: generate }),
 );
 
 const owner = "history-owner";
@@ -46,7 +37,6 @@ beforeEach(
     for (const name of ["ALIBABA_API_KEY", "B1_WORKER_TOKEN"]) vi.stubEnv(name, "");
     shop = createShop(owner, { name: "历史管理测试", category: "restaurant" }).merchant.id;
     vi.stubGlobal("fetch", vi.fn());
-    generate.mockReset();
   },
 );
 
@@ -102,12 +92,21 @@ function sessionFixture(options: { group?: string[]; waiting?: boolean; active?:
   return { id: first.sessionId, scope: context.scope };
 }
 
-/** 合成独立工作表回执，仅持久化结果与文件名。 */
-function workbookInput(): Parameters<typeof saveWorkbookHistory>[0] {
-  return {
-    owner, shop, period: "week", asOf, requestId: randomUUID(), question: "实收合计？", fileName: "渠道.csv",
+/** 用旧版交付格式写入一份历史工作簿，模拟升级前已保存的单店结果。 */
+function seedLegacyWorkbook(): string {
+  const id = randomUUID();
+  const payload: NonNullable<HistoryDetail["workbook"]> = {
+    question: "实收合计？", fileName: "渠道.csv",
     report: { summary: null, columns: ["金额"], rows: [[5]], inputRows: 1, query: "select 5", partial: false },
   };
+  writeChat(
+    /** 历史记录包含原始问题和结果，不含工作表原件。 */
+    (db: DatabaseSync): void => {
+      db.prepare(`INSERT INTO b1_workbook_history(id,owner,shop,period,as_of,updated_at,request_id,title,payload)
+        VALUES(?,?,?,'week',?,?,?,?,?)`).run(id, owner, shop, asOf, asOf, randomUUID(), payload.question, JSON.stringify(payload));
+    },
+  );
+  return id;
 }
 
 it("按业务轮次恢复旧追问，未过期和过期的问题都只读展示",
@@ -129,7 +128,7 @@ it("按业务轮次恢复旧追问，未过期和过期的问题都只读展示"
 );
 
 it("业务目录忽略旧实验会话，管理动作不改变业务时间或回源",
-  /** 即使本地存在完整旧索引和可见正文，也只能访问业务会话与独立工作簿。 */
+  /** 即使本地存在完整旧索引和可见正文，也只能访问业务会话与历史工作簿。 */
   async (): Promise<void> => {
     const { id } = sessionFixture();
     const old = randomUUID();
@@ -169,36 +168,37 @@ it("业务目录忽略旧实验会话，管理动作不改变业务时间或回�
   },
 );
 
-it("独立单表保留提交去重与手动命名，删除后不能通过重放恢复正文",
-  /** 让模型迟于人工名称返回，核对跨店删除被拒以及本店删除后的去重标识。 */
+it("本店仍可查看、重命名和删除旧单表记录，其他经营者和门店不能访问",
+  /** 从真实历史接口读回旧版结果，确认无须重新分析，删除后清空工作簿正文。 */
   async (): Promise<void> => {
-    vi.stubEnv("ALIBABA_API_KEY", "workbook");
-    const delayed = Promise.withResolvers<{ text: string }>();
-    generate.mockReturnValueOnce(delayed.promise);
-    const input = workbookInput();
-    const saved = saveWorkbookHistory(input);
-    expect(saved.titlePending).toBe(true);
-    expect(generate.mock.calls[0][0].prompt).not.toContain(input.fileName);
-    await request("PATCH", "", { sessionId: saved.id, action: "rename", title: "人工标题" });
-    delayed.resolve({ text: "迟到的标题" });
-    await delayed.promise;
-    expect(saveWorkbookHistory(input)).toMatchObject({ id: saved.id, title: "人工标题" });
-    expect(generate).toHaveBeenCalledTimes(1);
+    const id = seedLegacyWorkbook();
+    const query = "?sessionId=" + id;
+    expect(await (await request("GET")).json()).toMatchObject({
+      sessions: [{ id, kind: "workbook", fileName: "渠道.csv", status: "done" }],
+    });
+    expect(await (await request("GET", query)).json()).toMatchObject({
+      session: { id, period: "week", asOf, workbook: {
+        fileName: "渠道.csv", question: "实收合计？", report: { columns: ["金额"], rows: [[5]] },
+      } },
+    });
     const other = createShop(owner, { name: "另一门店", category: "hotel" }).merchant.id;
-    const query = "?sessionId=" + saved.id;
+    expect((await request("GET", query, undefined, other)).status).toBe(404);
     expect((await request("DELETE", query, undefined, other)).status).toBe(404);
+    vi.stubEnv("DEMO_MERCHANT_OWNER", "outside-demo");
+    expect((await request("GET", query)).status).toBe(404);
+    vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
+    expect((await request("PATCH", "", { sessionId: id, action: "rename", title: "人工标题" })).status).toBe(200);
+    expect(historyDetail(owner, shop, id).title).toBe("人工标题");
     expect((await request("DELETE", query)).status).toBe(200);
     expect((await request("GET", query)).status).toBe(404);
-    /** 重放原单表请求不能创建已删除结果的副本。 */
-    const replay = (): void => { saveWorkbookHistory(input); };
-    expect(replay).toThrow(expect.objectContaining({ status: 410 }));
-    /** 查询同一提交的回执应返回已删除。 */
-    const lookup = (): void => { lookupWorkbookSubmission(owner, shop, String(input.requestId)); };
-    expect(lookup).toThrow(expect.objectContaining({ status: 410 }));
-    expect(withShopDb(
-      /** 只核对被删工作簿的正文是否清空。 */
-      (db: DatabaseSync): boolean => db.prepare("SELECT payload FROM b1_workbook_history WHERE id=?").get(saved.id)?.payload === "",
-    )).toBe(true);
+    expect(await (await request("GET")).json()).toEqual({ sessions: [] });
+    withShopDb(
+      /** 旧版去重记录仍存在时也不得保留已删除的业务内容。 */
+      (db: DatabaseSync): void => {
+        expect(db.prepare("SELECT title,payload FROM b1_workbook_history WHERE id=?").get(id)).toEqual({ title: "", payload: "" });
+      },
+    );
+    expect(fetch).not.toHaveBeenCalled();
   },
 );
 
@@ -208,11 +208,11 @@ it("跨店历史与单店、单表隔离，门店归属改变后旧范围不能�
     const other = createShop(owner, { name: "分店", category: "hotel" }).merchant.id;
     createShop("another", { name: "第三方", category: "hotel" });
     const single = sessionFixture();
-    const workbook = saveWorkbookHistory(workbookInput());
+    const workbookId = seedLegacyWorkbook();
     const group = sessionFixture({ group: [shop, other] });
     const path = origin + "/history?scopeKey=" + group.scope;
     expect(await (await getGroup(new Request(path))).json()).toMatchObject({ sessions: [{ id: group.id }] });
-    for (const id of [single.id, workbook.id]) {
+    for (const id of [single.id, workbookId]) {
       expect((await getGroup(new Request(path + "&sessionId=" + id))).status).toBe(404);
     }
     expect((await request("GET", "?sessionId=" + group.id)).status).toBe(404);

@@ -3,7 +3,7 @@
 
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactElement } from "react";
 import { createPortal } from "react-dom";
-import { Archive, ArchiveRestore, ChevronLeft, Ellipsis, FileSpreadsheet, History, FolderOpen, PanelLeft, PanelLeftClose, Pencil, Pin, PinOff, SquarePen, ChartNoAxesCombined, Trash2, X } from "lucide-react";
+import { Archive, ArchiveRestore, ChevronLeft, Ellipsis, FileSpreadsheet, History, FolderOpen, PanelLeft, PanelLeftClose, Pencil, Pin, PinOff, SquarePen, Trash2, X } from "lucide-react";
 import type { HistoryItem } from "@/domain/b1/history";
 import styles from "./chat.module.css";
 import nav from "./session-navigation.module.css";
@@ -17,11 +17,11 @@ const statusLabel:Partial<Record<HistoryItem["status"],string>> = {
 };
 
 /** 复用会话目录和真实资料操作，窄屏选择入口后先释放抽屉焦点。 */
-export function SessionNavigation({items,active,archived,loading,error,onSelect,onNew,onRetry,onArchiveView,onManage,children,allShops=false,onLibrary,onWorkbook}:{
+export function SessionNavigation({items,active,archived,loading,error,onSelect,onNew,onRetry,onArchiveView,onManage,children,allShops=false,onLibrary}:{
   items:HistoryItem[];active?:string;archived:boolean;loading:boolean;error:string;allShops?:boolean;
   onSelect:(id:string)=>void;onNew:()=>void;onRetry:()=>void;onArchiveView:(archived:boolean)=>void;
   onManage:(item:HistoryItem,action:HistoryAction,title?:string)=>Promise<void>;
-  onLibrary?:()=>void;onWorkbook?:()=>void;
+  onLibrary?:()=>void;
   children:(toggle:()=>void,visible:boolean,narrow:boolean)=>React.ReactNode;
 }): ReactElement {
   const [expanded,setExpanded]=useState(true);
@@ -139,10 +139,6 @@ export function SessionNavigation({items,active,archived,loading,error,onSelect,
       /** 从会话侧栏打开该会话的资料目录。 */
       (): void => leaveDrawer(onLibrary)
     }><FolderOpen size={18}/>资料空间</button>}
-    {onWorkbook && <button className={styles.start} type="button" aria-haspopup="dialog" onClick={
-      /** 保留单表分析的独立业务入口。 */
-      (): void => leaveDrawer(onWorkbook)
-    }><ChartNoAxesCombined size={18}/>分析报表</button>}
     <div className={styles.listItems} aria-label="历史诊断">
       {!shown.length&&!error&&<p className={styles.noHistory}>{loading?"正在读取会话…":archived?"暂无已归档的会话。":"暂无历史会话。"}</p>}
       {error&&<p className={styles.historyError}>{error} <button type="button" onClick={onRetry}>重试</button></p>}

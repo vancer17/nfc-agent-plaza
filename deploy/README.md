@@ -8,7 +8,7 @@
 | --- | --- |
 | [deploy/.env.example](.env.example) → deploy/.env | 镜像仓库、完整 Git SHA、挂载根目录、UID、GID 和时区。该文件不放业务选项或凭据 |
 | [plaza.example.yaml](config/plaza.example.yaml) → /etc/nfc-agent-plaza/config/plaza.yaml | 站点策略。ai 配置共用模型和端点，monitor.site 配置设备拓扑，monitor.gateway 和 monitor.vision 配置内部端口，maps 和 security 配置地图、会话与公开来源 |
-| [b1.example.yaml](config/b1.example.yaml) → /etc/nfc-agent-plaza/config/b1.yaml | 可选的经营诊断配置。仅允许 b1 和 ai.b1，分别配置执行服务与记忆归属、独立问数与标题模型。A1 图文生成共用的 ai.b1Vision 保留在站点配置 |
+| [b1.example.yaml](config/b1.example.yaml) → /etc/nfc-agent-plaza/config/b1.yaml | 可选的经营诊断配置。b1 配置执行服务与记忆归属，保留对旧配置 ai.b1 的读取兼容。A1 图文生成共用的 ai.b1Vision 保留在站点配置 |
 | [plaza.env.example](config/plaza.env.example) → /etc/nfc-agent-plaza/secrets/plaza.env | 外部密钥。每行原样填写一个 KEY=VALUE，禁止 export、引号、命令替换和重复字段 |
 | secrets/monitor/capture/ | 原有设备来源文件。采流进程可以刷新来源文件 |
 | secrets/monitor/devices/ | 标准摄像头与录像机授权、机位、共享读者及虚拟设备标识。仅设备管理器挂载，需受限备份 |

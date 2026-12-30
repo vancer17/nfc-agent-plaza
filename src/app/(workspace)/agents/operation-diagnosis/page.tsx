@@ -45,5 +45,5 @@ export default async function Page({searchParams}: {searchParams: Promise<PageQu
   const selected = shops.find(shop=>shop.id===scope.shopId);
   if (!selected) notFound();
   return <B1Workspace key={selected.id} shop={selected} shops={shops}
-    period={period} initialAsOf={initialAsOf} {...diagnosisCapabilities(selected.id)} />;
+    period={period} initialAsOf={initialAsOf} {...diagnosisCapabilities()} />;
 }

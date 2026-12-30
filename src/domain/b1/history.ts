@@ -29,7 +29,6 @@ export interface HistoryItem {
   status: HistoryStatus;
   pinnedAt?: string;
   archivedAt?: string;
-  titlePending?: boolean;
 }
 /** 已获授权的业务轮次，保留可展示的结果、追问和资料范围。 */
 export interface HistoryExchange {

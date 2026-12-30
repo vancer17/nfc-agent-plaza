@@ -102,12 +102,6 @@ it.each(["#b1-traffic", "#b1-data"])("旧链接 %s 清除失效锚点，保留�
   },
 );
 
-it.each([true,false])("分析报表可单独使用，对话启用状态为 %s",async chatEnabled=>{
-  render(<B1Workspace {...props} chatEnabled={chatEnabled} workbookEnabled/>);
-  fireEvent.click(await screen.findByRole("button",{name:"分析报表"}));
-  expect(await screen.findByRole("dialog",{name:"分析报表"})).toHaveTextContent("开始分析");
-});
-
 it.each([true,false])("即使模型关闭仍可恢复历史报表并新建诊断，已归档为 %s",async archived=>{
   record={id:"prior",kind:"workbook",title:"销售概况",period:"lastWeek",asOf,updatedAt:asOf,status:"done",
     archivedAt:archived?asOf:undefined,turns:[],workbook:{fileName:"周报.csv",question:"哪一天最多？",
@@ -115,6 +109,7 @@ it.each([true,false])("即使模型关闭仍可恢复历史报表并新建诊断
   sessionStorage.setItem("b1:last-session:v2:store","prior");
   render(<B1Workspace {...props}/>);
   await screen.findByText("周一最多");
+  expect(screen.queryByRole("button", { name: "分析报表" })).toBeNull();
   const list=await screen.findByRole("navigation",{name:"本店会话"});
   expect(await within(list).findByTitle("销售概况")).toBeVisible();
   expect(screen.queryByText(/查看实际查询|SELECT|发起新的单表查询/)).toBeNull();

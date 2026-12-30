@@ -1,5 +1,5 @@
 // @vitest-environment node
-/** 工作台按执行服务身份和独立单表配置开放能力。 */
+/** 验证经营问答启用条件和传给工作台的接收方信息。 */
 import { randomBytes } from "node:crypto";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { diagnosisCapabilities } from "./capabilities";
@@ -24,35 +24,35 @@ it("执行身份和模型接收方都已配置才能开启单店与跨店问答"
   /** 使用同一页面门店集合检查执行身份与范围键，页面仅接收业务能力。 */
   (): void => {
     const stores = [{ id: "one" }, { id: "two" }];
-    expect(diagnosisCapabilities("one")).toEqual({ chatEnabled: false, workbookEnabled: false });
+    expect(diagnosisCapabilities()).toEqual({ chatEnabled: false });
     const first = groupPageScope("owner", stores);
     expect(first.chatEnabled).toBe(false);
     vi.stubEnv("B1_WORKER_TOKEN", randomBytes(32).toString("hex"));
-    expect(diagnosisCapabilities("two").chatEnabled).toBe(false);
+    expect(diagnosisCapabilities().chatEnabled).toBe(false);
     vi.stubEnv("B1_RESPONSES_URL", "https://main.test/v1");
     expect(groupPageScope("owner", stores).chatEnabled).toBe(false);
     vi.stubEnv("B1_RESPONSES_MODEL", "main");
-    expect(diagnosisCapabilities("two")).toMatchObject({ chatEnabled: true, workbookEnabled: false });
+    expect(diagnosisCapabilities().chatEnabled).toBe(true);
     expect(groupPageScope("owner", stores.reverse())).toMatchObject({ chatEnabled: true, clientKey: first.clientKey });
     expect(groupPageScope("owner", []).chatEnabled).toBe(false);
     expect(groupPageScope("another", stores).clientKey).not.toBe(first.clientKey);
   },
 );
 
-it("独立单表只在单店启用，不要求配置执行服务",
-  /** 分别打开单表和经营问答，核对两种能力的独立性。 */
+it("问答仅公开主模型的接收方标识和名称，其他服务密钥不开放额外操作",
+  /** 配置其他服务和主模型，核对目录、凭证与端点信息的公开范围。 */
   (): void => {
-    vi.stubEnv("ALIBABA_API_KEY", "workbook");
-    expect(diagnosisCapabilities("shop")).toEqual({ chatEnabled: false, workbookEnabled: true });
+    vi.stubEnv("ALIBABA_API_KEY", "secret");
+    expect(diagnosisCapabilities()).toEqual({ chatEnabled: false });
     vi.stubEnv("B1_WORKER_TOKEN", randomBytes(32).toString("hex"));
     vi.stubEnv("B1_VISION_BASE_URL", "https://example.test/private?key=private");
     vi.stubEnv("B1_VISION_API_KEY", "secret");
     vi.stubEnv("B1_VISION_MODEL", "vision");
-    expect(diagnosisCapabilities("shop").processor).toBeUndefined();
+    expect(diagnosisCapabilities().processor).toBeUndefined();
     vi.stubEnv("B1_RESPONSES_URL", "https://main.test/private/v1/");
     vi.stubEnv("B1_RESPONSES_MODEL", "main");
-    const capability = diagnosisCapabilities("shop");
-    expect(capability).toEqual({ chatEnabled: true, workbookEnabled: true,
+    const capability = diagnosisCapabilities();
+    expect(capability).toEqual({ chatEnabled: true,
       processor: { id: expect.stringMatching(/^[a-f0-9]{64}$/), label: "main · main.test" } });
     expect(JSON.stringify(capability)).not.toMatch(/private|secret/);
     expect(groupPageScope("owner", [{ id: "shop" }]).processor).toEqual(capability.processor);

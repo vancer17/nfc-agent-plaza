@@ -8,16 +8,15 @@ import type {ShopMapPin} from "@/domain/shops";
 import type {B1Period} from "@/domain/b1/diagnosis";
 import {MerchantPageHeader} from "@/components/merchant-dashboard/page-header";
 import {ShopScopeSelect} from "@/components/merchant-dashboard/shop-scope-select";
-import {DiagnosisChat,type DiagnosisChatHandle} from "./chat";
+import {DiagnosisChat} from "./chat";
 import {diagnosisEndpoint} from "./diagnosis-scope";
 import {DetailPane,ReportPreviewContext,type ReportPreview} from "./detail-pane";
 import {SpaceContext,type FileRef,type SpaceRequest} from "./space-context";
 import {FileSpace} from "./file-space";
-import {WorkbookAnalysis} from "./workbook-analysis";
 import styles from "./diagnosis.module.css";
 
 interface ShopOption {id:string;name:string;address:string;mapPin?:ShopMapPin}
-type Panel={type:"library";request:SpaceRequest}|{type:"report";report:ReportPreview}|{type:"workbook"};
+type Panel={type:"library";request:SpaceRequest}|{type:"report";report:ReportPreview};
 const evidenceHashes=new Set(["#b1-traffic","#b1-data","#b1-location","#b1-staffing","#b1-cash"]);
 /** 请求类型决定资料面板标题，查看现场记录并不代表已引用。 */
 const panelTitle = {
@@ -32,12 +31,12 @@ const panelTitle = {
 } satisfies Record<SpaceRequest["mode"], string>;
 
 type WorkspaceProps=({shop:ShopOption;allScopeKey?:never}|{shop?:never;allScopeKey:string}) & {
-  shops:ShopOption[];period:B1Period;initialAsOf?:string;chatEnabled:boolean;workbookEnabled?:boolean;
+  shops:ShopOption[];period:B1Period;initialAsOf?:string;chatEnabled:boolean;
   processor?: B1Processor;
 };
 
 /** 由页面提供处理方和门店范围，工作台将其传给同一份资料确认与提交表单。 */
-export function B1Workspace({shop,allScopeKey,shops,period,initialAsOf,chatEnabled,workbookEnabled=false,processor}:WorkspaceProps): ReactElement {
+export function B1Workspace({shop,allScopeKey,shops,period,initialAsOf,chatEnabled,processor}:WorkspaceProps): ReactElement {
   const identity=shop?{shopId:shop.id,shopName:shop.name,shopAddress:shop.address,mapPin:shop.mapPin}:
     {allScopeKey,shopName:"所有门店 · "+shops.length+" 家"};
   const endpoint=diagnosisEndpoint(shop?.id);
@@ -45,7 +44,6 @@ export function B1Workspace({shop,allScopeKey,shops,period,initialAsOf,chatEnabl
   const [panel,setPanel]=useState<Panel|null>(null),[wide,setWide]=useState(false);
   const stage=useRef<HTMLDivElement>(null),trigger=useRef<HTMLElement|null>(null);
   const receiver=useRef<((items:FileRef[])=>void)|null>(null);
-  const chat=useRef<DiagnosisChatHandle>(null);
   useEffect(()=>{
     const node=stage.current;if(!node)return;
     const choose=()=>setWide(node.clientWidth>=1110);
@@ -121,24 +119,21 @@ export function B1Workspace({shop,allScopeKey,shops,period,initialAsOf,chatEnabl
   );
   const openReport=useCallback((report:ReportPreview)=>openPanel({type:"report",report}),[openPanel]);
   const report=panel?.type==="report"?panel.report:null;
-  const title=panel?.type==="library"?panelTitle[panel.request.mode]:report?.title||"分析报表";
+  const title=panel?.type==="library"?panelTitle[panel.request.mode]:report?.title ?? "";
   return <div className={"b-workspace-page "+styles.page}>
     <MerchantPageHeader title="经营诊断">
       <ShopScopeSelect shops={shops} selected={shop?.id} action="/agents/operation-diagnosis"/>
     </MerchantPageHeader>
     <div className={styles.stage} ref={stage} data-split={wide&&!!panel}>
       <div className={styles.chatArea}><SpaceContext.Provider value={shop?space:null}><ReportPreviewContext.Provider value={shop?openReport:null}>
-        <DiagnosisChat key={shop?.id??allScopeKey} chatRef={chat} {...identity} processor={processor}
+        <DiagnosisChat key={shop?.id??allScopeKey} {...identity} processor={processor}
           enabled={chatEnabled} period={scope.period} asOf={scope.asOf} location={null} onSelectWindow={selectScope}
-          onActiveSessionChange={changedThread} onOpenWorkbook={shop && workbookEnabled ?
-            /** 只有单店已开通报表分析时才提供入口。 */
-            (): void => openPanel({ type: "workbook" }) : undefined}/>
+          onActiveSessionChange={changedThread}/>
       </ReportPreviewContext.Provider></SpaceContext.Provider></div>
       {panel&&<DetailPane wide={wide} title={title} report={!!report} onClose={closePanel}>
         {panel.type==="library"&&shop&&<FileSpace key={[panel.request.mode,panel.request.sessionId,panel.request.draftId,panel.request.turnId].join("/")}
           endpoint={endpoint} request={panel.request} onClose={closePanel}
           attach={panel.request.mode==="browse"&&panel.request.onChoose?items=>{panel.request.onChoose?.(items);closePanel();}:undefined}/>}
-        {panel.type==="workbook"&&shop&&workbookEnabled&&<WorkbookAnalysis shopId={shop.id} period={scope.period} asOf={scope.asOf} onSaved={detail=>{void chat.current?.openSession(detail);}}/>}
         {report&&<><div className={styles.downloads}>
           <a href={report.url+"&format=html"} target="_blank" rel="noreferrer"><ExternalLink size={15}/>新页面查看</a>
           <a href={report.url+"&format=pdf"} download><Download size={15}/>PDF</a>

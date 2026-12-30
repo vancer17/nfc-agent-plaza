@@ -1,8 +1,8 @@
 /** 经营诊断的会话切换和地址恢复，保持门店范围与工作台导航一致。 */
 "use client";
 
-import { useCallback, useContext, useEffect, useImperativeHandle, useRef, useState, type ReactElement, type Ref } from "react";
-import { SquarePen, FileSpreadsheet, FolderOpen } from "lucide-react";
+import { useCallback, useContext, useEffect, useRef, useState, type ReactElement } from "react";
+import { SquarePen, FolderOpen } from "lucide-react";
 import { clarificationSchema, reportSchema, sourceSchema } from "@/domain/b1/chat";
 import { noteProposalSchema } from "@/domain/b1/operating-note";
 import { supplementSchema } from "@/domain/b1/supplement";
@@ -11,17 +11,12 @@ import type { B1Period } from "@/domain/b1/evidence";
 import { getSubmission, retireExperimentalRuns, submissionKey } from "./run-client";
 import { Conversation, type ConversationProps, type Thread } from "./conversation";
 import { HistoryButton, SessionNavigation, type HistoryAction } from "./session-navigation";
-import { WorkbookResult } from "./workbook-analysis";
+import { WorkbookResult } from "./workbook-result";
 import {SpaceContext,fileDraftKey,hasRetainedDraft,useFileDraft} from "./space-context";
 import {chatEndpoint,chatRequest,diagnosisStorage,writeDiagnosisScope} from "./diagnosis-scope";
 import styles from "./chat.module.css";
 
-export interface DiagnosisChatHandle {
-  openSession:(session:string|HistoryDetail)=>void;
-}
 type Props = ConversationProps & {
-  chatRef?:Ref<DiagnosisChatHandle>;
-  onOpenWorkbook?():void;
   onSelectWindow?:(period:B1Period,asOf:string)=>void;
   onActiveSessionChange?:(id:string|undefined)=>void;
 }
@@ -88,7 +83,7 @@ function historyEntry(item:HistoryItem,all:HistoryItem[]){
 }
 /** 按门店和窗口管理获准的会话、资料入口和未完成的请求。 */
 export function DiagnosisChat(props:Props):ReactElement {
-  const {shopId,period,asOf,chatRef,onActiveSessionChange,onSelectWindow,onNewTopic,onOpenWorkbook}=props;
+  const {shopId,period,asOf,onActiveSessionChange,onSelectWindow,onNewTopic}=props;
   const space=useContext(SpaceContext);
   const storage=diagnosisStorage(props);
   const url=chatEndpoint(props,"history");
@@ -154,27 +149,23 @@ export function DiagnosisChat(props:Props):ReactElement {
   },[refreshList]);
   const select=useCallback(
     /** 只恢复与当前选择相同的业务会话，读取失败时保留原有页面和订阅。 */
-    async(target:string|HistoryDetail,push:boolean=true,initial:boolean=false):Promise<void>=>{
+    async(targetId:string,push:boolean=true,initial:boolean=false):Promise<void>=>{
     const wasGenerating=Boolean(connection.current&&!connection.current.signal.aborted);
     const seq=++version.current;detailRequest.current?.abort();
     const controller=new AbortController();detailRequest.current=controller;
     setLoading(true);setError("");
-    const targetId=typeof target==="string"?target:target.id;
     const previousManagement=latestManagement.current.get(targetId);
     try{
-      let detail:HistoryDetail;
-      if(typeof target==="string"){
-        const res=await fetch(chatRequest(url,{sessionId:target}),{cache:"no-store",signal:controller.signal});
-        // 仅隐式恢复时放弃已失效的最近会话。显式地址错误仍展示，网络故障保留恢复机会。
-        if (initial && (res.status === 404 || res.status === 400) && !new URL(window.location.href).searchParams.has("sessionId") &&
-            alive.current && version.current === seq && !controller.signal.aborted) {
-          const { period, asOf } = selectedRef.current;
-          choose({ key: seq, draft: newDraftId(), period, asOf, thread: { asOf, turns: [] } }, false, true);
-          return;
-        }
-        if(!res.ok)throw new Error(res.status===409?changedScope:res.status===404?"这条会话不存在，或不属于当前门店范围。":"未能读取这条会话，请重试。");
-        detail=(await res.json() as {session:HistoryDetail}).session;
-      }else detail=target;
+      const res=await fetch(chatRequest(url,{sessionId:targetId}),{cache:"no-store",signal:controller.signal});
+      // 仅隐式恢复时放弃已失效的最近会话。显式地址错误仍展示，网络故障保留恢复机会。
+      if (initial && (res.status === 404 || res.status === 400) && !new URL(window.location.href).searchParams.has("sessionId") &&
+          alive.current && version.current === seq && !controller.signal.aborted) {
+        const { period, asOf } = selectedRef.current;
+        choose({ key: seq, draft: newDraftId(), period, asOf, thread: { asOf, turns: [] } }, false, true);
+        return;
+      }
+      if(!res.ok)throw new Error(res.status===409?changedScope:res.status===404?"这条会话不存在，或不属于当前门店范围。":"未能读取这条会话，请重试。");
+      let detail=(await res.json() as {session:HistoryDetail}).session;
       if(!detail?.id || detail.id !== targetId || !Array.isArray(detail.turns))throw new Error("这条会话暂时无法读取。");
       for (const turn of detail.turns) {
         if ((turn.noteProposals !== undefined && !proposalsSchema.safeParse(turn.noteProposals).success) ||
@@ -213,7 +204,6 @@ export function DiagnosisChat(props:Props):ReactElement {
   },[choose,switchArchive]);
   // 旧链接、历史和草稿各自恢复原窗口，只有新建诊断才从当前时间开始。
   const newCurrent=useCallback((push=true)=>start("week",new Date().toISOString(),push),[start]);
-  useImperativeHandle(chatRef,()=>({openSession:target=>void select(target)}),[select]);
   useEffect(
     /** 首次载入与前进后退都重新通过授权的历史接口恢复会话。 */
     (): (() => void) => {
@@ -282,7 +272,7 @@ export function DiagnosisChat(props:Props):ReactElement {
     setItems(rows=>historyEntry(item,rows));
     const current=selectedRef.current;
     if(current.id===item.id && current.detail){
-      const next={...current,detail:{...current.detail,title:item.title,titlePending:item.titlePending,archivedAt:item.archivedAt,pinnedAt:item.pinnedAt}};
+      const next={...current,detail:{...current.detail,title:item.title,archivedAt:item.archivedAt,pinnedAt:item.pinnedAt}};
       selectedRef.current=next;setSelected(next);
     }
   },[]);
@@ -330,22 +320,6 @@ export function DiagnosisChat(props:Props):ReactElement {
     return ()=>{channel.close();historyChannel.current=null;};
   },[storage,refreshList,removeLocal,applyItem,url]);
 
-  // 标题独立于分析生成。只在当前页面持有待命名记录时刷新，获取终态后即停止。
-  const pendingTitle=items.some(row=>row.titlePending && (Boolean(row.archivedAt)===archiveView||row.id===selected.id));
-  useEffect(()=>{
-    if(!pendingTitle)return;
-    let stopped=false,reading=false;
-    const poll=async()=>{
-      if(stopped||reading||document.visibilityState==="hidden")return;
-      reading=true;
-      try{await refreshList();}finally{reading=false;}
-    };
-    const timer=window.setInterval(()=>void poll(),2500);
-    const visible=()=>{if(document.visibilityState==="visible")void poll();};
-    document.addEventListener("visibilitychange",visible);
-    return ()=>{stopped=true;window.clearInterval(timer);document.removeEventListener("visibilitychange",visible);};
-  },[pendingTitle,refreshList]);
-
   function changed(key:number,id:string,title:string,status:"running"|"waiting"|"done"|"interrupted"|"expired"){
     if(!alive.current || selectedRef.current.key!==key || deletedIds.current.has(id))return;
     const current=selectedRef.current;
@@ -362,7 +336,7 @@ export function DiagnosisChat(props:Props):ReactElement {
     ++listVersion.current;setListing(false);
     setItems(rows=>{
       const existing=rows.find(row=>row.id===id)??current.detail;
-      return historyEntry({...existing,id,title:existing?.title||title.slice(0,60),titlePending:existing?existing.titlePending:true,
+      return historyEntry({...existing,id,title:existing?.title||title.slice(0,60),
         kind:"diagnosis",status,period:current.period,asOf:current.asOf,updatedAt:new Date().toISOString()},rows);
     });
     if(status!=="running")void refreshList();
@@ -375,9 +349,8 @@ export function DiagnosisChat(props:Props):ReactElement {
     space?.open({ mode: "browse", ...fileDraft.getLocation() });
   }
   const library = !initializing && shopId && space ? openLibrary : undefined;
-  const workbook = !initializing && shopId ? onOpenWorkbook : undefined;
   return <SessionNavigation allShops={!shopId} items={items} active={selected.id} loading={listing} error={listError}
-    onLibrary={library} onWorkbook={workbook}
+    onLibrary={library}
     archived={archiveView} onArchiveView={switchArchive} onManage={manage}
     onSelect={id=>{if(id!==selected.id || error)void select(id);}} onNew={()=>newCurrent()} onRetry={()=>void refreshList()}>
     {/** 从会话导航接收开关和展开状态，渲染当前会话及其独立的资料草稿。 */
@@ -385,8 +358,6 @@ export function DiagnosisChat(props:Props):ReactElement {
       const header=<header className={styles.header}>
         {(!visible || narrow) && <HistoryButton onClick={toggle} expanded={visible} narrow={narrow}/>}
         <div className={styles.chatTitle}><strong>{title || "新对话"}{currentItem?.archivedAt && " · 已归档"}</strong></div>
-        {!visible && !narrow && workbook && <button type="button" className={styles.headerTool}
-          aria-label="分析报表" title="分析报表" aria-haspopup="dialog" onClick={workbook}><FileSpreadsheet size={18}/></button>}
         {(!visible || narrow) && library && <button type="button" className={styles.headerTool}
           aria-label="资料空间" title="资料空间" aria-haspopup="dialog" onClick={library}>
           <FolderOpen size={19}/>{!narrow && <span>资料空间</span>}</button>}
