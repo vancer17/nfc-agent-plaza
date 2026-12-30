@@ -1,26 +1,34 @@
 /** 平台原评仅由经营者导入。先核对本店及表格范围，导入与触发起草分别确认。 */
 "use client";
 
-import { useState } from "react";
+import { useState, type ReactElement } from "react";
 import { EditorDrawer } from "@/components/merchant-shell/editor-drawer";
 import { REVIEW_PLATFORM_PRESETS } from "@/config/review-platforms";
 import { b2PlatformSchema, type B2ImportRow, type B2ShopOption } from "@/domain/b2/schema";
 import type { OriginalLink } from "@/lib/platform-review-link";
-import { b2Request } from "./api";
+import { B2ApiError, b2Request } from "./api";
 import styles from "./import-dialog.module.css";
 
 const sources = REVIEW_PLATFORM_PRESETS.filter(entry => b2PlatformSchema.safeParse(entry.id).success);
 const sample = "data:text/csv;charset=utf-8," + encodeURIComponent("\uFEFF平台,评价内容,评分,评价编号,评价日期,门店名称,平台门店ID,原评价链接\r\n");
 
 interface Receipt { added: number; duplicates: number; feedbackId?: string; importId?: string }
-interface Preview { count: number; skipped: number; preview: string[]; digest: string }
+interface Preview {
+  count: number;
+  skipped: number;
+  preview: string[];
+  digest: string;
+  suspected?: number;
+  suspectedPreview?: string[];
+}
 interface ImportProps {
   shop: B2ShopOption;
   onDismiss: () => void;
   onImported: (result: Receipt) => void;
 }
 
-export function B2ImportDialog({ shop, onDismiss, onImported }: ImportProps) {
+/** 同一抽屉支持单条录入和表格预览。导入始终需要确认本次文件摘要。 */
+export function B2ImportDialog({ shop, onDismiss, onImported }: ImportProps): ReactElement {
   const [batch, setBatch] = useState(false);
   const [platform, setPlatform] = useState<string>(sources[0].id);
   const [score, setScore] = useState("");
@@ -40,8 +48,9 @@ export function B2ImportDialog({ shop, onDismiss, onImported }: ImportProps) {
   const applyLabel = batch ? preview ? "确认导入" : "预览表格" :
     unverified ? "解析链接" : generate ? "保存并起草" : "保存评价";
 
+  /** 预览中没有可导入项时只能更换文件或取消。 */
   async function apply(): Promise<void> {
-    if (busy) return;
+    if (busy || (batch && preview?.count === 0)) return;
     setBusy(true);
     setError("");
     try {
@@ -69,16 +78,18 @@ export function B2ImportDialog({ shop, onDismiss, onImported }: ImportProps) {
       const row: B2ImportRow = {
         platform: b2PlatformSchema.parse(platform), score: score ? Number(score) : null, text,
         originalUrl: link?.originalUrl, platformReviewId: externalId.trim() || undefined,
-        platformShopId: branch.trim() || undefined, submitted: submitted ? submitted + "T00:00:00+08:00" : undefined,
+        platformShopId: branch.trim() || undefined, submitted: submitted || undefined,
       };
       const result = await b2Request<Receipt>(url, { method: "POST", body: JSON.stringify({ action: "add", row }) });
       onImported(generate && result.added ? result : { added: result.added, duplicates: result.duplicates, importId: result.importId });
     } catch (failure) {
+      if (batch && failure instanceof B2ApiError && failure.status === 409) setPreview(undefined);
       setError(failure instanceof Error ? failure.message : "添加失败，请稍后重试。");
     } finally { setBusy(false); }
   }
 
-  return <EditorDrawer title="添加评价" onDismiss={onDismiss} onApply={() => void apply()} locked={busy}
+  return <EditorDrawer title="添加评价" onDismiss={onDismiss} locked={busy}
+    onApply={batch && preview?.count === 0 ? undefined : /** 不允许确认空批次。 */ (): void => { void apply(); }}
     error={error} dirty={Boolean(text || share || file || branch || externalId)} applyLabel={busy ? "处理中…" : applyLabel}>
     <div className={styles.form}>
       <p className={styles.hint}>当前门店 · {shop.name}</p>
@@ -96,9 +107,14 @@ export function B2ImportDialog({ shop, onDismiss, onImported }: ImportProps) {
         <p className={styles.hint}>支持 1 MB 以内的 CSV 或 XLSX。首行需包含平台和评价内容，编号请用文本格式。</p>
         <a href={sample} download="平台评价导入模板.csv">下载空白表格</a>
         {preview && <section className={styles.preview} aria-label="导入预览">
-          <strong>待核对 {preview.count} 条，已排除 {preview.skipped} 条</strong>
-          <small>排除其他门店、未发表、缺少正文或表内重复的记录。请确认其余评价均属于本店。</small>
-          {preview.preview.map((value, index) => <p key={index}>{value}</p>)}
+          <strong>可导入 {preview.count} 条，已排除 {preview.skipped} 条</strong>
+          {(preview.suspected ?? 0) > 0 && <div className={styles.warning}>
+            <strong>其中 {preview.suspected} 条疑似重复，本次不导入，请核对</strong>
+            {preview.suspectedPreview?.map(/** 疑似重复与待导入行分开呈现。 */ (value, index): ReactElement =>
+              <p key={index}>{value}</p>)}
+          </div>}
+          <small>{preview.count ? "请确认以下评价均属于本店。导入后不会自动起草。" : "没有可导入的评价，请核对文件。"}</small>
+          {preview.preview.map(/** 时间精度和门店归属取自服务端。 */ (value, index): ReactElement => <p key={index}>{value}</p>)}
         </section>}
       </fieldset> : <fieldset disabled={busy}>
         <label>原评价链接（选填）<textarea rows={2} placeholder="粘贴单条评价、笔记或视频分享链接"

@@ -11,6 +11,7 @@ import {
 import { ShopError } from "@/server/shops/http";
 import type { StoreFeedback } from "@/server/shops/activity";
 import type { ShopConfig } from "@/domain/shops";
+import { reviewTime } from "./review-time";
 
 /** 新注册的门店可能从未发生顾客到店访问。 */
 export function hasB2FeedbackTable(db: DatabaseSync): boolean {
@@ -20,12 +21,12 @@ export function hasB2FeedbackTable(db: DatabaseSync): boolean {
 /** 关联经营者、门店、来源、原文和星级，拦截错配快照。店内没有记录时也允许管理平台评价。 */
 export function b2FeedbackFrom(db: DatabaseSync): string {
   const internal = hasB2FeedbackTable(db) ? `
-    SELECT visit,shop,payload,rowid AS ordinal,'internal_feedback' AS kind,NULL AS importer,
+    SELECT visit,shop,payload,rowid AS ordinal,'internal_feedback' AS kind,NULL AS importer,NULL AS importedAt,
       json_extract(payload,'$.submitted') AS received FROM store_feedback
       WHERE json_extract(payload,'$.score') IN (1,2,3,4,5)
     UNION ALL` : "";
   return `FROM (${internal}
-    SELECT id AS visit,shop,payload,rowid AS ordinal,'platform_review' AS kind,owner AS importer,
+    SELECT id AS visit,shop,payload,rowid AS ordinal,'platform_review' AS kind,owner AS importer,imported AS importedAt,
       COALESCE(json_extract(payload,'$.submitted'),imported) AS received FROM b2_platform_reviews
   ) f JOIN shops s ON s.id=f.shop
   LEFT JOIN b2_reply_tasks t ON t.owner=s.owner AND t.shop=f.shop AND t.source_key='feedback:'||f.visit
@@ -51,6 +52,10 @@ export function workspaceFilter(
     (text: SQLOutputValue, draft: SQLOutputValue, needsHuman: SQLOutputValue): number =>
       Number(!!b2ContentRisk(String(text), String(draft ?? ""), !!needsHuman)),
   );
+  db.function("b2_complaint", { deterministic: true },
+    /** 记录原文投诉信号，独立于门店是否启用自动起草。 */
+    (text: SQLOutputValue): number => Number(b2ComplaintSignal(String(text))),
+  );
   const risk = `b2_risk(json_extract(f.payload,'$.text'), json_extract(t.payload,'$.draft'),
     json_extract(t.payload,'$.analysis.needsHuman')=1 OR json_array_length(t.payload,'$.questions')>0)`;
   const values: (number | string)[] = [];
@@ -75,24 +80,28 @@ export function workspaceFilter(
     )));
   }
   if (filters.days) {
-    clause += " AND julianday(f.received) >= julianday(?)";
-    values.push(new Date(Date.now() - Number(filters.days) * 86_400_000).toISOString());
+    // 带钟点的评价按滚动窗口判断。日期精度的评价只要门店当日与窗口相交即可。
+    const now = Date.now();
+    const start = new Date(now - Number(filters.days) * 86_400_000).toISOString();
+    const end = new Date(now).toISOString();
+    clause += ` AND CASE WHEN length(f.received)=10 THEN f.received BETWEEN date(?, '+8 hours') AND date(?, '+8 hours')
+      ELSE julianday(f.received) BETWEEN julianday(?) AND julianday(?) END`;
+    values.push(start, end, start, end);
   }
   if (filters.priority) {
-    db.function("b2_complaint", { deterministic: true },
-      /** 投诉提示不依赖门店是否开启自动起草。 */
-      (text: SQLOutputValue): number => Number(b2ComplaintSignal(String(text))),
-    );
     clause += ` AND (json_extract(f.payload,'$.score') <= 2 OR b2_complaint(json_extract(f.payload,'$.text')) OR ${risk})`;
   }
   return { clause, values, risk };
 }
 
 /** 店内反馈编号来自底层访问号，旧记录没有快照编号时也能关联。 */
-export function asReview(shopId: string, visit: string, payload: string, kind: string): B2Review {
+export function asReview(
+  shopId: string, visit: string, payload: string, kind: string, importedAt?: SQLOutputValue,
+): B2Review {
   if (kind === "platform_review") {
     const review = JSON.parse(payload) as B2Review & { importId?: string };
     delete review.importId;
+    if (!review.submitted && typeof importedAt === "string") review.importedAt = importedAt;
     return review;
   }
   const feedback = JSON.parse(payload) as StoreFeedback;
@@ -106,13 +115,40 @@ export function asReview(shopId: string, visit: string, payload: string, kind: s
 /** 平台原评不会创建到店访问或自动起草任务，手动登记和同表重试可重复提交。 */
 export interface B2ImportResult { added: number; duplicates: number; feedbackId?: string; importId?: string; }
 
+/** 同平台、原评编号相同但仅一侧有分店编号时，商家须先核对归属。两个明确不同的分店不合并。 */
+export function suspectedReviews(db: DatabaseSync, owner: string, shopId: string, rows: B2ImportRow[]): Set<B2ImportRow> {
+  const suspected = new Set<B2ImportRow>();
+  const ids = new Set<string>();
+  for (const row of rows) if (row.platformReviewId) ids.add(row.platformReviewId);
+  if (!ids.size) return suspected;
+  const existing = db.prepare(`SELECT json_extract(payload,'$.platform') AS platform,
+    json_extract(payload,'$.platformReviewId') AS reviewId,json_extract(payload,'$.platformShopId') AS branch
+    FROM b2_platform_reviews WHERE owner=? AND shop=? AND json_extract(payload,'$.platformReviewId')
+      IN (SELECT value FROM json_each(?))`).all(owner, shopId, JSON.stringify([...ids]));
+  const branches = new Map<string, Set<string>>();
+  for (const prior of existing) {
+    const key = prior.platform + "/" + prior.reviewId;
+    const stores = branches.get(key) ?? new Set<string>();
+    stores.add(String(prior.branch ?? ""));
+    branches.set(key, stores);
+  }
+  for (const row of rows) {
+    if (!row.platformReviewId) continue;
+    const stores = branches.get(row.platform + "/" + row.platformReviewId);
+    const branch = row.platformShopId ?? "";
+    if (stores && !stores.has(branch) && (!branch || stores.has(""))) suspected.add(row);
+  }
+  return suspected;
+}
+
 /** 绑定编号和外部链接由导入接口解析，入库时再次在写锁下核对分店。 */
 export function saveImportedReviews(
-  db: DatabaseSync, owner: string, shopId: string, input: B2ImportRow[],
+  db: DatabaseSync, owner: string, shopId: string, input: B2ImportRow[], expectedVersion?: number,
 ): B2ImportResult {
   const shop = db.prepare("SELECT config FROM shops WHERE owner=? AND id=?").get(owner, shopId);
   if (!shop) throw new ShopError(404, "找不到可管理的门店。");
-  const { merchant } = JSON.parse(String(shop.config)) as ShopConfig;
+  const { merchant, version } = JSON.parse(String(shop.config)) as ShopConfig;
+  if (expectedVersion !== undefined && version !== expectedVersion) throw new ShopError(409, "门店资料已更改，请重新预览。");
   const rows = b2ImportRowSchema.array().min(1).max(5000).parse(input);
   const result: B2ImportResult = { added: 0, duplicates: 0 };
   const imported = new Date().toISOString();
@@ -131,24 +167,31 @@ export function saveImportedReviews(
     branches.set(platform, platformShopId);
   }
   for (const row of rows) {
-    const { platform, originalUrl, text, score } = row;
+    const { platform, originalUrl } = row;
     const link = originalUrl ? originalReviewLink(originalUrl) : undefined;
     if (originalUrl && (!link || link.platform !== platform || link.originalUrl !== originalUrl ||
       (link.platformReviewId && row.platformReviewId && link.platformReviewId !== row.platformReviewId))) {
       throw new ShopError(422, "原评价链接与当前平台、编号不匹配。");
     }
-    const platformShopId = branches.get(platform);
-    const platformReviewId = link?.platformReviewId ?? row.platformReviewId;
-    const submitted = row.submitted ? new Date(row.submitted).toISOString() : null;
+    row.platformShopId = branches.get(platform);
+    row.platformReviewId = link?.platformReviewId ?? row.platformReviewId;
+  }
+  if (suspectedReviews(db, owner, shopId, rows).size) {
+    throw new ShopError(409, "同一评价编号缺少可核对的分店号，疑似重复。请核对后重新导入。");
+  }
+  for (const { platform, originalUrl, platformReviewId, platformShopId, score, text, rowKey, submitted: raw } of rows) {
+    const submitted = reviewTime(raw);
+    // 纯日期沿用旧版手动添加的去重键，存储和展示保留实际精度。
+    const identityTime = submitted?.length === 10 ? new Date(submitted + "T00:00:00+08:00").toISOString() : submitted;
     /** 原视频、笔记下可有不同评论，不能把内容链接当作一条评论的唯一编号。 */
     const identity = platformReviewId ? ["id", platformReviewId] :
-      row.rowKey ? ["row", row.rowKey] : ["manual", originalUrl, submitted, score, text];
+      rowKey ? ["row", rowKey] : ["manual", originalUrl, identityTime, score, text];
     const key = createHash("sha256").update(JSON.stringify([platform, platformShopId, ...identity])).digest("hex");
     const prior = read.get(owner, shopId, key);
     if (prior) {
       const saved = JSON.parse(String(prior.payload)) as B2Review;
       if (saved.text !== text || (score !== null && saved.score !== null && saved.score !== score) ||
-        (saved.originalUrl && originalUrl && !link?.platformReviewId && saved.originalUrl !== originalUrl)) {
+        (saved.originalUrl && originalUrl && !originalReviewLink(originalUrl)?.platformReviewId && saved.originalUrl !== originalUrl)) {
         throw new ShopError(409, "相同平台编号的评价内容有差异，请核对原评后再导入。");
       }
       result.duplicates++;

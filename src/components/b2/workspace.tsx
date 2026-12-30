@@ -3,7 +3,7 @@
 
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, type ReactElement } from "react";
-import { Inbox, LoaderCircle, Plus, RefreshCw, Settings2, Store } from "lucide-react";
+import { Inbox, ListChecks, LoaderCircle, Plus, RefreshCw, Settings2, Store, X } from "lucide-react";
 import {
   B2_PAGE_SIZE, b2BatchState, b2Status, type B2BatchInput, type B2BatchItem, type B2BatchProgress, type B2Filters,
   type B2Review, type B2ReviewInput, type B2ShopOption, type B2Task, type B2Workspace as WorkspaceData,
@@ -28,9 +28,14 @@ interface WorkspaceProps {
   initialFeedbackId?: string;
 }
 
-/** 两个分页队列共用同一审核接口。 */
-type Tab = "pending" | "history";
-const FOLLOW: B2Filters = { scope: "auto" };
+/** 需跟进与待处理、历史记录独立计数，可能包含相同评价。 */
+const queues = [
+  { key: "pending", name: "待处理", count: "pendingCount" },
+  { key: "follow", name: "需跟进", count: "followCount" },
+  { key: "history", name: "历史记录", count: "historyCount" },
+] as const;
+type Tab = typeof queues[number]["key"];
+const ALL: B2Filters = {};
 /** 本页展示的原评及其可选任务和操作依据，提交只取版本信息。 */
 interface QueueRow {
   review: B2Review;
@@ -102,10 +107,10 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
   const [task, setTask] = useState<B2Task>();
   const [autoGenerate, setAutoGenerate] = useState(false);
   const [importing, setImporting] = useState(false);
-  const [filters, setFilters] = useState<B2Filters>(FOLLOW);
+  const [filters, setFilters] = useState<B2Filters>(ALL);
   const [choosing, setChoosing] = useState<B2Filters>();
-  const applied = useRef<B2Filters>(FOLLOW);
-  const pendingView = useRef({ filters: FOLLOW, page: 1 });
+  const applied = useRef<B2Filters>(ALL);
+  const pendingView = useRef({ filters: ALL, page: 1 });
   const [batchMode, setBatchMode] = useState(false);
   const [preferences, setPreferences] = useState(false);
   const [selected, setSelected] = useState(new Map<string, B2BatchItem>());
@@ -123,7 +128,7 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
   const pages = Math.max(1, Math.ceil((data?.total ?? 0) / B2_PAGE_SIZE));
   const history = tab === "history";
   const rows = pageItems(data);
-  const eligible = history ? [] : rows.filter(/** 排除只能逐条处理的稿件。 */ (row: QueueRow): boolean => canSelectFeedback(row.state));
+  const eligible = tab !== "pending" ? [] : rows.filter(/** 排除只能逐条处理的稿件。 */ (row: QueueRow): boolean => canSelectFeedback(row.state));
   const checked = eligible.filter(/** 只处理所见版本。 */ (row: QueueRow): boolean => matches(selected, row.item));
   const toDraft = checked.filter(/** 无稿项只参与起草。 */ (row: QueueRow): boolean => row.state === "draft");
   const toReview = checked.flatMap(/** 采用与跳过使用相同的已审校集合。 */ (row: QueueRow): B2ReviewInput["items"] =>
@@ -160,10 +165,10 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
         },
       );
       sync(result.activeBatches ?? [], controller.signal);
-      if (target === "pending" && next.scope !== "outside" && !next.importId) {
+      if (target === "pending" && !next.importId) {
         pendingView.current = { filters: next, page: result.page };
       }
-      if (target === "history" || !result.feedbacks.length) setBatchMode(false);
+      if (target !== "pending" || !result.feedbacks.length) setBatchMode(false);
       if (preservePosition) capture();
       applied.current = next;
       setFilters(next);
@@ -222,7 +227,7 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
     return /** 离开当前页停止轮询。 */ (): void => clearInterval(timer);
   }, [data, task, preferences, importing, blocked, load, tab, page, processing]);
 
-  const signature = data && JSON.stringify([data.pendingCount, data.historyCount, data.outsideReadyCount, ...data.tasks.map(b2Status)]);
+  const signature = data && JSON.stringify([data.pendingCount, data.historyCount, data.followCount, ...data.tasks.map(b2Status)]);
   const previous = useRef<string | undefined>(undefined);
   useEffect(/** 工作区从等待起草转为可审核时一并更新导航。 */ (): void => {
     if (previous.current !== undefined && previous.current !== signature) notifyTasks();
@@ -243,7 +248,7 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
     navigate(tab, 1, next, false);
   }
 
-  /** 从历史或临时范围返回时恢复本店待处理页的手动筛选。 */
+  /** 从刚导入的评价返回时恢复本店待处理页的手动筛选。 */
   function returnToList(): void {
     navigate("pending", pendingView.current.page, pendingView.current.filters);
   }
@@ -390,34 +395,35 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
     </MerchantPageHeader>
     <section ref={list} className={styles.main} aria-label="评价处理列表" aria-busy={refreshing}>
       <div className={styles.tabs} role="group" aria-label="反馈列表">
-        <button type="button" disabled={blocked} aria-pressed={!history} onClick={returnToList}>
-          待处理{!history && data ? <span aria-live="polite"> {data.total}</span> : null}
+        {queues.map(/** 计数是本店整个队列的总数，不随临时筛选改变。 */ ({ key, name, count }): ReactElement =>
+          <button key={key} type="button" aria-label={name} disabled={blocked} aria-pressed={tab === key}
+            onClick={/** 新队列从全部条件的首页开始。 */ (): void => navigate(key, 1, ALL)}>
+            {name}{data && <span data-tab={key}>{data[count] ?? 0}</span>}
+          </button>)}
+        <button type="button" className={styles.refresh} disabled={blocked} aria-label="刷新评价列表"
+          onClick={/** 重读当前范围。 */ (): void => { void load(tab, page); }}>
+          <RefreshCw size={15} aria-hidden="true" className={refreshing ? styles.spinner : undefined} />
         </button>
-        <button type="button" disabled={blocked} aria-pressed={history} onClick={() => navigate("history", 1, history ? filters : {})}>
-          历史记录
-        </button>
-        <div className={styles.listTools}>
-          {!history && rows.length > 0 && <button type="button" disabled={blocked} onClick={() => {
+      </div>
+      <ReviewFilters tab={tab} filters={choosing ?? filters} disabled={blocked && !choosing}
+        onReturn={returnToList} onChange={changeFilters}>
+        {tab === "pending" && rows.length > 0 ? <button type="button" disabled={blocked}
+          onClick={/** 退出后不保留旧稿的勾选。 */ (): void => {
             setSelected(new Map());
             setBatchMode(!batchMode);
-          }}>{batchMode ? "退出批量" : "批量处理"}</button>}
-          <button type="button" className={styles.refresh} disabled={blocked} aria-label="刷新评价列表"
-            onClick={() => void load(tab, page)}>
-            <RefreshCw size={15} aria-hidden="true" className={refreshing ? styles.spinner : undefined} />
-          </button>
-        </div>
-      </div>
-      <ReviewFilters history={history} filters={choosing ?? filters} disabled={blocked && !choosing}
-        effectiveScores={data?.effectiveScores} outsideReadyCount={data?.outsideReadyCount}
-        onReturn={returnToList} onChange={changeFilters} />
-      {!history && <div ref={progressPanel} className={styles.progressPanel}>
+          }}>
+          {batchMode ? <X size={15} aria-hidden /> : <ListChecks size={15} aria-hidden />}
+          {batchMode ? "退出批量" : "批量处理"}
+        </button> : <span>{data?.total ?? 0} 条</span>}
+      </ReviewFilters>
+      {tab === "pending" && <div ref={progressPanel} className={styles.progressPanel}>
         {batches.map(progress =>
           <BatchProgress key={progress.batchId} batch={progress} disabled={blocked}
             onCancel={() => void batch("cancel", progress)} onRetry={() => void batch("draft", progress)}
             onClose={() => forget(progress.batchId)} />)}
       </div>}
       <div className={styles.reviewActions}>
-        {batchMode && !history && <SelectionToolbar disabled={blocked} eligible={eligible.length}
+        {batchMode && tab === "pending" && <SelectionToolbar disabled={blocked} eligible={eligible.length}
           ready={toReview.length} drafts={toDraft.length}
           retry={toDraft.every(/** 仅起草项全部失败时标为重试。 */ (row: QueueRow): boolean => Boolean(row.task?.runError))}
           onToggle={toggleAll}
@@ -440,12 +446,9 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
             onOpen={/** 打开或建立当前反馈详情。 */ (): void => { void open(row.task?.id, row.review.id); }} />)}
       {data && !data.feedbacks.length && !error && !loadError && <div className={styles.empty}>
         <Inbox size={24} aria-hidden="true" />
-        {filters.importId ? "本次导入的评价已处理完毕" : filters.scope === "outside" ? "其他星级暂无待审核回复"
-          : filters.scores === "empty" ? "请选择星级或无评分"
-          : filters.scores || filters.days ? "没有符合条件的评价" : history ? "暂无历史记录"
-          : filters.scope === "auto" && data.effectiveScores !== null ? "当前偏好范围内暂无待处理评价" : "暂无待处理评价"}
-        {!filters.importId && filters.scope !== "outside" && filters.scores !== "empty" && (filters.scores || filters.days ||
-          (filters.scope === "auto" && data.effectiveScores !== null)) &&
+        {filters.importId ? "本次导入的评价已处理完毕" : Object.values(filters).some(Boolean) ? "没有符合条件的评价"
+          : history ? "暂无历史记录" : tab === "follow" ? "暂无需跟进的评价" : "暂无待处理评价"}
+        {!filters.importId && Object.values(filters).some(Boolean) &&
           <button type="button" className={styles.textButton} disabled={blocked}
             onClick={() => navigate(tab, 1, {})}>查看全部评价</button>}
       </div>}
@@ -474,9 +477,8 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
       onClose={/** 放弃偏好修改。 */ (): void => setPreferences(false)}
       onSaved={() => {
         setPreferences(false);
-        if (filters.scope === "auto" || filters.scope === "outside") {
-          navigate("pending", 1, { ...FOLLOW, days: filters.days });
-        } else void load(tab, page);
+        if (filters.scope === "auto") navigate("pending", 1, filters);
+        else void load(tab, page);
       }} />}
   </div>;
 }

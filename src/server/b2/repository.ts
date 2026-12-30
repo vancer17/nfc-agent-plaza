@@ -213,8 +213,10 @@ function preferencesFromDb(db: DatabaseSync, owner: string, shopId: string): B2P
 }
 
 /** 每次导入整批提交，任意分店或编号冲突都不会留下半批记录。 */
-export function importB2Reviews(owner: string, shopId: string, rows: B2ImportRow[]): B2ImportResult {
-  return withB2Db(db => transaction(db, () => saveImportedReviews(db, owner, shopId, rows)));
+export function importB2Reviews(owner: string, shopId: string, rows: B2ImportRow[], expectedVersion?: number): B2ImportResult {
+  return withB2Db(/** 领取当前门店连接。 */ (db: DatabaseSync): B2ImportResult =>
+    transaction(db, /** 复核预览与分店归属后再写入整批。 */ (): B2ImportResult =>
+      saveImportedReviews(db, owner, shopId, rows, expectedVersion)));
 }
 
 /** 同一门店的偏好按版本保存，防止另一窗口静默覆盖。 */
@@ -289,22 +291,27 @@ function pendingOrder(db: DatabaseSync, now: number, risk: string): string {
     ELSE 4 END, `;
 }
 
-/** 在同一个数据库快照内确定偏好和范围。投诉单独开通时以已存在的任务为准，不重跑投诉匹配或补建任务。 */
-function workspaceScope(scope: B2Filters["scope"], scores: number[] | null) {
-  const bindings: Record<string, string> = {};
-  if (!scope || scores === null) return { pending: scope === "outside" ? "0" : `NOT ${B2_HISTORY}`, outside: "0", bindings };
-  // 无评分用 0 参与范围取反，保证范围外的无评分草稿不会被 SQL 的 NULL 语义遗漏。
-  const included = scores.length ? "COALESCE(json_extract(f.payload,'$.score'),0) IN (SELECT value FROM json_each(:scores))"
-    : "t.id IS NOT NULL";
-  if (scores.length) bindings.scores = JSON.stringify(scores);
-  const outside = `NOT (${included}) AND ${B2_READY}`;
-  const pending = scope === "outside" ? outside : `NOT ${B2_HISTORY} AND (${included})`;
-  return { pending, outside, bindings };
+/** 跟随偏好仅筛选显示范围，不补建任务。复用入队判断以包含高星投诉。 */
+function workspaceScope(
+  db: DatabaseSync, scope: B2Filters["scope"], preferences: B2Preferences,
+): { pending: string; outside: string } {
+  if (!scope || preferences.autoDraft === false) {
+    return { pending: scope === "outside" ? "0" : `NOT ${B2_HISTORY}`, outside: "0" };
+  }
+  db.function("b2_auto", { deterministic: true },
+    /** 只投影本条原评的评分和正文，平台无评分仍独立于起草星级。 */
+    (score, text): number => Number(autoDraftApplies(preferences, {
+      score: score === null ? null : Number(score), text: String(text),
+    })),
+  );
+  const included = "b2_auto(json_extract(f.payload,'$.score'), json_extract(f.payload,'$.text'))";
+  const outside = `NOT ${included} AND ${B2_READY}`;
+  return { pending: scope === "outside" ? outside : `NOT ${B2_HISTORY} AND ${included}`, outside };
 }
 
 /** 先按当前门店、范围、任务状态筛选排序再分页。历史记录始终独立于自动起草偏好。 */
 export function getB2Workspace(
-  owner: string, shopId?: string | null, page = 1, tab: "pending" | "history" = "pending", filters: B2Filters = {},
+  owner: string, shopId?: string | null, page = 1, tab: "pending" | "history" | "follow" = "pending", filters: B2Filters = {},
 ): B2Workspace {
   const shops = listOwnedShops(owner).map(/** 仅返回切换门店需要的字段。 */ ({ merchant }: ShopConfig) =>
     ({ id: merchant.id, name: merchant.name, categoryLabel: merchant.categoryLabel }));
@@ -312,7 +319,7 @@ export function getB2Workspace(
   if (shopId && !currentShop) throw new ShopError(404, "找不到可管理的门店。");
   const workspace: B2Workspace = {
     shops, currentShop: currentShop ?? null, feedbacks: [], tasks: [], preferences: { ...EMPTY_B2_PREFERENCES, examples: [] },
-    page: 1, total: 0, pendingCount: 0, historyCount: 0,
+    page: 1, total: 0, pendingCount: 0, historyCount: 0, followCount: 0,
   };
   if (!currentShop) return workspace;
   const { id } = currentShop;
@@ -323,34 +330,46 @@ export function getB2Workspace(
         workspace.preferences.autoScores ?? EMPTY_B2_PREFERENCES.autoScores!;
       workspace.activeBatches = activeBatchProgress(db, owner, id);
       const { clause, values, risk } = workspaceFilter(db, filters);
-      const source = b2FeedbackFrom(db) + " AND f.shop=?" + clause;
-      const { pending, outside, bindings } = workspaceScope(tab === "pending" ? filters.scope : undefined, workspace.effectiveScores);
-      const counts = db.prepare(`SELECT COUNT(*) FILTER (WHERE ${pending}) AS pending,
-        COUNT(*) FILTER (WHERE ${outside}) AS outside, COUNT(*) FILTER (WHERE ${B2_HISTORY}) AS history ${source}`)
-        .get(bindings, owner, id, ...values);
+      const now = Date.now();
+      const base = b2FeedbackFrom(db) + " AND f.shop=?";
+      const source = base + clause;
+      const { pending, outside } = workspaceScope(db, tab === "pending" ? filters.scope : undefined, workspace.preferences);
+      db.function("b2_status", { deterministic: true },
+        /** 超时的手动任务计入失败，实际恢复仍在读取本页任务时进行。 */
+        (payload): string => {
+          const task = payload ? storedTask(String(payload)) : undefined;
+          return task && isExpiredManualRun(task, now) ? "failed" : b2Status(task);
+        },
+      );
+      // 跟进按原评去重，跨待处理与历史。主动备注或已命中核实的原评在采用后仍然可见。
+      const handling = "COALESCE(json_extract(t.payload,'$.handlingStatus'),'pending')";
+      const follow = `(${handling}<>'resolved' AND (${handling}='in_progress' OR ${risk}
+        OR (t.id IS NOT NULL AND b2_complaint(json_extract(f.payload,'$.text')) AND b2_status(t.payload)='failed')))`;
+      const counts = db.prepare(`SELECT COUNT(*) FILTER (WHERE NOT ${B2_HISTORY}) AS pending,
+        COUNT(*) FILTER (WHERE ${follow}) AS follow, COUNT(*) FILTER (WHERE ${B2_HISTORY}) AS history ${base}`)
+        .get(owner, id);
       workspace.historyCount = Number(counts?.history ?? 0);
       workspace.pendingCount = Number(counts?.pending ?? 0);
-      workspace.outsideReadyCount = filters.status && filters.status !== "ready" ? 0 : Number(counts?.outside ?? 0);
-      const now = Date.now();
-      let filter = tab === "history" ? B2_HISTORY : pending;
-      if (filters.status) {
-        /** 分页前复用界面状态，超时的手动任务可直接在「起草失败」中找到。 */
-        db.function("b2_status", { deterministic: true }, payload => {
-          const task = payload ? storedTask(String(payload)) : undefined;
-          const status = b2Status(task);
-          return task && status === "running" && isExpiredManualRun(task, now) ? "failed" : status;
-        });
+      workspace.followCount = Number(counts?.follow ?? 0);
+      workspace.outsideReadyCount = outside === "0" || (filters.status && filters.status !== "ready") ? 0 :
+        Number(db.prepare(`SELECT COUNT(*) AS n ${source} AND ${outside}`).get(owner, id, ...values)?.n);
+      let filter = tab === "history" ? B2_HISTORY : tab === "follow" ? follow : pending;
+      if (filters.status === "busy") filter += " AND b2_status(t.payload) IN ('queued','running')";
+      else if (filters.status) {
         filter += " AND b2_status(t.payload)=?";
         values.push(filters.status);
-        workspace.total = Number(db.prepare(`SELECT COUNT(*) AS n ${source} AND ${filter}`).get(bindings, owner, id, ...values)?.n);
-      } else workspace.total = tab === "history" ? workspace.historyCount : workspace.pendingCount;
+      }
+      workspace.total = clause || filters.status || filters.scope ?
+        Number(db.prepare(`SELECT COUNT(*) AS n ${source} AND ${filter}`).get(owner, id, ...values)?.n) :
+        tab === "history" ? workspace.historyCount : tab === "follow" ? workspace.followCount : workspace.pendingCount;
       workspace.page = Math.max(1, Math.min(page, Math.ceil(workspace.total / B2_PAGE_SIZE)));
       const order = tab === "pending" ? pendingOrder(db, now, risk) : "";
-      const rows = db.prepare(`SELECT f.visit,f.payload,f.kind,t.payload AS task ${source} AND ${filter}
-        ORDER BY ${order}f.received DESC, f.ordinal DESC, f.visit DESC LIMIT ? OFFSET ?`)
-        .all(bindings, owner, id, ...values, B2_PAGE_SIZE, (workspace.page - 1) * B2_PAGE_SIZE);
+      const rows = db.prepare(`SELECT f.visit,f.payload,f.kind,f.importedAt,t.payload AS task ${source} AND ${filter}
+        ORDER BY ${order}CASE WHEN length(f.received)=10 THEN julianday(f.received, '-8 hours') ELSE julianday(f.received) END DESC,
+          f.ordinal DESC, f.visit DESC LIMIT ? OFFSET ?`)
+        .all(owner, id, ...values, B2_PAGE_SIZE, (workspace.page - 1) * B2_PAGE_SIZE);
       for (const row of rows) {
-        workspace.feedbacks.push(asReview(id, String(row.visit), String(row.payload), String(row.kind)));
+        workspace.feedbacks.push(asReview(id, String(row.visit), String(row.payload), String(row.kind), row.importedAt));
         if (row.task) workspace.tasks.push(recoverExpired(db, owner, storedTask(String(row.task))));
       }
       return workspace;
@@ -359,7 +378,7 @@ export function getB2Workspace(
 
 /** 已有写事务中按访问号创建或复用本店反馈任务，避免人工与自动起草各建一份。 */
 export function findOrCreateB2Task(db: DatabaseSync, owner: string, shopId: string, feedbackId: string, expectNew = false): B2Task {
-  const row = db.prepare(`SELECT f.payload,f.kind,t.payload AS task ${b2FeedbackFrom(db)}
+  const row = db.prepare(`SELECT f.payload,f.kind,f.importedAt,t.payload AS task ${b2FeedbackFrom(db)}
     AND f.shop=? AND f.visit=?`).get(owner, shopId, feedbackId);
   if (!row) {
     const conflict = db.prepare("SELECT 1 FROM b2_reply_tasks WHERE owner=? AND shop=? AND source_key=?")
@@ -369,7 +388,7 @@ export function findOrCreateB2Task(db: DatabaseSync, owner: string, shopId: stri
   }
   if (row.task && expectNew) throw new ShopError(409, "评价已开始处理，请刷新后重新选择。");
   if (row.task) return recoverExpired(db, owner, storedTask(String(row.task)));
-  const review = asReview(shopId, feedbackId, String(row.payload), String(row.kind));
+  const review = asReview(shopId, feedbackId, String(row.payload), String(row.kind), row.importedAt);
   const now = new Date().toISOString();
   const task: B2Task = {
     id: randomUUID(), shopId, mode: "feedback", title: review.text.replace(/\s+/gu, " ").slice(0, 36),

@@ -8,7 +8,7 @@ import {
   type B2Review, type B2ReviewInput, type B2Task,
 } from "@/domain/b2/schema";
 import { copyText } from "@/lib/clipboard";
-import { b2Request, b2Time } from "./api";
+import { b2Request, b2ReviewTime } from "./api";
 import styles from "./feedback-row.module.css";
 import shared from "./workspace.module.css";
 
@@ -72,9 +72,11 @@ export function canSelectFeedback(state: ReturnType<typeof b2BatchState>): boole
 
 /** 需要核实、仍在生成、改写未成功的记录只能在详情里逐条处理。 */
 export function FeedbackRow(props: RowProps): ReactElement {
-  const { review, task, index, history, batchMode, selected, disabled, onToggle, onOpen, onDecision, onDraft, onCopied } = props;
+  const { review, task, index, batchMode, selected, disabled, onToggle, onOpen, onDecision, onDraft, onCopied } = props;
   const status = b2Status(task);
-  const flag = history ? "" : task ? b2ReviewFlag(task) : b2ContentFlag(review.text);
+  const history = props.history || ["adopted", "replied", "skipped"].includes(status);
+  const flag = task?.handlingStatus === "resolved" ? "已解决" : task?.handlingStatus === "in_progress" ? "处理中"
+    : task ? b2ReviewFlag(task) : b2ContentFlag(review.text);
   const eligibility = b2BatchState(review, task);
   const selectable = canSelectFeedback(eligibility);
   const batch = !history && batchMode;
@@ -133,10 +135,10 @@ export function FeedbackRow(props: RowProps): ReactElement {
           review.contentKind === "assisted" ? "店内反馈 · 顾客确认稿" : "店内反馈"}</span>
         {review.pointLabel && <span>{review.pointLabel}</span>}
         {review.itemName && <span>{review.itemName}</span>}
-        {review.submitted && <time dateTime={review.submitted}>{b2Time(review.submitted)}</time>}
+        <time dateTime={review.submitted ?? review.importedAt}>{b2ReviewTime(review)}</time>
         <span className={styles.state} id={description}>
           {flag && <span className={shared.flag}>{flag}</span>}
-          {(!flag || generating || failed) && <span className={history ? shared.done : failed ? shared.failed : undefined}>
+          {(!flag || generating || failed || history) && <span className={history ? shared.done : failed ? shared.failed : undefined}>
             {generating && <LoaderCircle size={13} aria-hidden="true" className={shared.spinner} />}{labels[status]}
           </span>}
         </span>
