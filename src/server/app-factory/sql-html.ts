@@ -54,6 +54,20 @@ function escape(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
 
+/** SQLPage 表格默认把操作路径输出为纯文本。仅转换明确的操作列，普通备注和混合内容保持原样。 */
+function tableLink(column: string, text: string, current: string, prefix: string): string | null {
+  const match = /(?:^|\s)_col_(\S+)(?:\s|$)/.exec(column);
+  if (!match || !/^\/[a-zA-Z][\w-]*\.sql(?:\?[^\s"'<>]*)?$/.test(text)) return null;
+  const name = match[1];
+  const label = /^(?:操作|链接|入口|详情|查看|编辑|修改|取消|处理|管理|更新|确认|打开)(?:详情|记录|预约)?$/.test(name)
+    ? name : null;
+  // 未起列别名时，SQLPage 将路径拼接表达式作为表头，要求路径与该表达式的常量前缀一致。
+  const source = /^'(\/[a-zA-Z][\w-]*\.sql\?\w+=)'_*\|\|_*[\w.]+$/.exec(name);
+  if (!label && !(source && text.startsWith(source[1]))) return null;
+  const path = sqlPath(text, current);
+  return path ? `<a href="${escape(prefix + path)}">${label ?? "打开"}</a>` : null;
+}
+
 /** 顶层 HTML 只保留业务组件，丢弃 SQLPage 自带的外部资源、脚本、底栏、样式和内联事件。 */
 export function sqlDocument(body: string, current: string, prefix: string, token: string): string {
   const document = parse(body);
@@ -67,6 +81,17 @@ export function sqlDocument(body: string, current: string, prefix: string, token
     let attrs = "", field = "";
     const raw = new Map(node.attrs.map(/** 从解析后唯一的属性名取值。 */ a => [a.name, a.value]));
     if (!pass) {
+      const only = node.childNodes.length === 1 ? node.childNodes[0] : undefined;
+      if ((tag === "td" || tag === "th") && only && "value" in only) {
+        const text = only.value.trim();
+        const column = raw.get("class") ?? "";
+        if (tag === "th" && /^'\/[a-zA-Z][\w-]*\.sql\?\w+='\s*\|\|\s*[\w.]+$/.test(text)) return "<th>操作</th>";
+        if (tag === "td" && column === "text-center" && text === "No data") return "<td>暂无数据</td>";
+        if (tag === "td") {
+          const link = tableLink(column, text, current, prefix);
+          if (link) return `<td>${link}</td>`;
+        }
+      }
       if (raw.get("name") === "_factory" || raw.get("name") === "_factory_version") return "";
       for (const [key, val] of raw) {
         if (attributes.has(key) || (key === "type" && types.has(val))) attrs += ` ${key}="${escape(val)}"`;
