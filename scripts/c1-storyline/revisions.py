@@ -14,7 +14,7 @@ from open_storyline.nodes.node_state import NodeState
 from open_storyline.storage.agent_memory import ArtifactMeta, ArtifactStore
 from open_storyline.utils.register import NODE_REGISTRY
 from effects import Effect, edit_effects, retarget
-from layers import Decoration, Voice, edit_layers, layer_assets
+from layers import AudioEffect, Decoration, Voice, edit_layers, layer_assets
 from sound import Sound, edit_sound
 
 Data = dict[str, Any]
@@ -94,6 +94,9 @@ class ReviseInput(BaseModel):
     sound: Sound | None = Field(default=None, description="声音设置。只传调整项，省略继承。配乐仅选 music 图层。")
     voiceover: list[Voice] | None = Field(default=None, max_length=50, description=(
         "完整画外音轨，用已生成 voice 的 id，不接收音频文件名。省略继承，[] 清空"
+    ))
+    audioEffects: list[AudioEffect] | None = Field(default=None, max_length=32, description=(
+        "完整音效轨，只用 effect 的 id，单位毫秒。省略继承，[] 清空。不影响背景音乐和配音"
     ))
     decorations: list[Decoration] | None = Field(default=None, max_length=50, description=(
         "叠在镜头上的完整贴纸列表，用已获准的 decoration 或门店标识 id。省略继承，[] 清空"
@@ -191,6 +194,8 @@ def delete_ranges(tracks: Data, deleted: list[tuple[int, int]]) -> None:
     if not 1 <= len(tracks["video"]) <= 500:
         raise ValueError("剪辑后镜头数量超出范围")
     tracks["voiceover"], _ = split_track(tracks.get("voiceover", []), keep, False)
+    if tracks.get("audioEffects"):
+        tracks["audioEffects"], _ = split_track(tracks["audioEffects"], keep, False)
     texts: dict[int, list[int]] = {}
     # 跨越切点的静态层仅缩短时长。完全落入删段的字幕、贴纸和动效一并移除。
     for key in ("subtitles", "decorations"):
@@ -237,7 +242,7 @@ def edit_parts(tracks: Data, patch: ReviseInput, history: Data, files: Data) -> 
     if not tracks["video"]:
         raise ValueError("请先选择一份可编辑的时间线")
     if any(value is not None for value in (
-        patch.video, patch.subtitles, patch.effects, patch.voiceover, patch.decorations
+        patch.video, patch.subtitles, patch.effects, patch.voiceover, patch.decorations, patch.audioEffects
     )):
         raise ValueError("请分开提交局部修改和整轨重排")
     deleted = [(item.startMs, item.endMs) for item in patch.deleteRanges or []]
@@ -317,7 +322,7 @@ class RevisionNode(BaseNode):
             tracks["effects"] = edit_effects(patch.effects, inputs.get("basis") or {}, tracks)
         if patch.sound is not None:
             edit_sound(tracks, patch.sound, inputs["layerInfo"])
-        edit_layers(tracks, patch.voiceover, patch.decorations, inputs["layerInfo"], length)
+        edit_layers(tracks, patch.voiceover, patch.decorations, inputs["layerInfo"], length, patch.audioEffects)
         return {"tracks": tracks}
 
 
@@ -359,6 +364,7 @@ class StudioStore(ArtifactStore):
         self.revision = 0
         self.edit_attempt = 0
         self.render_receipt: tuple[str, str] | None = None
+        self.candidates: list[Data] = []
         self.generated = layer_assets(job)
         self.approved_id = (job.get("approved") or {}).get("assetId")
         self.layer_info = {
@@ -404,6 +410,11 @@ class StudioStore(ArtifactStore):
                 "assetId": item["assetId"], "startMs": item["timeline_window"]["start"],
                 "endMs": item["timeline_window"]["end"], "offsetMs": item["source_window"]["start"],
             } for item in tracks.get("voiceover", [])],
+            "音效": [{
+                "assetId": item["assetId"], "startMs": item["timeline_window"]["start"],
+                "endMs": item["timeline_window"]["end"], "offsetMs": item["source_window"]["start"],
+                "gainPercent": item["gainPercent"], "fadeInMs": item["fadeInMs"], "fadeOutMs": item["fadeOutMs"],
+            } for item in tracks.get("audioEffects", [])],
             "装饰": [{
                 "assetId": item["assetId"], "startMs": item["timeline_window"]["start"],
                 "endMs": item["timeline_window"]["end"], "position": item["position"],
@@ -432,8 +443,8 @@ class StudioStore(ArtifactStore):
         if not key:
             return True
         kind = self.generated[key]["kind"]
-        if kind in ("voice", "decoration"):
-            track = "voiceover" if kind == "voice" else "decorations"
+        track = {"voice": "voiceover", "decoration": "decorations", "effect": "audioEffects"}.get(kind)
+        if track:
             return any(item["assetId"] == key for item in tracks.get(track, []))
         return any(item["source"] == self.aliases[key] for item in tracks["video"])
 

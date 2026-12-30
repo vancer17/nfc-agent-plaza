@@ -9,6 +9,7 @@ from functools import partial
 import json
 from pathlib import Path
 import re
+import shutil
 import sys
 from typing import Any, AsyncIterator
 
@@ -38,7 +39,8 @@ from open_storyline.utils.register import NODE_REGISTRY
 from computation import COMPUTE, compute, register_compute
 from effects import EffectsPipeline, edit_effects
 from generation import ProposalNode, proposal_for
-from layers import validate_layers
+from layers import validate_layers, mix_effects
+from outputs import MAX_ITEMS, RawMedia
 from sound import has_foreground, prepare_sound
 from revisions import INLINE_INDEX_LIMIT, RevisionNode, StudioStore, timeline_index
 from run import save_json
@@ -114,7 +116,7 @@ class StudioPlan(PlanTimelineProNode):
         if prior:
             # 即使重新自动排镜，独立编辑过的声音、装饰及基础效果也要交由用户决定去留。
             plan["tracks"]["effects"] = edit_effects(None, prior, plan["tracks"])
-            for key in ("voiceover", "decorations"):
+            for key in ("voiceover", "decorations", "audioEffects"):
                 plan["tracks"][key] = prior.get(key, [])
             if "sound" in prior:
                 plan["tracks"]["sound"] = prior["sound"]
@@ -185,6 +187,8 @@ class StudioRender(RenderVideoNode):
             output = await super().process(node_state, params)
         if mix:
             await asyncio.to_thread(mix, Path(output["output_path"]))
+        if tracks.get("audioEffects"):
+            await asyncio.to_thread(mix_effects, Path(output["output_path"]), tracks, generated)
         return {**output, "hasForeground": foreground, "snapshot": {"tracks": tracks, "style": style}}
 
 
@@ -196,7 +200,8 @@ VIDEO_TOOLS = {node.meta.name for node in (StudioPlan, RevisionNode, StudioRende
 INVALIDATES_RENDER = VIDEO_TOOLS | {node.meta.name for node in (FilterClipsNode, GroupClipsNode, StudioScript)}
 
 
-async def server_for(cfg: Settings, job: Data | None = None, sources: Sources | None = None) -> FastMCP:
+async def server_for(cfg: Settings, job: Data | None = None, sources: Sources | None = None,
+                     store: StudioStore | None = None) -> FastMCP:
     """按本轮授权注册工具。无原片时只允许临时计算，只读时不注册编辑、渲染和生成报价。"""
     nodes = NODES
     if job is not None:
@@ -227,7 +232,42 @@ async def server_for(cfg: Settings, job: Data | None = None, sources: Sources | 
         files[name] = path
     for index, music in enumerate((job or {}).get("music") or [], 1):
         files[f"m{index}.m4a"] = Path(music["path"])
-    register_compute(server, files)
+    # 声音和独立装饰不参与自动选镜，但仍可在授权范围内用后续计算调整。
+    for index, item in enumerate((job or {}).get("generated") or [], 1):
+        if store and item["id"] not in store.aliases and item["kind"] in ("effect", "decoration"):
+            path = Path(item["path"])
+            alias = f"m{len(sources or {}) + index}{path.suffix}"
+            files[alias] = path
+            store.layer_info[item["id"]]["file"] = alias
+
+    def publish(raw: RawMedia) -> str:
+        """可信端只保存成功任务明确交付的候选，同时刷新该回合的计算别名和时间线引用表。"""
+        if not store or not job or not job.get("outputDir") or sources is None or job.get("readOnly"):
+            raise ValueError("本轮仅限查看")
+        if len(store.candidates) >= min(MAX_ITEMS, job.get("outputLimit", MAX_ITEMS)):
+            raise ValueError("可交付素材已达上限，请复用现有候选或新建作品")
+        directory = Path(job["outputDir"]) / "generated"
+        item = raw.write(directory)
+        key = item["id"]
+        suffix = {"transition": ".mp4", "effect": ".wav"}.get(raw.kind, ".png")
+        path = directory / (key + suffix)
+        alias = f"m{len(files) + 1}{suffix}"
+        while alias in files:
+            alias = f"m{int(alias[1:].split('.')[0]) + 1}{suffix}"
+        if raw.kind in ("illustration", "transition"):
+            shutil.copyfile(path, Path(cfg.project.media_dir) / alias)
+            sources[alias] = {"id": key, "name": item["name"]}
+            store.aliases[key] = alias
+        files[alias] = path
+        store.generated[key] = {**item, "path": str(path)}
+        store.layer_info[key] = {**item, "file": alias}
+        store.candidates.append(item)
+        usage = {"effect": "用 audioEffects 引用此 id。", "decoration": "用 decorations 引用此 id。"}.get(
+            raw.kind, "作镜头时先重新 load_media，再用此 file 作为 source。")
+        return "候选已制作，尚未入片。" + usage + json.dumps(store.layer_info[key], ensure_ascii=False)
+
+    writable = store and job and job.get("outputDir") and not job.get("readOnly") and not job.get("publish")
+    register_compute(server, files, publish if writable else None)
     return server
 
 
@@ -247,9 +287,10 @@ async def check(cfg: Settings) -> None:
 
 
 @asynccontextmanager
-async def private_server(cfg: Settings, job: Data | None = None, sources: Sources | None = None) -> AsyncIterator[None]:
+async def private_server(cfg: Settings, job: Data | None = None, sources: Sources | None = None,
+                         store: StudioStore | None = None) -> AsyncIterator[None]:
     """在权限为 0700 的临时目录里运行本任务的 MCP 服务，不监听任何网络端口。"""
-    server = await server_for(cfg, job, sources)
+    server = await server_for(cfg, job, sources, store)
     runner = uvicorn.Server(uvicorn.Config(
         server.streamable_http_app(), uds=SOCKET, log_config=None, access_log=False, timeout_graceful_shutdown=2,
     ))
@@ -297,7 +338,7 @@ def draft_summary(draft: Data) -> str:
 
 async def restricted(request: MCPToolCallRequest, handler: Any) -> Any:
     """串行执行时间线写入，使校验、写入和回执针对同一修订，其他依赖仍由原生节点调度。"""
-    if request.name in {StudioPlan.meta.name, RevisionNode.meta.name}:
+    if request.name in {StudioPlan.meta.name, RevisionNode.meta.name, COMPUTE, StudioMedia.meta.name, StudioRender.meta.name}:
         async with request.runtime.store.edit_lock:
             return await execute_tool(request, handler)
     return await execute_tool(request, handler)
@@ -311,7 +352,7 @@ async def execute_tool(request: MCPToolCallRequest, handler: Any) -> Any:
     if latest(store, "propose_media"):
         raise ValueError("已向用户报价，请结束本轮，等待用户确认")
     if request.name == COMPUTE:
-        # 通用计算没有剪辑节点依赖和持久化回执，不经过上游的原片注入与产物保存拦截器。
+        # 通用计算的交付由可信端按原始信号编码，不接受上游的原片注入和任意文件保存。
         print(COMPUTE, file=sys.__stdout__, flush=True)
         output = await handler(request)
         if output.isError:
@@ -329,6 +370,8 @@ async def execute_tool(request: MCPToolCallRequest, handler: Any) -> Any:
         raise ValueError("不支持的工具参数")
     validate_keys(request.args)
     args = schema.model_validate(request.args).model_dump(exclude_unset=True)
+    if node is ProposalNode and store.candidates:
+        raise ValueError("请先交付本轮已制作素材，后续再单独报价")
     if node is ProposalNode and (store.approved_id or latest(store, "render_video")):
         raise ValueError("本轮只交付已确认的作品，不能追加付费生成")
     if node is StudioPlan:
@@ -419,8 +462,10 @@ def messages_for(job: Data, sources: Sources, store: StudioStore) -> list[BaseMe
             "只返回 JSON 对象，含 title（80字内）、xhs、moments、coverMs（整数毫秒）、"
             "candidates（最多5个可选帧毫秒整数）、showTitle（是否叠加标题，布尔值）。"
         )
-    elif job.get("readOnly") or not sources:
+    elif job.get("readOnly"):
         instruction += "本轮只读，不改作品，不发起付费生成。缺少素材时仍可讨论创意、写稿或说明需要补充什么。"
+    elif not sources:
+        instruction += "本轮没有原片，可讨论创意、写稿或独立制作候选素材，无法导出成片。"
     else:
         instruction += (
             "用户要求剪辑且素材足够时直接制作预览稿。按依赖逐个调用工具，先 load_media。"
@@ -432,6 +477,9 @@ def messages_for(job: Data, sources: Sources, store: StudioStore) -> list[BaseMe
             "配音只用于朗读实际文稿，绝不能用来替代音乐或音效。缺能力时直接说明，不为无关素材报价。"
             "生成新素材用 propose_media 报价后结束本轮。费用授权只认系统回执。创意说明与建议交给你，实际入轨结果由系统展示。"
         )
+    if not job.get("readOnly") and not job.get("publish") and job.get("outputDir"):
+        instruction += ("可直接用 compute_python 的 deliver 交付图片、短音效或短片。临时回看仅用 show。"
+                        "只要候选时交付后结束，不改稿。需要使用时用返回的 id 叠加，独立镜头先重新 load_media 再用别名。")
     messages: list[BaseMessage] = [SystemMessage(content=instruction)]
     for item in (job.get("history") or [])[-10:]:
         content = item["prompt"]
@@ -506,6 +554,13 @@ def delivery(render: Data, reply: str, sources: Sources) -> tuple[Data, Data | N
         result["logoId"] = used.pop()
     result["voiceCount"] = len(tracks.get("voiceover", []))
     result["effectCount"] = len(tracks.get("audioEffects", []))
+    # 只有真正写入本版本快照的计算素材才属于本版。其他产物仍可独立预览和稍后复用。
+    applied = {clip["assetId"] for clip in result["clips"]}
+    applied.update(item["assetId"] for track in ("decorations", "audioEffects")
+                   for item in tracks.get(track, []))
+    included = sorted(key for key in applied if key.startswith("c-"))
+    if included:
+        result["computedIds"] = included
     if "hasForeground" in render:
         result["hasForeground"] = render["hasForeground"]
     if "sound" in tracks:
@@ -572,8 +627,17 @@ async def render_pending(messages: list[BaseMessage], store: StudioStore, contex
 async def create(cfg: Settings, job: Data, sources: Sources) -> tuple[Data, Data | None, Path | None]:
     """运行单轮原生 Agent。服务端取消或关闭任务时由父进程终止整个独立进程组。"""
     store = StudioStore(cfg.project.outputs_dir, SESSION, job, sources)
+    result, snapshot, video = await create_turn(cfg, job, sources, store)
+    if store.candidates:
+        result["candidates"] = store.candidates
+    return result, snapshot, video
+
+
+async def create_turn(cfg: Settings, job: Data, sources: Sources,
+                      store: StudioStore) -> tuple[Data, Data | None, Path | None]:
+    """在同一任务的临时文件和工作稿上编排，候选回执由外层与成片一并交付。"""
     job = {**job, "documents": documents_for(job, store)}
-    async with private_server(cfg, job, sources):
+    async with private_server(cfg, job, sources, store):
         agent, context = await connect(cfg, store)
         result = await agent.ainvoke({"messages": messages_for(job, sources, store)}, context=context,
                                      config={"recursion_limit": 46})

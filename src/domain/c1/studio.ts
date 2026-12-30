@@ -42,6 +42,7 @@ export const studioActionSchema = z.discriminatedUnion("action", [
     assetIds: z.array(z.string().min(1).max(180)).max(studioAssetLimit),
     baseVersion: z.number().int().positive().nullable(),
     reference: referenceSchema.optional(),
+    candidateId: z.string().regex(/^c-[0-9a-f-]{36}$/).optional(),
     resumeAssetId: z.string().regex(/^g-[0-9a-f-]{36}$/).optional(),
     readOnly: z.boolean().optional(),
     onlySelected: z.boolean().optional(),
@@ -77,7 +78,7 @@ export interface StudioClip {
 /** 可以单独引用的新增字幕。 */
 export interface StudioSubtitle { id: string; text: string; startMs: number; endMs: number }
 /** 供应商有独立费用的附加创作类型。 */
-export const generatedKind = z.enum(["illustration", "decoration", "transition", "voice"]);
+export const generatedKind = z.enum(["illustration", "decoration", "transition", "voice", "effect"]);
 /** 只公开本次报价的内容与估算上限，不接收客户端单价和供应商请求参数。 */
 export interface StudioQuote {
   id: string; kind: z.infer<typeof generatedKind>; description: string; costFen: number; currency: "CNY";
@@ -99,6 +100,9 @@ export interface StudioVersion {
 /** 一次对话，失败、停止和仅回复时不分配版本。 */
 export interface StudioTurn {
   requestId: string; prompt: string; reply: string; createdAt: string;
+  /** 已交付候选独立于成片版本，不会因稍后的改稿被覆盖。 */
+  candidates?: StudioGenerated[];
+  candidateId?: string;
   quote?: StudioQuote;
   recovery?: { id: string; asset?: StudioGenerated };
   status: "queued" | "running" | "confirming" | "stopped" | "failed" | "completed";

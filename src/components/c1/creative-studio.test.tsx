@@ -346,3 +346,29 @@ it("附口播稿只传当轮预览版号，不传正文也不自动沿用", /** 
   await waitFor(/** 两次提交分别核对。 */ () => expect(actions).toHaveLength(2));
   expect(actions[1]).not.toHaveProperty("transcriptVersion");
 });
+
+it("本轮只有候选时支持试听和明确引用，预览不改变基础稿也不会自动提交", /** 使用真实对话框与播放器。 */ async () => {
+  const item = {id:"c-"+crypto.randomUUID(),name:"翻书声",kind:"effect" as const,durationMs:600,url:"/paper.wav"};
+  const state:StudioState = {...initial,session:{
+    id:"job",title:"新书",updatedAt:"2026-12-30",assets:[],versions:[],baseVersion:null,adoptedVersion:null,
+    turns:[{requestId:crypto.randomUUID(),prompt:"先听听翻书声",reply:"已制作。",createdAt:"2026-12-30",
+      status:"completed",version:null,baseVersion:null,assetIds:[],candidates:[item]}],
+  }};
+  const actions: StudioAction[] = [];
+  vi.stubGlobal("fetch", /** 记录实际交付给业务的请求。 */ async (_url:string, init?:RequestInit):Promise<Response> => {
+    if (init?.method === "POST") actions.push(studioActionSchema.parse(JSON.parse(String(init.body))));
+    return Response.json(state);
+  });
+  render(<CreativeStudio shops={shops} cardId="BOOKS" sessionId="job"/>);
+  fireEvent.click(await screen.findByRole("button",{name:"试听 · 翻书声"}));
+  expect(screen.getByLabelText("试听 音效")).toHaveAttribute("src",item.url);
+  expect(screen.getByLabelText("试听 音效")).not.toHaveAttribute("autoplay");
+  fireEvent.click(screen.getByRole("button",{name:"引用修改"}));
+  expect(screen.getByLabelText("移除候选引用")).toHaveTextContent(item.name);
+  expect(actions).toHaveLength(0);
+  fireEvent.change(screen.getByRole("textbox"),{target:{value:"音量减半"}});
+  fireEvent.click(screen.getByLabelText("发送"));
+  await waitFor(/** 明确提交后只使用候选标识。 */ () => expect(actions[0]).toMatchObject({
+    action:"create",baseVersion:null,candidateId:item.id,prompt:"音量减半",
+  }));
+});

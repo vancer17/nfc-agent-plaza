@@ -1,6 +1,6 @@
 /** C1 任务队列仓储。除了抢占、停止、交付等短事务，渲染期间不持有数据库锁。 */
 import type { DatabaseSync } from "node:sqlite";
-import { turnExtras, readTurns, renderInfo, turnInput, type GeneratedItem, type TurnExtras, type RenderInfo, type TurnRow } from "./storage.ts";
+import { computedItems, computationLimit, turnExtras, readTurns, renderInfo, turnInput, type GeneratedItem, type TurnExtras, type RenderInfo, type TurnRow } from "./storage.ts";
 
 /** 工作进程获得的最小授权上下文。 */
 export interface Job extends TurnRow { shop: string }
@@ -68,14 +68,29 @@ export function jobMaterials(db: DatabaseSync, job: Job, shops?: DatabaseSync): 
 
 /** 真正生成且仍未被停止的成片才能更新续改基础，已采用版由用户单独决定。 */
 export function finishJob(db: DatabaseSync, job: Job, reply: string, result?: RenderInfo, extras?: TurnExtras): boolean {
-  if (result && turnInput(job).readOnly) throw new Error("只读请求不能新建版本");
+  const {candidates = [], ...other} = extras ?? {};
+  const input = turnInput(job);
+  if ((result || candidates.length) && input.readOnly) throw new Error("只读请求不能新建版本或保存候选");
+  const content = result ?? (Object.keys(other).length ? other : undefined);
   db.exec("BEGIN IMMEDIATE");
   try {
     const number = result ? Number(db.prepare("SELECT max(version) AS n FROM c1_turns WHERE session=?")
       .get(job.session)?.n ?? 0) + 1 : null;
     const changed = db.prepare(`UPDATE c1_turns SET reply=?,status='completed',version=?,result=?
-      WHERE id=? AND status='running'`).run(reply, number, result || extras ? JSON.stringify(result ?? extras) : null, job.id);
+      WHERE id=? AND status='running'`).run(reply, number, content ? JSON.stringify(content) : null, job.id);
     if (changed.changes) {
+      if (candidates.length) {
+        if (candidates.length + computedItems(db,job.session).length > computationLimit)
+          throw new Error("本作品计算素材已达上限");
+        // 模型可在沙箱中读取所有挂载的源文件，按整组可见输入保守绑定依赖。
+        const ids = input.onlySelected ? input.assetIds : db.prepare("SELECT asset FROM c1_materials WHERE session=?")
+          .all(job.session).map(/** 取本次可见的原始素材。 */ row => String(row.asset));
+        const insert = db.prepare("INSERT INTO c1_computed(id,turn,asset,inputs) VALUES(?,?,?,?)");
+        for (const item of candidates) {
+          if (!/^c-[a-f0-9-]{36}$/.test(item.id)) throw new Error("计算素材编号不合法");
+          insert.run(item.id,job.id,JSON.stringify(item),JSON.stringify(ids));
+        }
+      }
       db.prepare("UPDATE c1_sessions SET updated=?,base=coalesce(?,base) WHERE id=?")
         .run(new Date().toISOString(), result?.editable ? number : null, job.session);
     }
@@ -115,7 +130,7 @@ export function jobHistory(db: DatabaseSync, job: Job) {
     const input = turnInput(row);
     const target = input.reference && versions.get(input.reference.version);
     const context = {baseVersion:input.onlySelected ? null : input.baseVersion, previewVersion:input.previewVersion,
-      assetIds:input.assetIds, onlySelected:input.onlySelected, reference:resolvedPart(target && renderInfo(target), input.reference)};
+      assetIds:input.assetIds, candidateId:input.candidateId, onlySelected:input.onlySelected, reference:resolvedPart(target && renderInfo(target), input.reference)};
     if (row.status !== "completed") {
       const reply = row.status === "stopped" ? "用户已停止，请勿自动恢复。" :
         "上次未交付新稿。若用户继续，沿用原目标，按当前授权核实已有素材，不重购。上次结果 · " + row.reply;
@@ -156,6 +171,14 @@ export function revisionContext(db: DatabaseSync, job: Job): {
       generated.push(...info.generated ?? []);
     }
   }
+  if (!input.readOnly && !input.speech && !input.sound) {
+    const ids = new Set(generated.map(/** 避免重复挂载已在基础版本的文件。 */ item => item.id));
+    for (const {asset} of computedItems(db,job.session)) {
+      if (!ids.has(asset.id)) generated.push(asset);
+      if (input.candidateId === asset.id) reference = JSON.stringify(asset);
+    }
+  }
+  if (input.candidateId && !reference) throw new Error("候选素材不可用");
   if (input.reference && !reference) throw new Error("版本引用不可用");
   if (input.previewVersion && !preview) throw new Error("预览版本不可用");
   if (!input.readOnly && input.baseVersion !== null && !base) throw new Error("不能读取续改版本");

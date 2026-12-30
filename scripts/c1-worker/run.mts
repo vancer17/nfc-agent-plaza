@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { activeJob, authorizedShop, claimJob, failJob, finishJob, heartbeat, jobHistory,
   timedLines, previewMaterials, jobMaterials, originalBrief, shopContext, recoverInterrupted, reportJob, revisionContext, type Job } from "../../src/server/c1/jobs.ts";
 import { quoteJob, consumeAuthorization } from "../../src/server/c1/charges.ts";
-import { generationReceipt, generationMessage, generatedMedia, originTask, initializeStudio, turnInput } from "../../src/server/c1/storage.ts";
+import { computationLimit, computedItems, generationReceipt, generationMessage, generatedMedia, originTask, initializeStudio, turnInput } from "../../src/server/c1/storage.ts";
 import { reconcileReceipts, supplyAsset } from "./receipts.mts";
 import { checkEngine, inspectOutput, runEngine, type Creation, type Runtime } from "./engine.mts";
 
@@ -103,11 +103,12 @@ async function prepare(job: Job, outputDir: string): Promise<Creation> {
   const generated: NonNullable<Creation["generated"]> = [];
   for (const item of records) {
     const task = originTask(db, job.session, item.id);
-    if (!task || !/^g-[0-9a-f-]{36}$/.test(item.id)) throw new Error("生成素材未授权");
+    if (!task || !/^[gc]-[0-9a-f-]{36}$/.test(item.id)) throw new Error("生成素材未授权");
     const path = join(folder, task, "generated", item.id + generatedMedia(item.kind).suffix);
     if (!(await lstat(path)).isFile()) throw new Error("生成素材缺失");
     generated.push({ ...item, path });
-    if (item.kind !== "voice") assets.push({ id: item.id, name: item.name, path });
+    if (item.kind !== "voice" && item.kind !== "effect" && !(item.kind === "decoration" && item.id.startsWith("c-")))
+      assets.push({ id: item.id, name: item.name, path });
   }
   const versionRefs: NonNullable<Creation["versionRefs"]> = [];
   for (const item of previous) {
@@ -116,6 +117,7 @@ async function prepare(job: Job, outputDir: string): Promise<Creation> {
     if (snapshot?.isFile()) versionRefs.push({ version: item.version, dir });
   }
   return {
+    outputLimit:computationLimit - computedItems(db, job.session).length,
     outputDir, prompt, assets: publish || speech?.action === "transcribe" ? [] : assets, generated,
     readOnly, publish, music, sound, preview: film, speech:edit, selectedAssetIds:assetIds, history:speech ? [] : jobHistory(db,job),
     reference, versionRefs, baseVersion: base?.version, baseDir: base ? join(folder, base.id) : undefined,
@@ -171,8 +173,8 @@ async function execute(job: Job): Promise<void> {
       quoteJob(db, job, proposal, Number(budget));
       return;
     }
-    retained = finishJob(db, job, reply, info, extras) && !!info;
-    console.info("[C1] 任务结束", job.id, retained ? "成片" : "无新版本");
+    retained = finishJob(db, job, reply, info, extras) && (!!info || !!extras?.candidates?.length);
+    console.info("[C1] 任务结束", job.id, info ? "成片" : "无新版本");
   } catch (error) {
     if (!activeJob(db, job.id)) return;
     console.error("[C1] 本次任务未交付", job.id, error instanceof Error ? error.name : "异常");

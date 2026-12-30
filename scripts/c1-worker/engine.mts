@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { z } from "zod";
 import { generatedKind, publicationSchema, soundSchema, type StudioSound } from "../../src/domain/c1/studio.ts";
 import { proposalSchema, type Authorization } from "../../src/server/c1/charges.ts";
-import { type GeneratedItem, type RenderInfo, type TurnExtras } from "../../src/server/c1/storage.ts";
+import { generatedMedia, type GeneratedItem, type RenderInfo, type TurnExtras } from "../../src/server/c1/storage.ts";
 
 /** 由启动入口固定的引擎目录和子进程白名单环境。 */
 export interface Runtime {
@@ -20,6 +20,7 @@ export interface Runtime {
 /** 引擎只接收指定素材、当前会话的原生快照和对话。 */
 export interface Creation {
   outputDir: string;
+  outputLimit?: number;
   prompt: string;
   readOnly?: boolean;
   preview?: {path: string; version: number; durationMs: number;
@@ -49,8 +50,15 @@ export const generatedFile = z.object({
   width: z.number().int().positive().optional(), height: z.number().int().positive().optional(),
   durationMs: z.number().int().positive().optional(),
 }).strict();
+const computedId = z.string().regex(/^c-[0-9a-f-]{36}$/);
+const outputs = z.array(generatedFile.extend({
+  id:computedId, kind:z.enum(["decoration","illustration","effect","transition"]),
+  width:z.number().int().min(1).max(2048).optional(), height:z.number().int().min(1).max(2048).optional(),
+  durationMs:z.number().int().min(20).max(15000).optional(),
+})).min(1).max(4);
 const track = z.object({
   voiceCount:z.number().int().nonnegative().optional(), effectCount:z.number().int().nonnegative().optional(),
+  computedIds:z.array(computedId).optional(),
   hasForeground: z.boolean().optional(), sound: soundSchema.optional(),
   logoId: z.string().regex(/^photo_[a-f0-9-]{36}$/).optional(),
   generated: z.never().optional(),
@@ -170,6 +178,34 @@ export async function regular(path: string, max: number): Promise<void> {
   if (!info.isFile() || !info.size || info.size > max) throw new Error("成片文件不符合要求");
 }
 
+/** 稳定标识和文件名均由可信端生成。按确定的容器探测，不让沙箱自行指定输入或路径。 */
+async function inspectComputed(request:Creation, items:z.infer<typeof outputs>):Promise<void> {
+  if (request.readOnly || request.publish || request.sound || request.speech || request.generateOnly ||
+      items.length > (request.outputLimit ?? 0)) throw new Error("本轮不接受计算产物");
+  const folder = join(request.outputDir,"generated");
+  if (!(await lstat(folder)).isDirectory()) throw new Error("非法计算目录");
+  const seen = new Set(request.generated?.map(/** 拒绝覆盖已有编号。 */ item => item.id));
+  for (const item of items) {
+    if (seen.has(item.id)) throw new Error("重复的计算素材");
+    seen.add(item.id);
+    const audio = item.kind === "effect", video = item.kind === "transition";
+    const format = audio ? "wav" : video ? "mov" : "png_pipe";
+    const file = join(folder,item.id + generatedMedia(item.kind).suffix);
+    await regular(file,24 * 1024 * 1024);
+    const probe = await promisify(execFile)("ffprobe",["-v","error","-protocol_whitelist","file","-f",format,
+      "-show_entries","stream=codec_name,width,height:format=duration","-of","json",file],{timeout:5000,maxBuffer:8192});
+    const {streams:[stream],format:meta} = z.object({
+      streams:z.tuple([z.object({codec_name:z.string(),width:z.number().optional(),height:z.number().optional()})]),
+      format:z.object({duration:z.coerce.number().optional()}),
+    }).parse(JSON.parse(probe.stdout));
+    if (stream.codec_name !== (audio ? "pcm_s16le" : video ? "h264" : "png") ||
+      stream.width !== item.width || stream.height !== item.height ||
+      (audio || video ? !meta.duration || !item.durationMs || Math.abs(item.durationMs-meta.duration*1000)>2 ||
+        (video && item.durationMs>5000) : item.durationMs !== undefined))
+      throw new Error("计算素材与交付不一致");
+  }
+}
+
 /** 只接收有效的视频、真实时长与可引用的时间段。原样导出不算修改成功。 */
 export async function inspectOutput(request: Creation): Promise<{ reply: string; info?: RenderInfo; extras?: TurnExtras; proposal?: z.infer<typeof proposalSchema> }> {
   const path = join(request.outputDir, "result.json"), video = join(request.outputDir, "video.mp4");
@@ -198,13 +234,16 @@ export async function inspectOutput(request: Creation): Promise<{ reply: string;
     return {reply:"已为第 " + request.preview.version + " 版准备好发布建议。",extras:{publication:draft}};
   }
   if (request.readOnly) return question.parse(raw);
+  const {candidates,...payload} = z.object({candidates:outputs.optional()}).passthrough().parse(raw);
+  const extras = candidates && {candidates};
+  if (candidates) await inspectComputed(request,candidates);
   if (!request.approved) {
     const quote = estimate.safeParse(raw);
     if (quote.success) return quote.data;
-    const text = question.safeParse(raw);
-    if (text.success) return text.data;
+    const text = question.safeParse(payload);
+    if (text.success) return {...text.data,extras};
   }
-  const { voiceCount, effectCount, ...data } = track.omit({reply:true}).parse(raw);
+  const { voiceCount, effectCount, computedIds = [], ...data } = track.omit({reply:true}).parse(payload);
   if (data.sound?.musicId && !request.music?.some(/** 仅接受本次提供的授权音轨。 */ item => item.id === data.sound?.musicId)) throw new Error("配乐未获授权");
   if (data.logoId && !request.assets.some(/** 标志只能来自本轮授权原件。 */ a => a.logo && a.id === data.logoId))
     throw new Error("门店标志不在授权范围");
@@ -215,7 +254,12 @@ export async function inspectOutput(request: Creation): Promise<{ reply: string;
     const { id, kind, name, width, height, durationMs } = item;
     return { id, kind, name, width, height, durationMs };
   });
-  const info = { ...data, generated: previous };
+  const included = new Set(computedIds);
+  const generated = [...previous, ...candidates ?? []].filter(
+    /** 不把预览过的计算候选错误标记成已入片。 */ item => !item.id.startsWith("c-") || included.has(item.id));
+  if (computedIds.some(/** 不能引入其他轮次中未授权的素材。 */ id => !generated.some(
+    /** 与已归档的候选或完成检查的本轮产物核对。 */ item => item.id === id))) throw new Error("未授权的计算素材");
+  const info = { ...data, generated };
   await regular(video, 256 * 1024 * 1024);
   const media = await promisify(execFile)("ffprobe", ["-v", "error", "-protocol_whitelist", "file",
     "-f", "mov", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration",
@@ -233,12 +277,14 @@ export async function inspectOutput(request: Creation): Promise<{ reply: string;
     }
   }
   for (const clip of data.clips) {
-    if (!request.assets.some(/** 引用必须来自本次提交的授权输入。 */ asset => asset.id === clip.assetId))
+    if (clip.assetId.startsWith("c-") && generated.some(/** 只允许有画面的交付成为镜头。 */ item =>
+      item.id === clip.assetId && (item.kind === "illustration" || item.kind === "transition"))) continue;
+    if (clip.assetId.startsWith("c-") || !request.assets.some(/** 引用必须来自本次提交的授权输入。 */ asset => asset.id === clip.assetId))
       throw new Error("未知素材");
   }
   if (request.baseDir && await fingerprint(video) === await fingerprint(join(request.baseDir, "video.mp4"))) {
     if (request.approved) throw new Error("已生成素材未进入成片");
-    return { reply: "这次生成的成片与上一版相同，已保留原版。可以换个说法继续修改。" };
+    return { extras, reply: "这次生成的成片与上一版相同，已保留原版。可以换个说法继续修改。" };
   }
   const snapshot = join(request.outputDir, "snapshot.json");
   const editable = await regular(snapshot, 16 * 1024 * 1024)
@@ -250,5 +296,5 @@ export async function inspectOutput(request: Creation): Promise<{ reply: string;
     music ? "配乐《" + music.name + "》 " + data.sound?.volume + "%" : "无独立配乐"];
   if (voiceCount) summary.push(voiceCount + " 段配音");
   if (effectCount) summary.push(effectCount + " 段音效");
-  return { reply: summary.join(" · "), info: { ...info, editable } };
+  return { extras, reply: summary.join(" · "), info: { ...info, editable } };
 }
