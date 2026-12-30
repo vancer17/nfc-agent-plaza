@@ -23,10 +23,19 @@ export function useWideWorkspace(): boolean {
 }
 
 /** 第一条可见评价移入历史时，保留下一条可见评价在列表内的相对位置。 */
-export function useListPosition(data?: B2Workspace) {
+export function useListPosition(data: B2Workspace | undefined, mobileDetail: boolean) {
   const list = useRef<HTMLDivElement>(null);
   const anchors = useRef<Anchor[]>([]);
   const restore = useRef<number | undefined>(undefined);
+  const hiddenTop = useRef<number | undefined>(undefined);
+  const beforeDetail = useCallback(/** 窄屏隐藏列表后，变高的容器会截短末尾的滚动距离。 */ (): void => {
+    hiddenTop.current = list.current?.scrollTop;
+  }, []);
+  useLayoutEffect(/** 返回列表的首帧恢复原位，不等下一次网络刷新。 */ (): void => {
+    if (mobileDetail) return;
+    if (list.current && hiddenTop.current !== undefined) list.current.scrollTop = hiddenTop.current;
+    hiddenTop.current = undefined;
+  }, [mobileDetail]);
   const scrollTop = useCallback(/** 撤销时恢复决定前的位置。 */ (): number => list.current?.scrollTop ?? 0, []);
   const restoreOnRefresh = useCallback(/** 先等原评价回到列表，避免滚动位置被短列表截断。 */ (top: number): void => {
     restore.current = top;
@@ -62,10 +71,10 @@ export function useListPosition(data?: B2Workspace) {
   }, [data]);
   const reset = useCallback(/** 新范围始终从第一条开始。 */ (): void => {
     anchors.current = [];
-    restore.current = undefined;
-    if (list.current) list.current.scrollTop = 0;
+    hiddenTop.current = undefined;
+    restore.current = 0;
   }, []);
-  return { list, capture, reset, scrollTop, restoreOnRefresh };
+  return { list, capture, reset, scrollTop, restoreOnRefresh, beforeDetail };
 }
 
 /** 后台轮询只更新当前页的内容。相同记录集不打乱阅读顺序，主动刷新恢复最新排序。 */

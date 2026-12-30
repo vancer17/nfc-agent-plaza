@@ -19,6 +19,9 @@
 .header h2 { font-size: 16px; font-weight: 650; white-space: nowrap; }
 .stepper { margin-left: auto; color: var(--muted); gap: 6px; font-size: 13px; font-variant-numeric: tabular-nums; }
 .stepper span { margin-right: 6px; }
+/* 没有更多操作的原评也保留同一列，连续翻页不会点到另一个按钮。 */
+.stepper:not(:has(.more))::after { content: ""; width: 32px; }
+.stepper button[data-waiting=true]:disabled { opacity: 1; cursor: pointer; }
 .detail button, .origin {
   display: inline-flex;
   align-items: center;
@@ -38,7 +41,7 @@
 .detail :is(.primary, .send):hover:not(:disabled) { background: var(--accent-deep); color: #fff; }
 .textButton, .origin { font-size: 13px; color: var(--accent-deep); }
 .detail .textButton { padding: 0 5px; }
-.body { flex: 1; min-height: 0; overflow: auto; padding: 24px 28px 20px; line-height: 1.7; overflow-wrap: anywhere; }
+.body { flex: 1; min-height: 0; overflow: auto; scrollbar-gutter: stable; padding: 24px 28px 20px; line-height: 1.7; overflow-wrap: anywhere; }
 .original { padding-bottom: 21px; border-bottom: 1px solid var(--line); }
 .original blockquote, .memo, .replyNote, .snapshot, .quote { white-space: pre-wrap; }
 .original blockquote { margin: 13px 0 0; font-size: 16px; font-weight: 500; line-height: 1.8; }

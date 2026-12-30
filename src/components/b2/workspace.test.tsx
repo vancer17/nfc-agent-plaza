@@ -1,7 +1,7 @@
 /** B2 反馈队列回归。覆盖选择范围、版本化撤销、单条手改、人工登记、后台调度与门店偏好。 */
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { EMPTY_B2_FACTS, EMPTY_B2_PREFERENCES, type B2Review, type B2Task, type B2Workspace as Data } from "@/domain/b2/schema";
+import { B2_PAGE_SIZE, EMPTY_B2_FACTS, EMPTY_B2_PREFERENCES, type B2Review, type B2Task, type B2Workspace as Data } from "@/domain/b2/schema";
 import { B2Workspace } from "./workspace";
 
 vi.mock("next/navigation", /** 隔离路由，列表按传入门店读取。 */ () => ({ useRouter: /** 本组不触发跨门店跳转。 */ () => ({ push: vi.fn() }) }));
@@ -538,6 +538,80 @@ it("桌面首项复用已有稿，筛到未起草评价只读，显式手写再�
   expect(await screen.findByLabelText("回复草稿")).toHaveValue("");
   expect(api.mock.calls[2][0]).toBe("/api/b2/tasks");
   expect(api).toHaveBeenCalledTimes(3);
+});
+
+/** 深链指定的任务拥有首屏优先权，列表先到也不能抢占右侧编辑区。 */
+it("桌面打开第二条深链，详情请求未完成时不会闪现第一条原评或稿件", async (): Promise<void> => {
+  vi.stubGlobal("matchMedia", /** 同时展示列表和详情。 */ () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  const second = { ...flagged, draft: "我们会先核对扣款记录。" };
+  const detail = Promise.withResolvers<Response>();
+  const api = respond(list([base, second])).mockReturnValueOnce(detail.promise);
+  render(<B2Workspace shop={shop} shops={[shop]} initialTaskId={second.id} />);
+  const first = await screen.findByRole("article", { name: "第 1 条反馈" });
+  expect(first).toHaveTextContent(base.review.text);
+  expect(api.mock.calls[1][0]).toBe("/api/b2/tasks/" + second.id);
+  expect(screen.queryByRole("region", { name: "评价详情" })?.textContent ?? "").not.toContain(base.review.text);
+  expect(screen.queryByDisplayValue(base.draft)).toBeNull();
+  detail.resolve(Response.json({ task: second }));
+  await waitFor(/** 最终展示深链指向的评价和对应稿件。 */ (): void => {
+    expect(screen.getByRole("region", { name: "顾客反馈原文" })).toHaveTextContent(second.review.text);
+    expect(screen.getByLabelText("回复草稿")).toHaveValue(second.draft);
+  });
+});
+
+/** 跨页会先读取列表、再读取目标详情。把两个请求拆开，核对中间一次提交后的页面。 */
+it("手机跨页切换评价，下一页已到但目标详情未到时保留原编辑区", async (): Promise<void> => {
+  const firstPage = Array.from({ length: B2_PAGE_SIZE - 1 },
+    /** 首项与末项内容不同，能识别错误的自动选中。 */ (_, index): B2Task => ({
+      ...base, id: "task-" + index, review: { ...base.review, id: "visit-" + index, text: "堂食评价 " + index },
+    }));
+  const total = B2_PAGE_SIZE + 1;
+  const page = Promise.withResolvers<Response>();
+  const detail = Promise.withResolvers<Response>();
+  const api = respond(list([...firstPage, base], { total }), Response.json({ task: base }))
+    .mockReturnValueOnce(page.promise).mockReturnValueOnce(detail.promise);
+  render(<B2Workspace shop={shop} shops={[shop]} initialTaskId={base.id} />);
+  await screen.findByText(B2_PAGE_SIZE + " / " + total);
+  const editor = screen.getByLabelText("回复草稿");
+  click("下一条");
+  expect(api.mock.calls[2][0]).toContain("page=2");
+  await act(/** 让第二页列表更新完成，单条详情继续挂起。 */ async (): Promise<void> => {
+    page.resolve(list([flagged], { page: 2, total }));
+  });
+  expect(api.mock.calls[3][0]).toBe("/api/b2/tasks/" + flagged.id);
+  expect(screen.getByRole("region", { name: "顾客反馈原文" })).toHaveTextContent(base.review.text);
+  expect(screen.getByLabelText("回复草稿")).toBe(editor);
+  detail.resolve(Response.json({ task: flagged }));
+  await screen.findByText(total + " / " + total);
+  expect(screen.getByRole("region", { name: "顾客反馈原文" })).toHaveTextContent(flagged.review.text);
+});
+
+/** 无任务的相邻评价还需要建档，等待期间不应把商家送回列表。 */
+it("手机采用后等待下一条建档时保留详情，成功后直接切入下一条", async (): Promise<void> => {
+  const next = { ...undrafted, id: "next", review: { ...base.review, id: "new-review", text: "环境很舒适。" } };
+  const adopted = { ...base, revision: 3, decision: { kind: "adopt", at: timestamp, draftVersion: 1, draft: base.draft } };
+  const page = Promise.withResolvers<Response>();
+  const create = Promise.withResolvers<Response>();
+  const api = respond(list([base], { feedbacks: [base.review, next.review], total: 2 }), Response.json({ task: base }),
+    Response.json({ tasks: [adopted] })).mockReturnValueOnce(page.promise).mockReturnValueOnce(create.promise);
+  render(<B2Workspace shop={shop} shops={[shop]} />);
+  fireEvent.click(await screen.findByRole("button", { name: /等了很久/u }));
+  fireEvent.click(await screen.findByRole("button", { name: "更多" }));
+  click("只采用");
+  await waitFor(/** 确认采用已经成功，开始刷新队列。 */ (): void => { expect(api).toHaveBeenCalledTimes(4); });
+  await act(/** 新列表只剩一条尚无任务的原评。 */ async (): Promise<void> => {
+    page.resolve(list([], { feedbacks: [next.review], total: 1 }));
+  });
+  expect(api.mock.calls[4][0]).toBe("/api/b2/tasks");
+  expect(JSON.parse(String(api.mock.calls[4][1]?.body))).toMatchObject({ feedbackId: next.review.id });
+  expect(screen.getByRole("region", { name: "顾客反馈原文" })).toHaveTextContent(base.review.text);
+  expect(screen.getByRole("button", { name: "列表" })).toBeVisible();
+  create.resolve(Response.json({ task: next }));
+  await waitFor(/** 建档完成后直接显示新原评与空稿。 */ (): void => {
+    expect(screen.getByRole("region", { name: "顾客反馈原文" })).toHaveTextContent(next.review.text);
+    expect(screen.getByLabelText("回复草稿")).toHaveValue("");
+  });
+  expect(api).toHaveBeenCalledTimes(5);
 });
 
 /** 窄屏仅主动点开时出现详情，返回保留过滤条件和位置。 */
