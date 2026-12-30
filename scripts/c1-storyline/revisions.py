@@ -15,7 +15,7 @@ from open_storyline.storage.agent_memory import ArtifactMeta, ArtifactStore
 from open_storyline.utils.register import NODE_REGISTRY
 from effects import Effect, edit_effects, retarget
 from layers import AudioEffect, Decoration, Voice, edit_layers, layer_assets
-from sound import Sound, edit_sound
+from sound import Sound, edit_sound, trim_music
 
 Data = dict[str, Any]
 # 长时间线交给通用计算按需查看，避免在每次工具回执和后续消息中展开。
@@ -190,6 +190,7 @@ def delete_ranges(tracks: Data, deleted: list[tuple[int, int]]) -> None:
         """把原时刻投影到剪辑后的成片，落入删段的边界贴到切点。"""
         return sum(max(0, min(position, right) - left) for left, right in keep)
 
+    trim_music(tracks, shift, length)
     tracks["video"], shots = split_track(tracks["video"], keep, True)
     if not 1 <= len(tracks["video"]) <= 500:
         raise ValueError("剪辑后镜头数量超出范围")
@@ -366,6 +367,8 @@ class StudioStore(ArtifactStore):
         self.render_receipt: tuple[str, str] | None = None
         self.candidates: list[Data] = []
         self.generated = layer_assets(job)
+        self.standalone: Data | None = None
+        self.capabilities = job.get("capabilities")
         self.approved_id = (job.get("approved") or {}).get("assetId")
         self.layer_info = {
             key: {k: asset[k] for k in ("kind", "durationMs", "name") if k in asset}
@@ -443,6 +446,9 @@ class StudioStore(ArtifactStore):
         if not key:
             return True
         kind = self.generated[key]["kind"]
+        if kind == "music":
+            sound = tracks.get("sound") or {}
+            return sound.get("musicId") == key and sound.get("volume", 0) > 0
         track = {"voice": "voiceover", "decoration": "decorations", "effect": "audioEffects"}.get(kind)
         if track:
             return any(item["assetId"] == key for item in tracks.get(track, []))

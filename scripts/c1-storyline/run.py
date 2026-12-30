@@ -130,12 +130,32 @@ def main() -> None:
                 raise ValueError("生成任务缺少有效授权或混入其他操作")
             print("generate_approved", file=sys.__stdout__, flush=True)
             generated = asyncio.run(generate_approved(job, key, output, cfg))
-            save_json(output / "result.json", {"generated": [generated]})
+            if generated is not None:
+                save_json(output / "result.json", {"generated": [generated]})
+            return
+        if job.get("transcribeCloud"):
+            import httpx
+            from cloud_audio import endpoint, transcribe
+
+            async def recognize() -> dict[str, Any]:
+                async with httpx.AsyncClient(timeout=120, follow_redirects=False, trust_env=False) as client:
+                    preview = job["preview"]
+                    api = endpoint(os.environ["C1_BAILIAN_WORKSPACE_ID"])
+                    return await transcribe(client, api, key, Path(preview["path"]), preview["durationMs"], output)
+
+            save_json(output / "result.json", asyncio.run(recognize()))
+            return
+        if job.get("musicPreview") and not job.get("approved"):
+            from generation import quote, MediaRequest
+
+            duration = max(10, min(600, round(job["preview"]["durationMs"]/1000)))
+            proposal = quote(MediaRequest(kind="music", prompt=job["prompt"], previewOnly=True, seconds=duration))
+            save_json(output / "result.json", {"proposal": proposal, "reply": "待确认配乐。"})
             return
         # 编排阶段只能引用已归档的素材，绝不消费生成授权或向供应商补发请求。
         approved = job.get("approved")
-        if approved and not any(item["id"] == approved["assetId"] and item["kind"] == approved["kind"]
-                                for item in job.get("generated") or []):
+        if approved and not any(item["id"] == approved["assetId"] and item.get("kind", "music") == approved["kind"]
+                                for item in (job.get("music") if approved["kind"] == "music" else job.get("generated")) or []):
             raise ValueError("未提供已生成的授权素材")
         sources = stage_files(job, Path.cwd())
         if job.get("speech"):

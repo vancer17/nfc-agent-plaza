@@ -87,6 +87,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   const messages = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const exporting = useRef<HTMLDialogElement>(null);
+  const [audition, setAudition] = useState<string>();
   const playback = useRef<() => number | undefined>(null);
   const [publishing, setPublishing] = useState<{version:number; atMs?:number}>();
   const [tool, setTool] = useState<"lines" | "sound">();
@@ -113,9 +114,14 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
     ? offers.find(/** 按当前作品中的实际回执预览。 */ item => item.id === preview.candidate)
     : preview && "generated" in preview && preview.version === version?.version
     ? version.generated?.find(/** 同一标识在不同版本的内容可能不同。 */ item => item.id === preview.generated) : undefined;
+  const offeredMusic = generated?.kind === "music"
+    ? session?.music?.find(/** 已生成的曲目必须同时存在于本作品的曲库。 */ song => song.id === "music_" + generated.id.slice(2))
+    : undefined;
   const active = assets.find(/** 区分原片预览和工作稿预览。 */ item => preview && "source" in preview && item.id === preview.source) ??
     (!version ? attachments[0] ?? session?.assets[0] : undefined);
-  const media = active ?? version;
+  const mix = session?.mix?.version === version?.version ? session?.mix : undefined;
+  const listening = tool === "sound" && !!mix && audition === mix.url && !generated && !active;
+  const media = active ?? (listening && version ? {...version,url:mix.url} : version);
   const chosen = !!active && selected.includes(active.id);
   const used = new Set([...(session?.assets ?? []).map(/** 会话中已有的素材只计一次。 */ asset => asset.id), ...selected]);
   const latest = session?.turns.at(-1);
@@ -172,13 +178,20 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
     const atMs = playback.current?.();
     setPublishing({version:number, atMs:!active && !generated && version?.version === number ? atMs : undefined});
   }
+  /** 复用单一播放器切换混音与本版，保持同一时间点，等待用户播放。 */
+  function compare(enable:boolean): void {
+    if (!version || enable === listening) return;
+    setWatch({version:version.version,atMs:playback.current?.()});
+    setAudition(enable ? mix?.url : undefined);
+  }
   /** 显式编辑不带入对话框中尚未发送的附件。识别保留在工具内，实际改稿后返回助手。 */
-  async function applyEdit(edit: Pick<Extract<StudioAction,{action:"create"}>,"speech"|"sound">, text:string): Promise<void> {
+  async function applyEdit(edit: Pick<Extract<StudioAction,{action:"create"}>,"speech"|"sound"|"musicPreview"|"soundPreview">, text:string): Promise<void> {
     if (!version || !session) return;
     const identify = edit.speech?.action === "transcribe";
+    const review = identify && edit.speech?.action === "transcribe" && edit.speech.cloud;
     const accepted = await submit({action:"create", baseVersion:session.baseVersion, previewVersion:version.version,
       assetIds:[], ...edit, prompt:text, readOnly:identify || undefined});
-    if (accepted && !identify) {
+    if (accepted && !edit.soundPreview && (!identify || review)) {
       setTool(undefined);
       setWatch(/** 不打断用户主动切换的其他版本。 */ current => current === watch ? undefined : current);
       setQuotation(undefined);
@@ -313,14 +326,16 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
       <Link href={workspace + "?view=library&card=" + encodeURIComponent(cardId)} title="旧作品、母版和手动剪辑"
         className={s.projects} aria-label="项目库"><FolderOpen/><span>项目库</span></Link>
       {session?.adoptedVersion && <span className={s.adopted}><CircleCheck/>已采用第 {session.adoptedVersion} 版</span>}
-      <button className={s.export} aria-label="导出" title="导出 MP4" disabled={!version}
+      <button className={s.export} aria-label="导出" title="导出 MP4" disabled={!version || listening}
         onClick={/** 导出目标固定为当前工作稿。 */ () => exporting.current?.showModal()}>
         <Upload/><span>导出</span>
       </button>
-      <button className={s.solid} disabled={!version}
+      <button className={s.solid} disabled={!version || listening}
         onClick={/** 预览与采用相互独立。 */ () => { if (version) prepare(version.version); }}>准备发布</button>
     </div>
-    <div className={s.desk}>
+    <div className={s.desk} onPlayCapture={/** 播放视频时停止单独试听的配乐，避免双重背景音。 */ event => {
+      if (event.target instanceof HTMLVideoElement) event.currentTarget.querySelector("audio")?.pause();
+    }}>
       <div className={s.workspace}>
         <button className={s.scrim} aria-label="关闭素材抽屉" onClick={dismissDrawer}/>
         <section ref={library} className={s.library} aria-label="本店素材">
@@ -340,6 +355,13 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
             </StudioMaterials>}
         </section>
         {generated ? <GeneratedPreview key={generated.url} item={generated} editable={(!version || version.editable) && !gate}
+          applyMusic={offeredMusic && version && !locked && !different ? () => {
+            const prior = version.sound;
+            setPreview(null);
+            void applyEdit({sound:{denoise:false,normalize:false,duck:false,...prior,
+              musicId:offeredMusic.id,offsetMs:undefined,volume:prior?.volume || 25}},
+            "使用这首配乐，保留画面、字幕和独立配音。");
+          } : undefined}
           back={/** 返回成片继续预览。 */ () => setPreview(null)}
           quote={/** 将当前版本的生成素材插入输入框。 */ () => {
             if (preview && "candidate" in preview) {
@@ -356,10 +378,13 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
             <button aria-pressed={tool === "lines"} disabled={locked}
               onClick={/** 打开字幕轨或转写入口。 */ () => setTool(tool === "lines" ? undefined : "lines")}><Scissors/>按句剪辑</button>
             <button aria-pressed={tool === "sound"} disabled={locked}
-              onClick={/** 独立调节原声和配乐。 */ () => setTool(tool === "sound" ? undefined : "sound")}><AudioLines/>声音</button>
+              onClick={/** 独立调节原声和配乐。 */ () => {
+                setAudition(undefined);
+                setTool(tool === "sound" ? undefined : "sound");
+              }}><AudioLines/>声音</button>
           </>}
           header={<>
-            {active ? <strong><Clapperboard/>原片预览</strong> : version && <>
+            {active ? <strong><Clapperboard/>原片预览</strong> : listening ? <strong><AudioLines/>混音试听 · 未保存</strong> : version && <>
               <button className={s.watch} title="切换版本" onClick={/** 打开历史版本入口。 */ () => {
                 setZoom(false); setHistory(true); setPanel("open");
               }}><Clapperboard/>第 {version.version} 版<ChevronDown/></button>
@@ -382,18 +407,24 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
       </div>
       <section className={s.copilot} aria-label="创作助手">
         {tool === "lines" && version && session ? <StudioLines key={version.version} version={version} turns={session.turns}
-          local={state.capabilities?.localSpeech} ready={state.ready} locked={locked} different={different} issue={issue}
+          cloud={state.capabilities?.cloudSpeech} local={state.capabilities?.localSpeech} ready={state.ready} locked={locked} different={different} issue={issue}
           close={/** 不提交草稿，返回助手。 */ () => setTool(undefined)}
           seek={/** 回看语句定位到对应的成片画面。 */ atMs => setWatch({version:version.version,atMs})}
           branch={/** 明确选择旧稿为编辑基础。 */ () => void change("branch")}
           run={/** 只提交相应的语音任务。 */ (speech,text) => void applyEdit({speech},text)}/>
           : tool === "sound" && version && session ? <StudioSoundPanel key={version.version} version={version}
+            generateMusic={state.capabilities?.generation?.includes("music") ?
+              text => void applyEdit({musicPreview:true},text) : undefined}
             music={session.music ?? []} card={cardId} session={session.id} added={addMusic}
-            ready={state.ready} locked={locked} different={different} issue={issue}
+            ready={state.ready} locked={locked} different={different}
+            issue={issue || (latest?.soundPreview && latest.status === "failed" && !mix ? latest.reply : "")}
             close={/** 结束试听并保留作品中的配乐。 */ () => setTool(undefined)}
+            mix={mix} listening={listening} compare={compare}
+            preview={/** 混音试听只产生对照文件，保留当前创作基础。 */ sound =>
+              void applyEdit({sound,soundPreview:true},"试听选定的混音设置。")}
             pause={/** 试听配乐时停止视频。 */ () => playback.current?.()}
             branch={/** 明确选择旧稿为混音基础。 */ () => void change("branch")}
-            apply={/** 服务器根据本版所有独立轨道混音。 */ sound => void applyEdit({sound},"按选定的声音设置生成试听版，保留画面和字幕。")}/> : <>
+            apply={/** 服务器根据本版所有独立轨道混音。 */ sound => void applyEdit({sound},"按选定的声音设置生成新版本，保留画面和字幕。")}/> : <>
         <div className={s.agentHead}><Sparkles/>创作助手<span className={s.spacer}/><StudioHistory state={state} card={cardId} locked={locked}/></div>
         <div className={s.dialog} ref={messages} role="log" aria-label="创作对话"
           onScroll={/** 记录用户是否停留在最新一条消息。 */ event => {
@@ -437,7 +468,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
                 {turn.candidates?.map(/** 未入片的候选也可在主播放器中查看，点击本身不应用到成片。 */ item =>
                   <button key={item.id} title={item.name} onClick={/** 切换预览，不提交新指令。 */ () => {
                     setTool(undefined); setPreview({candidate:item.id}); dismissDrawer();
-                  }}><Play/><span>{item.kind === "effect" || item.kind === "voice" ? "试听" : "预览"} · {item.name}</span></button>)}
+                  }}><Play/><span>{item.kind === "music" || item.kind === "effect" || item.kind === "voice" ? "试听" : "预览"} · {item.name}</span></button>)}
                 {turn.version === version?.version && version?.generated?.filter(/** 新候选入口不在同一轮重复展示。 */ item =>
                   !turn.candidates?.some(/** 稳定素材编号。 */ c => c.id === item.id)).map(/** 窄屏不必展开素材栏也能试听或查看。 */ item =>
                   <button key={item.id} title={item.name} onClick={/** 切换当前播放器。 */ () => playGenerated(item)}>

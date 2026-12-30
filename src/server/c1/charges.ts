@@ -8,10 +8,10 @@ import { turnInput } from "./storage.ts";
 
 /** 模型只描述意图，受限工具根据固定供应商规格计算本次上限。 */
 export const proposalSchema = z.object({
-  kind: generatedKind, description: z.string().trim().min(1).max(4000),
-  costFen: z.number().int().positive().max(100_000), currency: z.literal("CNY"),
+  kind: generatedKind.or(z.literal("transcript")), description: z.string().trim().min(1).max(4000),
+  costFen: z.number().int().nonnegative().max(100_000), currency: z.literal("CNY"),
   spec: z.record(z.string(), z.unknown()),
-}).strict();
+}).strict().refine(p => p.kind === "effect" ? p.costFen === 0 : p.costFen > 0, "报价与计费方式不匹配");
 /** 服务端保存供应商请求以供确认后原样消费，生成素材编号由服务端签发。 */
 export type Authorization = z.infer<typeof proposalSchema> & { assetId: string };
 
@@ -20,13 +20,21 @@ export function pendingQuote(db: DatabaseSync, session: string): { request: stri
   const record = db.prepare(`SELECT q.id, q.proposal, t.request FROM c1_charges q JOIN c1_turns t ON t.id=q.turn
     WHERE t.session=? AND q.state='waiting'`).get(session);
   if (!record) return null;
-  const {kind,description,costFen,currency} = proposalSchema.parse(JSON.parse(String(record.proposal)));
-  return { request: String(record.request), quote: { id: String(record.id), kind, description, costFen, currency } };
+  const {kind,description,costFen,currency,spec} = proposalSchema.parse(JSON.parse(String(record.proposal)));
+  const quote:StudioQuote = {id:String(record.id),kind,description,costFen,currency};
+  if (kind === "effect") {
+    quote.rate = spec.source ? "输入 0.8 元、输出 2.7 元 / 百万 Token" : "输入 6 元、输出 12 元 / 百万 Token";
+  }
+  return {request:String(record.request),quote};
 }
 
 /** 同一内容账号下全部作品共同消耗配置的自动额度。未配置时为零，显式授权也计入累计。 */
 export function quoteJob(db: DatabaseSync, job: Job, proposal: z.infer<typeof proposalSchema>, budgetFen: number, purpose?: StudioQuote["kind"]): void {
-  if (turnInput(job).readOnly) throw new Error("只读请求不允许报价");
+  const input = turnInput(job);
+  if (proposal.kind === "music" && Number(db.prepare("SELECT count(*) AS n FROM c1_music WHERE session=?")
+      .get(job.session)?.n) >= 12) throw new Error("配乐数量已达上限");
+  if (input.musicPreview && proposal.kind !== "music") throw new Error("生成用途不匹配");
+  if (input.readOnly && !(input.speech?.action === "transcribe" && input.speech.cloud && proposal.kind === "transcript")) throw new Error("只读请求不允许报价");
   const id = randomUUID();
   const now = Date.now();
   db.exec("BEGIN IMMEDIATE");
@@ -37,12 +45,14 @@ export function quoteJob(db: DatabaseSync, job: Job, proposal: z.infer<typeof pr
       SELECT cost FROM c1_charges WHERE owner=? AND state IN ('approved','used') AND authorized>=?
       UNION ALL SELECT cost FROM c1_past_cost WHERE owner=?)`).get(job.owner, since, job.owner);
     // 仅允许由商户明确选定用途的操作消费自动额度。纯对话中的模型分类不授予消费权限。
-    const automatic = purpose === proposal.kind && Number(charged?.total) + proposal.costFen <= budgetFen;
+    // 按量任务不报虚构的总价。确认后暂占当前窗口的自动额度，已返回的计量数据另行记录。
+    const reserve = proposal.kind === "effect" ? Math.max(1,budgetFen) : proposal.costFen;
+    const automatic = proposal.kind !== "effect" && !proposal.spec.source && purpose === proposal.kind && Number(charged?.total) + proposal.costFen <= budgetFen;
     const changed = db.prepare(`UPDATE c1_turns SET status=?,reply=? WHERE id=? AND status='running'`)
       .run(automatic ? "queued" : "completed", automatic ? "已在额度内安排生成…" : "这项生成有额外费用，请确认后继续。", job.id);
     if (changed.changes) {
       db.prepare(`INSERT INTO c1_charges(id,turn,owner,proposal,cost,state,authorized) VALUES (?,?,?,?,?,?,?)`)
-        .run(id, job.id, job.owner, JSON.stringify(proposal), proposal.costFen,
+        .run(id, job.id, job.owner, JSON.stringify(proposal), reserve,
           automatic ? "approved" : "waiting", automatic ? now : null);
     }
     db.exec("COMMIT");

@@ -3,7 +3,7 @@ import { rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { studioAssetLimit, type StudioMusic, type StudioPublication, type StudioAction, type StudioSession, type StudioSource,
+import { mixIssue, studioAssetLimit, type StudioMusic, type StudioPublication, type StudioAction, type StudioSession, type StudioSource,
   type StudioState, type StudioTurn, type StudioVersion } from "@/domain/c1/studio";
 import { currentA2Entry, requireContentCard } from "@/server/a2/entry-scope";
 import { assetView, dataRoot, transaction, type AssetRow } from "@/server/a2/library";
@@ -13,7 +13,7 @@ import { RequestError } from "@/server/request";
 import { timedLines } from "./jobs";
 import { listStudioSources } from "./projects";
 import { decideQuote, pendingQuote, releaseQuotes } from "./charges";
-import { computedItems, generationReceipt, generationMessage, turnExtras, generatedMedia, originTask, initializeStudio, readTurns, renderInfo, turnInput, studioCapabilities, workerReady, type CreateTurn,
+import { latestMix, computedItems, generationReceipt, generationMessage, turnExtras, generatedMedia, originTask, initializeStudio, readTurns, renderInfo, turnInput, studioCapabilities, workerReady, type CreateTurn,
   type SessionRow, type TurnRow } from "./storage";
 
 /** 每次请求重新核验门店身份。传入任何卡都不能改变账号。 */
@@ -117,7 +117,14 @@ function update(db: DatabaseSync, scope: Scope, action: StudioAction, sources: S
     const features = studioCapabilities(db);
     if (!action.sound && !action.speech && features?.assistant === false)
       throw new RequestError(503,"尚未配置云端助手，仍可本地编辑。");
-    if (action.speech?.action === "transcribe" && features?.localSpeech === false)
+    if (action.musicPreview && (!features?.generation?.includes("music") || !action.baseVersion ||
+      action.speech || action.sound || action.resumeAssetId || action.onlySelected || action.readOnly ||
+      action.publish || action.reference || action.candidateId || action.previewVersion !== action.baseVersion ||
+      action.assetIds.length || action.prompt.length > 500))
+      throw new RequestError(422,"当前无法生成原创音乐，请检查服务和配乐要求。");
+    if (action.speech?.action === "transcribe" && action.speech.cloud && !features?.cloudSpeech)
+      throw new RequestError(503,"云端识别暂不可用。");
+    if (action.speech?.action === "transcribe" && !action.speech.cloud && features?.localSpeech === false)
       throw new RequestError(503,"本机未安装口播识别组件。");
     if (!scope.session) {
       const id = randomUUID();
@@ -182,18 +189,25 @@ function update(db: DatabaseSync, scope: Scope, action: StudioAction, sources: S
       !timedLines(db,session.id,action.transcriptVersion).length)
       throw new RequestError(422, "请重新选择当前预览版的口播稿。");
   }
+  if (action.soundPreview && !action.sound) throw new RequestError(422,"请指定要试听的声音设置。");
   if (action.sound) {
     if (action.speech || action.publish || !action.previewVersion || action.previewVersion !== session.base ||
       action.readOnly || action.assetIds.length || action.reference)
       throw new RequestError(422,"请从正在编辑的版本调整声音。");
-    if (action.sound.musicId && !db.prepare("SELECT 1 FROM c1_music WHERE session=? AND id=?")
-      .get(session.id,action.sound.musicId)) throw new RequestError(404,"找不到这份授权配乐。");
+    const track = action.sound.musicId ? db.prepare("SELECT durationMs FROM c1_music WHERE session=? AND id=?")
+      .get(session.id,action.sound.musicId) : undefined;
+    if (action.sound.musicId && !track) throw new RequestError(404,"找不到这份授权配乐。");
+    const target = checkedVersion(db,session.id,action.previewVersion);
+    const issue = mixIssue(action.sound,target.clips.at(-1)?.endMs ?? target.durationMs,Number(track?.durationMs));
+    if (issue) throw new RequestError(422,issue);
   }
   if (action.speech) {
     const identify = action.speech.action === "transcribe";
     if (action.publish || !action.previewVersion || !!action.readOnly !== identify || action.assetIds.length
       || action.reference || (!identify && action.previewVersion !== session.base))
       throw new RequestError(422,"请选择要校对或剪辑的版本。");
+    if (action.speech.action === "transcribe" && action.speech.cloud && checkedVersion(db,session.id,action.previewVersion).durationMs>300000)
+      throw new RequestError(422,"云端识别仅支持五分钟以内的音频。");
     const lines = timedLines(db,session.id,action.previewVersion);
     if (identify && lines.length) throw new RequestError(409,"已存在可编辑字幕，请重新打开。");
     if (action.speech.action === "edit") {
@@ -206,7 +220,8 @@ function update(db: DatabaseSync, scope: Scope, action: StudioAction, sources: S
   if (action.candidateId) {
     if (action.onlySelected || action.readOnly || action.reference || action.speech || action.sound || action.resumeAssetId)
       throw new RequestError(422, "请在创作模式中单独引用候选。");
-    if (!visibleComputed(db,scope,session.id).some(/** 不能用另一个作品的候选。 */ item => item.asset.id === action.candidateId))
+    const cloud = generationReceipt(db,session.id,action.candidateId);
+    if (!(cloud?.asset && (cloud.status === "completed" || cloud.recovered)) && !visibleComputed(db,scope,session.id).some(/** 不能用另一个作品的候选。 */ item => item.asset.id === action.candidateId))
       throw new RequestError(404, "这份候选素材已不可用。");
   }
   if (action.reference) {
@@ -239,6 +254,7 @@ function details(db: DatabaseSync, scope: Scope): StudioSession {
   const assets = db.prepare(`SELECT a.* FROM c1_materials m JOIN assets a ON a.id=m.asset
     WHERE m.session=? AND a.owner=? ORDER BY m.rowid`).all(session.id, scope.owner) as unknown as AssetRow[];
   const turns: StudioTurn[] = [], versions: StudioVersion[] = [];
+  let mix: StudioSession["mix"];
   const computed = visibleComputed(db,scope,session.id);
   const visible = new Set(computed.map(/** 有效的派生素材。 */ item => item.asset.id));
   const pending = pendingQuote(db, session.id);
@@ -249,6 +265,11 @@ function details(db: DatabaseSync, scope: Scope): StudioSession {
     const input = turnInput(row);
     const quote = pending?.request === row.request ? pending.quote : undefined;
     const extras = turnExtras(row);
+    if (extras.mix && input.soundPreview && input.sound && input.previewVersion) {
+      const url = "/api/c1/studio/media?" + new URLSearchParams({cardId:scope.card,sessionId:session.id,mix:row.request});
+      mix = {url,version:input.previewVersion,sound:input.sound};
+      continue;
+    }
     if (extras.transcript?.length) {
       const target = versions.find(/** 识别回执只属于被识别的成片。 */ v => v.version === input.previewVersion);
       if (target) target.transcript = extras.transcript;
@@ -258,7 +279,7 @@ function details(db: DatabaseSync, scope: Scope): StudioSession {
     if (id && (row.status === "failed" || row.status === "stopped")) {
       const entry = generationReceipt(db,session.id,id);
       reply = generationMessage(entry) ?? row.reply;
-      if (entry?.resumable) {
+      if (entry?.resumable && !entry.recovered) {
         const url = "/api/c1/studio/media?"+new URLSearchParams({cardId:scope.card,sessionId:session.id,receipt:id});
         recovery = {id, asset: entry.asset && {...entry.asset,url}};
       }
@@ -266,7 +287,12 @@ function details(db: DatabaseSync, scope: Scope): StudioSession {
     const candidates = computed.flatMap(/** 同一轮次既可能保存新候选，也可能直接出片。 */ item =>
       item.turn !== row.id ? [] : [{...item.asset, url:"/api/c1/studio/media?" +
         new URLSearchParams({cardId:scope.card,sessionId:session.id,candidate:item.asset.id})}]);
-    turns.push({ candidates:candidates.length ? candidates : undefined, candidateId:input.candidateId, recovery, publication:extras.publication, speech:input.speech?.action, publish:input.publish, requestId: row.request, prompt: input.prompt, reply, createdAt: row.created,
+    if (row.status === "completed" && !row.version && id) {
+      const item = generationReceipt(db,session.id,id)?.asset;
+      if (item) candidates.push({...item,url:"/api/c1/studio/media?"+
+        new URLSearchParams({cardId:scope.card,sessionId:session.id,receipt:id})});
+    }
+    turns.push({ soundPreview:input.soundPreview, candidates:candidates.length ? candidates : undefined, candidateId:input.candidateId, recovery, publication:extras.publication, speech:input.speech?.action, publish:input.publish, requestId: row.request, prompt: input.prompt, reply, createdAt: row.created,
       status: quote ? "confirming" : row.status, quote, version: row.version, baseVersion: input.baseVersion,
       onlySelected: input.onlySelected, transcriptVersion:input.transcriptVersion, reference: input.reference, assetIds: input.assetIds, previewVersion: input.previewVersion, readOnly: input.readOnly });
     const result = renderInfo(row);
@@ -285,7 +311,7 @@ function details(db: DatabaseSync, scope: Scope): StudioSession {
   const photos = scope.photos.filter(/** 撤销授权后不再返回图像引用。 */ item => ids.has(item.id));
   const music = db.prepare("SELECT id,name,durationMs FROM c1_music WHERE session=? ORDER BY rowid DESC").all(session.id)
     .map(/** 可试听地址与当前门店和会话绑定。 */ item => musicView(scope.card,session.id,item));
-  return { music, id: session.id, title: session.title, updatedAt: session.updated, assets: [...assets.map(assetView), ...photos],
+  return { mix, music, id: session.id, title: session.title, updatedAt: session.updated, assets: [...assets.map(assetView), ...photos],
     baseVersion: session.base, adoptedVersion: session.adopted, turns, versions };
 }
 
@@ -366,6 +392,17 @@ export function studioCaptions(request: Request): Response {
 /** 禁止客户端传入文件名或任务路径，所有读取以已交付任务为准。 */
 export function studioVideo(request: Request): {file:string; headers:Headers} {
   const params = new URL(request.url).searchParams;
+  if (params.has("mix")) {
+    const scope = scopeOf(request);
+    if (params.getAll("mix").length !== 1 || ["version","asset","candidate","receipt","download"].some(
+      /** 试听不能作为成片或其他素材导出。 */ key => params.has(key))) throw new RequestError(400,"请指定一份混音试听。");
+    return withGenerationLibrary(/** 文件名只从本店、本作品最近的成功试听记录取得。 */ db => {
+      initializeStudio(db);
+      const row = latestMix(db, requireSession(db,scope).id);
+      if (!row || row.request !== params.get("mix")) throw new RequestError(404,"这份混音试听已失效。");
+      return {file:join(dataRoot(),"c1",row.id,"video.mp4"),headers:new Headers({"Content-Type":"video/mp4"})};
+    });
+  }
   if (params.has("candidate")) {
     const scope = scopeOf(request);
     const id = params.get("candidate");
@@ -465,7 +502,12 @@ export function studioMusic(request:Request, operation:"prepare"|"listen"|{id:st
           throw new RequestError(404,"此作品没有这份配乐。");
         return {root,file:join(root,id+".m4a")};
       }
-      const total = db.prepare("SELECT count(*) AS n FROM c1_music WHERE session=?").get(session.id);
+      const total = db.prepare(`SELECT (SELECT count(*) FROM c1_music WHERE session=?) +
+        (SELECT count(*) FROM c1_charges q JOIN c1_turns t ON t.id=q.turn
+         LEFT JOIN c1_generations g ON g.charge=q.id
+         WHERE t.session=? AND q.proposal->>'$.kind'='music' AND g.asset IS NULL AND g.providerFailure IS NULL
+           AND (q.state IN ('waiting','approved') OR (q.state='used' AND (g.providerTask IS NOT NULL OR t.status='running')))) AS n`)
+        .get(session.id,session.id);
       if (Number(total?.n) >= studioAssetLimit) throw new RequestError(413,"本作品的配乐数量已达到上限。");
       if (operation === "prepare") return {root};
       db.prepare("INSERT INTO c1_music(id,session,name,durationMs,bytes) VALUES(?,?,?,?,?)")

@@ -38,7 +38,7 @@ from open_storyline.storage.agent_memory import ArtifactStore
 from open_storyline.utils.register import NODE_REGISTRY
 from computation import COMPUTE, compute, register_compute
 from effects import EffectsPipeline, edit_effects
-from generation import ProposalNode, proposal_for
+from generation import MediaRequest, ProposalNode, proposal_for, quote
 from layers import validate_layers, mix_effects
 from outputs import MAX_ITEMS, RawMedia
 from sound import has_foreground, prepare_sound
@@ -175,8 +175,8 @@ class StudioRender(RenderVideoNode):
             **style, "load_media": inputs["load_media"], "plan_timeline": {"tracks": ready},
             "text_rec": [{"font_name": "Noto"}],
         }
-        foreground = has_foreground(params)
         mix = prepare_sound(params, generated)
+        foreground = has_foreground(params)
         if tracks.get("effects") or tracks.get("decorations"):
             pipeline = EffectsPipeline(self._pipeline, ready, style)
             if any(fx["kind"].startswith("text_") for fx in tracks.get("effects", [])):
@@ -206,7 +206,7 @@ async def server_for(cfg: Settings, job: Data | None = None, sources: Sources | 
     nodes = NODES
     if job is not None:
         if not sources:
-            nodes = ()
+            nodes = (ProposalNode,) if not job.get("readOnly") and "music" in job.get("capabilities", []) else ()
         elif job.get("readOnly"):
             nodes = (StudioMedia, StudioShots, UnderstandClipsNode)
         elif job.get("baseDir") and job.get("reference"):
@@ -349,7 +349,7 @@ async def execute_tool(request: MCPToolCallRequest, handler: Any) -> Any:
     store: StudioStore = request.runtime.store
     # 任何后续工具尝试（包括校验失败）都取消前一个剪辑步骤的自动收尾资格。
     store.pending_render = None
-    if latest(store, "propose_media"):
+    if store.standalone or latest(store, "propose_media"):
         raise ValueError("已向用户报价，请结束本轮，等待用户确认")
     if request.name == COMPUTE:
         # 通用计算的交付由可信端按原始信号编码，不接受上游的原片注入和任意文件保存。
@@ -372,8 +372,18 @@ async def execute_tool(request: MCPToolCallRequest, handler: Any) -> Any:
     args = schema.model_validate(request.args).model_dump(exclude_unset=True)
     if node is ProposalNode and store.candidates:
         raise ValueError("请先交付本轮已制作素材，后续再单独报价")
+    if node is ProposalNode and store.capabilities is not None:
+        capability = "separation" if args.get("source") else args["kind"]
+        if capability not in store.capabilities:
+            raise ValueError("本轮未配置该类生成，请使用已有素材或请用户提供，不得改用其他付费用途。")
     if node is ProposalNode and (store.approved_id or latest(store, "render_video")):
         raise ValueError("本轮只交付已确认的作品，不能追加付费生成")
+    if node is ProposalNode and not store.aliases:
+        if args["kind"] != "music" or args.get("source"):
+            raise ValueError("无原片时仅可为原创配乐试听报价")
+        store.standalone = {"proposal": quote(MediaRequest(**{**args, "previewOnly": True}))}
+        return ToolMessage(content="已报价，等待系统处理。", tool_call_id=request.runtime.tool_call_id,
+                           additional_kwargs={"mcp_raw_text": True})
     if node is StudioPlan:
         args.update(basis=store.current_tracks())
     if node is RevisionNode:
@@ -466,6 +476,8 @@ def messages_for(job: Data, sources: Sources, store: StudioStore) -> list[BaseMe
         instruction += "本轮只读，不改作品，不发起付费生成。缺少素材时仍可讨论创意、写稿或说明需要补充什么。"
     elif not sources:
         instruction += "本轮没有原片，可讨论创意、写稿或独立制作候选素材，无法导出成片。"
+        if "music" in job.get("capabilities", []):
+            instruction += "用户明确要生成原创配乐时，可用 propose_media 的 music 类型为一首纯音乐试听报价。"
     else:
         instruction += (
             "用户要求剪辑且素材足够时直接制作预览稿。按依赖逐个调用工具，先 load_media。"
@@ -473,7 +485,8 @@ def messages_for(job: Data, sources: Sources, store: StudioStore) -> list[BaseMe
             "沿用续改基础版，保留未涉及的原声和图层。时间线完成后用 render_video 导出。"
             "只用授权素材和配乐。优先复用已有图层，本轮已生成的素材须入片。"
             "只有 sound.musicId 绑定了实际曲目且音量大于零才有独立配乐。素材自带音频可能已混音，不能从音量或音频流推断内容。"
-            "换配乐先看现有曲目，只改声音请保持原镜头字幕。缺曲时说明可上传，不虚构曲目。"
+            "换配乐先看现有曲目，只改声音请保持原镜头字幕。当清单含 music 可用文字按需生成一首原创纯音乐，先听用 previewOnly。缺能力说明可上传，不能虚构曲目。"
+            "separation 仅在需要从混音提取讲话时用 effect 加 source 和精确区间，默认试听。保留现场声可能受损。"
             "配音只用于朗读实际文稿，绝不能用来替代音乐或音效。缺能力时直接说明，不为无关素材报价。"
             "生成新素材用 propose_media 报价后结束本轮。费用授权只认系统回执。创意说明与建议交给你，实际入轨结果由系统展示。"
         )
@@ -502,7 +515,8 @@ def messages_for(job: Data, sources: Sources, store: StudioStore) -> list[BaseMe
         "授权备选配乐（可按需用通用计算比较，按 id 选用一首）": {
             f"m{i}.m4a": {key: item.get(key) for key in ("id", "name", "durationMs")}
             for i, item in enumerate(job.get("music") or [], 1)},
-        "可报价的生成类型": [] if not sources or job.get("readOnly") or store.approved_id else
+        "可报价的生成类型": [] if job.get("readOnly") or store.approved_id else
+            [kind for kind in job.get("capabilities", []) if kind == "music"] if not sources else
             job.get("capabilities", ["illustration", "decoration", "transition", "voice"]),
         "可复用的图层": {key: {**value, "source": store.aliases.get(key)}
                         for key, value in store.layer_info.items()},
@@ -556,8 +570,9 @@ def delivery(render: Data, reply: str, sources: Sources) -> tuple[Data, Data | N
     result["effectCount"] = len(tracks.get("audioEffects", []))
     # 只有真正写入本版本快照的计算素材才属于本版。其他产物仍可独立预览和稍后复用。
     applied = {clip["assetId"] for clip in result["clips"]}
-    applied.update(item["assetId"] for track in ("decorations", "audioEffects")
+    applied.update(item["assetId"] for track in ("decorations", "audioEffects", "voiceover")
                    for item in tracks.get(track, []))
+    result["generatedIds"] = sorted(key for key in applied if key.startswith("g-"))
     included = sorted(key for key in applied if key.startswith("c-"))
     if included:
         result["computedIds"] = included
@@ -642,7 +657,7 @@ async def create_turn(cfg: Settings, job: Data, sources: Sources,
         result = await agent.ainvoke({"messages": messages_for(job, sources, store)}, context=context,
                                      config={"recursion_limit": 46})
         render = current_render(store, result["messages"])
-        proposal = latest(store, "propose_media")
+        proposal = store.standalone or latest(store, "propose_media")
         if proposal:
             if render or store.approved_id:
                 raise ValueError("本轮生成状态冲突")

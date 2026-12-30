@@ -213,11 +213,13 @@ class GenerationTests(unittest.TestCase):
                                                              "video_url": f"https://{BUCKET}/result"}})
 
             transport = httpx.MockTransport(simulate)
-            clients = [httpx.AsyncClient(transport=transport) for _ in range(2)]
+            clients = [httpx.AsyncClient(transport=transport) for _ in range(3)]
             with patch.object(sys, "__stdout__", notices), patch("httpx.AsyncClient", side_effect=clients), \
                     patch("studio.create") as create, patch("asyncio.sleep"):
+                run_stage(first, job)
+                self.assertEqual(calls, ["POST"])
                 with self.assertRaises(RuntimeError):
-                    run_stage(first, job)
+                    run_stage(folder / "query", {**job, "assets": [], "providerTaskId": "paid-1"})
                 self.assertFalse((first / "result.json").exists())
                 # 用户切回了无原片的旧稿。查询原任务不依赖素材名、原文件或最新价格。
                 with patch("generation.generation_payload") as payload, patch("generation.quote") as price:

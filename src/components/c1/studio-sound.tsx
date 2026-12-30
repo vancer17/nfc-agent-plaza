@@ -2,13 +2,17 @@
 import { ArrowLeft, Music2, X } from "lucide-react";
 import { useEffect, useRef, useState, type ChangeEvent, type ReactElement } from "react";
 import { readStudioJson } from "@/components/a2/studio-media";
-import type { StudioMusic, StudioSound, StudioVersion } from "@/domain/c1/studio";
+import { mixIssue, soundSchema, type StudioMix, type StudioMusic, type StudioSound, type StudioVersion } from "@/domain/c1/studio";
+import { MusicTiming } from "./studio-mix";
 import { clock } from "./studio-view";
 import s from "./studio-tools.module.css";
 
 /** 当前版本的混音状态与本作品可选的配乐，试听原件和提交混音分别处理。 */
 interface Props {
+  generateMusic?:(prompt:string)=>void;
   version: StudioVersion; music: StudioMusic[]; card: string; session: string;
+  preview: (sound: StudioSound) => void; mix?: StudioMix;
+  compare: (mix: boolean) => void; listening: boolean;
   ready: boolean; locked: boolean; issue: string; different: boolean;
   close: () => void; pause: () => void; branch: () => void;
   added: (music: StudioMusic) => void; apply: (sound: StudioSound) => void;
@@ -16,15 +20,17 @@ interface Props {
 
 /** 零音量与未选配乐都以空背景轨保存，其他声音设置可以单独生效。 */
 function output(sound: StudioSound): StudioSound {
-  return sound.musicId && sound.volume ? sound : {...sound, musicId:undefined, volume:0, duck:false};
+  const {denoise, normalize, muteOriginal} = sound;
+  return soundSchema.parse(sound.musicId && sound.volume ? sound : {denoise, normalize, muteOriginal, volume:0, duck:false});
 }
 
-/** 上传后加入会话的配乐列表。点击预览时才创建新版本。 */
-export function StudioSoundPanel({version, music, card, session, ready, locked, issue, different, close, pause, branch, added, apply}: Props): ReactElement {
+/** 上传后加入会话的配乐列表。试听只创建可替换的混音文件，保存后才产生新版本。 */
+export function StudioSoundPanel({generateMusic, version, music, card, session, ready, locked, issue, different, close, pause, branch, added, apply, mix, listening, compare, preview}: Props): ReactElement {
   // 旧版没有分轨记录，保留原有编辑能力。
   const foreground = version.hasForeground !== false;
   const current = version.sound ?? {denoise:false, normalize:false, duck:false, volume:0};
-  const [settings, setSettings] = useState<StudioSound>(current);
+  const [settings, updateSettings] = useState<StudioSound>(current);
+  const [direction,setDirection] = useState("");
   const [file, setFile] = useState<File>();
   const [authorized, setAuthorized] = useState(false);
   const [error, setError] = useState("");
@@ -34,13 +40,20 @@ export function StudioSoundPanel({version, music, card, session, ready, locked, 
   const track = music.find(/** 只对本作品内的现有音轨提供试听。 */ item => item.id === settings.musicId);
   const previous = output(current);
   const next = output(settings);
-  const changed = previous.musicId !== next.musicId || previous.volume !== next.volume ||
-    previous.duck !== next.duck || previous.normalize !== next.normalize || previous.denoise !== next.denoise;
+  const duration = version.clips.at(-1)?.endMs ?? version.durationMs;
+  const problem = mixIssue(next,duration,track?.durationMs);
+  const changed = JSON.stringify(previous) !== JSON.stringify(next);
+  const matches = mix && JSON.stringify(output(mix.sound)) === JSON.stringify(next);
   const disabled = locked || uploading || !version.editable;
   useEffect(/** 切换版本或离开时取消尚在进行的上传。 */ () => {
     return /** 防止回执串入其他作品。 */ () => controller.current?.abort();
   }, []);
 
+  /** 一旦参数发生变化，切回当前版本，防止把旧试听当成新效果。 */
+  function setSettings(value:StudioSound): void {
+    if (listening) compare(false);
+    updateSettings(value);
+  }
   /** 新选文件逐次确认，授权不在文件间复用。 */
   function select(event: ChangeEvent<HTMLInputElement>): void {
     const entry = event.target.files?.[0];
@@ -57,7 +70,7 @@ export function StudioSoundPanel({version, music, card, session, ready, locked, 
   }
   /** 清空选择时实际移除背景轨，恢复选择时从适中的音量开始。 */
   function choose(id: string): void {
-    setSettings({...settings, musicId:id || undefined, volume:id ? settings.volume || 25 : 0, duck:!!id && settings.duck});
+    setSettings({...settings, offsetMs:undefined, musicId:id || undefined, volume:id ? settings.volume || 25 : 0, duck:!!id && settings.duck});
   }
   /** 仅将授权声明和文件传给作品配乐接口，不经由通用素材库。 */
   async function upload(): Promise<void> {
@@ -89,15 +102,25 @@ export function StudioSoundPanel({version, music, card, session, ready, locked, 
     <header><button onClick={close} aria-label="返回创作对话"><ArrowLeft/></button>
       <strong>声音处理</strong><span>第 {version.version} 版</span></header>
     <div className={s.body}>
+      {(foreground || current.muteOriginal) && <label className={s.choice}>静音原片，保留独立配音
+        <input type="checkbox" checked={!!settings.muteOriginal} disabled={disabled}
+          onChange={/** 取消静音时恢复源文件声音。 */ event => setSettings({...settings,muteOriginal:event.target.checked || undefined})}/></label>}
       {foreground ? <><label className={s.choice}>减轻环境噪声
         <input type="checkbox" checked={settings.denoise} disabled={disabled}
           onChange={/** 只处理原声和配音。 */ event => setSettings({...settings,denoise:event.target.checked})}/></label>
       <label className={s.choice}>统一原声音量
         <input type="checkbox" checked={settings.normalize} disabled={disabled}
-          onChange={/** 根据最终混音试听。 */ event => setSettings({...settings,normalize:event.target.checked})}/></label></> : <p>这版没有原声或配音，可以添加配乐。</p>}
+          onChange={/** 根据最终混音试听。 */ event => setSettings({...settings,normalize:event.target.checked})}/></label></> : !current.muteOriginal && <p>这版没有原声或配音，可以添加配乐。</p>}
       <div className={s.row}><strong>本作品的配乐</strong>
         <button disabled={disabled} className={s.stamp} onClick={/** 本地选择后仍需授权上传。 */ () => input.current?.click()}>
           <Music2/>选择音频</button></div>
+      {generateMusic && !different && music.length < 12 &&
+        <div className={s.authorization}>
+          <input aria-label="新配乐风格" className={s.tracks} placeholder="描述配乐风格，如轻快、有律动" maxLength={500}
+            disabled={disabled} value={direction} onChange={e => setDirection(e.target.value)}/>
+          <button className={s.stamp} disabled={disabled || !direction.trim()}
+            onClick={() => generateMusic(direction.trim())}>生成试听 · 1 首 0.20 元</button>
+        </div>}
       <input ref={input} type="file" hidden aria-label="选择配乐文件" accept=".mp3,.wav,.m4a" onChange={select}/>
       {file ? <div className={s.authorization}>
         <div className={s.row}><span>{file.name}</span>
@@ -121,15 +144,28 @@ export function StudioSoundPanel({version, music, card, session, ready, locked, 
           <input type="checkbox" checked={settings.duck} disabled={disabled}
             onChange={/** 仅对本作品独立配乐生效。 */ event => setSettings({...settings,duck:event.target.checked})}/></label>
           : <p>新版本会移除配乐。</p>}
+        {!!settings.volume && <MusicTiming duration={duration} trackMs={track.durationMs}
+          sound={settings} change={setSettings} disabled={disabled}/>}
       </>}
-      {(issue || error || !ready) && <p role="alert" className={s.issue}>{issue || error || "创作助手暂时离线。"}</p>}
+      {mix && !matches && !different && !changed && <button disabled={disabled} className={s.stamp}
+        onClick={/** 用户主动恢复最近一次试听，不自动沿用旧参数。 */ () => setSettings(mix.sound)}>恢复上次试听设置</button>}
     </div>
     <footer>
+      {(problem || issue || error || !ready) && <p role="alert" className={s.issue}>{problem || issue || error || "创作助手暂时离线。"}</p>}
       {!version.editable ? <p>这版没有可编辑的时间线。</p> :
-        different ? <button className={s.primary} disabled={disabled} onClick={branch}>从第 {version.version} 版继续</button> :
-          <button className={s.primary} disabled={disabled || !ready || !changed || !!file}
-            onClick={/** 复用实际渲染任务生成可恢复的混音预览。 */ () => apply(next)}>生成新版本试听</button>}
-      <button onClick={close}>取消</button>
+        different ? <button className={s.primary} disabled={disabled} onClick={branch}>从第 {version.version} 版继续</button> : <>
+          <div className={s.compare}>
+            {matches ? <>
+              <button aria-pressed={!listening} onClick={/** 在同一时刻对照。 */ () => compare(false)}>当前版本</button>
+              <button aria-pressed={listening} onClick={/** 只换播放器，不改稿。 */ () => compare(true)}>混音试听</button>
+            </> : <button disabled={disabled || !ready || !changed || !!file || !!problem}
+              onClick={/** 由离线混音流程生成可对照的预览。 */ () => preview(next)}>{locked ? "正在处理声音…" : "制作试听 · 不保存版本"}</button>}
+          </div>
+          <div className={s.save}>
+            <button className={s.primary} disabled={disabled || !ready || !changed || !!file || !!problem}
+              onClick={/** 保留直接应用和历史版本恢复。 */ () => apply(next)}>保存为新版本</button>
+            <button onClick={close}>取消</button>
+          </div></>}
     </footer>
   </section>;
 }

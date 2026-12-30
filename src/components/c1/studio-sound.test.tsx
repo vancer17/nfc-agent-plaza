@@ -11,7 +11,7 @@ const music:StudioMusic = {id:"music_" + crypto.randomUUID(),name:"自有伴奏"
 /** 仅模拟上传回执，保留用户选曲及提交操作。 */
 function fixture() {
   return {card:"BOOKS",session:"session",ready:true,locked:false,issue:"",different:false,version,
-    music:[music],close:vi.fn(),pause:vi.fn(),branch:vi.fn(),added:vi.fn(),apply:vi.fn()};
+    preview:vi.fn(),compare:vi.fn(),listening:false,music:[music],close:vi.fn(),pause:vi.fn(),branch:vi.fn(),added:vi.fn(),apply:vi.fn()};
 }
 
 afterEach(/** 恢复网络接口。 */ () => vi.unstubAllGlobals());
@@ -37,7 +37,7 @@ it("新文件不能沿用上次授权，上传后不会自动提交混音", /** 
     expect.objectContaining({body:expect.any(FormData),method:"POST"}));
   expect(props.apply).not.toHaveBeenCalled();
   fireEvent.click(screen.getByLabelText("说话时压低配乐"));
-  fireEvent.click(screen.getByText("生成新版本试听"));
+  fireEvent.click(screen.getByText("保存为新版本"));
   expect(props.apply).toHaveBeenCalledWith({denoise:false,normalize:false,volume:25,musicId:music.id,duck:true});
 });
 
@@ -45,10 +45,10 @@ it("配乐调为零移除背景轨，保留原声处理状态", /** 显式禁用
   const props = fixture();
   render(<StudioSoundPanel {...props} version={{...version,sound:{denoise:true,normalize:false,duck:true,musicId:music.id,volume:40}}}/>);
   expect(screen.getByLabelText("配乐音量")).toHaveValue("40");
-  expect(screen.getByText("生成新版本试听")).toBeDisabled();
+  expect(screen.getByText("保存为新版本")).toBeDisabled();
   fireEvent.change(screen.getByLabelText("配乐音量"),{target:{value:"0"}});
   expect(screen.getByText("新版本会移除配乐。")).toBeVisible();
-  fireEvent.click(screen.getByText("生成新版本试听"));
+  fireEvent.click(screen.getByText("保存为新版本"));
   expect(props.apply.mock.calls[0][0]).toEqual({denoise:true,normalize:false,duck:false,volume:0});
 });
 
@@ -58,5 +58,35 @@ it("无原声或配音的作品仍能配乐，不提供无效的前景声处理"
   fireEvent.change(screen.getByLabelText("配乐"),{target:{value:music.id}});
   expect(screen.queryByLabelText("说话时压低配乐")).toBeNull();
   expect(screen.getByLabelText("试听配乐原件")).toBeVisible();
-  expect(screen.getByText("生成新版本试听")).toBeEnabled();
+  expect(screen.getByText("保存为新版本")).toBeEnabled();
+});
+
+it("试听和保存分别提交，局部区间不允许越界或重叠", /** 选择授权配乐并修改时间。 */ () => {
+  const props = fixture();
+  const {rerender} = render(<StudioSoundPanel {...props}/>);
+  fireEvent.click(screen.getByLabelText("静音原片，保留独立配音"));
+  fireEvent.change(screen.getByLabelText("配乐"),{target:{value:music.id}});
+  fireEvent.click(screen.getByText("配乐区间、淡入淡出和局部音量"));
+  fireEvent.change(screen.getByLabelText("从成片第几秒开始"),{target:{value:"1.25"}});
+  fireEvent.change(screen.getByLabelText("原曲起播位置"),{target:{value:"1"}});
+  fireEvent.change(screen.getByLabelText("淡出时长"),{target:{value:"0.5"}});
+  fireEvent.click(screen.getByText("添加局部音量"));
+  fireEvent.change(screen.getByLabelText("第 1 段开始"),{target:{value:"0"}});
+  expect(screen.getByText("保存为新版本")).toBeDisabled();
+  fireEvent.change(screen.getByLabelText("第 1 段开始"),{target:{value:"1.25"}});
+  fireEvent.click(screen.getByText("制作试听 · 不保存版本"));
+  expect(props.apply).not.toHaveBeenCalled();
+  const sound = props.preview.mock.calls[0][0];
+  expect(sound).toEqual({muteOriginal:true,musicId:music.id,volume:25,duck:false,denoise:false,normalize:false,
+    startMs:1250,offsetMs:1000,fadeOutMs:500,levels:[{startMs:1250,endMs:3250,volume:12}]});
+  const mix = {version:2,sound,url:"/mixed"};
+  rerender(<StudioSoundPanel {...props} mix={mix}/>);
+  fireEvent.click(screen.getByText("混音试听"));
+  expect(props.compare).toHaveBeenCalledWith(true);
+  rerender(<StudioSoundPanel {...props} mix={mix} listening/>);
+  fireEvent.change(screen.getByLabelText("配乐音量"),{target:{value:"32"}});
+  expect(props.compare).toHaveBeenCalledWith(false);
+  expect(screen.queryByText("混音试听")).toBeNull();
+  fireEvent.click(screen.getByText("保存为新版本"));
+  expect(props.apply).toHaveBeenCalledWith({...sound,volume:32});
 });
