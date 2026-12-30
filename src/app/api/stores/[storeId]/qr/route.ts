@@ -1,11 +1,9 @@
-/** 门店级二维码与复制链接共用同一个 URL 解析规则。 */
-import { customerQrResponse } from "@/server/customer-qr";
-import { GET as share } from "../share/route";
+/** 线上门店二维码。仅访问真实开放入口，不创建访问记录。 */
+import { customerShareResponse } from "@/server/customer-qr";
+
 export const dynamic = "force-dynamic";
 
-export async function GET(request: Request, context: { params: Promise<{ storeId: string }> }) {
-  const response = await share(request, context);
-  if (!response.ok) return response;
-  const { url } = await response.json() as { url: string };
-  return customerQrResponse(url);
+/** 读取最新发布状态和顾客站点，为线上门店返回二维码。 */
+export async function GET(request: Request, { params }: { params: Promise<{ storeId: string }> }): Promise<Response> {
+  return customerShareResponse(request, await params, "qr");
 }
