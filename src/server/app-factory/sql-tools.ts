@@ -82,6 +82,7 @@ export async function sqlTools(ctx: TrialContext) {
   let metadata: z.infer<typeof finish> | undefined, question: string | undefined;
   let posted = false, verified = false, mobile = false, desktop = false, failures = 0;
   let lastIssue = "", postProblem = "";
+  let homeInteractive: boolean | undefined;
   const submittedPages = new Set<string>(), formTargets = new Set<string>(), linked = new Set<string>();
   const visited = new Set<string>();
   let pending: Promise<ToolReply> | undefined;
@@ -128,6 +129,8 @@ export async function sqlTools(ctx: TrialContext) {
       }
     }
     if (!input.form && ["/index.sql", "/"].includes(input.path)) {
+      // 首次进入空库就要有入口，避免通过手输深层路径造出记录后才出现操作按钮。
+      homeInteractive ??= page.forms.length > 0 || page.links.length > 0;
       if (input.mobile) {
         if (page.overflow) throw new Error("手机首页出现横向溢出，请精简布局。");
         mobile = true;
@@ -162,6 +165,7 @@ export async function sqlTools(ctx: TrialContext) {
     for (const path of params.remove ?? []) delete files[path];
     Object.assign(files, next);
     posted = verified = mobile = desktop = false;
+    homeInteractive = undefined;
     postProblem = "";
     submittedPages.clear(); formTargets.clear(); linked.clear(); visited.clear();
     if (params.run === false) return reply({ files: Object.keys(files), note: "已保存到工作区。项目写好后请打开 /index.sql。" });
@@ -196,6 +200,10 @@ export async function sqlTools(ctx: TrialContext) {
       /** 有提交页面时，至少需实际写入试验记录并读回，不能只查看空页面。 */
       ([path, sql]): boolean => !path.startsWith("sqlpage/") && /\b(?:insert\s+(?:or\s+\w+\s+)?into|update\s+\w+\s+set|delete\s+from)\b/i.test(sql),
     );
+    if ((writes || posted) && !homeInteractive) {
+      throw new Error("空库首页没有表单或链接。请在首页放置入口，并从首页核对。按钮组件需要两条语句：" +
+        "SELECT 'button' AS component; SELECT '登记' AS title, '/new.sql' AS link; 目标请改成已有表单页。");
+    }
     if ((writes || posted) && (!posted || !verified)) {
       throw new Error(posted ? "请调用 read_sample 指定表名，核实已写入至少一条有效试用记录。" : "请用 browser 提交表单，成功后用 read_sample 核对实际记录。");
     }
