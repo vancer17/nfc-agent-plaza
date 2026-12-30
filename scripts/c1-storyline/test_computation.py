@@ -68,6 +68,60 @@ print('本轮完成')
         with self.assertRaises(ValueError):
             read_output(b"\x00\xff\xff\xff\xff")
 
+    def test_version_directory(self) -> None:
+        """旧版正文仅在沙箱内按需读取，撤权的版本连目录和镜头编号也不可用。"""
+        from langchain_core.messages import AIMessage, ToolMessage
+        from langchain_core.outputs import ChatGeneration, ChatResult
+        from langchain_openai import ChatOpenAI
+
+        async def answer(llm: ChatOpenAI, messages: list[Any], **kwargs: Any) -> ChatResult:
+            """通过真实工具读取指定旧版，确保底稿、原预览和历史快照各自独立。"""
+            if isinstance(messages[-1], ToolMessage):
+                self.assertIn("旧版独有文案 v1-1", messages[-1].content)
+                response = AIMessage(content="已取回第一版。")
+            else:
+                content = messages[-1].content
+                self.assertIn("当前基础稿", content)
+                self.assertNotIn("旧版独有文案", content)
+                self.assertNotIn("未授权文案", content)
+                self.assertNotIn(str(Path.cwd()), content)
+                summary = json.loads(content)["作品版本"]
+                self.assertEqual(summary["目录（版号、时长毫秒、镜头数、字幕数）"], [[3, 1000, 1, 1], [1, 1000, 1, 1]])
+                code = """import json
+history = json.load(open('/input/versions.json'))
+assert '第2版' not in history
+draft = json.load(open('/input/draft.json'))
+assert draft['revision'] == 0 and draft['subtitles'][0]['text'] == '当前基础稿'
+print(history['第1版']['字幕'][0][0], history['第1版']['镜头'][0][0])
+"""
+                name = next(t["function"]["name"] for t in kwargs["tools"] if t["function"]["name"].endswith("compute_python"))
+                response = AIMessage(content="", tool_calls=[{"name": name, "id": "read", "args": {"code": code}}])
+            return ChatResult(generations=[ChatGeneration(message=response)])
+
+        with (workspace() as cfg, patch.object(ChatOpenAI, "_should_stream", return_value=False),
+              patch.object(ChatOpenAI, "_agenerate", answer)):
+            from studio import create
+
+            for model in (cfg.llm, cfg.vlm):
+                model.api_key, model.model, model.base_url = "unused", "offline", "http://127.0.0.1:9"
+            files = []
+            for i, text in enumerate(("旧版独有文案", "未授权文案", "当前基础稿"), 1):
+                folder = Path.cwd() / str(i)
+                folder.mkdir()
+                window = {"start": 0, "end": 1000, "duration": 1000}
+                tracks = {
+                    "video": [{"assetId": "missing" if i == 2 else "sample",
+                               "source_window": window, "timeline_window": window}],
+                    "subtitles": [{"text": text, "timeline_window": window}],
+                }
+                (folder / "snapshot.json").write_text(json.dumps({"tracks": tracks}))
+                files.append({"version": i, "dir": str(folder)})
+            job = {"assets": [{"id": "sample", "path": str(SAMPLE), "name": "短片"}],
+                   "baseVersion": 3, "baseDir": files[2]["dir"], "versionRefs": files[:2],
+                   "prompt": "先找一下第一版的字幕和镜头。"}
+            result, snapshot, video = asyncio.run(create(cfg, job, stage_files(job, Path.cwd())))
+            self.assertEqual((result["reply"], snapshot, video), ("已取回第一版。", None, None))
+
     def test_conversation(self) -> None:
         """首轮无素材交付长脚本。只读任务的回看选择正确版本，不因调过工具而催导出。"""
         from langchain_core.messages import AIMessage, ToolMessage
