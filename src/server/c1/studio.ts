@@ -157,6 +157,13 @@ function update(db: DatabaseSync, scope: Scope, action: StudioAction, sources: S
   if (action.publish && (!action.previewVersion || !action.readOnly || action.assetIds.length || action.reference))
     throw new RequestError(422, "发布准备只使用指定版本的成片。");
   if (action.previewVersion !== undefined) checkedVersion(db, session.id, action.previewVersion);
+  if (action.transcriptVersion !== undefined) {
+    if (action.onlySelected || action.sound || action.speech || action.publish || action.resumeAssetId ||
+      action.transcriptVersion !== action.previewVersion ||
+      (!action.readOnly && action.previewVersion !== session.base) ||
+      !timedLines(db,session.id,action.transcriptVersion).length)
+      throw new RequestError(422, "请重新选择当前预览版的口播稿。");
+  }
   if (action.sound) {
     if (action.speech || action.publish || !action.previewVersion || action.previewVersion !== session.base ||
       action.readOnly || action.assetIds.length || action.reference)
@@ -226,7 +233,7 @@ function details(db: DatabaseSync, scope: Scope): StudioSession {
     }
     turns.push({ recovery, publication:extras.publication, speech:input.speech?.action, publish:input.publish, requestId: row.request, prompt: input.prompt, reply: row.reply, createdAt: row.created,
       status: quote ? "confirming" : row.status, quote, version: row.version, baseVersion: input.baseVersion,
-      onlySelected: input.onlySelected, reference: input.reference, assetIds: input.assetIds, previewVersion: input.previewVersion, readOnly: input.readOnly });
+      onlySelected: input.onlySelected, transcriptVersion:input.transcriptVersion, reference: input.reference, assetIds: input.assetIds, previewVersion: input.previewVersion, readOnly: input.readOnly });
     const result = renderInfo(row);
     if (!result || !row.version) continue;
     const params = new URLSearchParams({ cardId: scope.card, sessionId: session.id, version: String(row.version) });

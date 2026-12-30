@@ -156,6 +156,24 @@ export function revisionContext(db: DatabaseSync, job: Job): {
   return { base, preview, previous, reference, generated };
 }
 
+/** 供通用计算使用的成片时间线。只在用户本轮带入口播稿时读取本地识别内容。 */
+export function previewMaterials(db:DatabaseSync, job:Job) {
+  const input = turnInput(job);
+  const version = input.previewVersion;
+  if (!version || input.onlySelected || input.speech || input.sound) return;
+  const row = db.prepare("SELECT * FROM c1_turns WHERE session=? AND version=? AND status='completed'")
+    .get(job.session,version) as unknown as TurnRow | undefined;
+  const info = row && renderInfo(row);
+  if (!info) throw new Error("预览版本不可用");
+  const timeline = {clips:info.clips, subtitles:info.subtitles, effects:info.effects};
+  if (!input.transcriptVersion) return {timeline};
+  if (input.transcriptVersion !== version || input.publish || input.resumeAssetId ||
+    (!input.readOnly && input.baseVersion !== version)) throw new Error("口播稿版本不匹配");
+  const transcript = timedLines(db,job.session,version);
+  if (!transcript.length) throw new Error("本版口播稿不可用");
+  return {timeline,transcript};
+}
+
 /** 独立进程对照门店当前的出片授权重新解析素材角色，不信任浏览器传入的图层类型。 */
 function authorizedPhoto(shops: DatabaseSync, job: Job, id: string) {
   return shops.prepare(`SELECT p.value->>'$.caption' AS name,

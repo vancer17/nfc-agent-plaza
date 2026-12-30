@@ -217,6 +217,13 @@ async def server_for(cfg: Settings, job: Data | None = None, sources: Sources | 
     files = {name: Path(cfg.project.media_dir) / name for name in sources or {}}
     if job and job.get("preview"):
         files["preview.mp4"] = Path(job["preview"]["path"])
+    for name, data in (job or {}).get("documents", {}).items():
+        if name not in {"timeline.json", "versions.json", "transcript.json"}:
+            raise ValueError("未知的工作资料")
+        path = Path(cfg.project.media_dir).parent / name
+        with path.open("x", encoding="utf-8") as output:
+            json.dump(data, output, ensure_ascii=False, allow_nan=False)
+        files[name] = path
     for index, music in enumerate((job or {}).get("music") or [], 1):
         files[f"m{index}.m4a"] = Path(music["path"])
     register_compute(server, files)
@@ -345,6 +352,24 @@ def source_reference(reference: Data, store: StudioStore) -> Data:
     return part
 
 
+def documents_for(job: Data, store: StudioStore) -> Data:
+    """复用授权版本的镜头索引、字幕和本轮附上的转写。工作快照、任务与本机路径均不进入计算沙箱。"""
+    files: Data = {}
+    preview = job.get("preview") or {}
+    if preview.get("timeline"):
+        timeline = preview["timeline"]
+        files["timeline.json"] = {
+            "version": preview["version"], "durationMs": preview["durationMs"],
+            "clips": [source_reference(clip, store) for clip in timeline["clips"]],
+            "subtitles": timeline["subtitles"], "effects": timeline.get("effects") or [],
+        }
+    if preview.get("transcript"):
+        files["transcript.json"] = {"version": preview["version"], "lines": preview["transcript"]}
+    if store.context:
+        files["versions.json"] = store.context
+    return files
+
+
 def messages_for(job: Data, sources: Sources, store: StudioStore) -> list[BaseMessage]:
     """只传本轮可用的交付方式。历史选区随原问题提供，不能扩大本轮授权。"""
     instruction = (
@@ -397,6 +422,9 @@ def messages_for(job: Data, sources: Sources, store: StudioStore) -> list[BaseMe
         "本轮已生成需入片的素材 id": store.approved_id,
         "本轮已生成的内容": (job.get("approved") or {}).get("description"),
         "续改基础版": job.get("baseVersion"), "旧稿": store.context, "原剪辑设置": store.snapshot.get("style"),
+        "本轮可用的只读资料（用 compute_python 读取，时间单位毫秒）": [
+            "/input/" + name for name in job.get("documents", {})
+        ],
         "预览成片": "/input/preview.mp4" if job.get("preview") else None,
         "预览时长毫秒": (job.get("preview") or {}).get("durationMs"),
         "当前预览版": (job.get("preview") or {}).get("version"), "引用": part, "本次要求": job["prompt"],
@@ -504,6 +532,7 @@ async def render_pending(messages: list[BaseMessage], store: StudioStore, contex
 async def create(cfg: Settings, job: Data, sources: Sources) -> tuple[Data, Data | None, Path | None]:
     """运行单轮原生 Agent。服务端取消或关闭任务时由父进程终止整个独立进程组。"""
     store = StudioStore(cfg.project.outputs_dir, SESSION, job, sources)
+    job = {**job, "documents": documents_for(job, store)}
     async with private_server(cfg, job, sources):
         agent, context = await connect(cfg, store)
         result = await agent.ainvoke({"messages": messages_for(job, sources, store)}, context=context,

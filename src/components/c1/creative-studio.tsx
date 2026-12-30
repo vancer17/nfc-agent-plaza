@@ -77,6 +77,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   const [panel, setPanel] = useState<"open" | "closed" | "auto">("auto");
   const [history, setHistory] = useState(false);
   const [watch, setWatch] = useState<{version: number; atMs?: number}>();
+  const [transcript, setTranscript] = useState<number>();
   const [quotation, setQuotation] = useState<StudioReference>();
   const composer = useRef<HTMLTextAreaElement>(null);
   const [zoom, setZoom] = useState(false);
@@ -97,6 +98,8 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   const version = session?.versions.find(/** 恢复上次继续创作的版本。 */ item => item.version === chosenVersion) ?? newest;
   const publication = session?.versions.find(/** 新稿抵达不会改变已打开的发布目标。 */ item => item.version === publishing?.version);
   const reference = !onlySelected && version && quotation?.version === version.version ? quotation : undefined;
+  const canAttach = !onlySelected && version && !version.subtitles.length && !!version.transcript?.length;
+  const transcriptVersion = canAttach && transcript === version.version ? transcript : undefined;
   const effect = reference && effectLabel(version, reference.id);
   const different = !!version && version.version !== session?.baseVersion;
   const locked = !!pending || sending;
@@ -137,6 +140,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   function view(number: number, atMs?: number): void {
     setTool(undefined);
     setWatch({version: number, atMs});
+    setTranscript(undefined);
     setPreview(null);
     setQuotation(undefined);
     setZoom(false);
@@ -256,7 +260,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   /** 提交后清除本轮附件，历史素材由会话保留。 */
   async function send(): Promise<void> {
     if (!canSend) return;
-    if (await submit({action: "create", prompt: prompt.trim(), assetIds: selected, reference,
+    if (await submit({action: "create", prompt: prompt.trim(), assetIds: selected, reference, transcriptVersion,
       readOnly: readOnly || undefined, onlySelected: onlySelected || undefined,
       previewVersion: onlySelected ? undefined : version?.version, baseVersion: session?.baseVersion ?? null})) {
       setPrompt("");
@@ -264,6 +268,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
       setOnlySelected(false);
       setError("");
       setSelected([]);
+      setTranscript(undefined);
       if (!readOnly) setWatch(/** 提交时若已切到另一版，保留该选择。 */ current => current === watch ? undefined : current);
       setQuotation(undefined);
       setPreview(null);
@@ -385,6 +390,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
             <div key={turn.requestId} className={s.turn}>
               <p className={s.ask}>
                 {turn.readOnly && <small>{turn.previewVersion ? "只讨论 · 第 " + turn.previewVersion + " 版" : "只讨论"}</small>}
+                {turn.transcriptVersion && <small>第 {turn.transcriptVersion} 版口播稿</small>}
                 {turn.onlySelected && <small>仅本轮素材</small>}
                 {turn.assetIds.length > 0 && <small>{turn.assetIds.map(/** 与助手收到的顺序保持一致。 */ id =>
                   byId.get(id)?.name ?? "已移除的素材").join(" · ")}</small>}
@@ -434,9 +440,12 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
                 suggest(version && !onlySelected ? "看看这版哪里可以改进，先别剪。" : "看看选中的素材，给我一些改进建议，先别剪。")}>只点评</button>}
             </div>}
             <div className={s.box}>
-            {(attachments.length > 0 || reference || readOnly) && <div className={s.chips}>
+            {(attachments.length > 0 || reference || readOnly || transcriptVersion) && <div className={s.chips}>
               {readOnly && <button aria-label="取消只讨论" disabled={sending}
                 onClick={/** 保留用户已经编辑过的指令。 */ () => setReadOnly(false)}>只讨论，不改片<X/></button>}
+              {transcriptVersion && <button aria-label="移除口播稿" disabled={sending}
+                onClick={/** 取消本轮对转写内容的使用。 */ () => setTranscript(undefined)}>
+                <AudioLines/><span>发送第 {transcriptVersion} 版口播稿给模型</span><X/></button>}
               {reference && <button aria-label="清除片段引用" disabled={sending}
                 onClick={/** 重新针对整片提出要求。 */ () => setQuotation(undefined)}>
                 <Film/><span>{referenceName(reference, session?.versions ?? [])}</span><X/>
@@ -447,6 +456,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
               {attachments.length > 0 && !!session?.assets.length && <button aria-pressed={onlySelected} disabled={sending}
                 onClick={/** 只用本轮附件时清除对历史成片的片段引用。 */ () => {
                   setOnlySelected(!onlySelected);
+                  setTranscript(undefined);
                   setQuotation(undefined);
                 }}>{onlySelected && <Check/>}只用所选</button>}
             </div>}
@@ -455,6 +465,11 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
               onChange={/** 保留尚未提交的想法。 */ event => setPrompt(event.target.value)}/>
             <div className={s.actions}>
               <button disabled={uploading || sending} onClick={choose} aria-label="添加本地照片或视频" title="添加本地照片或视频"><Plus/></button>
+              {canAttach && !transcriptVersion && <button className={s.attach} disabled={sending}
+                onClick={/** 只在这一次发送中带入正在看的那一版。 */ () => {
+                  setTranscript(version.version);
+                  composer.current?.focus({preventScroll:true});
+                }}>附口播稿</button>}
               {uploading ? <span>正在导入…</span> : onlySelected ? <span>仅本轮素材</span>
                 : !version ? <span>已选 {selected.length} 份素材</span>
                 : readOnly ? <span>讨论第 {version.version} 版</span>

@@ -52,7 +52,7 @@ def isolated_command(files: dict[str, Path]) -> list[str]:
                  "/etc/ld.so.cache", "/var/cache/fontconfig"):
         args.extend(["--ro-bind", path, path])
     for name, file in files.items():
-        if (not re.fullmatch(r"(?:m[0-9]+[.][a-z0-9]+|preview[.]mp4)", name)
+        if (not re.fullmatch(r"(?:m[0-9]+[.][a-z0-9]+|preview[.]mp4|(?:timeline|transcript|versions)[.]json)", name)
                 or not file.is_absolute() or file.is_symlink() or not file.is_file()):
             raise ValueError("输入不可用")
         args.extend(["--ro-bind", str(file), "/input/" + name])
