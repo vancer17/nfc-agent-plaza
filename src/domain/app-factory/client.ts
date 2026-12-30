@@ -1,6 +1,5 @@
 /** 工厂浏览器端请求。只传递工作台资源标识和意图，不携带任何上游服务凭据。 */
-import { createAnonymousId } from "@/lib/anonymous-id";
-import type { FactoryApp, FactoryOperation, FactoryRow, FactorySpec } from "./model";
+import type { FactoryApp, FactoryOperation, FactoryRow, FactorySpec, FactorySummary } from "./model";
 
 /** 以所在页面的门店范围发起请求。所有门店只允许访问目录。 */
 export function factoryApi(shopId: string | null) {
@@ -24,7 +23,7 @@ export function factoryApi(shopId: string | null) {
   }
   return {
     /** 当前门店范围的应用目录。 */
-    list(): Promise<FactoryApp[]> { return call({}); },
+    list(): Promise<FactorySummary[]> { return call({}); },
     /** 按应用刷新任务或版本状态。 */
     get(id: string): Promise<FactoryApp> { return call({ id }); },
     /** 首次需求识别，不自动写入应用或客资。 */
@@ -35,8 +34,8 @@ export function factoryApi(shopId: string | null) {
       return call({}, form);
     },
     /** 商户核对后创建草稿，服务端生成应用编号。 */
-    create(spec: FactorySpec, prompt: string): Promise<FactoryApp> {
-      return call({}, { action: "create", spec, prompt, requestId: createAnonymousId() });
+    create(spec: FactorySpec, prompt: string, requestId: string): Promise<FactoryApp> {
+      return call({}, { action: "create", spec, prompt, requestId });
     },
     /** 每次修改均携带当前读到的版本号，防止另一个标签页覆盖。 */
     run(app: FactoryApp, action: FactoryOperation, prompt?: string): Promise<FactoryApp> {

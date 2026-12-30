@@ -75,7 +75,9 @@ async function dispatch(request: Request): Promise<unknown> {
     if (!reading || !id) throw new RequestError(400, "请从当前应用打开记录。");
     const space = z.enum(["draft", "live"]).parse(params.get("space"));
     const page = z.coerce.number().int().positive().max(100_000).parse(params.get("page"));
-    return pageRows(scope, id, space === "live", page, request.signal);
+    const result = await pageRows(scope, id, space === "live", page, request.signal);
+    if (resolveMerchantContext(request).owner !== owner) throw new RequestError(403, "登录状态已变化。");
+    return result;
   }
   if (reading) return id ? expose(getApp(scope, id)) : listApps(owner, scope.shopId);
   const type = request.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
@@ -86,6 +88,8 @@ async function dispatch(request: Request): Promise<unknown> {
   try { input = JSON.parse(body.toString("utf8")); }
   catch { throw new RequestError(400, "表单格式错误。"); }
   const data = command.parse(input);
+  // 接收请求体期间可能已注销或撤销登录，写入与异步任务受理前必须重新验证。
+  if (resolveMerchantContext(request).owner !== owner) throw new RequestError(403, "登录状态已变化。");
   if (data.action === "create") {
     if (id) throw new RequestError(400, "新应用无需指定已有应用。");
     return createApp(scope, data.spec, data.prompt, data.requestId);

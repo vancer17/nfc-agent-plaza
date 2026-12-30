@@ -28,7 +28,7 @@ export async function pageRows(scope: Scope, id: string, live: boolean, page: nu
   const { rows, total } = await storage.list(table, page);
   const latest = getApp(scope, id);
   binding(latest, live);
-  if (latest.revision !== app.revision) throw new RequestError(409, "版本已更新，请重新打开列表。");
+  if (live ? latest.data.liveSince !== app.data.liveSince : latest.revision !== app.revision) throw new RequestError(409, "版本已更新，请重新打开列表。");
   return { rows: rows.map(/** 屏蔽回退遗留列。 */ (row): FactoryRow => visibleRow(spec, row)), total };
 }
 

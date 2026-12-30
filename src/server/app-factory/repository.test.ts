@@ -64,3 +64,17 @@ it("被回收的租约不能提交发布，未成功的草稿也不能跳过核�
   expect(current.data.task?.error).toContain("中断");
   expect(() => runAction(scope, app.id, current.revision, "publish")).toThrow(/重试/);
 });
+
+it("门店转属停止旧任务，同一经营者的其他门店仍能领取", /** 收回过期访问权和占用的执行槽。 */ (): void => {
+  const first = createApp(scope, templates.laundry, "", randomUUID());
+  const running = claim();
+  if (!running) throw new Error("未领取");
+  const second = createShop(scope.owner, { name: "第二家店", category: "other" });
+  const next = createApp({ ...scope, shopId: second.merchant.id }, templates.book, "", randomUUID());
+  withShopDb(/** 只修改独立测试库内的门店归属。 */ db =>
+    db.prepare("UPDATE shops SET owner=? WHERE id=?").run("new-owner", scope.shopId));
+  expect(renew(running)).toBe(false);
+  expect(claim()?.app.id).toBe(next.id);
+  expect(finish(running)).toBe(false);
+  expect(() => getApp(scope, first.id)).toThrow(/找不到/);
+});

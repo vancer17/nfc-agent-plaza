@@ -122,7 +122,8 @@ it("检查失败阻止发布，只有修复回执与再次确认后才切换真�
   }, 10000);
 
 it("切到所有门店清空单店需求，只提供目录和返回单店入口", /** 跨店视图不可直接开通或写入。 */ async (): Promise<void> => {
-  const api = respond([draft]);
+  const api = respond([{ id: draft.id, shopId: draft.shopId, shopName: draft.shopName, title: draft.spec.title,
+    active: false, version: 0, changed: true, stage: null }]);
   const view = render(<FactoryWorkspace {...shop} />);
   fireEvent.change(screen.getByLabelText("描述门店应用需求"), {target:{value:"门店需求"}});
   view.rerender(<FactoryWorkspace {...shop} shopId={null} shopName="所有门店" />);
@@ -132,4 +133,18 @@ it("切到所有门店清空单店需求，只提供目录和返回单店入口"
   expect(api.mock.calls[0][0]).toContain("scope=all");
   view.rerender(<FactoryWorkspace {...shop} />);
   expect(screen.getByLabelText("描述门店应用需求")).toHaveValue("");
+});
+
+it("同一次字段确认在响应丢失后重试不会重复创建", /** 检查真实客户端的请求标识。 */ async (): Promise<void> => {
+  const api = respond(Response.json({error:"响应未收到"}, { status:502 }), draft, page);
+  render(<FactoryWorkspace {...shop} />);
+  click(/拍单据做工单/);
+  click("生成应用");
+  await screen.findByText("响应未收到");
+  click("生成应用");
+  await screen.findByText(/藏青风衣/);
+  const first = JSON.parse(String(api.mock.calls[0][1].body));
+  const next = JSON.parse(String(api.mock.calls[1][1].body));
+  expect(next.requestId).toBe(first.requestId);
+  expect(next.requestId).toBeTruthy();
 });

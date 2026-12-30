@@ -5,7 +5,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
-import { factorySpecSchema, type FactoryApp, type FactoryRow, type FactorySpec } from "@/domain/app-factory/model";
+import { factorySpecSchema, type FactoryApp, type FactoryRow, type FactorySpec, type FactorySummary } from "@/domain/app-factory/model";
 import { RequestError } from "@/server/request";
 import { transaction, withShopDb } from "@/server/shops/database";
 import { factoryTableSchema } from "./baserow";
@@ -21,7 +21,8 @@ const documentSchema = z.object({
   spec: factorySpecSchema, undo: factorySpecSchema.nullable(),
   draft: factoryTableSchema.nullable(), production: factoryTableSchema.nullable(),
   live: factorySpecSchema.nullable(), previous: factorySpecSchema.nullable(),
-  version: z.int().nonnegative(), active: z.boolean(),
+  // 正式入口最近一次变化时的修订号。编辑和检查草稿不使现用工单过期。
+  liveSince: z.int().nonnegative(), version: z.int().nonnegative(), active: z.boolean(),
   history: z.array(z.object({ role: z.enum(["user", "assistant"]), text: z.string() })),
   check: z.object({ passed: z.boolean(), items: z.array(z.object({
     label: z.string(), detail: z.string(), ok: z.boolean(),
@@ -69,6 +70,11 @@ const query = `SELECT a.*, json_extract(s.config,'$.merchant.name') shop_name FR
 function read(row?: Record<string, SQLOutputValue>): AppRecord {
   if (!row) throw new RequestError(404, "找不到当前门店的应用。");
   const data = documentSchema.parse(JSON.parse(String(row.document)));
+  const prefix = "af_" + String(row.id).replaceAll("-", "");
+  if ((data.draft && data.draft.name !== prefix + "_draft") ||
+    (data.production && data.production.name !== prefix + "_live")) {
+    throw new RequestError(409, "应用与数据表绑定不一致，请联系管理员核对。");
+  }
   if (data.task && row.state === "running" && Number(row.lease_until) <= Date.now()) {
     data.task.error = "执行已中断。请核对草稿并重试。";
   }
@@ -91,11 +97,16 @@ export function expose(app: AppRecord): FactoryApp {
 }
 
 /** 列表不携带工作区绑定或工具令牌。 */
-export function listApps(owner: string, shopId: string | null): FactoryApp[] {
-  return ready(/** 所有门店仍限定登录主体。 */ (db): FactoryApp[] => {
+export function listApps(owner: string, shopId: string | null): FactorySummary[] {
+  return ready(/** 所有门店仍限定登录主体。 */ (db): FactorySummary[] => {
     const rows = db.prepare(query + " WHERE a.owner=? AND (? IS NULL OR a.shop_id=?) ORDER BY updated_at DESC")
       .all(owner, shopId, shopId);
-    return rows.map(/** 一条目录快照。 */ (row): FactoryApp => expose(read(row)));
+    return rows.map(/** 显式选择元数据，禁止通过全店视图传输应用详情。 */ (row): FactorySummary => {
+      const { id, shopId, shopName, live, active, version, changed, spec, task } = expose(read(row));
+      const title = (active && live ? live : spec).title;
+      return { id, shopId, shopName, title, active, version, changed,
+        stage: task?.error ? "任务未完成" : task?.stage ?? null };
+    });
   });
 }
 
@@ -106,7 +117,7 @@ export function getApp(scope: Scope, id: string): AppRecord {
 
 /** 新建与入队原子完成。重放相同提交时返回已有应用。 */
 export function createApp(scope: Scope, spec: FactorySpec, prompt: string, requestId: string): FactoryApp {
-  const data = documentSchema.parse({ spec, undo: null, draft: null, production: null, version: 0, active: false,
+  const data = documentSchema.parse({ spec, undo: null, draft: null, production: null, liveSince: 0, version: 0, active: false,
     live: null, previous: null, history: [{ role: "user", text: prompt || "创建" + spec.title }], check: null, task: newTask("create") });
   return ready(/** 验证商户仍拥有这家店后才能受理。 */ (db): FactoryApp =>
     transaction(db, /** 一次提交只生成一个应用。 */ (): FactoryApp => {
@@ -153,7 +164,9 @@ export async function writeRow(scope: Scope, id: string, revision: number, live:
   const app = ready(/** 先固定目标版本，在事务外访问业务表。 */ (db): AppRecord =>
     transaction(db, /** 同一应用写入互斥，正式版仍可与新草稿并行使用。 */ (): AppRecord => {
       const current = select(db, scope, id), task = current.data.task;
-      if (current.revision !== revision) throw new RequestError(409, "应用已经更新，请重新打开记录。");
+      if (revision > current.revision || (live ? revision < current.data.liveSince : revision !== current.revision)) {
+        throw new RequestError(409, "应用已经更新，请重新打开记录。");
+      }
       if (task && !task.error && (!live || task.action === "publish")) throw new RequestError(409, "正在处理当前版本，请稍后再保存。");
       const now = Date.now();
       const claimed = db.prepare("UPDATE factory_apps SET write_id=?,write_until=? WHERE id=? AND write_until<=?")
@@ -175,6 +188,11 @@ export function claim(): Assignment | null {
     const now = Date.now();
     if (!db.prepare("SELECT 1 FROM factory_apps WHERE state='queued' OR (state='running' AND lease_until<=?) LIMIT 1").get(now)) return null;
     return transaction(db, /** 按经营者限流和全局槽位在同一事务领取。 */ (): Assignment | null => {
+      // 已经转属的记录不能再经原经营者查询，先回收它们的执行槽，避免跨店阻塞。
+      db.prepare(`UPDATE factory_apps SET state='idle',lease_until=0,revision=revision+1,
+        document=json_set(document,'$.task.error','门店归属已变化，本次任务已停止。')
+        WHERE state IN ('running','queued') AND NOT EXISTS (
+          SELECT 1 FROM shops s WHERE s.id=factory_apps.shop_id AND s.owner=factory_apps.owner)`).run();
       const expired = db.prepare(query + " WHERE a.state='running' AND a.lease_until<=?").all(now);
       for (const row of expired) persist(db, read(row));
       if (Number(db.prepare("SELECT count(*) n FROM factory_apps WHERE state='running'").get()?.n) >= 2) return null;

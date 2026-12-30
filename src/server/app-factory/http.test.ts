@@ -55,7 +55,12 @@ it("按工作台会话验证单店、只读目录、创建幂等和退出后的�
       const apps = await (await GET(new Request(host + "scope=all", { headers }))).json();
       expect(apps).toHaveLength(1);
       expect(apps[0]).not.toHaveProperty("production");
+      expect(apps[0]).not.toHaveProperty("history");
+      expect(apps[0]).not.toHaveProperty("spec");
+      // 在读取正文的异步边界注销，旧会话不能借助迟到的正文再受理一个任务。
+      const late = submit(query, { ...create, requestId: randomUUID() });
       logout(headers);
+      expect((await late).status).toBe(401);
       expect((await GET(new Request(path, { headers }))).status).toBe(401);
     } finally {
       vi.unstubAllEnvs();

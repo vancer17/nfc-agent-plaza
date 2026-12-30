@@ -10,7 +10,7 @@ import { ArrowLeft, Blocks, ChevronRight, FolderOpen, LoaderCircle, Plus, Refres
 import { ShopScopeSelect } from "@/components/merchant-dashboard/shop-scope-select";
 import { factoryApi } from "@/domain/app-factory/client";
 import { factoryPath } from "@/domain/agent-catalog";
-import type { FactoryApp } from "@/domain/app-factory/model";
+import type { FactoryApp, FactorySummary } from "@/domain/app-factory/model";
 import type { FactoryClient } from "./input";
 import { Start } from "./start";
 import { Studio } from "./studio";
@@ -112,7 +112,7 @@ type LibraryProps = {
 
 /** 显示真实版本和任务状态，跨店入口只切换门店。 */
 function Library({ shopName, api, all, open, start }: LibraryProps): ReactElement {
-  const [apps, setApps] = useState<FactoryApp[] | null>(null);
+  const [apps, setApps] = useState<FactorySummary[] | null>(null);
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
   const [selection, setSelection] = useState<{id:string; live:boolean}>();
@@ -161,14 +161,14 @@ function Library({ shopName, api, all, open, start }: LibraryProps): ReactElemen
           <div key={app.id} className={s.item + " " + s.wrap}>
             <span className={s.avatar}><Blocks size={16} /></span>
             <div className={s.grow}>
-              <strong>{app.active && app.live ? app.live.title : app.spec.title}</strong>
+              <strong>{app.title}</strong>
               <p className={s.tiny}>{app.shopName} · {app.version ? "v" + app.version + (app.active ? " 已启用" : " 已停用") : "未发布"}</p>
-              {app.task && <p className={s.tiny}>{app.task.error ? "任务未完成" : app.task.stage}</p>}
+              {app.stage && <p className={s.tiny}>{app.stage}</p>}
             </div>
             {all ? <Link className={s.switchShop} href={factoryPath + "?" + new URLSearchParams({ shop: app.shopId })}>
               切到单店<ChevronRight size={16} /></Link> : <div className={s.actions}>
               <button type="button" className={s.out} onClick={/** 使用目录所选应用的当前草稿。 */ (): void => setSelection({id:app.id, live:false})}>
-                {app.task ? "查看任务" : app.changed || !app.active ? "继续搭建" : "编辑草稿"}
+                {app.stage ? "查看任务" : app.changed || !app.active ? "继续搭建" : "编辑草稿"}
               </button>
               {app.active && <button type="button" className={s.primary} onClick={/** 正式应用独立于当前草稿。 */ (): void => setSelection({id:app.id, live:true})}>
                 打开应用<ChevronRight size={16} /></button>}
