@@ -14,5 +14,10 @@ export async function register(): Promise<void> {
     startCutoutWorker();
     const { startB2Worker } = await import("./server/b2/worker");
     startB2Worker();
+    const { factoryConfigured } = await import("./config/factory-baserow");
+    if (factoryConfigured()) {
+      const { startFactoryWorker } = await import("./server/app-factory/worker");
+      startFactoryWorker();
+    }
   }
 }
