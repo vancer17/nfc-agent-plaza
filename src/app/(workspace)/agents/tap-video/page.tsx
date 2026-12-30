@@ -9,10 +9,10 @@ import { ShopAppDirectory } from "@/components/shops/app-directory";
 export const metadata: Metadata = { title: "碰卡出片 · AI 超市" };
 export const dynamic = "force-dynamic";
 
-/** 从公开目录选择点位，直达链接也只允许进入已开通应用的门店。 */
+/** 从当前可用目录选择点位，经营范围还须由服务端确认属于当前账号的已开通门店。 */
 export default async function A2ExperiencePage({ searchParams }: { searchParams: Promise<WorkspaceQuery> }) {
-  const { card, job, shop, overviewHref, shops } = await readWorkspaceEntry("a2", await searchParams);
-  if (card === undefined) return <ShopAppDirectory app="a2" shops={shops} workspaceEntry={{ shop }} />;
+  const { card, job, shop, overviewHref, shops, contentScope } = await readWorkspaceEntry("a2", await searchParams);
+  if (card === undefined) return <ShopAppDirectory app="a2" shops={shops} workspaceEntry={{ shop, contentScope }} />;
 
   const code = card.toUpperCase();
   const points = shops.flatMap(shop => shop.cards.map(point => ({
@@ -23,7 +23,8 @@ export default async function A2ExperiencePage({ searchParams }: { searchParams:
 
   return (
     <AgentExperienceLayout title="碰卡出片" selected={selected} points={points} overviewHref={overviewHref}>
-      <VideoStudio surface="workspace" cardId={selected.cardId} merchantName={selected.shopName} merchantId={selected.merchantId} initialJobId={job} returnShop={shop} />
+      <VideoStudio surface="workspace" contentScope={contentScope} cardId={selected.cardId} merchantName={selected.shopName}
+        merchantId={selected.merchantId} initialJobId={job} returnShop={shop} />
     </AgentExperienceLayout>
   );
 }

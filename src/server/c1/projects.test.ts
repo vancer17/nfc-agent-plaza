@@ -1,15 +1,18 @@
+/** 在隔离门店和私有素材库中验证 C1 工程与真实出片的访问范围。 */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import type { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ShopConfig } from "@/domain/shops";
 import { createShop, saveShop } from "@/server/shops/store";
-import { saveRecord, insertAsset } from "@/server/a2/library";
+import { saveRecord, insertAsset, mediaPath } from "@/server/a2/library";
 import { getGeneration, withGenerationLibrary } from "@/server/a2/generation-store";
 import { GET as index } from "@/app/api/a2/projects/route";
 import { GET as detail } from "@/app/api/a2/projects/[id]/route";
 import { identity } from "@/server/a2/http";
-import { listProjects, projectContext } from "./projects";
+import { listProjects, listStudioSources, projectContext } from "./projects";
+import { getShopStorefrontEntry } from "@/server/shops/customer-entry";
 import { reviewReady } from "../../../test/fixtures/review";
 
 let dir: string, shop: ShopConfig, other: ShopConfig;
@@ -33,6 +36,44 @@ function source(id: string, owner: string, card: string, workId: string, status 
     VALUES(?,?,?,?,?,'{}',?,'{}','2026-01-01','2026-01-01')`).run(id, owner, card, workId, id, status));
 }
 describe("C1 工程入口", () => {
+  it("按同店历史点位列出可读原片，跳过近期失败记录、衍生片、重复任务和其他会话", /** 直接使用素材数据库与媒体文件。 */ (): void => {
+    const card = shop.cards[0].cardId;
+    const online = getShopStorefrontEntry(shop.merchant.id)!.card.cardId;
+    for (const id of ["gen_old", "gen_new", "gen_other", "gen_missing", "gen_foreign", "export_copy"]) {
+      insertAsset(id === "gen_foreign" ? "guest" : "first", {
+        id, name: id, kind: "video", frames: 120, width: 90, height: 160, bytes: 4,
+      });
+      if (id !== "gen_missing") writeFileSync(mediaPath(id, "video"), Buffer.from("film"));
+    }
+    withGenerationLibrary(/** 覆盖旧工程移除后仍存留的生成任务。 */ (db: DatabaseSync): void => {
+      const insert = db.prepare(`INSERT INTO a2_generations(id,owner,card,work,asset,request_key,payload,status,progress,created,updated)
+        VALUES(?, ?, ?, 'archived-work', json_object('id', ?), ?, '{}', ?, '{}', ?, '2026-01-01')`);
+      /** 任务资料保存原始素材编号，工程里的镜头不作为来源。 */
+      function task(id: string, asset: string, date: string, point = card, owner = "first", status = "succeeded"): void {
+        insert.run(id, owner, point, asset, id, status, date);
+      }
+      task("old", "gen_old", "2026-01-01");
+      task("duplicate", "gen_new", "2026-01-02");
+      task("current", "gen_new", "2026-01-03", online);
+      task("other", "gen_other", "2026-01-04", other.cards[0].cardId);
+      task("missing", "gen_missing", "2026-01-04");
+      task("guest", "gen_foreign", "2026-01-04", card, "guest");
+      task("wrong-owner", "gen_foreign", "2026-01-05");
+      for (let i = 0; i < 61; i++) task("failed-" + i, "gen_old", "2026-01-06", card, "first", "failed");
+    });
+    expect(listStudioSources("first", card)).toMatchObject([
+      { asset: { id: "gen_new", url: "/api/a2/assets/gen_new" }, jobId: "current", createdAt: "2026-01-03" },
+      { asset: { id: "gen_old" }, jobId: "old", workId: "archived-work" },
+    ]);
+    expect(listStudioSources("first", online)).toEqual(listStudioSources("first", card));
+    expect(listStudioSources("first", other.cards[0].cardId)).toMatchObject([{ jobId: "other" }]);
+    expect(listStudioSources("guest", card)).toMatchObject([{ jobId: "guest" }]);
+    writeFileSync(mediaPath("gen_new", "video"), Buffer.alloc(0));
+    expect(listStudioSources("first", card)).toMatchObject([{ jobId: "old" }]);
+    saveShop("operator", shop.merchant.id, { ...shop, status: "paused" });
+    expect(() => listStudioSources("first", card)).toThrow(/未开放/);
+  });
+
   it("按设备、点位和真实归档关系定位作品，保留未迁移的作品与母版", () => {
     const film = save("first", shop), template = save("first", other, "template"), manual = save("first", shop);
     const stranger = save("second", shop);

@@ -2,6 +2,8 @@
 import Link from "next/link";
 import { ArrowUpRight, MapPin, ScanLine } from "lucide-react";
 import { workspaceAppHref } from "@/components/merchant-shell/navigation-items";
+import { videoHref } from "@/components/c1/navigation";
+import type { ContentScope } from "@/domain/a2/content-scope";
 import { SHOP_APPLICATIONS, type ShopApp, type ShopConfig } from "@/domain/shops";
 import { ShopCover } from "./store-gallery";
 import styles from "./app-directory.module.css";
@@ -14,13 +16,17 @@ const directory = {
 
 /** 每个点位都有独立的应用入口，单点位也显示其真实名称。 */
 export function ShopAppDirectory({ app, shops, workspaceEntry }: {
-  app: ShopApp; shops: ShopConfig[]; workspaceEntry?: { shop?: string };
+  app: ShopApp; shops: ShopConfig[]; workspaceEntry?: { shop?: string; contentScope?: ContentScope };
 }) {
   const { name, path } = SHOP_APPLICATIONS[app];
   // 公开 A1 仍完整导航到原点位地址，保留原有来源识别。
   const PointLink = app === "a1" && !workspaceEntry ? "a" : Link;
-  function pointHref(card: string) {
+  /** 仅已核验的经营目录使用账号内容范围，公开入口保持顾客地址。 */
+  function pointHref(card: string): string {
     if (app === "a1" && !workspaceEntry) return "/t/" + encodeURIComponent(card) + path;
+    if (app === "a2" && workspaceEntry?.contentScope === "merchant") {
+      return videoHref("workspace", card, undefined, undefined, workspaceEntry.shop, "merchant");
+    }
     return workspaceAppHref(app, workspaceEntry?.shop, card);
   }
   const { action, hint } = directory[app];

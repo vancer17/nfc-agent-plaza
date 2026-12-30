@@ -5,6 +5,18 @@ import { legacyCreativeTemplateKey, loadCreativeTemplates } from "./creative-tem
 const old = { id: "legacy-id", name: "旧母版", style: "生活随拍", brief: "窗边", shopName: true };
 afterEach(() => vi.unstubAllGlobals());
 
+it("经营创作不会自动导入或删除匿名设备上的旧母版", /** 同店同浏览器依然保留身份边界。 */ async (): Promise<void> => {
+  const key = legacyCreativeTemplateKey("shop-scope");
+  const raw = JSON.stringify([old]);
+  localStorage.setItem(key, raw);
+  const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ templates: [] }));
+  vi.stubGlobal("fetch", fetcher);
+  await expect(loadCreativeTemplates("shop-scope", undefined, "merchant")).resolves.toEqual([]);
+  expect(fetcher).toHaveBeenCalledExactlyOnceWith("/api/a2/creative-templates?shopId=shop-scope&contentScope=merchant", expect.any(Object));
+  expect(localStorage.getItem(key)).toBe(raw);
+  localStorage.removeItem(key);
+});
+
 it("服务端失败时原值完整保留，重试确认成功才移除旧值", async () => {
   const key = legacyCreativeTemplateKey("shop-one");
   const raw = JSON.stringify([old]);

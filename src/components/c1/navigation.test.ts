@@ -1,3 +1,4 @@
+/** 验证出片、内容工作台与旧剪辑入口的身份及返回路径。 */
 import { describe, expect, it } from "vitest";
 import {
   a2LibraryHref, a2ProjectHref, legacyTapHref, libraryHref, listProjectHref,
@@ -10,6 +11,19 @@ const tap = {surface:"tap",card} as const;
 const desk = {surface:"workspace",card} as const;
 
 describe("C1 双入口导航", () => {
+  it("经营者从本店任务进入对话创作并返回同一账号的出片记录，顾客路径保持匿名", /** 身份与点位贯穿往返链接。 */ (): void => {
+    const link = a2ProjectHref("workspace", card, "old-work", "movie", undefined, "shop", "merchant");
+    expect(link).toBe("/agents/content-workspace?from=workspace-a2&contentScope=merchant&card=CARD3&shop=shop&job=movie");
+    expect(a2LibraryHref("workspace", card, undefined, "shop", "movie", "merchant"))
+      .toBe("/agents/content-workspace?contentScope=merchant&shop=shop&returnJob=movie&from=workspace-a2&card=CARD3");
+    expect(videoHref("workspace", card, "movie", undefined, "shop", "merchant"))
+      .toBe("/agents/tap-video?shop=shop&card=CARD3&job=movie&contentScope=merchant");
+    expect(a2ProjectHref("tap", card, "old-work", "movie", undefined, "shop", "merchant"))
+      .toBe("/t/CARD3/studio/projects/old-work?from=a2&job=movie");
+    expect(videoHref("tap", card, "movie", undefined, "shop", "merchant")).toBe("/t/CARD3/video?job=movie");
+    expect(libraryHref({surface:"workspace", contentScope:"merchant"})).toBe("/agents/content-workspace?view=library");
+  });
+
   it("经营总览筛选随出片、项目库和原片剪辑往返，保留当前点位与任务", () => {
     const shop = "shop-selector";
     const parse = (href: string) => readSource(Object.fromEntries(new URL(href, "https://example.com").searchParams));
@@ -55,10 +69,10 @@ describe("C1 双入口导航", () => {
   });
 
   it("任务、点位、来源或生成结果不一致时返回当前布局的项目库", () => {
-    expect(projectExit({...desk,card:"OTHER"}, context, {from:"workspace-a2", job:"job-history"}).href).toBe("/agents/content-workspace");
+    expect(projectExit({...desk,card:"OTHER"}, context, {from:"workspace-a2", job:"job-history"}).href).toBe("/agents/content-workspace?view=library");
     expect(projectExit(tap, context, {from:"workspace-a2", job:"job-history"}).href).toBe("/t/CARD3/studio");
     expect(projectExit(tap, context, {from:"a2", job:"other"}).href).toBe("/t/CARD3/studio");
-    expect(projectExit(desk, {...context,sourceJobId:null}, {from:"workspace-a2",job:"job-history"}).href).toBe("/agents/content-workspace");
+    expect(projectExit(desk, {...context,sourceJobId:null}, {from:"workspace-a2",job:"job-history"}).href).toBe("/agents/content-workspace?view=library");
   });
 
   it.each([desk, tap, {surface:"workspace"}] satisfies StudioLocation[])("从列表新建或复制，返回时恢复同一个项目库", location => {

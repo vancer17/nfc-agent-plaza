@@ -47,8 +47,8 @@ export function locationScope(location: StudioLocation): ContentScope {
 
 function scopeQuery(location: StudioLocation, fromA2: boolean) {
   const query = new URLSearchParams();
-  if (location.surface === "workspace" && locationScope(location) === "customer") {
-    query.set("contentScope", "customer");
+  if (location.surface === "workspace" && (fromA2 || locationScope(location) === "customer")) {
+    query.set("contentScope", locationScope(location));
     if (fromA2 && location.returnShop) query.set("shop", location.returnShop);
     if (fromA2 && location.returnCard && location.returnCard !== location.card) query.set("returnCard", location.returnCard);
   }
@@ -68,31 +68,41 @@ function a2Source(surface: Surface) {
   return surface === "workspace" ? "workspace-a2" : "a2";
 }
 
-export function libraryHref(location: StudioLocation, fromA2 = false) {
+/** 旧工程退回全店项目库时，避免无参数地址跳转到新创作台。 */
+export function libraryHref(location: StudioLocation, fromA2 = false): string {
   const query = scopeQuery(location, fromA2);
   if (fromA2) query.set("from", a2Source(location.surface));
   if (location.surface === "workspace" && location.card) query.set("card", location.card);
+  if (!location.card && locationScope(location) === "merchant") query.set("view", "library");
   return href(base(location), query);
 }
 
-export function a2LibraryHref(surface: Surface, card: string, basePath?: string, returnShop?: string, returnJob?: string) {
-  return libraryHref({surface, card, contentScope: "customer", basePath, returnShop, returnJob}, true);
+/** 从出片入口直接打开创作台，只有明确选择经营范围才走商户入口。 */
+export function a2LibraryHref(surface: Surface, card: string, basePath?: string, returnShop?: string,
+  returnJob?: string, contentScope: ContentScope = "customer"): string {
+  return libraryHref({surface, card, contentScope, basePath, returnShop, returnJob}, true);
 }
 
-export function a2ProjectHref(surface: Surface, card: string, workId: string, jobId: string, basePath?: string, returnShop?: string) {
+/** 经营用户按任务引用原片，顾客继续按原作品编号进入个人剪辑。 */
+export function a2ProjectHref(surface: Surface, card: string, workId: string, jobId: string, basePath?: string,
+  returnShop?: string, contentScope: ContentScope = "customer"): string {
   const query = new URLSearchParams({from: a2Source(surface)});
-  if (surface === "workspace") query.set("contentScope", "customer");
+  if (surface === "workspace") query.set("contentScope", contentScope);
   if (surface === "workspace") query.set("card", card);
   if (surface === "workspace" && returnShop) query.set("shop", returnShop);
   query.set("job", jobId);
+  if (surface === "workspace" && contentScope === "merchant") return href(workspace, query);
   return href(base({surface, card, basePath}) + "/projects/" + encodeURIComponent(workId), query);
 }
 
-export function videoHref(surface: Surface, card: string, job?: string, basePath?: string, returnShop?: string) {
+/** 经营目录和成片返回都显式携带经营范围，历史无标记链接仍按匿名会话恢复。 */
+export function videoHref(surface: Surface, card: string, job?: string, basePath?: string,
+  returnShop?: string, contentScope: ContentScope = "customer"): string {
   const query = new URLSearchParams();
   if (surface === "workspace" && returnShop) query.set("shop", returnShop);
   if (surface === "workspace") query.set("card", card);
   if (job) query.set("job", job);
+  if (surface === "workspace" && contentScope === "merchant") query.set("contentScope", contentScope);
   return href(surface === "workspace" ? "/agents/tap-video" : (basePath ?? "/t/" + encodeURIComponent(card)) + "/video", query);
 }
 
@@ -120,7 +130,7 @@ export function projectExit(location: StudioLocation, context: { cardId: string;
   const libraryLabel = location.surface === "tap" ? "返回我的剪辑" : "返回项目库";
   if (location.card === context.cardId) {
     if (source.from === from && context.sourceJobId && source.job === context.sourceJobId) {
-      return {label: "返回这条成片", href: videoHref(location.surface, context.cardId, context.sourceJobId, location.basePath, location.returnShop)};
+      return {label: "返回这条成片", href: videoHref(location.surface, context.cardId, context.sourceJobId, location.basePath, location.returnShop, location.contentScope)};
     }
     if (source.from === "list") return {label: libraryLabel, href: libraryHref(location, source.origin === from)};
   }
