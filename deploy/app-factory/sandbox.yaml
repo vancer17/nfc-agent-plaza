@@ -1,0 +1,37 @@
+# 仅为应用工厂执行受限的单轮原生进程。与经营诊断复用镜像，进程、挂载与生命周期各自独立。
+name: plaza-factory-sandbox
+services:
+  sandbox:
+    image: ${FACTORY_WORKER_IMAGE:?请指定与工厂协议配套的执行镜像}
+    entrypoint: ["/usr/bin/tini", "--", "node", "deploy/app-factory/sandbox.mts"]
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    network_mode: none
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=${FACTORY_SECCOMP:?请指定已部署的执行环境 seccomp 文件}
+      - apparmor=plaza-b1-worker
+    cpus: 2
+    mem_limit: 1g
+    pids_limit: 256
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
+    volumes:
+      - type: bind
+        source: ${FACTORY_RUN_DIR:?请指定独占且已创建的套接字目录}
+        target: /run/factory
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('node:net').connect('/run/factory/control.sock').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"]
+      interval: 20s
+      timeout: 4s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"

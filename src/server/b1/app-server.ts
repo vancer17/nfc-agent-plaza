@@ -5,10 +5,11 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, realpath, rm, stat } from "node:fs/promises";
+import { lstat, mkdtemp, realpath, rm, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { z } from "zod";
 import { executionLimits, type RunReport } from "../../domain/b1/execution.ts";
 import { baseInstructions, ProviderError, runTurn, type AppServerTurn } from "./app-server-protocol.ts";
@@ -21,8 +22,7 @@ export function isUserInputTool(name: string): boolean {
 }
 
 /** 由执行进程装配的原生程序、模型目标和当轮授权上下文。 */
-export interface AppServerOptions extends AppServerTurn {
-  binary: string;
+export type AppServerOptions = AppServerTurn & ({ binary: string } | { sandboxDir: string }) & {
   baseUrl: string;
   apiKey: string;
   /** 对通过校验的每个实际出站包复核当轮授权并登记发送尝试。 */
@@ -31,7 +31,7 @@ export interface AppServerOptions extends AppServerTurn {
   received(sequence: number): Promise<void>;
   /** 完整终帧在交给原生线程前单独结算。只有上游明确提供用量时才填入数字。 */
   settled(packet: Omit<Extract<RunReport, { kind: "settled" }>, "kind">): Promise<void>;
-}
+};
 
 /** 图像被原生进程省略、替换或无法按授权清单发送。由执行进程映射为可恢复的图像错误。 */
 export class ImageInputError extends Error {
@@ -237,8 +237,17 @@ export async function* responseFrames(
   }
 }
 
+/** 工厂的控制连接和每轮模型套接字只允许在运行用户独占的共享目录内建立。 */
+export async function checkSandboxDirectory(directory: string): Promise<void> {
+  const info = await lstat(directory);
+  if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o077) ||
+      Buffer.byteLength(join(directory, "b1-app-XXXXXX/provider.sock")) > 107) {
+    throw new Error("沙箱通信目录须为运行用户独占的短路径目录");
+  }
+}
+
 /** 在独立文件与网络命名空间启动唯一的 stdio 子进程，内部回环只连本轮 Unix 套接字。 */
-function launch(binary: string, socket: string): ChildProcessWithoutNullStreams {
+export function launchAppServer(binary: string, socket: string): ChildProcessWithoutNullStreams {
   return spawn("/usr/bin/bwrap", [
     "--unshare-all", "--die-with-parent", "--new-session",
     // 原生程序只需通过 readlink 定位自身。沙箱仅提供固定路径，不挂载 procfs 或暴露父进程信息。
@@ -267,10 +276,11 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
   let budget = executionLimits.requestBytes;
   for (const url of options.images ?? []) budget += Buffer.byteLength(url);
   if (budget > executionLimits.requestBytes + executionLimits.imageBytes) throw new ImageInputError();
-  // 地址与可执行路径由 getB1WorkerConfig 验证，不使用沙箱请求指定的主机和端口。
+  // 由调用方配置固定目标。专用沙箱只处理原生协议，不接收模型密钥和可执行文件路径。
   const target = options.baseUrl + "/responses";
-  const binary = await realpath(options.binary);
-  if (!(await stat(binary)).isFile()) throw new Error("经营分析程序必须是普通文件");
+  const endpoint = "sandboxDir" in options ? options : { binary: await realpath(options.binary) };
+  if ("sandboxDir" in endpoint) await checkSandboxDirectory(endpoint.sandboxDir);
+  else if (!(await stat(endpoint.binary)).isFile()) throw new Error("经营分析程序必须是普通文件");
   const stop = new AbortController();
   const signal = AbortSignal.any([options.signal, stop.signal, AbortSignal.timeout(executionLimits.lifetimeMs)]);
   const ready = Promise.withResolvers<void>();
@@ -347,9 +357,10 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
       transfers.add(transfer);
     },
   );
-  const dir = await mkdtemp(join(tmpdir(), "b1-app-"));
+  const dir = await mkdtemp(join("sandboxDir" in endpoint ? endpoint.sandboxDir : tmpdir(), "b1-app-"));
   const socket = join(dir, "provider.sock");
   let child: ChildProcessWithoutNullStreams | undefined, exited: Promise<void> | undefined;
+  let control: Socket | undefined;
   const startup = setTimeout(
     /** 初始化和登记未按时完成时不再启动上游。 */
     (): void => stop.abort(new Error("经营分析进程启动超时")), 15000,
@@ -357,11 +368,26 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
   try {
     await once(server.listen(socket), "listening", { signal });
     signal.throwIfAborted();
-    child = launch(binary, socket);
+    /** 等待线程标识已成功登记，释放首个模型请求。 */
+    function allowProvider(): void {
+      clearTimeout(startup);
+      ready.resolve();
+    }
     /** 启动错误、管道错误和写入已关闭连接统一终止当前运行。 */
     function brokenPipe(): void {
       stop.abort(new Error("经营分析进程连接失败"));
     }
+    if ("sandboxDir" in endpoint) {
+      control = createConnection(join(endpoint.sandboxDir, "control.sock"));
+      control.on("error", brokenPipe);
+      control.once("close", brokenPipe);
+      await once(control, "connect", { signal });
+      signal.throwIfAborted();
+      // 首部只有 mkdtemp 生成的固定长度轮次名，后续字节即原生 stdio 双向协议。
+      control.write(basename(dir));
+      return await runTurn({ ...options, signal }, control, control, allowProvider);
+    }
+    child = launchAppServer(endpoint.binary, socket);
     child.on("error", brokenPipe);
     child.stdin.on("error", brokenPipe);
     child.stdout.on("error", brokenPipe);
@@ -370,13 +396,7 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
     const closed = Promise.withResolvers<void>();
     child.once("close", closed.resolve);
     exited = closed.promise;
-    return await runTurn({ ...options, signal }, child.stdin, child.stdout,
-      /** 等待线程标识已成功登记，释放首个模型请求。 */
-      (): void => {
-        clearTimeout(startup);
-        ready.resolve();
-      },
-    );
+    return await runTurn({ ...options, signal }, child.stdin, child.stdout, allowProvider);
   } catch (error) {
     signal.throwIfAborted();
     throw error;
@@ -384,6 +404,7 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
     clearTimeout(startup);
     stop.abort();
     ready.resolve();
+    control?.destroy();
     if (child?.pid && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     try {
       const closing = server[Symbol.asyncDispose]();
