@@ -17,6 +17,8 @@ const names: Record<StudioGenerated["kind"], string> = {
   transition: "过渡视频",
   /** 可单独试听的合成旁白。 */
   voice: "AI 配音",
+  /** 原生混音轨独立于旁白。 */
+  effect: "音效",
 };
 
 /** 待确认时完全替换发送区。输入法回车、选素材、刷新和切换作品都不能触发同意。 */
@@ -53,7 +55,7 @@ export function GeneratedMaterials({items, active, preview}: {
           aria-label={"预览" + names[item.kind] + " " + item.name} title={item.name}
           onClick={/** 打开当前版本对应的素材。 */ () => preview(item)}>
           <span className={s.thumb}>
-            {item.kind === "voice" ? <span className={s.voiceCover}><AudioLines/>AI 配音</span>
+            {item.kind === "voice" || item.kind === "effect" ? <span className={s.voiceCover}><AudioLines/>{names[item.kind]}</span>
               : item.kind === "transition" ? <MovieCover url={item.url}/> : <Image fill unoptimized src={item.url} alt=""/>}
             <small>{item.durationMs ? clock(item.durationMs) : names[item.kind]}</small>
           </span>
@@ -72,15 +74,15 @@ export function GeneratedPreview({item, editable, back, quote}: {
   function reportError(): void { setFailed(true); }
   return <section className={s.player} aria-label="生成素材预览">
     <div className={s.playerHead}>
-      <strong>{names[item.kind]}</strong>
+      <strong>{item.id.startsWith("c-") && item.kind === "transition" ? "短片" : names[item.kind]}</strong>
       <button className={s.secondary} onClick={back}><ArrowLeft/>回到作品</button>
       {editable && <button className={s.apply} onClick={quote}><MessageSquarePlus/>引用修改</button>}
     </div>
     <div className={s.screen}>
       {failed ? <p role="alert">暂时无法预览这份素材。</p>
-        : item.kind === "voice" ? <div className={s.voice}>
+        : item.kind === "voice" || item.kind === "effect" ? <div className={s.voice}>
           <AudioLines/>
-          <audio playsInline controls preload="metadata" src={item.url} aria-label="试听 AI 配音" onError={reportError}/>
+          <audio playsInline controls preload="metadata" src={item.url} aria-label={"试听 " + names[item.kind]} onError={reportError}/>
         </div>
           : item.kind === "transition" ? <video playsInline controls preload="metadata" src={item.url} aria-label={item.name} onError={reportError}/>
             : <Image fill unoptimized src={item.url} alt={item.name} onError={reportError}/>}

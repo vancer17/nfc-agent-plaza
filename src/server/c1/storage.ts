@@ -9,7 +9,7 @@ export type GeneratedItem = Omit<StudioGenerated, "url">;
 /** 生成素材通过报价关联到唯一的原始任务，后续版本无需重复拷贝。 */
 export type RenderInfo = Pick<StudioVersion, "durationMs" | "width" | "height" | "clips" | "subtitles" | "editable" | "effects" | "logoId" | "sound" | "hasForeground"> & { generated?: GeneratedItem[] };
 /** 只读助手产物随原请求返回，不会替换商户主动保存的发布草稿。 */
-export interface TurnExtras { publication?: StudioPublication; transcript?: StudioSubtitle[] }
+export interface TurnExtras { publication?: StudioPublication; transcript?: StudioSubtitle[]; candidates?: GeneratedItem[] }
 /** 未渲染的产物只在相应类型的轮次中解包。 */
 export function turnExtras(row: TurnRow): TurnExtras {
   return row.result && !row.version ? JSON.parse(row.result) as TurnExtras : {};
@@ -58,6 +58,11 @@ export function initializeStudio(db: DatabaseSync): void {
       id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES c1_sessions(id) ON DELETE CASCADE,
       name TEXT NOT NULL, durationMs INTEGER NOT NULL, bytes INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS c1_music_session ON c1_music(session);
+    -- 本地计算素材随来源任务一并回收。inputs 保留可见原件的编号，供读取前复核其当前授权。
+    CREATE TABLE IF NOT EXISTS c1_computed (
+      id TEXT PRIMARY KEY, turn TEXT NOT NULL REFERENCES c1_turns(id) ON DELETE CASCADE,
+      asset TEXT NOT NULL, inputs TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS c1_computed_turn ON c1_computed(turn);
     CREATE TABLE IF NOT EXISTS c1_publications (
       session TEXT NOT NULL REFERENCES c1_sessions(id) ON DELETE CASCADE, version INTEGER NOT NULL,
       revision INTEGER NOT NULL, draft TEXT NOT NULL, PRIMARY KEY(session,version));
@@ -97,7 +102,7 @@ export function workerReady(db: DatabaseSync): boolean {
 
 /** 文件类型来自已验证的供应商回执。请求和模型均不能直接指定扩展名。 */
 export function generatedMedia(kind: GeneratedItem["kind"]): { suffix:string; type:string } {
-  if (kind === "voice") return {suffix:".wav", type:"audio/wav"};
+  if (kind === "voice" || kind === "effect") return {suffix:".wav", type:"audio/wav"};
   if (kind === "transition") return {suffix:".mp4", type:"video/mp4"};
   return {suffix:".png", type:"image/png"};
 }
@@ -128,8 +133,27 @@ export function generationMessage(entry: ReturnType<typeof generationReceipt>): 
   if (entry?.providerTask) return "已记录原视频任务，可以继续查询，无需重新生成。";
 }
 
+/** 同作品内的计算候选按交付顺序读取。只使用已成功提交的原始轮次，不从版本反推来源。 */
+export function computedItems(db:DatabaseSync, session:string): {turn:string; asset:GeneratedItem; inputs:string[]}[] {
+  return db.prepare(`SELECT c.turn,c.asset,c.inputs FROM c1_computed c JOIN c1_turns t ON t.id=c.turn
+    WHERE t.session=? AND t.status='completed' ORDER BY c.rowid`).all(session)
+    .map(/** 只有宿主可写入素材信息和输入授权。 */ row => ({
+      turn:String(row.turn), asset:JSON.parse(String(row.asset)) as GeneratedItem,
+      inputs:JSON.parse(String(row.inputs)) as string[],
+    }));
+}
+
+/** 单个作品的额外计算文件总数受限，避免无界增加每轮所需的拷贝和挂载。 */
+export const computationLimit = 24;
+
 /** 独立生成目录与视频任务目录分开回收，兼容历史版本随稿存放的生成素材。 */
 export function originTask(db: DatabaseSync, session: string, asset: string): string | undefined {
+  if (/^c-[0-9a-f-]{36}$/.test(asset)) {
+    const source = db.prepare(`SELECT t.id FROM c1_computed c JOIN c1_turns t ON t.id=c.turn
+      WHERE c.id=? AND t.session=? AND t.status='completed'`).get(asset,session);
+    return source && String(source.id);
+  }
+  if (!/^g-[0-9a-f-]{36}$/.test(asset)) return;
   const receipt = generationReceipt(db,session,asset);
   if (receipt) return receipt.asset ? "receipts/" + session + "/" + asset.slice(2) : undefined;
   const row = db.prepare(`SELECT t.id FROM c1_turns t JOIN c1_charges q ON t.id=q.turn

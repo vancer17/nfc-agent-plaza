@@ -118,5 +118,5 @@ async function attach(input:Creation, dir:string, item:GeneratedItem):Promise<vo
   input.generated ??= [];
   if (input.generated.some(/** 同一份素材可被多个成片沿用。 */ asset => asset.id === item.id)) return;
   input.generated.push({...item,path});
-  if (item.kind !== "voice") input.assets.push({id:item.id,name:item.name,path});
+  if (item.kind !== "voice" && item.kind !== "effect") input.assets.push({id:item.id,name:item.name,path});
 }

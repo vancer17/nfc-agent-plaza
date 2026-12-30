@@ -34,7 +34,7 @@ interface Entry {
 }
 
 /** 生成素材只在持有它的版本内可选，原片按所属素材库身份读取。 */
-type Preview = {source: string} | {version: number; generated: string};
+type Preview = {source: string} | {candidate: string} | {version: number; generated: string};
 
 /** 先验证门店。失效的卡或跨店会话不能自动降级为其他店的素材。 */
 export function CreativeStudio(props: Entry): ReactElement {
@@ -79,6 +79,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   const [history, setHistory] = useState(false);
   const [watch, setWatch] = useState<{version: number; atMs?: number}>();
   const [transcript, setTranscript] = useState<number>();
+  const [candidate, setCandidate] = useState<string>();
   const [quotation, setQuotation] = useState<StudioReference>();
   const composer = useRef<HTMLTextAreaElement>(null);
   const [zoom, setZoom] = useState(false);
@@ -105,7 +106,12 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   const different = !!version && version.version !== session?.baseVersion;
   const locked = !!pending || sending;
   const gate = pending?.status === "confirming" ? pending : undefined;
-  const generated = preview && "generated" in preview && preview.version === version?.version
+  const offers = session?.turns.flatMap(/** 候选独立于当前预览的成片版本。 */ turn => turn.candidates ?? []) ?? [];
+  const picked = !onlySelected && !readOnly && candidate
+    ? offers.find(/** 轮询后只保留仍获授权的资料。 */ item => item.id === candidate) : undefined;
+  const generated = preview && "candidate" in preview
+    ? offers.find(/** 按当前作品中的实际回执预览。 */ item => item.id === preview.candidate)
+    : preview && "generated" in preview && preview.version === version?.version
     ? version.generated?.find(/** 同一标识在不同版本的内容可能不同。 */ item => item.id === preview.generated) : undefined;
   const active = assets.find(/** 区分原片预览和工作稿预览。 */ item => preview && "source" in preview && item.id === preview.source) ??
     (!version ? attachments[0] ?? session?.assets[0] : undefined);
@@ -144,18 +150,20 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
     setTranscript(undefined);
     setPreview(null);
     setQuotation(undefined);
+    setCandidate(undefined);
     setZoom(false);
     dismissDrawer();
   }
   /** 预填建议方便继续补充，明确的讨论请求不会进入剪辑或报价。 */
   function suggest(text: string, discuss = true): void {
+    if (discuss) setCandidate(undefined);
     setReadOnly(discuss);
     setPrompt(text);
     composer.current?.focus({preventScroll:true});
   }
   /** 沿用刚才点评的对象，用户已手动改选的片段和附件优先。 */
   function applySuggestion(turn: StudioTurn): void {
-    if (!reference && turn.reference?.version === version?.version) setQuotation(turn.reference);
+    if (!picked && !reference && turn.reference?.version === version?.version) setQuotation(turn.reference);
     if (!selected.length) setSelected(turn.assetIds.filter(/** 不恢复已撤权的附件。 */ id => byId.has(id)));
     suggest("按刚才的建议改一版。", false);
   }
@@ -188,6 +196,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   function quote(item: StudioReference): void {
     setTool(undefined);
     setOnlySelected(false);
+    setCandidate(undefined);
     setQuotation(item);
     composer.current?.focus({preventScroll:true});
   }
@@ -261,7 +270,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   /** 提交后清除本轮附件，历史素材由会话保留。 */
   async function send(): Promise<void> {
     if (!canSend) return;
-    if (await submit({action: "create", prompt: prompt.trim(), assetIds: selected, reference, transcriptVersion,
+    if (await submit({action: "create", prompt: prompt.trim(), assetIds: selected, reference, transcriptVersion, candidateId:picked?.id,
       readOnly: readOnly || undefined, onlySelected: onlySelected || undefined,
       previewVersion: onlySelected ? undefined : version?.version, baseVersion: session?.baseVersion ?? null})) {
       setPrompt("");
@@ -272,6 +281,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
       setTranscript(undefined);
       if (!readOnly) setWatch(/** 提交时若已切到另一版，保留该选择。 */ current => current === watch ? undefined : current);
       setQuotation(undefined);
+      setCandidate(undefined);
       setPreview(null);
     }
   }
@@ -329,10 +339,16 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
                 active={generated?.id} preview={playGenerated}/>}
             </StudioMaterials>}
         </section>
-        {generated && version ? <GeneratedPreview key={generated.url} item={generated} editable={version.editable && !gate}
+        {generated ? <GeneratedPreview key={generated.url} item={generated} editable={(!version || version.editable) && !gate}
           back={/** 返回成片继续预览。 */ () => setPreview(null)}
           quote={/** 将当前版本的生成素材插入输入框。 */ () => {
-            quote({kind:"generated", id:generated.id, version:version.version});
+            if (preview && "candidate" in preview) {
+              setQuotation(undefined);
+              setReadOnly(false);
+              setOnlySelected(false);
+              setCandidate(generated.id);
+              composer.current?.focus({preventScroll:true});
+            } else if (version) quote({kind:"generated", id:generated.id, version:version.version});
             setPreview(null);
           }}/>
           : media ? <StudioPlayer key={media.url} capture={playback} quote={quote} reference={reference} media={media} position={watch} zoomed={zoom} zoom={/** 放大只影响工作台内部。 */ () => setZoom(!zoom)}
@@ -418,9 +434,14 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
                   version?.editable && !different && !prompt && !onlySelected && !uploading && <button className={s.revise}
                     onClick={/** 用户仍可在发送前限定要应用的建议。 */ () => applySuggestion(turn)}>
                     按建议改一版</button>}
-                {turn.version === version?.version && version?.generated?.map(/** 窄屏不必展开素材栏也能试听或查看。 */ item =>
+                {turn.candidates?.map(/** 未入片的候选也可在主播放器中查看，点击本身不应用到成片。 */ item =>
+                  <button key={item.id} title={item.name} onClick={/** 切换预览，不提交新指令。 */ () => {
+                    setTool(undefined); setPreview({candidate:item.id}); dismissDrawer();
+                  }}><Play/><span>{item.kind === "effect" || item.kind === "voice" ? "试听" : "预览"} · {item.name}</span></button>)}
+                {turn.version === version?.version && version?.generated?.filter(/** 新候选入口不在同一轮重复展示。 */ item =>
+                  !turn.candidates?.some(/** 稳定素材编号。 */ c => c.id === item.id)).map(/** 窄屏不必展开素材栏也能试听或查看。 */ item =>
                   <button key={item.id} title={item.name} onClick={/** 切换当前播放器。 */ () => playGenerated(item)}>
-                    <Play/><span>{item.kind === "voice" ? "试听" : "预览"} · {item.name}</span>
+                    <Play/><span>{item.kind === "voice" || item.kind === "effect" ? "试听" : "预览"} · {item.name}</span>
                   </button>)}
                 {turn.version !== null && turn.version !== version?.version &&
                   <button onClick={/** 便于从某次回复直接定位当时的成片。 */ () => {
@@ -436,18 +457,22 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
           </div>}
           {gate ? <ChargeReview turn={gate} sending={sending} ready={ready} decide={decide}/>
           : <>
-            {!prompt && !readOnly && !locked && <div className={s.quick}>
+            {!prompt && !readOnly && !picked && !locked && <div className={s.quick}>
               <button onClick={/** 不指定素材也可讨论拍法。 */ () => suggest("我想给门店拍一条短片，先帮我想两个方向。")}>先聊创意</button>
               {(version || selected.length > 0) && <button onClick={/** 指向当前工作稿或用户明确选中的原片。 */ () =>
                 suggest(version && !onlySelected ? "看看这版哪里可以改进，先别剪。" : "看看选中的素材，给我一些改进建议，先别剪。")}>只点评</button>}
             </div>}
             <div className={s.box}>
-            {(attachments.length > 0 || reference || readOnly || transcriptVersion) && <div className={s.chips}>
+            {(attachments.length > 0 || reference || picked || readOnly || transcriptVersion) && <div className={s.chips}>
               {transcriptVersion && <button aria-label="移除口播稿" disabled={sending}
                 onClick={/** 取消本轮对转写内容的使用。 */ () => setTranscript(undefined)}>
                 <AudioLines/><span>发送第 {transcriptVersion} 版口播稿给模型</span><X/></button>}
               {readOnly && <button aria-label="取消只讨论" disabled={sending}
                 onClick={/** 保留用户已经编辑过的指令。 */ () => setReadOnly(false)}>只讨论，不改片<X/></button>}
+              {picked && <button aria-label="移除候选引用" disabled={sending}
+                onClick={/** 取消本轮引用，不删除候选。 */ () => setCandidate(undefined)}>
+                <Film/><span>{picked.name}</span><X/>
+              </button>}
               {reference && <button aria-label="清除片段引用" disabled={sending}
                 onClick={/** 重新针对整片提出要求。 */ () => setQuotation(undefined)}>
                 <Film/><span>{referenceName(reference, session?.versions ?? [])}</span><X/>
@@ -460,10 +485,11 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
                   setOnlySelected(!onlySelected);
                   setTranscript(undefined);
                   setQuotation(undefined);
+                  setCandidate(undefined);
                 }}>{onlySelected && <Check/>}只用所选</button>}
             </div>}
             <textarea ref={composer} rows={2} value={prompt} maxLength={studioPromptLimit} disabled={sending} onKeyDown={key}
-              aria-label="向创作助手描述要求" placeholder={readOnly ? "想讨论什么？" : effect ? "可以直接说“去掉动效”或描述想改的地方" : reference ? "想把这里改成什么样？" : version ? "想怎么改？直接告诉我" : "聊聊你的想法，或描述想要的视频"}
+              aria-label="向创作助手描述要求" placeholder={readOnly ? "想讨论什么？" : effect ? "可以直接说“去掉动效”或描述想改的地方" : picked ? "想怎么修改或使用这份素材？" : reference ? "想把这里改成什么样？" : version ? "想怎么改？直接告诉我" : "聊聊你的想法，或描述想要的视频"}
               onChange={/** 保留尚未提交的想法。 */ event => setPrompt(event.target.value)}/>
             <div className={s.actions}>
               <button disabled={uploading || sending} onClick={choose} aria-label="添加本地照片或视频" title="添加本地照片或视频"><Plus/></button>
@@ -473,7 +499,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
                   composer.current?.focus({preventScroll:true});
                 }}>附口播稿</button>}
               {uploading ? <span>正在导入…</span> : onlySelected ? <span>仅本轮素材</span>
-                : !version ? <span>已选 {selected.length} 份素材</span>
+                : !version ? <span>已选 {selected.length + (picked ? 1 : 0)} 份素材</span>
                 : readOnly ? <span>讨论第 {version.version} 版</span>
                 : !version.editable ? <span>这版可点评或导出</span>
                 : different ? <button className={s.branch} disabled={locked}

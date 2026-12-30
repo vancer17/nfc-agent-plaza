@@ -13,7 +13,7 @@ import { RequestError } from "@/server/request";
 import { timedLines } from "./jobs";
 import { listStudioSources } from "./projects";
 import { decideQuote, pendingQuote, releaseQuotes } from "./charges";
-import { generationReceipt, generationMessage, turnExtras, generatedMedia, originTask, initializeStudio, readTurns, renderInfo, turnInput, studioCapabilities, workerReady, type CreateTurn,
+import { computedItems, generationReceipt, generationMessage, turnExtras, generatedMedia, originTask, initializeStudio, readTurns, renderInfo, turnInput, studioCapabilities, workerReady, type CreateTurn,
   type SessionRow, type TurnRow } from "./storage";
 
 /** 每次请求重新核验门店身份。传入任何卡都不能改变账号。 */
@@ -68,6 +68,17 @@ function selectMaterials(db: DatabaseSync, scope: Scope, action: CreateTurn, sou
     if (!id.startsWith("usr_") && !allowed.has(id) && !photos.has(id))
       throw new RequestError(409, "原片或本店资料已撤回，请新建作品以免误用。");
   }
+}
+
+/** 原件撤权时同时隐藏相关候选，已知旧地址也须逐次复查门店授权和素材归属。 */
+function visibleComputed(db:DatabaseSync, scope:Scope, session:string) {
+  const items = computedItems(db,session);
+  if (!items.length) return items;
+  const valid = new Set(scope.photos.map(/** 相册选择由当前门店管理。 */ item => item.id));
+  for (const row of db.prepare(`SELECT a.id FROM c1_materials m JOIN assets a ON m.asset=a.id
+    WHERE m.session=? AND a.owner=?`).all(session,scope.owner)) valid.add(String(row.id));
+  return items.filter(/** 计算时所有可见输入都必须仍获授权。 */ item => item.inputs.every(
+    /** 原片或门店相册。 */ id => valid.has(id)));
 }
 
 /** 验证引用落在本会话实际可编辑的版本中。 */
@@ -192,6 +203,12 @@ function update(db: DatabaseSync, scope: Scope, action: StudioAction, sources: S
         throw new RequestError(422,"字幕顺序已变更或全部删除，请重新核对。");
     }
   }
+  if (action.candidateId) {
+    if (action.onlySelected || action.readOnly || action.reference || action.speech || action.sound || action.resumeAssetId)
+      throw new RequestError(422, "请在创作模式中单独引用候选。");
+    if (!visibleComputed(db,scope,session.id).some(/** 不能用另一个作品的候选。 */ item => item.asset.id === action.candidateId))
+      throw new RequestError(404, "这份候选素材已不可用。");
+  }
   if (action.reference) {
     const ref = action.reference;
     const target = action.readOnly ? action.previewVersion ?? session.base : session.base;
@@ -222,6 +239,8 @@ function details(db: DatabaseSync, scope: Scope): StudioSession {
   const assets = db.prepare(`SELECT a.* FROM c1_materials m JOIN assets a ON a.id=m.asset
     WHERE m.session=? AND a.owner=? ORDER BY m.rowid`).all(session.id, scope.owner) as unknown as AssetRow[];
   const turns: StudioTurn[] = [], versions: StudioVersion[] = [];
+  const computed = visibleComputed(db,scope,session.id);
+  const visible = new Set(computed.map(/** 有效的派生素材。 */ item => item.asset.id));
   const pending = pendingQuote(db, session.id);
   const receipts = new Map(db.prepare(`SELECT q.turn,q.id FROM c1_charges q JOIN c1_turns t ON t.id=q.turn
     JOIN c1_generations r ON r.charge=q.id WHERE t.session=? AND q.state='used'`).all(session.id)
@@ -244,14 +263,18 @@ function details(db: DatabaseSync, scope: Scope): StudioSession {
         recovery = {id, asset: entry.asset && {...entry.asset,url}};
       }
     }
-    turns.push({ recovery, publication:extras.publication, speech:input.speech?.action, publish:input.publish, requestId: row.request, prompt: input.prompt, reply, createdAt: row.created,
+    const candidates = computed.flatMap(/** 同一轮次既可能保存新候选，也可能直接出片。 */ item =>
+      item.turn !== row.id ? [] : [{...item.asset, url:"/api/c1/studio/media?" +
+        new URLSearchParams({cardId:scope.card,sessionId:session.id,candidate:item.asset.id})}]);
+    turns.push({ candidates:candidates.length ? candidates : undefined, candidateId:input.candidateId, recovery, publication:extras.publication, speech:input.speech?.action, publish:input.publish, requestId: row.request, prompt: input.prompt, reply, createdAt: row.created,
       status: quote ? "confirming" : row.status, quote, version: row.version, baseVersion: input.baseVersion,
       onlySelected: input.onlySelected, transcriptVersion:input.transcriptVersion, reference: input.reference, assetIds: input.assetIds, previewVersion: input.previewVersion, readOnly: input.readOnly });
     const result = renderInfo(row);
     if (!result || !row.version) continue;
     const params = new URLSearchParams({ cardId: scope.card, sessionId: session.id, version: String(row.version) });
     const url = "/api/c1/studio/media?" + params;
-    const generated = result.generated?.map(/** 只能通过当前门店和可见版本播放生成素材。 */ item => ({
+    const generated = result.generated?.filter(/** 旧版派生素材也受撤权影响。 */ item =>
+      !item.id.startsWith("c-") || visible.has(item.id)).map(/** 只能通过当前门店和可见版本播放生成素材。 */ item => ({
       ...item, url: url + "&asset=" + encodeURIComponent(item.id),
     }));
     versions.push({ ...result, generated, version: row.version, parentVersion: input.onlySelected ? null : input.baseVersion,
@@ -297,6 +320,12 @@ function withPreview<T>(request: Request, run: (db: DatabaseSync, row: TurnRow, 
       const row = db.prepare("SELECT * FROM c1_turns WHERE session=? AND version=? AND status='completed'")
         .get(session.id, version) as unknown as TurnRow | undefined;
       if (!row?.result) throw new RequestError(404, "找不到这个版本。");
+      const derived = renderInfo(row)?.generated?.filter(/** 只针对有计算素材的版本核验。 */ item => item.id.startsWith("c-"));
+      if (derived?.length) {
+        const valid = new Set(visibleComputed(db,scope,session.id).map(/** 已授权编号。 */ item => item.asset.id));
+        if (derived.some(/** 已撤权的派生素材不能通过导出或下载绕过。 */ item => !valid.has(item.id)))
+          throw new RequestError(404,"当前版本引用的素材已不可用。");
+      }
       return run(db,row,version,params);
     });
   });
@@ -337,6 +366,21 @@ export function studioCaptions(request: Request): Response {
 /** 禁止客户端传入文件名或任务路径，所有读取以已交付任务为准。 */
 export function studioVideo(request: Request): {file:string; headers:Headers} {
   const params = new URL(request.url).searchParams;
+  if (params.has("candidate")) {
+    const scope = scopeOf(request);
+    const id = params.get("candidate");
+    if (params.getAll("candidate").length !== 1 || params.has("asset") || params.has("version") || params.has("receipt"))
+      throw new RequestError(400,"请指定一份候选素材。");
+    return withGenerationLibrary(/** 仅候选交付时没有成片，沿用原轮次的存储目录。 */ db => {
+      initializeStudio(db);
+      const session = requireSession(db,scope);
+      const item = visibleComputed(db,scope,session.id).find(/** 权限和编号必须同时匹配。 */ row => row.asset.id === id);
+      if (!item) throw new RequestError(404,"找不到这份候选。");
+      const {suffix,type} = generatedMedia(item.asset.kind);
+      return {file:join(dataRoot(),"c1",item.turn,"generated",item.asset.id+suffix),
+        headers:new Headers({"Content-Type":type})};
+    });
+  }
   if (params.has("receipt")) {
     const scope = scopeOf(request);
     const id = params.get("receipt") ?? "";
@@ -358,7 +402,7 @@ export function studioVideo(request: Request): {file:string; headers:Headers} {
       const item = renderInfo(row)!.generated?.find(
         /** 历史文件不能借其他版本的地址越权打开。 */ media => media.id === asset);
       const task = item && originTask(db, row.session, item.id);
-      if (!item || !task || !/^g-[0-9a-f-]{36}$/.test(asset)) throw new RequestError(404, "本版没有这份素材。");
+      if (!item || !task || !/^[cg]-[0-9a-f-]{36}$/.test(asset)) throw new RequestError(404, "本版没有这份素材。");
       const {suffix,type} = generatedMedia(item.kind);
       return { file: join(dataRoot(), "c1", task, "generated", item.id + suffix),
         headers: new Headers({ "Content-Type": type }) };
@@ -382,6 +426,7 @@ export async function deleteStudioSession(request: Request): Promise<void> {
         throw new RequestError(409, "请先停止创作或处理待确认的报价，再删除作品。");
       releaseQuotes(db, session.id);
       db.prepare("DELETE FROM c1_materials WHERE session=?").run(session.id);
+      db.prepare("DELETE FROM c1_computed WHERE turn IN (SELECT id FROM c1_turns WHERE session=?)").run(session.id);
       db.prepare("DELETE FROM c1_turns WHERE session=?").run(session.id);
       db.prepare("DELETE FROM c1_sessions WHERE id=?").run(session.id);
       return turns.map(/** 只清理服务端的本轮输出。 */ row => row.id);

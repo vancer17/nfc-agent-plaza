@@ -103,7 +103,7 @@ function UsedMaterials({version, assets, sources, photos, track}: {
   version.clips.forEach(/** 镜头顺序按导出结果。 */ (clip, i) => add(clip.assetId, "镜头 " + (i + 1)));
   if (version.logoId) add(version.logoId, "门店标志");
   for (const item of version.generated ?? []) {
-    if (!roles.has(item.id)) add(item.id, item.kind === "voice" ? "配音" : "生成画面");
+    if (!roles.has(item.id)) add(item.id, item.kind === "voice" ? "配音" : item.kind === "effect" ? "音效" : "生成画面");
   }
   return <>
     <button className={s.used} onClick={/** 查看时不改变附件或版本。 */ () => dialog.current?.showModal()}>
@@ -114,7 +114,7 @@ function UsedMaterials({version, assets, sources, photos, track}: {
       {Array.from(roles, /** 只展示服务端仍允许读取的资料信息。 */ ([id, labels]) => {
         const asset = assets.find(/** 读取可见素材名称。 */ item => item.id === id);
         const made = version.generated?.find(/** 生成的附加素材按本版记录查找。 */ item => item.id === id);
-        const source = made ? "生成素材" : photos.has(id) ? "本店" : sources.has(id) ? "碰卡出片" : asset ? "本地导入" : "";
+        const source = made ? id.startsWith("c-") ? "本地制作" : "生成素材" : photos.has(id) ? "本店" : sources.has(id) ? "碰卡出片" : asset ? "本地导入" : "";
         return <div key={id} className={s.origin}>
           <strong>{asset?.name ?? made?.name ?? "资料已不可用"}</strong>
           <span>{[source, ...labels].filter(Boolean).join(" · ")}</span>

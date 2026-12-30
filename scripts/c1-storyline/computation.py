@@ -9,19 +9,20 @@ import os
 from pathlib import Path
 import re
 import struct
-from typing import Annotated
+from typing import Annotated, Callable
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import SamplingMessage, TextContent
 from PIL import Image
 from pydantic import Field
+from outputs import MAX_BODY, OUTPUT_BOOT, RawMedia, parse_media
 
 
 COMPUTE = "compute_python"
-MAX_OUTPUT = 12 * 1024 * 1024
+MAX_OUTPUT = MAX_BODY + 65536
 MAX_TEXT = 12_000
 
-# 子进程只输出有界文本和 RGB 像素。可信进程不打开程序指定的路径，也不解码程序可伪造的图片文件。
+# 子进程只输出有界文本和原始信号。可信进程不打开程序指定的路径，也不解码程序可伪造的图片文件。
 BOOT = r'''
 import sys, struct, os
 from PIL import Image
@@ -35,6 +36,7 @@ def show(image):
     sys.stdout.buffer.write(b'\x00' + struct.pack('>HH', *image.size) + image.tobytes())
     sys.stdout.buffer.flush()
 
+''' + OUTPUT_BOOT + r'''
 exec(compile(sys.stdin.buffer.read(), '<compute>', 'exec'))
 '''
 
@@ -64,7 +66,7 @@ def isolated_command(files: dict[str, Path]) -> list[str]:
     return args
 
 
-def read_output(data: bytes) -> tuple[str, list[str]]:
+def read_output(data: bytes, media: list[RawMedia] | None = None) -> tuple[str, list[str]]:
     """把不可信字节流转换为有限长度文本和受限的本地 JPEG，拒绝 URL、半帧和伪造尺寸。"""
     text = bytearray()
     images: list[str] = []
@@ -76,6 +78,14 @@ def read_output(data: bytes) -> tuple[str, list[str]]:
             raise ValueError("请缩短输出")
         if end < 0:
             break
+        if data.startswith(bytes(5), end):
+            if media is None:
+                raise ValueError("本轮只读，无法交付计算素材")
+            if media:
+                raise ValueError("每次计算只能交付一项，请分次制作")
+            item, pos = parse_media(data, end + 5)
+            media.append(item)
+            continue
         if len(images) >= 6 or end + 5 > len(data):
             raise ValueError("请缩减回看图片或合并为一张拼图")
         width, height = struct.unpack_from(">HH", data, end + 1)
@@ -89,7 +99,8 @@ def read_output(data: bytes) -> tuple[str, list[str]]:
     return text.decode("utf-8", errors="replace")[:MAX_TEXT], images
 
 
-async def compute(code: str, files: dict[str, Path]) -> tuple[str, list[str]]:
+async def compute(code: str, files: dict[str, Path],
+                  publish: Callable[[RawMedia], str] | None = None) -> tuple[str, list[str]]:
     """在独立命名空间运行一次 Python，父进程只保留有界输出。取消、超时、异常都清理整棵子进程树。"""
     process = await asyncio.create_subprocess_exec(
         *isolated_command(files), env={"PATH": "/usr/bin", "HOME": "/tmp", "LANG": "C.UTF-8", "OPENBLAS_NUM_THREADS": "1"},
@@ -110,13 +121,16 @@ async def compute(code: str, files: dict[str, Path]) -> tuple[str, list[str]]:
         if process.returncode is None:
             process.kill()
             await process.communicate()
-    text, images = read_output(bytes(data))
+    media: list[RawMedia] | None = [] if publish else None
+    text, images = read_output(bytes(data), media)
     if status:
         return "执行失败，请修正程序。\n" + text, []
+    if media and publish:
+        text = await asyncio.to_thread(publish, media[0]) + "\n" + text
     return text, images
 
 
-def register_compute(server: FastMCP, files: dict[str, Path]) -> None:
+def register_compute(server: FastMCP, files: dict[str, Path], publish: Callable[[RawMedia], str] | None = None) -> None:
     """把权限已核验的输入绑定到本次 MCP 服务，仅给模型代码和回看问题两个参数。"""
     lock = asyncio.Lock()
 
@@ -125,11 +139,15 @@ def register_compute(server: FastMCP, files: dict[str, Path]) -> None:
                        question: Annotated[str, Field(max_length=1500)] = "") -> str:
         """在断网临时目录运行 Python，支持 PIL、numpy、subprocess 调用 ffmpeg/ffprobe。
         素材在 /input 下，以给出的别名读取。用 print 输出文本，用 show(PIL图片或文件名) 回看画面，
-        可在 question 指定需要观察什么。每次调用目录独立，限 15 CPU 秒，最多 6 张图，不会修改或交付作品。
+        可在 question 指定需要观察什么。每次调用目录独立，限 15 CPU 秒，最多 6 张回看图。
+        非只读时每次可额外交付一份候选素材（原始数据合计最多 24 MiB），不会自动入片。
+        deliver("名称", PIL图) 保留透明度供 decorations 叠加，传 shot=True 做独立镜头。
+        deliver("音效名", 单声道PCM16LE字节, rate=24000) 输出至多15秒非音乐音效供 audioEffects 使用。
+        deliver("短片名", 等尺寸PIL帧列表, fps=12) 输出至多5秒无声短片，建议320×180，偶数边长。
         """
         async with lock:
             try:
-                text, images = await compute(code, files)
+                text, images = await compute(code, files, publish)
             except TimeoutError:
                 return "计算超时，请缩小处理范围"
             except ValueError as error:

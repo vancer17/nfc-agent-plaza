@@ -2,7 +2,8 @@
 /** 在独立 SQLite 库中验证经营授权、队列幂等与受控媒体接口。 */
 import { DatabaseSync } from "node:sqlite";
 import { collectReceipt, reconcileReceipts, supplyAsset } from "../../../scripts/c1-worker/receipts.mts";
-import type { Creation } from "../../../scripts/c1-worker/engine.mts";
+import { inspectOutput, type Creation } from "../../../scripts/c1-worker/engine.mts";
+import sharp from "sharp";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -347,8 +348,17 @@ it("店照复用当前出片授权，撤权后旧引用不能再次送入引擎"
     return withLibrary(/** 获取作品范围。 */ db => withShopDb(/** 获取当前用途。 */ shops => jobMaterials(db,job,shops)));
   }
   expect(files()).toMatchObject([{id:photo.id,logo:true}]);
+  const item = {id:"c-"+randomUUID(),name:"品牌角标",kind:"decoration" as const,width:80,height:80};
+  const folder = join(root,"c1",job.id,"generated");
+  mkdirSync(folder,{recursive:true});
+  writeFileSync(join(folder,item.id+".png"),"test-file");
+  withLibrary(/** 只交付候选，需跟随品牌原件撤权。 */ db => finishJob(db,job,"候选",undefined,{candidates:[item]}));
+  const candidate = (await read(send(undefined,id))).session!.turns.at(-1)!.candidates![0];
+  expect((await media(new Request(origin+candidate.url,{headers:{cookie}}))).status).toBe(200);
   saveShop("owner",store.merchant.id,{...next,photos:[{...photo,a2Enabled:false}]});
   expect(files).toThrow("撤回");
+  expect((await media(new Request(origin+candidate.url,{headers:{cookie}}))).status).toBe(404);
+  expect((await read(send(undefined,id))).session!.turns.at(-1)!.candidates).toBeUndefined();
   expect((await read(send(undefined,id))).session?.assets).toHaveLength(1);
 });
 
@@ -631,4 +641,59 @@ it("失败后继续能看到原换曲要求，自动额度不支付其他用途"
   },1000,"decoration"));
   expect(withLibrary(claimJob)).toBeNull();
   expect((await read(send(undefined,id))).session!.turns.at(-1)?.status).toBe("confirming");
+});
+
+it("本地计算结果可独立预览、随版本复用及撤回，不计入供应商授权", /** 核对真实媒体、SQLite 和前端读取路径。 */ async () => {
+  const id = (await read(send(prompt()))).session!.id;
+  const first = withLibrary(claimJob)!;
+  const outputDir = join(root,"c1",first.id);
+  const create:Creation = {outputDir,history:[],assets:[],prompt:"先看角标",selectedAssetIds:[],outputLimit:4};
+  const item = {kind:"decoration" as const,id:"c-"+randomUUID(),name:"角标",width:80,height:20};
+  const dir = join(outputDir,"generated");
+  mkdirSync(dir,{recursive:true});
+  await sharp({create:{width:80,height:20,channels:4,background:{r:80,g:220,b:220,alpha:0.5}}})
+    .png().toFile(join(dir,item.id+".png"));
+  writeFileSync(join(outputDir,"result.json"),JSON.stringify({reply:"候选",candidates:[{...item,width:82}]}));
+  await expect(inspectOutput(create)).rejects.toThrow("不一致");
+  writeFileSync(join(outputDir,"result.json"),JSON.stringify({reply:"候选",candidates:[item]}));
+  await expect(inspectOutput({...create,readOnly:true})).rejects.toThrow();
+  const {extras,reply,info} = await inspectOutput(create);
+  expect(info).toBeUndefined();
+  withLibrary(/** 仅候选不会产生新稿。 */ db => finishJob(db,first,reply,info,extras));
+  const session = (await read(send(undefined,id))).session!;
+  expect(session.versions).toHaveLength(0);
+  expect(session.baseVersion).toBeNull();
+  const candidate = session.turns[0].candidates![0];
+  expect(candidate).toMatchObject(item);
+  const preview = await media(new Request(origin+candidate.url,{headers:{cookie}}));
+  expect(preview.status).toBe(200);
+  expect(preview.headers.get("content-type")).toBe("image/png");
+  const copied = new URL(candidate.url,origin);
+  copied.searchParams.set("cardId",createStore("另一家店"));
+  expect((await media(new Request(copied,{headers:{cookie}}))).status).toBe(404);
+  expect((await send({...prompt(),candidateId:item.id,onlySelected:true},id)).status).toBe(422);
+  expect((await send({...prompt(),candidateId:item.id})).status).toBe(404);
+  await read(send({...prompt(),candidateId:item.id},id));
+  const second = withLibrary(claimJob)!;
+  const context = withLibrary(/** 按作品取有权复用的候选。 */ db => revisionContext(db,second));
+  expect(context.generated).toEqual([item]);
+  expect(JSON.parse(context.reference!)).toEqual(item);
+  withLibrary(/** 发布一份包含本地计算素材的版本。 */ db => finishJob(db,second,"完成",{...output,generated:[item]}));
+  const firstVersion = (await read(send(undefined,id))).session!.versions[0];
+  expect((await media(new Request(origin+firstVersion.generated![0].url,{headers:{cookie}}))).status).toBe(200);
+  await read(send({...prompt(),baseVersion:1,onlySelected:true},id));
+  const third = withLibrary(claimJob)!;
+  withLibrary(/** 限定选片不挂载旧候选或其他稿件，不额外消费。 */ db => {
+    expect(revisionContext(db,third).generated).toHaveLength(0);
+    expect(db.prepare("SELECT 1 FROM c1_charges").get()).toBeUndefined();
+    finishJob(db,third,"重新制作",output);
+  });
+  const restored = (await read(send({action:"branch",version:1},id))).session!;
+  expect(restored.versions[0].generated![0]).toMatchObject(item);
+  const deletion = await DELETE(new Request(origin+"/api/c1/studio?cardId="+card+"&sessionId="+id,{
+    method:"DELETE",headers:{cookie,origin},
+  }));
+  expect(deletion.ok).toBe(true);
+  expect(existsSync(dir)).toBe(false);
+  expect((await media(new Request(origin+candidate.url,{headers:{cookie}}))).status).toBe(404);
 });
