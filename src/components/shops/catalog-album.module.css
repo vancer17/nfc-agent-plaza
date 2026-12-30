@@ -47,6 +47,7 @@
 .table thead th { border-block: 1px solid var(--line); background: #f7f9fc; color: var(--muted); font-size: .77rem; font-weight: 500; }
 .table tbody tr + tr { border-top: 1px solid var(--line); }
 .identity { display: flex; align-items: center; gap: .65rem; overflow-wrap: anywhere; text-align: left; }
+.price { display: block; margin-top: .15rem; color: var(--muted); font-size: .79rem; font-weight: 500; }
 .thumb { display: inline-grid; flex-shrink: 0; width: 2.55rem; height: 2.55rem; place-items: center; overflow: hidden; border-radius: .55rem; background: #eef2fa; color: #677da6; }
 .thumb[data-kind=product] { color: #997451; background: #f6efe8; }
 .itemThumb { display: block; flex: 0 0 3.9rem; aspect-ratio: 3 / 2; border-radius: .45rem; overflow: hidden; }

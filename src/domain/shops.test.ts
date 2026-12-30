@@ -38,10 +38,15 @@ it("顾客配置移除不可见主图编号，同时保留有效主图和取景"
     merchant: { id: "shop", name: "测试店", category: "other", categoryLabel: "其他", description: "",
       address: "", businessHours: "", reviewTargets: [] },
     version: 1, status: "active", enabledApps: [], a2SamplePack: null, facts: [], cards: [],
-    items: [{ id: "room", name: "包间", type: "space", description: "", merchantId: "shop", mainPhotoId: second.id }],
+    items: [{ id: "room", name: "包间", type: "space", description: "评价中的说明", merchantId: "shop", mainPhotoId: second.id,
+      publicDescription: "接待中的介绍", price: { kind: "negotiable" } }],
     photos: [hidden, first, second],
   };
-  expect(publicShop(shop).items[0].mainPhotoId).toBe(second.id);
+  const visible = publicShop(shop).items[0];
+  expect(visible).toMatchObject({ mainPhotoId: second.id, description: "评价中的说明" });
+  expect(visible).not.toHaveProperty("publicDescription");
+  expect(visible).not.toHaveProperty("price");
+  expect(shop.items[0]).toMatchObject({ publicDescription: "接待中的介绍", price: { kind: "negotiable" } });
   expect(publicShop(shop).photos).toEqual([first, second]);
   const paused = publicShop({ ...shop, status: "paused" });
   expect(paused.photos).toEqual([]);
