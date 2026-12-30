@@ -4,11 +4,12 @@
 import { memo, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type MutableRefObject, type ReactElement, type ReactNode, type UIEvent } from "react";
 import { diagnosisWindows, formatDiagnosisTimestamp, formatDiagnosisWindow } from "@/domain/b1/evidence";
 import { ActionMenu } from "./materials-menu";
+import { StarterQuestions } from "./starter-questions";
 import { Answer } from "./answer";
 import { InputFiles } from "./turn-media";
 import { TurnSources } from "./turn-sources";
 import { useTurnPage } from "./turn-page";
-import { ArrowDown, ChevronRight, Contact, Copy, Database, Ellipsis, MapPin, NotebookPen, Plus, Square, Terminal, TrendingDown } from "lucide-react";
+import { ArrowDown, ChevronRight, Copy, Database, Ellipsis, NotebookPen, Plus, Square, Terminal } from "lucide-react";
 import { mergeChatSources, type B1Processor, type ChatEvent, type ChatSource, type ClientRun } from "@/domain/b1/chat";
 import type { WorkspaceItem } from "@/domain/b1/workspace";
 import type { NoteProposal } from "@/domain/b1/operating-note";
@@ -44,23 +45,6 @@ type Props = ConversationProps & {
   mode?:"running"|"expired";navigating:boolean;header:ReactNode;
   onThread:(id:string,title:string,state:"running"|"waiting"|"done"|"interrupted"|"expired")=>void;
   onReload:()=>void;
-}
-/** 单店首问用真实可分析的指标作示例，不预填任何店主数据。 */
-const prompts = [
-  /** 实收变化。 */
-  { text: "实收为什么少了？", Icon: TrendingDown },
-  /** 会员新增。 */
-  { text: "新办了几张卡？", Icon: Contact },
-  /** 入口点位。 */
-  { text: "门口点位有变化吗？", Icon: MapPin },
-];
-/** 只给出跨店支持的对比问题。 */
-function acrossShopPrompts(period: B1Period): typeof prompts {
-  return [
-    { text: period === "week" ? "各店本周经营表现如何？" : "各店上周经营表现如何？", Icon: TrendingDown },
-    { text: "各店客流有哪些变化？", Icon: MapPin },
-    { text: "哪些门店值得优先关注？", Icon: Contact },
-  ];
 }
 function duration(ms?:number) {
   if(ms===undefined)return "";
@@ -675,13 +659,10 @@ export function Conversation(props:Props):ReactElement {
         address={shopAddress||location?.label} onSend={send}/>)}
     {hasTurns && <small className={styles.disclaimer}>经营建议仅供参考</small>}
     </div>
-    {!hasTurns && enabled && <div className={styles.starters}>{(shopId ? prompts : acrossShopPrompts(period)).map(
-      /** 推荐问题与手动输入共用表单，不能绕过附件范围和未完成的上传。 */
-      ({ text: prompt, Icon }: (typeof prompts)[number]): ReactElement =>
-        <button key={prompt} form={formId} type="submit" name="prompt" value={prompt} disabled={busy || navigating}>
-          <Icon size={15} aria-hidden/>{prompt}
-        </button>,
-    )}</div>}
+    {!hasTurns && !thread.sessionId && enabled && processor &&
+      <StarterQuestions key={storage + ":" + draftKey + ":" + processor.id + ":" + period}
+        endpoint={chatEndpoint(props, "starters")} processorId={processor.id} period={period} asOf={asOf}
+        formId={formId} disabled={busy || navigating}/>}
     </div>
   </section>;
 }

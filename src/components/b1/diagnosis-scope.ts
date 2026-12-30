@@ -21,8 +21,8 @@ export function writeDiagnosisScope(url:URL,shopId?:string){
   }
 }
 
-/** 每次历史操作、断线接续及停止执行都随请求校验门店集合。 */
-export function chatEndpoint(scope:DiagnosisScope,resource:"history"|"runs"){
+/** 历史、问答和推荐问题都随请求核对当前门店或跨店集合。 */
+export function chatEndpoint(scope:DiagnosisScope,resource:"history"|"runs"|"starters"): string {
   const base=diagnosisEndpoint(scope.shopId)+"/chat/"+resource;
   return scope.shopId===undefined?base+"?"+new URLSearchParams({scopeKey:scope.allScopeKey}):base;
 }

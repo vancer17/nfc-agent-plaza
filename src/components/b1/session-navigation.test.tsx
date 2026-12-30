@@ -1,6 +1,6 @@
 /** 通过工作台会话入口，核对管理请求、正文草稿和标题在同一次操作中保持一致。 */
 import { afterEach, beforeAll, afterAll, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { HistoryDetail } from "@/domain/b1/history";
 import { DiagnosisChat } from "./session-workspace";
 
@@ -16,6 +16,58 @@ afterAll(()=>{
   if(needsDialog){Reflect.deleteProperty(HTMLDialogElement.prototype,"showModal");Reflect.deleteProperty(HTMLDialogElement.prototype,"close");}
 });
 afterEach(()=>vi.unstubAllGlobals());
+
+it("刷新后跟进生成中的标题，用户改名优先于迟到的标题",
+  /** 页面恢复已完成的首轮，延迟返回的旧目录不能覆盖用户确认的新名称。 */
+  async (): Promise<void> => {
+    const asOf = "2026-12-07T16:00:00.000Z";
+    const record: HistoryDetail = { id: "waiting", kind: "diagnosis", status: "done", title: "上周收入怎么样？",
+      titlePending: true, period: "week", asOf, updatedAt: asOf, turns: [
+        { question: "上周收入怎么样？", answer: "上周收入已核对。", progress: [] },
+      ] };
+    const inflight = Promise.withResolvers<Response>();
+    let lists = 0, details = 0, titles: string | null = null;
+    vi.stubGlobal("fetch",
+      /** 目录第二次读取时故意延迟，此时仍允许普通的会话管理操作。 */
+      async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const url = new URL(String(input), location.href);
+        if (!url.pathname.endsWith("/chat/history")) throw new Error("恢复会话无需调用其他接口");
+        if (init?.method === "PATCH") {
+          const { title } = JSON.parse(String(init.body));
+          return Response.json({ session: { ...record, title, titlePending: false } });
+        }
+        if (url.searchParams.has("sessionId")) {
+          details++;
+          return Response.json({ session: record });
+        }
+        titles = url.searchParams.get("titles");
+        return ++lists === 1 ? Response.json({ sessions: [record] }) : inflight.promise;
+      },
+    );
+    history.replaceState({}, "", "/agents/operation-diagnosis?sessionId=waiting");
+    render(<DiagnosisChat shopId="waiting" shopName="测试门店" enabled period="week" asOf={asOf} location={null}/>);
+    await screen.findByText("上周收入已核对。");
+    await waitFor(
+      /** 确认页面主动跟进了尚未完成的标题。 */
+      (): void => { expect(lists).toBe(2); }, { timeout: 3000 },
+    );
+    expect(titles).toBe(record.id);
+    fireEvent.click(screen.getByRole("button", { name: /管理会话/ }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "重命名" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "会话名称" }), { target: { value: "我要保留的标题" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await screen.findByTitle("我要保留的标题");
+    await act(
+      /** 异步返回另一个名称，即使底层传输忽略了取消信号也不能写回。 */
+      async (): Promise<void> => {
+        inflight.resolve(Response.json({ sessions: [{ ...record, title: "上周收入复盘", titlePending: false }] }));
+      },
+    );
+    expect(screen.getAllByText("我要保留的标题")).toHaveLength(2);
+    expect(screen.queryByText("上周收入复盘")).toBeNull();
+    expect(details).toBe(1);
+  },
+);
 
 it.each([true,false])("置顶、重命名、归档与恢复不丢失草稿，删除清理当前会话，跨店为 %s",async allShops=>{
   const shop="test-history",asOf="2026-12-07T16:00:00.000Z";

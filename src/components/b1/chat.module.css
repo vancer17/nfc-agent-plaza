@@ -31,9 +31,10 @@
 .stage[data-empty=true] { justify-content:center; padding-bottom:7%; }
 .welcome { text-align:center; padding:14px 18px 25px; }
 .welcome h2 { font-size:clamp(24px,2.35cqw,30px); line-height:1.4; letter-spacing:-.035em; font-weight:590; }
-.starters { display:flex; gap:7px; flex-wrap:wrap; justify-content:center; margin:17px auto 0; }
-.starters button svg { color:#4267d2; }
-.starters button { display:inline-flex; align-items:center; gap:8px; padding:8px 14px; font-size:13px; border-radius:21px; border:1px solid var(--line); color:#566279; }
+.starters { display:flex; align-items:center; justify-content:center; gap:5px; margin:17px auto 0; min-height:38px; width:min(calc(100% - 64px),48rem); }
+.questionStrip { display:flex; align-items:center; gap:7px; min-width:0; }
+.questionStrip button { padding:8px 14px; font-size:13px; line-height:1.45; border-radius:21px; border:1px solid var(--line); color:#566279; text-wrap:balance; overflow-wrap:anywhere; }
+.rotate { display:grid; place-items:center; flex:none; width:36px; height:36px; border-radius:50%; color:#67758b; }
 .transcript { flex:1; min-height:0; overflow:auto; padding:15px 0 32px; overscroll-behavior:contain; scrollbar-width:thin; scrollbar-color:#d5dae3 transparent; }
 .exchange,.foot { width:min(calc(100% - 64px),48rem); margin-inline:auto; }
 .exchange { min-width:0; font-size:16px; line-height:1.78; overflow-wrap:anywhere; }
@@ -183,7 +184,14 @@
   .stage[data-empty=true] { padding-bottom:0; justify-content:flex-end; }
   .welcome { margin:auto 0; padding:14px; }
   .welcome h2 { font-size:22px; }
-  .starters { display:none; }
+  /* 窄屏横滑切换问题，输入框仍固定在最下方。 */
+  .starters { order:1; width:calc(100% - 17px); min-height:44px; margin:0 auto 4px; gap:3px; }
+  .questionStrip { overflow-x:auto; overscroll-behavior-x:contain; scrollbar-width:none; padding:4px 16px 4px 4px;
+    scroll-snap-type:x proximity; scroll-padding-inline:4px; mask-image:linear-gradient(to right,#000 calc(100% - 16px),transparent); }
+  .questionStrip button { flex:none; max-width:min(54vw,17.5rem); min-height:40px; padding-inline:11px; scroll-snap-align:start; }
+  .rotate { width:42px; height:42px; }
+  .stage[data-empty=true] .foot { order:2; }
+  .stage:has(.message:focus) .starters { display:none; }
   .transcript { padding:12px 0 24px; }
   .exchange+.exchange { margin-top:21px; }
   .reply { margin-top:17px; }

@@ -10,7 +10,8 @@ const shop={id:"store",name:"东街店",address:""};
 const other={id:"second",name:"西街店",address:""};
 const asOf="2026-12-09T05:22:12.476Z";
 const props={shop,shops:[shop],period:"week" as const,initialAsOf:asOf,chatEnabled:false};
-const all={allScopeKey:"owner-set-1",shops:[shop,other],period:"week" as const,initialAsOf:asOf,chatEnabled:true};
+const processor = { id: "9".repeat(64), label: "试用模型" };
+const all={processor,allScopeKey:"owner-set-1",shops:[shop,other],period:"week" as const,initialAsOf:asOf,chatEnabled:true};
 const page="/agents/operation-diagnosis";
 const requests:URL[]=[];
 const chat:URL[]=[];
@@ -37,6 +38,11 @@ beforeEach(
     /** 返回经营者已获授权的业务历史和本期门店资料。 */
     async (input: string): Promise<Response> => {
     const url=new URL(input,location.href);
+    if (url.pathname.endsWith("/chat/starters")) {
+      return Response.json({ questions: url.searchParams.has("scopeKey")
+        ? ["各店本周经营表现如何？", "各店客流有变化吗？", "哪些门店值得关注？"]
+        : ["上周客流如何？", "哪些时段生意好？", "上周有多少新会员？"], pending: false });
+    }
     if(url.pathname.endsWith("/chat/history")){
       chat.push(url);
       if(url.searchParams.has("sessionId"))return Response.json({session:record},{status:record?200:404});
@@ -64,8 +70,8 @@ it("未开通模型时仍有会话列表、欢迎页和禁用输入栏，不再�
 });
 
 it("多店切换保留门店维度，不从前一家门店携带周期和草稿",async()=>{
-  render(<B1Workspace {...props} chatEnabled shops={[shop,other]} period="lastWeek"/>);
-  await screen.findByRole("button",{name:"实收为什么少了？"});
+  render(<B1Workspace {...props} chatEnabled processor={processor} shops={[shop,other]} period="lastWeek"/>);
+  await screen.findByRole("button",{name:"上周客流如何？"});
   expect(screen.queryByText(/为什么生意不好|越来越少/)).toBeNull();
   fireEvent.change(screen.getByRole("combobox",{name:"门店范围"}),{target:{value:other.id}});
   expect(push).toHaveBeenCalledWith(page+"?shop=second");
@@ -127,7 +133,7 @@ it("跨店工作台隔离会话、草稿与授权集合，切换后可恢复未�
   const input=await screen.findByRole("textbox",{name:"想分析的经营问题"});
   expect(screen.getByRole("navigation",{name:"跨店会话"})).toBeVisible();
   expect(screen.getByRole("combobox",{name:"门店范围"})).toHaveValue("");
-  expect(screen.getByRole("button",{name:"各店本周经营表现如何？"})).toBeEnabled();
+  expect(await screen.findByRole("button",{name:"各店本周经营表现如何？"})).toBeEnabled();
   expect(screen.queryByRole("button",{name:/添加资料|上传文件|拍摄门店现场|资料空间|分析报表/})).toBeNull();
   expect(first.container.querySelector('input[type="file"]')).toBeNull();
   expect(requests).toHaveLength(0);

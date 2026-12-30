@@ -6,9 +6,10 @@ import { SquarePen, FolderOpen } from "lucide-react";
 import { clarificationSchema, reportSchema, sourceSchema } from "@/domain/b1/chat";
 import { noteProposalSchema } from "@/domain/b1/operating-note";
 import { supplementSchema } from "@/domain/b1/supplement";
-import type { HistoryDetail, HistoryItem } from "@/domain/b1/history";
+import { historyTitle, titleBatchLimit, type HistoryDetail, type HistoryItem } from "@/domain/b1/history";
 import type { B1Period } from "@/domain/b1/evidence";
 import { getSubmission, retireExperimentalRuns, submissionKey } from "./run-client";
+import { watchChatCopy } from "./chat-copy";
 import { Conversation, type ConversationProps, type Thread } from "./conversation";
 import { HistoryButton, SessionNavigation, type HistoryAction } from "./session-navigation";
 import { WorkbookResult } from "./workbook-result";
@@ -81,6 +82,16 @@ function updateAddress(storage:string,shopId:string|undefined,period:B1Period,as
 function historyEntry(item:HistoryItem,all:HistoryItem[]){
   return [item,...all.filter(row=>row.id!==item.id)].sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt));
 }
+
+/** 获取当前门店范围的会话目录，刷新标题不需要下载对话内容。 */
+async function readDirectory(url: string, signal?: AbortSignal): Promise<HistoryItem[]> {
+  const response = await fetch(url, { cache: "no-store", signal });
+  if (!response.ok) throw new Error(response.status === 409 ? changedScope : undefined);
+  const { sessions } = await response.json() as { sessions: HistoryItem[] };
+  if (!Array.isArray(sessions)) throw new Error();
+  return sessions;
+}
+
 /** 按门店和窗口管理获准的会话、资料入口和未完成的请求。 */
 export function DiagnosisChat(props:Props):ReactElement {
   const {shopId,period,asOf,onActiveSessionChange,onSelectWindow,onNewTopic}=props;
@@ -121,12 +132,13 @@ export function DiagnosisChat(props:Props):ReactElement {
     const includeArchive=archiveRef.current || Boolean(current.detail?.archivedAt || (current.id&&latestManagement.current.get(current.id)?.archivedAt));
     const generation=++listVersion.current;setListing(true);
     try{
-      async function read(archived:boolean){
-        const res=await fetch(archived?chatRequest(url,{archived:"true"}):url,{cache:"no-store"});
-        if(!res.ok)throw new Error(res.status===409?changedScope:undefined);
-        const data=await res.json() as {sessions:HistoryItem[]};
-        if(!Array.isArray(data.sessions))throw new Error();
-        return data.sessions.filter(row=>!deletedIds.current.has(row.id));
+      /** 已从本地删除的会话不再从迟到的目录响应中恢复。 */
+      async function read(archived: boolean): Promise<HistoryItem[]> {
+        const sessions = await readDirectory(archived ? chatRequest(url, { archived: "true" }) : url);
+        return sessions.filter(
+          /** 同一标签页的删除通知优先。 */
+          (row: HistoryItem): boolean => !deletedIds.current.has(row.id),
+        );
       }
       const [active,archive]=await Promise.all([read(false),includeArchive?read(true):Promise.resolve([])]);
       if(alive.current && generation===listVersion.current){
@@ -144,6 +156,48 @@ export function DiagnosisChat(props:Props):ReactElement {
       return [];
     }finally{if(alive.current && generation===listVersion.current)setListing(false);}
   },[url]);
+  const pendingIds = items.filter(
+    /** 仅刷新正在生成标题的会话。 */
+    (item: HistoryItem): boolean => Boolean(item.titlePending),
+  ).map(
+    /** 同一批标题不会因发新消息、置顶或切换会话重置等待时限。 */
+    (item: HistoryItem): string => item.id,
+  ).sort().join(",");
+  useEffect(
+    /** 按范围合并检查标题，仅改目录与顶栏的名称，不移动列表或重载正文和草稿。 */
+    (): (() => void) | undefined => {
+      if (!pendingIds) return;
+      const ids = pendingIds.split(",");
+      return watchChatCopy(
+        /** 用户改名、删除或会话状态刷新后丢弃在途的旧版本。 */
+        async (signal: AbortSignal): Promise<boolean> => {
+          const generation = listVersion.current;
+          const ready = new Map<string, string>();
+          let pending = false;
+          for (let start = 0; start < ids.length; start += titleBatchLimit) {
+            const titles = ids.slice(start, start + titleBatchLimit).join(",");
+            const sessions = await readDirectory(chatRequest(url, { titles }), signal);
+            if (signal.aborted || generation !== listVersion.current) return true;
+            for (const item of sessions) {
+              if (item.titlePending) pending = true;
+              else if (item.title) ready.set(item.id, item.title);
+            }
+          }
+          if (ready.size) setItems(
+            /** 只处理仍在等待的条目，新名称与既有消息互不覆盖。 */
+            (rows: HistoryItem[]): HistoryItem[] => rows.map(
+              /** 先完成的手动改名不再处于等待状态。 */
+              (row: HistoryItem): HistoryItem => {
+                const title = row.titlePending && ready.get(row.id);
+                return title ? { ...row, title, titlePending: false } : row;
+              },
+            ),
+          );
+          return pending;
+        }, false,
+      );
+    }, [pendingIds, url],
+  );
   const switchArchive=useCallback((value:boolean)=>{
     archiveRef.current=value;setArchiveView(value);void refreshList();
   },[refreshList]);
@@ -336,7 +390,7 @@ export function DiagnosisChat(props:Props):ReactElement {
     ++listVersion.current;setListing(false);
     setItems(rows=>{
       const existing=rows.find(row=>row.id===id)??current.detail;
-      return historyEntry({...existing,id,title:existing?.title||title.slice(0,60),
+      return historyEntry({...existing,id,title:existing?.title||historyTitle(title),
         kind:"diagnosis",status,period:current.period,asOf:current.asOf,updatedAt:new Date().toISOString()},rows);
     });
     if(status!=="running")void refreshList();
