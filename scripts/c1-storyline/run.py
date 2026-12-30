@@ -74,9 +74,7 @@ def workspace() -> Iterator[Settings]:
     with tempfile.TemporaryDirectory(prefix="c1-") as directory, contextlib.chdir(directory):
         work = Path(directory)
         (work / "prompts").symlink_to(UPSTREAM / "prompts", target_is_directory=True)
-        skills = work / "skills" / "default_editing_workflow_skill"
-        skills.mkdir(parents=True)
-        shutil.copyfile(UPSTREAM / ".storyline/skills" / skills.name / "SKILL.md", skills / "SKILL.md")
+        (work / "skills").mkdir()
         if not FONT.is_file():
             raise FileNotFoundError("缺少中文字体")
         save_json(work / "font.json", [{"font_name": "Noto", "font_path": str(FONT)}])

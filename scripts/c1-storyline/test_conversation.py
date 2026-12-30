@@ -1,0 +1,121 @@
+"""C1 对话与视频交付边界。使用公开样片、原生 MCP 节点和离线模型回放，不调用外部服务。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import sys
+from typing import Any
+import unittest
+from unittest.mock import patch
+
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_openai import ChatOpenAI
+
+sys.dont_write_bytecode = True
+from run import stage_files, workspace
+
+SAMPLE = Path(__file__).resolve().parents[2] / "public/a2/window-lunch.mp4"
+
+
+class ConversationTests(unittest.TestCase):
+    """只有当前轮有效的时间线可补渲染。先前的选择、文字结果和失效操作不能冒充视频。"""
+
+    def test_focused_revision(self) -> None:
+        """有选区的续作仍可分析、改稿和报价，不误触整片自动规划。"""
+        async def tools(cfg: Any) -> set[str]:
+            """用真实的 MCP 注册结果验证选区和只读模式的优先级。"""
+            from studio import server_for
+
+            job = {"reference": "{}", "baseDir": "/base"}
+            sources = {"m1.mp4": {"id": "sample", "name": "短片"}}
+            focused = await server_for(cfg, job, sources)
+            review = await server_for(cfg, {**job, "readOnly": True}, sources)
+            self.assertFalse({"revise_timeline", "propose_media"} & {t.name for t in await review.list_tools()})
+            return {t.name for t in await focused.list_tools()}
+
+        with workspace() as cfg:
+            self.assertEqual(asyncio.run(tools(cfg)), {
+                "load_media", "compute_python", "revise_timeline", "propose_media", "render_video",
+            })
+
+    def replay(self, calls: list[tuple[str, dict[str, Any]]], final: str) -> tuple[dict[str, Any], bool]:
+        """按序回放模型请求，实际运行每个节点。若产品在最后一条回复后又唤起模型，测试直接失败。"""
+        questions = {"previewVersion": 3, "reference": {"id": "shot-2", "kind": "clip", "version": 3}}
+        job = {
+            "history": [{"prompt": "这一段怎么样？", "reply": "可以缩短。", "context": questions}],
+            "prompt": "按上次的建议继续。", "assets": [{"id": "sample", "name": "短片", "path": str(SAMPLE)}],
+        }
+        step = 0
+
+        async def answer(llm: ChatOpenAI, messages: list[Any], **kwargs: Any) -> ChatResult:
+            """只根据真实注册的工具名发起调用。保留原生模型消息、工具结果与成片校验。"""
+            nonlocal step
+            self.assertLessEqual(step, len(calls))
+            tools = [item["function"] for item in kwargs["tools"]]
+            if step == 0:
+                self.assertFalse(any("skill" in tool["name"].lower() for tool in tools))
+                self.assertFalse(any("subtitle_imitation_skill" in tool["description"] for tool in tools))
+                systems = [msg for msg in messages if isinstance(msg, SystemMessage)]
+                self.assertEqual(len(systems), 1)
+                self.assertNotIn("等待用户确认", systems[0].content)
+                self.assertNotIn("shot-2", systems[0].content)
+                prior = next(msg for msg in messages if isinstance(msg, HumanMessage))
+                self.assertEqual(json.loads(prior.content)["当时的选择"], questions)
+            else:
+                self.assertIsInstance(messages[-1], ToolMessage)
+                if calls[step - 1][0] != "revise_timeline":
+                    self.assertEqual(messages[-1].status, "success", messages[-1].content)
+            if step < len(calls):
+                node, args = calls[step]
+                name = next(tool["name"] for tool in tools if tool["name"].endswith(node))
+                response = AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": f"step-{step}"}])
+            else:
+                response = AIMessage(content=final)
+            step += 1
+            return ChatResult(generations=[ChatGeneration(message=response)])
+
+        with (workspace() as cfg, patch.object(ChatOpenAI, "_should_stream", return_value=False),
+              patch.object(ChatOpenAI, "_agenerate", answer)):
+            from studio import create
+
+            for model in (cfg.llm, cfg.vlm):
+                model.api_key, model.model, model.base_url = "unused", "offline", "http://127.0.0.1:9"
+            result, snapshot, video = asyncio.run(create(cfg, job, stage_files(job, Path.cwd())))
+            self.assertEqual(step, len(calls) + 1)
+            self.assertEqual(bool(snapshot), bool(video and video.is_file()))
+            return result, bool(video)
+
+    def test_copy_only(self) -> None:
+        """选镜、分组和写稿后交付模型文字，不能因为处理了素材就丢弃有效答案。"""
+        text = "第一版从顾客的视角开场。第二版用店主自述。第三版以提问开头。"
+        result, video = self.replay([
+            ("load_media", {}), ("split_shots", {"mode": "default"}),
+            ("understand_clips", {"mode": "default"}), ("filter_clips", {"mode": "default"}),
+            ("group_clips", {"mode": "default"}), ("generate_script", {"mode": "default"}),
+        ], text)
+        self.assertFalse(video)
+        self.assertEqual(result, {"reply": text})
+
+    def test_finish_valid_timeline(self) -> None:
+        """成功生成时间线后遗漏导出，允许一次受控补交，不让模型重新规划或重复报价。"""
+        result, video = self.replay([
+            ("load_media", {}), ("revise_timeline", {"video": [{"source": "m1.mp4", "endMs": 500}]}),
+        ], "剪辑已安排。")
+        self.assertTrue(video)
+        self.assertAlmostEqual(result["durationMs"], 500, delta=80)
+
+    def test_invalid_revision(self) -> None:
+        """最后一次编辑失败时，禁止退回上一次成功的时间线或把模型自报视为已导出。"""
+        result, video = self.replay([
+            ("load_media", {}), ("revise_timeline", {"video": [{"source": "m1.mp4", "endMs": 500}]}),
+            ("revise_timeline", {"video": [{"source": "absent.mp4"}]}),
+        ], "已导出！")
+        self.assertFalse(video)
+        self.assertIn("没能生成新视频", result["reply"])
+
+
+if __name__ == "__main__":
+    unittest.main()
