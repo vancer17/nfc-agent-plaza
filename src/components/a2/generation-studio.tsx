@@ -1,4 +1,4 @@
-/** 生成与记录共享同一份设备私有任务，深链只恢复本点位已授权的任务。 */
+/** 生成与记录共用入口的内容范围，深链只恢复当前账号或顾客会话的同店任务。 */
 "use client";
 
 import Link from "next/link";
@@ -10,6 +10,7 @@ import type { A2GenerationJob } from "@/domain/a2/generation";
 import { createAnonymousId } from "@/lib/anonymous-id";
 import { GenerationForm, type GenerationInput, type GenerationLogo, type GenerationPhoto } from "./generation-form";
 import { ReviewPlan, SavedPlan } from "./generation-plan";
+import { useContentFetch, useContentScope } from "./content-scope";
 import type { UploadResult } from "./studio-media";
 import shared from "./studio.module.css";
 import styles from "./generation.module.css";
@@ -85,14 +86,19 @@ function JobSteps({job}: {job: A2GenerationJob}) {
   </ol>;
 }
 
-function EditorLink({job, cardId, works, surface, basePath, returnShop}: Pick<Props, "cardId" | "works" | "surface" | "basePath" | "returnShop"> & {job: A2GenerationJob}) {
+/** 经营端将成片作为原片带入创作台，顾客仍需原手动工程。 */
+function EditorLink({job, cardId, works, surface, basePath, returnShop}: Pick<Props, "cardId" | "works" | "surface" | "basePath" | "returnShop"> & {job: A2GenerationJob}): React.JSX.Element | null {
+  const scope = useContentScope();
   if (!job.workId) return null;
-  if (!works.has(job.workId)) return <small className={styles.hint}>剪辑项目已移除，仍可下载原片。</small>;
-  return <Link className={shared.button} href={a2ProjectHref(surface, cardId, job.workId, job.id, basePath, returnShop)}>
-    <Scissors size={15}/>{surface === "tap" ? "继续剪辑" : "去 C1 继续剪辑"}</Link>;
+  if (scope === "customer" && !works.has(job.workId)) return <small className={styles.hint}>剪辑项目已移除，仍可下载原片。</small>;
+  return <Link className={shared.button} href={a2ProjectHref(surface, cardId, job.workId, job.id, basePath, returnShop, scope)}>
+    <Scissors size={15}/>{scope === "merchant" ? "去内容工作台创作" : surface === "tap" ? "继续剪辑" : "去 C1 继续剪辑"}</Link>;
 }
 
-export function GenerationStudio({ surface, cardId, merchantId, merchantName, initialJobId, basePath, returnShop, ready, assets, works, onUpload, onFinish }: Props) {
+/** 所有获取、提交、轮询及往返链接使用同一范围，避免出片后在另一套资料库找不到原片。 */
+export function GenerationStudio({ surface, cardId, merchantId, merchantName, initialJobId, basePath, returnShop, ready, assets, works, onUpload, onFinish }: Props): React.JSX.Element {
+  const scope = useContentScope();
+  const contentFetch = useContentFetch();
   const [catalog, setCatalog] = useState<GenerationList | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [retryJob, setRetryJob] = useState<A2GenerationJob>();
@@ -117,18 +123,18 @@ export function GenerationStudio({ surface, cardId, merchantId, merchantName, in
     const options = {cache:"no-store" as const, signal: controller.signal};
     async function load() {
       try {
-        const data = await readJson<GenerationList>(await fetch("/api/a2/generations?cardId=" + encodeURIComponent(cardId), options));
+        const data = await readJson<GenerationList>(await contentFetch("/api/a2/generations?cardId=" + encodeURIComponent(cardId), options));
         let picked = initialJobId ? data.jobs.find(j => j.id === initialJobId) : data.jobs.find(j => inProgress(j) || j.status === "review");
         let problem = "";
         if (initialJobId && !picked) {
-          const response = await fetch("/api/a2/generations/" + encodeURIComponent(initialJobId) + "?cardId=" + encodeURIComponent(cardId), options);
+          const response = await contentFetch("/api/a2/generations/" + encodeURIComponent(initialJobId) + "?cardId=" + encodeURIComponent(cardId), options);
           if (response.ok) {
             const {job} = await readJson<{job: A2GenerationJob}>(response);
             // 当前入口 cardId 已随请求交给服务端校验同店；任务保留最初创建它的卡号。
             if (job?.id === initialJobId) { picked = job; data.jobs.push(job); }
           } else if (response.status === 401) throw new GenerationRequestError(401, "本次匿名会话已结束。");
           else if (response.status >= 500) throw new Error("暂时无法读取指定短片，请重新读取。");
-          if (!picked) problem = "本店找不到这条生成记录。可在「我的成片」查看本设备的任务。";
+          if (!picked) problem = "本店找不到这条生成记录。可在「我的成片」查看其他任务。";
         }
         if (controller.signal.aborted) return;
         setCatalog(data); setSelectedId(picked?.id ?? null); setError(problem); setListError("");
@@ -140,7 +146,7 @@ export function GenerationStudio({ surface, cardId, merchantId, merchantName, in
     }
     void load();
     return () => controller.abort();
-  }, [ready, cardId, initialJobId, attempt, sessionEnded]);
+  }, [ready, cardId, initialJobId, attempt, sessionEnded, contentFetch]);
 
   useEffect(() => {
     if (!pollingId) return;
@@ -148,7 +154,7 @@ export function GenerationStudio({ surface, cardId, merchantId, merchantName, in
     let timeout: ReturnType<typeof setTimeout>;
     async function poll() {
       try {
-        const { job } = await readJson<{ job: A2GenerationJob }>(await fetch("/api/a2/generations/" + encodeURIComponent(pollingId!) + "?cardId=" + encodeURIComponent(cardId),
+        const { job } = await readJson<{ job: A2GenerationJob }>(await contentFetch("/api/a2/generations/" + encodeURIComponent(pollingId!) + "?cardId=" + encodeURIComponent(cardId),
           { cache: "no-store", signal: controller.signal }));
         if (controller.signal.aborted) return;
         setCatalog(old => old && { ...old, jobs: old.jobs.map(item => item.id === job.id ? job : item) });
@@ -164,7 +170,7 @@ export function GenerationStudio({ surface, cardId, merchantId, merchantName, in
     }
     timeout = setTimeout(() => void poll(), 900);
     return () => { controller.abort(); clearTimeout(timeout); };
-  }, [pollingId, cardId, onFinish]);
+  }, [pollingId, cardId, onFinish, contentFetch]);
 
   useEffect(() => {
     if (!ready || tab !== "history" || sessionEnded) return;
@@ -173,7 +179,7 @@ export function GenerationStudio({ surface, cardId, merchantId, merchantName, in
     let checked: Set<string> | undefined;
     async function refreshHistory() {
       try {
-        const data = await readJson<GenerationList>(await fetch("/api/a2/generations?cardId=" + encodeURIComponent(cardId),
+        const data = await readJson<GenerationList>(await contentFetch("/api/a2/generations?cardId=" + encodeURIComponent(cardId),
           {cache:"no-store", signal:controller.signal}));
         if (controller.signal.aborted) return;
         const finished = data.jobs.filter(j => j.status === "succeeded").map(j => j.id);
@@ -194,7 +200,7 @@ export function GenerationStudio({ surface, cardId, merchantId, merchantName, in
     }
     void refreshHistory();
     return () => {controller.abort(); clearTimeout(timeout);};
-  }, [ready, tab, cardId, selectedId, onFinish, sessionEnded]);
+  }, [ready, tab, cardId, selectedId, onFinish, sessionEnded, contentFetch]);
 
   function show(id: string | null) {
     setRetryJob(!id && active?.status === "failed" ? active : undefined);
@@ -210,7 +216,7 @@ export function GenerationStudio({ surface, cardId, merchantId, merchantName, in
     const entry = window.location.pathname + window.location.search;
     submitting.current = request; setBusy(true); setError("");
     try {
-      const { job } = await readJson<{ job: A2GenerationJob }>(await fetch(url, {
+      const { job } = await readJson<{ job: A2GenerationJob }>(await contentFetch(url, {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
       }));
       if (request !== submitting.current || entry !== window.location.pathname + window.location.search) return;
@@ -233,9 +239,9 @@ export function GenerationStudio({ surface, cardId, merchantId, merchantName, in
   }
 
   if (sessionEnded) return <section aria-label={surface === "tap" ? "AI 帮我出片" : "碰卡出片工作区"} className={styles.workspace}>
-    <div className={styles.empty} role="alert"><h2>本次匿名会话已结束</h2>
+    <div className={styles.empty} role="alert"><h2>{scope === "merchant" ? "登录已过期" : "本次匿名会话已结束"}</h2>
       <p>已停止更新这次任务。重新打开入口后，可以开始新的创作。</p>
-      <a className={shared.primary} href={videoHref(surface, cardId, undefined, basePath, returnShop)}>重新打开入口</a>
+      <a className={shared.primary} href={videoHref(surface, cardId, undefined, basePath, returnShop, scope)}>重新打开入口</a>
     </div>
   </section>;
 
@@ -245,7 +251,7 @@ export function GenerationStudio({ surface, cardId, merchantId, merchantName, in
         <button type="button" aria-current={tab === "create" ? "page" : undefined} onClick={() => setTab("create")}><Clapperboard size={16}/>AI 帮我出片</button>
         <button type="button" aria-current={tab === "history" ? "page" : undefined} onClick={() => setTab("history")}><FolderOpen size={16}/>我的成片</button>
       </nav>
-      <Link className={styles.shortcut} href={a2LibraryHref(surface, cardId, basePath, returnShop, active?.id)}>
+      <Link className={styles.shortcut} href={a2LibraryHref(surface, cardId, basePath, returnShop, active?.id, scope)}>
         <Scissors size={15}/>打开剪辑台<ChevronRight size={13}/></Link>
     </div>
     {listError ? <p className={shared.error} role="alert">{listError} <button className={shared.button} type="button"
@@ -290,7 +296,7 @@ export function GenerationStudio({ surface, cardId, merchantId, merchantName, in
       </div>
     </article>}
     {catalog && tab === "history" && <section className={styles.recordPanel} aria-label="生成记录">
-      <div className={styles.resultHeading}><h2>我的成片</h2><small className={styles.hint}>{surface === "tap" ? "本店" : "本点位"} · {catalog.jobs.length} 条记录</small></div>
+      <div className={styles.resultHeading}><h2>我的成片</h2><small className={styles.hint}>本店 · {catalog.jobs.length} 条记录</small></div>
       {pollError && <p className={shared.notice} role="status">{pollError}</p>}
       {catalog.jobs.length === 0 ? <div className={styles.empty}><Video size={28}/><h3>还没有生成记录</h3>
         <button type="button" className={shared.button} onClick={() => show(null)}><ArrowLeft size={15}/>去创作第一条</button></div> :

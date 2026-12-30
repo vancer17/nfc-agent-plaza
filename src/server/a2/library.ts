@@ -195,6 +195,12 @@ export function removeAsset(owner: string, id: string): string {
       (EXISTS(SELECT 1 FROM json_each(p.sources) WHERE value=?)
        OR (p.record IS NULL AND EXISTS(SELECT 1 FROM json_each(r.shots) WHERE json_extract(value,'$.assetId')=?))) LIMIT 1`).get(owner, id, id);
     if (dependent) throw new A2Error(409, "素材仍被「" + dependent.name + "」使用，请先替换该镜头或删除引用记录。");
+    // 同一写事务中检查工作台的原片依赖。尚未创建过工作台的旧库没有对应表。
+    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='c1_materials'").get()) {
+      const draft = db.prepare(`SELECT s.title FROM c1_materials m JOIN c1_sessions s ON s.id=m.session
+        WHERE m.asset=? AND s.owner=? LIMIT 1`).get(id, owner);
+      if (draft) throw new A2Error(409, "内容工作台的「" + draft.title + "」仍在使用这份素材，请先在创作记录中处理该作品。");
+    }
     db.prepare("DELETE FROM assets WHERE owner=? AND id=?").run(owner, id);
     return mediaPath(id, row.kind);
   }));

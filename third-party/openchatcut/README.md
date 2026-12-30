@@ -9,10 +9,8 @@ A2 的可选剪辑台使用 OpenChatCut **v0.2.17**，提交 `72ddb3300cda4ed31c
 服务使用 Linux、Node.js 24.x、npm、`flock`（util-linux）、FFmpeg、ffprobe、带中文字体的 Chromium。引擎目录需包含完整的固定版本源码、锁文件安装的依赖和 Remotion 渲染资源。Next 运行目录需包含本仓库的 `scripts/a2-occ/`。新机器在部署阶段准备这些文件。
 
 ```sh
-git clone https://github.com/0xsline/OpenChatCut.git "$HOME/openchatcut-a2"
-git -C "$HOME/openchatcut-a2" checkout --detach 72ddb3300cda4ed31cbd0bccbfc94fb29b8cffca
+A2_OCC_HOME="$HOME/openchatcut-a2" bash scripts/a2-occ/install.sh
 cd "$HOME/openchatcut-a2"
-ONNXRUNTIME_NODE_INSTALL=skip ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci
 node cli/occ.mjs --help
 ```
 

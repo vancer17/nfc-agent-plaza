@@ -1,6 +1,8 @@
+/** 内容库保留旧工程、模板与手动编辑；仅经营端提供回到本店创作桌的入口。 */
 "use client";
 import { ContentScopeProvider } from "@/components/a2/content-scope";
-import { locationScope } from "./navigation";
+import { locationScope, workspace } from "./navigation";
+import { studioHref } from "./studio-view";
 import { useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -73,6 +75,7 @@ function ProjectLibraryContent({location, fromA2}: LibraryProps) {
         <p>{surface === "tap" ? "继续编辑本次作品，或从自己的照片和视频开始剪辑。" : merchant ? (place ? place.name + "的门店作品与共享母版" : "管理门店作品与共享母版，可在不同设备继续编辑。") : (place ? place.name + "的本次创作" : "查看本次匿名会话的作品，继续编辑或下载成片。")}</p>
       </div>
       <div className={ui.launch}>
+        {merchant && <Link className={ui.secondary} href={card ? studioHref(card) : workspace}><Sparkles size={17}/>对话创作</Link>}
         <button type="button" className={ui.secondary} disabled={!points.length} onClick={() => start("library")}><ImagePlay size={17}/>样片与素材</button>
         <button type="button" className={ui.primary} disabled={!points.length} onClick={() => start("blank")}><Plus size={18}/>新建剪辑项目</button>
       </div>

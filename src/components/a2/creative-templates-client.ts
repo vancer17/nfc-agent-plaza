@@ -1,5 +1,6 @@
 /** 创作母版请求与旧浏览器数据的一次性导入；成功确认前始终保留原值。 */
 import { A2_FILMING_STYLES, type CreativeTemplate } from "@/domain/a2/creative-templates";
+import { contentUrl, type ContentScope } from "@/domain/a2/content-scope";
 
 export function legacyCreativeTemplateKey(shopId: string): string {
   return "nfc-a2:creative-templates:" + shopId;
@@ -22,8 +23,9 @@ function legacyTemplates(value: string): CreativeTemplate[] | null {
   } catch { return null; }
 }
 
-async function request(shopId: string, change?: object, signal?: AbortSignal): Promise<CreativeTemplate[]> {
-  const response = await fetch("/api/a2/creative-templates?shopId=" + encodeURIComponent(shopId), {
+/** 只允许在当前创作入口的账号或顾客会话中查看和修改母版。 */
+async function request(shopId: string, scope: ContentScope, change?: object, signal?: AbortSignal): Promise<CreativeTemplate[]> {
+  const response = await fetch(contentUrl("/api/a2/creative-templates?shopId=" + encodeURIComponent(shopId), scope), {
     cache: "no-store", credentials: "same-origin", signal,
     ...(change ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(change) } : {}),
   });
@@ -32,16 +34,17 @@ async function request(shopId: string, change?: object, signal?: AbortSignal): P
   return value.templates;
 }
 
-/** 旧浏览器内容归入当前匿名会话；重试导入不会覆盖已修改的服务端版本。 */
-export async function loadCreativeTemplates(shopId: string, signal?: AbortSignal): Promise<CreativeTemplate[]> {
-  let templates = await request(shopId, undefined, signal);
+/** 旧浏览器内容只归入当前匿名会话，经营者不自动接收顾客在此设备留下的母版。 */
+export async function loadCreativeTemplates(shopId: string, signal?: AbortSignal, scope: ContentScope = "customer"): Promise<CreativeTemplate[]> {
+  let templates = await request(shopId, scope, undefined, signal);
+  if (scope === "merchant") return templates;
   const key = legacyCreativeTemplateKey(shopId);
   let legacy: string | null = null;
   try { legacy = localStorage.getItem(key); } catch { return templates; }
   if (legacy === null) return templates;
   const imported = legacyTemplates(legacy);
   if (imported === null) throw new Error("旧浏览器母版格式不完整，原内容已保留，可继续创作。");
-  if (imported.length) templates = await request(shopId, { action: "import", templates: imported }, signal);
+  if (imported.length) templates = await request(shopId, scope, { action: "import", templates: imported }, signal);
   if (!imported.every(item => templates.some(template => template.id === item.id))) throw new Error("部分旧母版尚未保存成功，原内容已保留，请重试。");
   try {
     if (localStorage.getItem(key) === legacy) localStorage.removeItem(key);
@@ -49,10 +52,12 @@ export async function loadCreativeTemplates(shopId: string, signal?: AbortSignal
   return templates;
 }
 
-export function saveCreativeTemplate(shopId: string, template: CreativeTemplate): Promise<CreativeTemplate[]> {
-  return request(shopId, { action: "save", template });
+/** 保存当前门店的拍摄设置。 */
+export function saveCreativeTemplate(shopId: string, template: CreativeTemplate, scope: ContentScope): Promise<CreativeTemplate[]> {
+  return request(shopId, scope, { action: "save", template });
 }
 
-export function deleteCreativeTemplate(shopId: string, id: string): Promise<CreativeTemplate[]> {
-  return request(shopId, { action: "delete", id });
+/** 删除当前范围且属于本店的母版。 */
+export function deleteCreativeTemplate(shopId: string, id: string, scope: ContentScope): Promise<CreativeTemplate[]> {
+  return request(shopId, scope, { action: "delete", id });
 }
