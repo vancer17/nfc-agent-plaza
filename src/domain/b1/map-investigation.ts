@@ -3,7 +3,11 @@ export interface B1MapRequest {
   address?: string;
   shopName?: string;
   city?: string;
+  /** 仅周边概览工具设置，未指定类别时也实际查询地图。 */
+  discover?: true;
   keyword?: string;
+  /** 备用地图的原生分类。检索具体名称时不指定。 */
+  osmTags?: string[];
   radiusMeters?: number;
   origin?: string;
   center?: { lat: number; lng: number; crs: "gcj02" | "wgs84" };
@@ -18,6 +22,8 @@ export interface B1MapPlace extends B1MapPoint {
   id: string;
   source: string;
   address: string;
+  /** 地图记录本身的类别，不能从用户的搜索词推断。 */
+  category?: string;
   distanceMeters?: number;
   floor?: string;
   needsReview?: boolean;

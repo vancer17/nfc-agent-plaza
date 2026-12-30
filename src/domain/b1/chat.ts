@@ -161,7 +161,7 @@ export type FieldEvidence = B1MapResult | FieldPhotoEvidence | ReviewEvidence;
 const point = z.object({ lng: z.number(), lat: z.number(), name: z.string() });
 const reference = z.object({ source: z.string(), id: z.string() });
 const place = point.extend({
-  ...reference.shape, address: z.string(), distanceMeters: z.number().optional(),
+  ...reference.shape, address: z.string(), category: z.string().optional(), distanceMeters: z.number().optional(),
   floor: z.string().optional(), needsReview: z.boolean().optional(), references: z.array(reference),
 });
 const strings = z.array(z.string());
