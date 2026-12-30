@@ -68,7 +68,7 @@ export async function checkDraft(storage: Storage, app: AppRecord, repair: boole
   let label = "表单与绑定";
   try {
     if (repair) {
-      report("重新同步缺失的列和单号约束");
+      report("重新核对列绑定和单号唯一约束");
       await syncDraft(storage, app, data.spec, report);
     }
     const table = data.draft;

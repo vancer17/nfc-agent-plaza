@@ -96,3 +96,15 @@ describe("商家工作台入口", () => {
     expect(screen.getByRole("link", { name: "返回 AI 超市首页" })).toHaveAttribute("href", "/");
   });
 });
+
+it("仅配置了工厂的站点显示入口，单店和所有门店的筛选都可沿用", /** 核验工作台侧栏与其他业务共存。 */ (): void => {
+  Object.assign(route, { pathname: "/merchant", search: "shop=shop-one", pending:false });
+  const view = render(<WorkspaceNavigation />);
+  expect(screen.queryByRole("link", { name:"AI 应用工厂" })).toBeNull();
+  view.rerender(<WorkspaceNavigation factory />);
+  expect(screen.getByRole("link", { name:"AI 应用工厂" })).toHaveAttribute("href", "/agents/app-factory?shop=shop-one");
+  Object.assign(route, { pathname: "/agents/app-factory", search: "scope=all" });
+  view.rerender(<WorkspaceNavigation factory />);
+  expect(screen.getByRole("link", { name:"经营诊断" })).toHaveAttribute("href", "/agents/operation-diagnosis?scope=all");
+  expect(screen.getByRole("link", { name:"AI 应用工厂" })).toHaveAttribute("aria-current", "page");
+});

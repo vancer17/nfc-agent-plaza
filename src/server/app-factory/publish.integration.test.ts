@@ -64,9 +64,12 @@ it.runIf(process.env.FACTORY_INTEGRATION === "1")("独立实例发布空表、�
       await expect(saveRow(scope, id, v1.revision, true, values)).rejects.toMatchObject({ status: 409 });
       const modified = await step("modify", v1);
       expect(modified.check).toBeNull();
+      // 另一个标签页仅修改草稿时，正式工单仍允许按原正式版本保存。
+      await saveRow(scope, id, v1.revision, true, { amount: "48" }, row.id);
       expect((await pageRows(scope, id, true, 1, signal)).rows[0].values).not.toHaveProperty("locker");
       const v2 = await step("publish", await step("check", modified));
       expect(v2.version).toBe(2);
+      await expect(saveRow(scope, id, v1.revision, true, { amount: "1" }, row.id)).rejects.toMatchObject({ status: 409 });
       const updated = await saveRow(scope, id, v2.revision, true, { locker: "D3" }, row.id);
       expect(updated.values).toMatchObject({ ...values, locker: "D3", pickup_date: "" });
       const rollback = runAction(scope, id, v2.revision, "rollback");

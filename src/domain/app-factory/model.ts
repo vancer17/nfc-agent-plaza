@@ -151,6 +151,11 @@ export type FactoryApp = {
   updatedAt: number;
 };
 
+/** 目录只需要应用名称和启用情况，不带各店的字段、对话与核验详情。 */
+export type FactorySummary = Pick<FactoryApp, "id" | "shopId" | "shopName" | "active" | "version" | "changed"> & {
+  title: string; stage: string | null;
+};
+
 /** 限制前端可发起的意图。服务端仍须逐项核对状态与版本。 */
 export const factoryOperation = z.enum(["modify", "undo", "check", "repair", "publish", "rollback", "pause", "retry", "stop"]);
 /** 经营者明确发起的操作。 */

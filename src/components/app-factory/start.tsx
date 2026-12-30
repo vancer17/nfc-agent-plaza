@@ -1,4 +1,5 @@
 /** AI 应用工厂首页。上传仅用于识别，用户核对并确认后才创建本店草稿。 */
+import { createAnonymousId } from "@/lib/anonymous-id";
 import Image from "next/image";
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent, type ReactElement } from "react";
 import { ArrowUp, ArrowUpRight, Camera, FileText, LoaderCircle, Sheet, Sparkles, X } from "lucide-react";
@@ -42,6 +43,7 @@ export function Start({ api, open, busy, setBusy }: StartProps): ReactElement {
   const [draft, setDraft] = useState<Draft>();
   const [error, setError] = useState("");
   const mounted = useRef(true);
+  const submission = useRef<{ content: string; id: string } | null>(null);
 
   useEffect(/** 页面切店后旧请求不得再打开生成的草稿。 */ () => {
     mounted.current = true;
@@ -97,7 +99,10 @@ export function Start({ api, open, busy, setBusy }: StartProps): ReactElement {
     setError("");
     setBusy(true);
     try {
-      const app = await api.create(spec, draft.prompt);
+      // 接收回执前断线时以原请求重试，核对内容发生变化才分配新的请求号。
+      const content = JSON.stringify([spec, draft.prompt]);
+      if (submission.current?.content !== content) submission.current = { content, id: createAnonymousId() };
+      const app = await api.create(spec, draft.prompt, submission.current.id);
       if (mounted.current) open(app);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "未能确认创建结果，请先到我的应用查看。");

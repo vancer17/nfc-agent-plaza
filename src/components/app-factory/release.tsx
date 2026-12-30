@@ -61,7 +61,7 @@ export function Release({ app, page, select, back, library, openLive, run, busy,
           <div className={s.grow}><strong>{item.label}</strong><p className={s.muted}>{item.detail}</p></div>
         </div>)}</div>
       <p className={s.tip + (report.passed ? "" : " " + s.caution)}>
-        {!report.passed ? "先修复草稿并重测。已启用的正式版不受影响。" :
+        {!report.passed ? "将重新同步单号约束和字段绑定，再次检查。若原列被删除，请联系管理员恢复数据。" :
           laundry ? "店员授权、顾客查单和 NFC 不在本次发布范围。" : "本场景仅支持试用，不能发布。"}
       </p>
       <div className={s.actions}>

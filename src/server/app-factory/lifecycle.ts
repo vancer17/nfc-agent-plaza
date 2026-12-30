@@ -50,6 +50,7 @@ export function activate(app: AppRecord): void {
     data.version++;
   }
   data.active = true;
+  data.liveSince = app.revision + 1;
   data.undo = null;
   receipt(app, "已启用 v" + data.version + "，只有本店经营者可以使用。");
 }
@@ -83,6 +84,7 @@ export function runAction(scope: Scope, id: string, revision: number, action: Fa
       case "pause":
         if (!data.active) throw new RequestError(409, "当前应用未启用。");
         data.active = false;
+        data.liveSince = app.revision + 1;
         data.check = null;
         receipt(app, "正式入口已停用，保留历史记录。");
         break;
@@ -91,6 +93,7 @@ export function runAction(scope: Scope, id: string, revision: number, action: Fa
         data.live = data.previous;
         data.previous = null;
         data.version--;
+        data.liveSince = app.revision + 1;
         data.check = null;
         data.undo = null;
         receipt(app, "正式入口已回退至 v" + data.version + "，较新的配置留在草稿中。");
