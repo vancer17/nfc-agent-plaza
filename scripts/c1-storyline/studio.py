@@ -425,7 +425,10 @@ def messages_for(job: Data, sources: Sources, store: StudioStore) -> list[BaseMe
             "局部修改用 revise_timeline，只提交改动项，优先使用删段、改字、换镜头操作。"
             "沿用续改基础版，保留未涉及的原声和图层。时间线完成后用 render_video 导出。"
             "只用授权素材和配乐。优先复用已有图层，本轮已生成的素材须入片。"
-            "如需新生成插画、贴纸、过渡视频或配音，用 propose_media 报价后结束本轮。费用授权只认系统回执。"
+            "只有 sound.musicId 绑定了实际曲目且音量大于零才有独立配乐。素材自带音频可能已混音，不能从音量或音频流推断内容。"
+            "换配乐先看现有曲目，只改声音请保持原镜头字幕。缺曲时说明可上传，不虚构曲目。"
+            "配音只用于朗读实际文稿，绝不能用来替代音乐或音效。缺能力时直接说明，不为无关素材报价。"
+            "生成新素材用 propose_media 报价后结束本轮。费用授权只认系统回执。创意说明与建议交给你，实际入轨结果由系统展示。"
         )
     messages: list[BaseMessage] = [SystemMessage(content=instruction)]
     for item in (job.get("history") or [])[-10:]:
@@ -447,7 +450,10 @@ def messages_for(job: Data, sources: Sources, store: StudioStore) -> list[BaseMe
         "出片要求与分镜": {store.aliases[item["id"]]: item["brief"] for item in job.get("assets", []) if item.get("brief")},
         "原图门店标识": {item["id"]: store.aliases[item["id"]] for item in job.get("assets", []) if item.get("logo")},
         "授权备选配乐（可按需用通用计算比较，按 id 选用一首）": {
-            f"m{i}.m4a": item["id"] for i, item in enumerate(job.get("music") or [], 1)},
+            f"m{i}.m4a": {key: item.get(key) for key in ("id", "name", "durationMs")}
+            for i, item in enumerate(job.get("music") or [], 1)},
+        "可报价的生成类型": [] if not sources or job.get("readOnly") or store.approved_id else
+            job.get("capabilities", ["illustration", "decoration", "transition", "voice"]),
         "可复用的图层": {key: {**value, "source": store.aliases.get(key)}
                         for key, value in store.layer_info.items()},
         "本轮已生成需入片的素材 id": store.approved_id,
@@ -475,8 +481,13 @@ def delivery(render: Data, reply: str, sources: Sources) -> tuple[Data, Data | N
     with av.open(str(video)) as media:
         frame = next(media.decode(video=0))
         duration = round(media.duration / 1000)
+        audible = bool(media.streams.audio)
     snapshot = render["snapshot"]
     tracks = snapshot["tracks"]
+    sound = tracks.get("sound") or {}
+    if not audible and (tracks.get("voiceover") or tracks.get("audioEffects") or
+                        (sound.get("musicId") and sound.get("volume"))):
+        raise ValueError("交付视频缺少指定的音轨")
     result = timeline_index(tracks)
     for clip, item in zip(result["clips"], tracks["video"], strict=True):
         source = sources[clip.pop("source")]
@@ -491,6 +502,8 @@ def delivery(render: Data, reply: str, sources: Sources) -> tuple[Data, Data | N
         raise ValueError("每版只支持一个品牌标识")
     if used:
         result["logoId"] = used.pop()
+    result["voiceCount"] = len(tracks.get("voiceover", []))
+    result["effectCount"] = len(tracks.get("audioEffects", []))
     if "hasForeground" in render:
         result["hasForeground"] = render["hasForeground"]
     if "sound" in tracks:

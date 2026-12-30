@@ -105,16 +105,22 @@ function resolvedPart(info: RenderInfo | null | undefined, ref: ReturnType<typeo
   if (part) return { ...part, kind:ref.kind, version:ref.version };
 }
 
-/** 截取已完成的对话，失败、停止与当前任务都不构成模型已做的修改。 */
+/** 按提交顺序保留未完成的诉求。旧授权、停止决定和失败任务都不能变成已交付的版本。 */
 export function jobHistory(db: DatabaseSync, job: Job) {
   if (turnInput(job).onlySelected) return [];
-  const turns = readTurns(db,job.session).filter(/** 只保留实际返回的历史轮次。 */ row => row.status === "completed");
+  const turns = readTurns(db,job.session).filter(/** 当前报价获批后仍为同一任务。 */ row =>
+    row.id !== job.id && (row.status === "completed" || row.status === "failed" || row.status === "stopped"));
   const versions = new Map(turns.map(/** 按成片版本定位，避免跨版本串用同名片段。 */ row => [row.version,row]));
   return turns.slice(-10).map(/** 历史选区仅供理解对话，不会变成本轮素材授权。 */ row => {
     const input = turnInput(row);
     const target = input.reference && versions.get(input.reference.version);
     const context = {baseVersion:input.onlySelected ? null : input.baseVersion, previewVersion:input.previewVersion,
       assetIds:input.assetIds, onlySelected:input.onlySelected, reference:resolvedPart(target && renderInfo(target), input.reference)};
+    if (row.status !== "completed") {
+      const reply = row.status === "stopped" ? "用户已停止，请勿自动恢复。" :
+        "上次未交付新稿。若用户继续，沿用原目标，按当前授权核实已有素材，不重购。上次结果 · " + row.reply;
+      return {prompt:input.prompt,reply,context:{...context,status:row.status}};
+    }
     return {prompt:input.prompt, reply:row.version ? "第 " + row.version + " 版 · " + row.reply : row.reply, context};
   });
 }

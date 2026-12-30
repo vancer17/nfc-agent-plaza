@@ -55,7 +55,7 @@ def quote(request: MediaRequest, names: dict[str, str] | None = None) -> Data:
     if kind == "voice":
         voice = request.voice or "Cherry"
         spec.update(model=SPEECH, voice=voice)
-        detail = VOICES[voice]
+        detail = VOICES[voice] + "，将朗读下列文字"
         cost = (len(request.prompt) * 2 * 80 + 9999) // 10000
     elif kind == "transition":
         if not request.before or not request.after:
@@ -83,7 +83,7 @@ class ProposalNode(BaseNode):
         name="propose_media", node_id="propose_media", node_kind="propose_media",
         description=(
             "一次为一项付费生成报价，随后结束本轮。可选 AI 插图 illustration、装饰贴纸 decoration、"
-            "生成式过渡镜头 transition、配音 voice。只用于确实需要生成的新素材，普通转场和动效请用"
+            "生成式过渡镜头 transition、配音 voice（只朗读文稿，不能作曲）。只用于确实需要生成的新素材，普通转场和动效请用"
             " revise_timeline。不得虚构门店、商品、顾客、服务效果或未提供的经营信息。"
         ),
         require_prior_kind=["load_media"], default_require_prior_kind=["load_media"],
