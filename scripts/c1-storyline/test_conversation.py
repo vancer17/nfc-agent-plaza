@@ -41,6 +41,39 @@ class ConversationTests(unittest.TestCase):
                 "load_media", "compute_python", "revise_timeline", "propose_media", "render_video",
             })
 
+    def test_current_tool_scope(self) -> None:
+        """逐轮核对注册、提示与运行时可用性，低额度和只读请求不会得到不可执行的示例。"""
+        async def check(cfg: Any) -> None:
+            """在同一个服务配置下反复变更权限，确保上一轮工具不会残留。"""
+            from studio import SESSION, StudioStore, messages_for, server_for
+
+            for i, (flags, media, offers, deliver) in enumerate([
+                ({}, True, ["music", "effect"], True),
+                ({"readOnly": True}, True, [], False),
+                ({"publish": True}, True, [], False),
+                ({"variant": {"creative": True}}, True, [], True),
+                ({"approved": {"assetId": "g-original"}}, True, [], True),
+                ({"capabilities": []}, True, [], True),
+                ({"outputLimit": 0}, False, ["music"], False),
+            ]):
+                sources = {"m1.mp4": {"id": "sample", "name": "短片"}} if media else {}
+                job = {"prompt": "看看", "capabilities": ["music", "effect"], "outputDir": str(Path.cwd()), **flags}
+                store = StudioStore(Path.cwd() / str(i), SESSION, job, sources)
+                server = await server_for(cfg, job, sources, store)
+                tools = {t.name: t.description for t in await server.list_tools()}
+                self.assertEqual("propose_media" in tools, bool(offers))
+                self.assertEqual("deliver(" in tools["compute_python"], deliver)
+                self.assertEqual(store.capabilities, offers)
+                messages = messages_for(job, sources, store)
+                self.assertEqual(json.loads(messages[-1].content)["可报价的生成类型"], offers)
+                for param in ("previewOnly", "updateShots", "rgba", "deliver("):
+                    self.assertNotIn(param, messages[0].content)
+                if not media or flags.get("readOnly") or flags.get("publish"):
+                    self.assertNotIn("render_video", tools)
+
+        with workspace() as cfg:
+            asyncio.run(check(cfg))
+
     def replay(self, calls: list[tuple[str, dict[str, Any]]], final: str | list[Any],
                expected: dict[int, str] | None = None, repair_at: int | None = None) -> tuple[dict[str, Any], bool]:
         """按序回放模型请求，实际运行每个节点。若产品在最后一条回复后又唤起模型，测试直接失败。"""

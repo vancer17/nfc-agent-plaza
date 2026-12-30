@@ -14,6 +14,7 @@ from open_storyline.nodes.node_state import NodeState
 from open_storyline.storage.agent_memory import ArtifactMeta
 from open_storyline.utils.register import NODE_REGISTRY
 from checkpoint import ProgressStore
+from generation import available_generation
 from effects import Effect, edit_effects, retarget
 from layers import AudioEffect, Decoration, Voice, edit_layers, layer_assets
 from sound import Sound, edit_sound, trim_music
@@ -410,7 +411,7 @@ class StudioStore(ProgressStore):
         self.candidates: list[Data] = []
         self.generated = layer_assets(job)
         self.standalone: Data | None = None
-        self.capabilities = job.get("capabilities")
+        self.capabilities = available_generation(job, bool(sources))
         self.approved_id = (job.get("approved") or {}).get("assetId")
         self.layer_info = {
             key: {k: asset[k] for k in ("kind", "durationMs", "name") if k in asset}

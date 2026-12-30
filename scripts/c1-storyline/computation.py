@@ -134,17 +134,23 @@ def register_compute(server: FastMCP, files: dict[str, Path], publish: Callable[
     """把权限已核验的输入绑定到本次 MCP 服务，仅给模型代码和回看问题两个参数。"""
     lock = asyncio.Lock()
 
-    @server.tool(name=COMPUTE, meta={"node_id": COMPUTE}, structured_output=False)
-    async def evaluate(ctx: Context, code: Annotated[str, Field(min_length=1, max_length=16000)],
-                       question: Annotated[str, Field(max_length=1500)] = "") -> str:
-        """在断网临时目录运行 Python，支持 PIL、numpy、subprocess 调用 ffmpeg/ffprobe。
+    description = """在断网临时目录运行 Python，支持 PIL、numpy、subprocess 调用 ffmpeg/ffprobe。
         素材在 /input 下，以给出的别名读取。用 print 输出文本，用 show(PIL图片或文件名) 回看画面，
         可在 question 指定需要观察什么。每次调用目录独立，限 15 CPU 秒，最多 6 张回看图。
-        非只读时每次可额外交付一份候选素材（原始数据合计最多 24 MiB），不会自动入片。
+        """
+    if publish:
+        description += """每次可额外交付一份候选素材（原始数据合计最多 24 MiB），不会自动入片。
         deliver("名称", PIL图) 保留透明度供 decorations 叠加，传 shot=True 做独立镜头。
         deliver("音效名", 单声道PCM16LE字节, rate=24000) 输出至多15秒非音乐音效供 audioEffects 使用。
         deliver("短片名", 等尺寸PIL帧列表, fps=12) 输出至多5秒无声短片，建议320×180，偶数边长。
+        只要候选时交付后结束，不改稿。入片时用返回的 id 叠加，独立镜头先重新加载素材再用别名。
         """
+    else:
+        description += "本轮只可查看计算结果，不能交付候选。"
+
+    @server.tool(name=COMPUTE, description=description, meta={"node_id": COMPUTE}, structured_output=False)
+    async def evaluate(ctx: Context, code: Annotated[str, Field(min_length=1, max_length=16000)],
+                       question: Annotated[str, Field(max_length=1500)] = "") -> str:
         async with lock:
             try:
                 text, images = await compute(code, files, publish)
