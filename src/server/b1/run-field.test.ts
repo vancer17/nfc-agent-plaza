@@ -40,6 +40,39 @@ function invoke(access: string, tool: FieldTool): Promise<string> {
   return runTool(access, randomUUID(), { ...tool, name: tool.kind }, AbortSignal.timeout(5000));
 }
 
+it("百度周边沿用本店入口，按同轮地点引用查路线，记录中不出现密钥",
+  /** 核验真实租约下的检索范围、引用传递、同轮复用和步行路网。 */
+  async (): Promise<void> => {
+    vi.stubEnv("B1_BAIDU_SERVER_AK", "private-baidu-key");
+    const ref = { source: "百度地图", id: "adc321aed123456789012345" };
+    const nearby = { uid: ref.id, name: "少年宫", point: { x: 120.101, y: 30.101 } };
+    const external = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ status: 0, result: { pois: [
+        nearby, { uid: "def321aed123456789012346", name: "远处公园", point: { x: 120.2, y: 30.2 } },
+      ] } }))
+      .mockResolvedValueOnce(Response.json({ status: 0, result: { routes: [
+        { distance: 325, duration: 260, steps: [{ path: "120.101,30.101;120.1,30.1" }] },
+      ] } }));
+    vi.stubGlobal("fetch", external);
+    const job = startField(shop, { message: "看看周边和到店路线" });
+    const overview: FieldTool = { kind: "area", input: { discover: true } };
+    const reply = await invoke(job.access, overview);
+    expect(JSON.parse(reply)).toMatchObject({ data: { places: [{ references: [ref] }] } });
+    expect(await invoke(job.access, overview)).toBe(reply);
+    const walk = await invoke(job.access, { kind: "walk", input: { origins: [ref] } });
+    expect(JSON.parse(walk)).toMatchObject({ data: { route: { distanceMeters: 325, durationSeconds: 260 } } });
+    expect(external).toHaveBeenCalledTimes(2);
+    const search = new URL(String(external.mock.calls[0][0])).searchParams;
+    const path = new URL(String(external.mock.calls[1][0])).searchParams;
+    expect(search.get("location")).toBe("30.1,120.1");
+    expect(path.get("origin")).toBe("30.101,120.101");
+    expect(path.get("destination")).toBe(search.get("location"));
+    finishField(job);
+    const history = historyDetail(fieldOwner, shop, job.sessionId);
+    expect(reply + walk + JSON.stringify(history)).not.toContain("private-baidu-key");
+  },
+);
+
 it("仅按请求调查门店，详情和步行比较必须核对本轮真实供应方及地点编号",
   /** 保留当轮的商业详情供分析，并在持久化回执中只保留可重查的来源。 */
   async (): Promise<void> => {

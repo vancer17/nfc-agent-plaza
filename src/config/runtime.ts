@@ -345,6 +345,7 @@ export function getServerRuntimeConfig() {
       amapKey: env("B1_AMAP_WEB_KEY") ?? env("AMAP_WEB_SERVICE_KEY") ?? env("AMAP_MAPS_API_KEY") ?? "",
       tencentKey: env("B1_TENCENT_MAP_KEY") ?? env("TENCENT_MAP_KEY") ?? "",
       baiduBrowserAk: env("B1_BAIDU_MAP_AK") ?? null,
+      baiduServerAk: env("B1_BAIDU_SERVER_AK") ?? null,
       osmFallback: envBoolean("B1_OSM_FALLBACK", file.maps.osmFallback),
       osmDemoRouting: envBoolean("B1_OSM_DEMO_ROUTING", file.maps.osmDemoRouting),
       photonUrl: env("B1_PHOTON_URL") ?? file.maps.photonUrl ?? "",
