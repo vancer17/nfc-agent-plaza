@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +14,7 @@ from open_storyline.nodes.core_nodes.base_node import BaseNode, NodeMeta
 from open_storyline.nodes.node_state import NodeState
 from open_storyline.storage.agent_memory import ArtifactMeta
 from open_storyline.utils.register import NODE_REGISTRY
-from checkpoint import ProgressStore
+from checkpoint import INVALID, ProgressStore
 from generation import available_generation
 from effects import Effect, edit_effects, retarget
 from layers import AudioEffect, Decoration, Voice, edit_layers, layer_assets
@@ -330,7 +331,11 @@ class RevisionNode(BaseNode):
 
     async def process(self, node_state: NodeState, inputs: Data) -> Data:
         """编辑原生轨道副本，旧稿与未涉及轨道保持独立。"""
-        patch = ReviseInput.model_validate(inputs)
+        return self.apply(ReviseInput.model_validate(inputs), inputs)
+
+    @staticmethod
+    def apply(patch: ReviseInput, inputs: Data) -> Data:
+        """交互编辑及未交付工作稿重建共用同一组轨道校验和原生时间线格式。"""
         tracks = copy.deepcopy(inputs.get("basis")) or {"video": [], "subtitles": [], "voiceover": [], "bgm": []}
         local = bool(patch.deleteRanges or patch.updateSubtitles or patch.replaceShots or patch.updateShots)
         files = {Path(item["path"]).name: item for item in inputs["load_media"]["media"]}
@@ -371,10 +376,62 @@ def read_snapshot(directory: str, aliases: dict[str, str]) -> Data:
     path = Path(directory) / "snapshot.json"
     if not path.is_absolute() or path.is_symlink() or path.stat().st_size > 16 * 1024 * 1024:
         raise ValueError("版本快照不可用")
-    data = json.loads(path.read_text(encoding="utf-8"))
+    return bind_snapshot(json.loads(path.read_text(encoding="utf-8")), aliases)
+
+
+def bind_snapshot(data: Data, aliases: dict[str, str]) -> Data:
+    """正式快照与工作稿都用稳定原件编号，读取副本时只使用此次授权的本地别名。"""
     for item in data["tracks"]["video"]:
         item["source"] = aliases[item.pop("assetId")]
     return data
+
+
+def draft_snapshot(tracks: Data, aliases: dict[str, str]) -> Data:
+    """将校验后的原生轨道转换为快照，丢弃仅属于本次工作区的媒体别名。"""
+    by_name = {name: key for key, name in aliases.items()}
+    snapshot = {"tracks": copy.deepcopy(tracks)}
+    for item in snapshot["tracks"]["video"]:
+        item["assetId"] = by_name[item.pop("source")]
+    return snapshot
+
+
+def rebuild_draft(tracks: Data, media: Data, layers: Data) -> Data:
+    """从可编辑字段重建未交付轨道，用当前授权重验原片区间、字幕、特效、声音及所有图层。"""
+    def interval(item: Data) -> Data:
+        """用时间线实际入点和出点重建片段位置。"""
+        window = item["timeline_window"]
+        return {"startMs": window["start"], "endMs": window["end"]}
+
+    def audio(item: Data) -> Data:
+        """配音和音效均以源音频入点和目标区间重新核对可用时长。"""
+        return {"assetId": item["assetId"], "offsetMs": item["source_window"]["start"], **interval(item)}
+
+    if tracks.get("bgm"):
+        raise ValueError("工作稿配乐须使用授权声音设置")
+    patch = ReviseInput.model_validate({
+        "video": [{"source": item["source"], "look": item.get("look"),
+                   "startMs": item["source_window"]["start"], "endMs": item["source_window"]["end"],
+                   "durationMs": item["timeline_window"]["duration"]} for item in tracks["video"]],
+        "subtitles": [{"text": item["text"], "appearance": item.get("appearance"), **interval(item)}
+                      for item in tracks["subtitles"]],
+        "effects": tracks.get("effects", []), "sound": tracks.get("sound"),
+        "voiceover": [audio(item) for item in tracks.get("voiceover", [])],
+        "audioEffects": [{**audio(item), "gainPercent": item["gainPercent"], "fadeInMs": item["fadeInMs"],
+                          "fadeOutMs": item["fadeOutMs"]} for item in tracks.get("audioEffects", [])],
+        "decorations": [{**{k: v for k, v in item.items() if k != "timeline_window"}, **interval(item)}
+                        for item in tracks.get("decorations", [])],
+    }, strict=True)
+    checked = RevisionNode.apply(patch, {"load_media": media, "historyShots": {}, "layerInfo": layers})["tracks"]
+    for old, new in zip(tracks["video"], checked["video"], strict=True):
+        if old["timeline_window"] != new["timeline_window"]:
+            raise ValueError("工作稿时间线不连续")
+        # 变速镜头经局部删段后，取样边界可能四舍五入到相邻毫秒，保留原来的播放速度。
+        rate = old["playback_rate"]
+        if (type(rate) not in (float, int) or not isfinite(rate) or rate <= 0
+                or abs(rate * new["timeline_window"]["duration"] - new["source_window"]["duration"]) > 1):
+            raise ValueError("工作稿镜头速度与原片区间不匹配")
+        new["playback_rate"] = rate
+    return checked
 
 
 def timeline_index(tracks: Data) -> Data:
@@ -433,7 +490,36 @@ class StudioStore(ProgressStore):
             except (KeyError, ValueError, FileNotFoundError):
                 # 不再有权读取的旧稿不参与引用，不能影响仍有权限的基础稿。
                 continue
-        self.enable_progress(job, self.aliases)
+        saved = self.enable_progress(job, self.aliases)
+        if saved:
+            try:
+                tracks = bind_snapshot(copy.deepcopy(saved), self.aliases)["tracks"]
+                checked = rebuild_draft(tracks, self._steps["load_media"], self.layer_info)
+                # 拒绝额外路径、未声明的轨道和不一致的时长。失效工作稿不影响可用的原片分析。
+                if draft_snapshot(checked, self.aliases) == saved:
+                    json.dumps(checked, ensure_ascii=False, allow_nan=False).encode()
+                    self.save_result(session, RevisionNode.meta.node_id, {
+                        "artifact_id": self.generate_artifact_id("revise_timeline"),
+                        "summary": "上轮未导出的工作稿", "tool_excute_result": {"tracks": checked},
+                    })
+                    self._draft = saved
+                    self.restored_draft = True
+            except INVALID:
+                pass
+        if self.restored:
+            self._persist()
+
+    def save_draft(self) -> None:
+        """仅在本轮成功写入时间线后保存。无效调用不进入此处，也不会触发导出或分配版号。"""
+        if not self._checkpoint or self.upstream_time() > self.plan_time():
+            return
+        try:
+            tracks = rebuild_draft(self.current_tracks(), self._steps["load_media"], self.layer_info)
+            self._draft = draft_snapshot(tracks, self._inputs)
+        except INVALID:
+            # 未通过完整轨道校验的修改不可覆盖上一份有效工作稿。
+            return
+        self._persist()
 
     def add_version(self, version: int, snapshot: Data) -> None:
         """只暴露轻量镜头索引和文字轨，模型无需知道其他版本所在的物理地址。"""
@@ -503,7 +589,10 @@ class StudioStore(ProgressStore):
 
     def draft(self) -> Data:
         """读取本轮实际生效的工作稿，修订号独立于商户看到的成片版号。"""
-        return {"revision": self.revision, **timeline_index(self.current_tracks())}
+        tracks = self.current_tracks()
+        layers = {key: tracks[key] for key in ("sound", "effects", "voiceover", "audioEffects", "decorations")
+                  if tracks.get(key)}
+        return {"revision": self.revision, **timeline_index(tracks), **layers}
 
     def plan_time(self) -> float:
         """比较工具产物更新时间，避免修改文案后又把上一次时间线导出。"""
@@ -524,4 +613,6 @@ class StudioStore(ProgressStore):
     def current_tracks(self) -> Data:
         """精确编辑与原生自动剪辑共用最新的成功时间线。"""
         prior = max(self.plans(), key=lambda meta: meta.created_at, default=None)
+        if prior and prior.created_at <= self.replan_after:
+            return self.snapshot.get("tracks", {})
         return self.load_result(prior.artifact_id)[1]["payload"]["tracks"] if prior else {}

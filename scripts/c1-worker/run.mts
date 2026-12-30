@@ -270,7 +270,7 @@ async function execute(job: Job): Promise<void> {
     if (!savedProgress) await rm(join(outputDir,"checkpoint.json"),{force:true});
     check();
     signal.throwIfAborted();
-    retained = finishJob(db, job, savedProgress ? reply + " 发送“继续”可沿用已完成的分析。" : reply, info, extras)
+    retained = finishJob(db, job, savedProgress ? reply + " 发送“继续”可沿用已保存的进度。" : reply, info, extras)
       && (!!info || !!extras?.candidates?.length || !!savedProgress);
     // 单实例顺序出片。新预览成功提交后再回收旧试听，失败时仍能对照上一份。
     if (retained && info && previousMix && /^[0-9a-f-]{36}$/.test(previousMix.id)) {
@@ -298,7 +298,7 @@ async function execute(job: Job): Promise<void> {
     if (currentInput && !controller.signal.aborted && !charge && await preserveProgress(currentInput).catch(() => false)) {
       check();
       if (!controller.signal.aborted && !shutdown.signal.aborted) {
-        retained = finishJob(db,job,`${stage || "正在创作"}${timeout.aborted ? "等待超时" : "处理时中断"}。已保留分析结果，可以继续上次的剪辑。`,
+        retained = finishJob(db,job,`${stage || "正在创作"}${timeout.aborted ? "等待超时" : "处理时中断"}。已保留本轮进度，可以继续上次的剪辑。`,
           undefined,{failure:{stage:"assistant",reason:timeout.aborted ? "limit" : "execution"}});
         return;
       }

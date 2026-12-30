@@ -52,6 +52,8 @@ class ContinuationTests(unittest.TestCase):
             self.assertEqual(subtitle, "今天想来点辣吗")
             history.append({"prompt": choice, "reply": "上次未交付新稿，时间线编排失败。", "context": {"status": "failed"}})
             third = self.turn(root / "resume", "继续", history, [
+                ("compute_python", {"code": "import json\nd = json.load(open('/input/analysis.json'))\n"
+                                             "print(d['selectedVideoMs'], d['script'][0]['raw_text'])"}),
                 ("plan_timeline_pro", {"unused": True}), ("plan_timeline_pro", {"use_beats": False}),
                 ("render_video", {"output_max_dimension_px": 360}), note,
             ], resume=checkpoint)
@@ -87,11 +89,16 @@ class ContinuationTests(unittest.TestCase):
                     self.assertEqual(json.loads(messages[-3].content)["当时的选择"]["status"], "failed")
                     self.assertIn("generate_script", str(messages))
                     self.assertNotIn("今天想来点辣吗", str(messages))
+                    selection = json.loads(messages[-1].content)["上次未交付的创作选择"]
+                    self.assertEqual(selection["选中原视频共毫秒"], 4000)
+                    self.assertEqual(selection["已选镜头"], ["clip_0002"])
             else:
                 self.assertIsInstance(messages[-1], ToolMessage)
                 if fail_plan and isinstance(steps[index - 1], str):
                     self.assertIn("本轮尚未交付视频", messages[0].content)
                 if resume and index == 1:
+                    self.assertIn("4000 今天想来点辣吗", messages[-1].content)
+                if resume and index == 2:
                     self.assertIn("不支持的工具参数", messages[-1].content)
             step = steps[index]
             index += 1

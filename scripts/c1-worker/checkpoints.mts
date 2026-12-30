@@ -48,7 +48,7 @@ export async function bindProgress(db:DatabaseSync,folder:string,job:Job,input:C
   if (await compatible(dir,key)) input.resumeCheckpoint = join(dir,filename);
 }
 
-/** 失败轮次在删除临时文件之前，仅保留可校验的分析结果。 */
+/** 失败轮次在删除临时文件之前，仅保留可校验的分析与工作稿。 */
 export async function preserveProgress(input:Creation):Promise<boolean> {
   const dir = input.outputDir;
   if (!input.checkpointKey || !await compatible(dir,input.checkpointKey)) return false;
