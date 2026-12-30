@@ -140,7 +140,7 @@ async def render_snapshot(cfg: Settings, job: Data, sources: Data, tracks: Data,
     files = [{"path": str(cfg.project.media_dir / alias), "orig_path": alias, "orig_md5": None} for alias in sources]
     media = await StudioMedia(cfg).process(state, {"inputs": files})
     rendered = await StudioRender(cfg).process(state, {
-        **style, "load_media": media, "plan_timeline": {"tracks": tracks}, "authorizedLayers": layer_assets(job),
+        **style, "variant": job.get("variant"), "load_media": media, "plan_timeline": {"tracks": tracks}, "authorizedLayers": layer_assets(job),
     })
     return delivery(rendered, reply, sources)
 

@@ -397,6 +397,7 @@ class StudioStore(ArtifactStore):
     def __init__(self, folder: Path, session: str, job: Data, sources: Data) -> None:
         """将基础稿还原为渲染节点的可用依赖，把旧稿片段按稳定版号索引。"""
         super().__init__(folder, session)
+        self.variant = job.get("variant")
         self.shots: Data = {}
         self.snapshot: Data = {}
         self.pending_render: str | None = None

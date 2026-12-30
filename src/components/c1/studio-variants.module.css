@@ -1,0 +1,9 @@
+/* 多稿与本店风格面板仅使用工作台局部主题。 */
+.form {display:flex;flex-direction:column;gap:8px;min-width:0;padding:10px;background:var(--bar);border-radius:8px;}
+.form strong {font-weight:550; overflow-wrap:anywhere;}
+.form input, .form textarea {font-size:14px;color:var(--txt);background:var(--room);border:1px solid #4e535d;border-radius:7px;width:100%;padding:8px;}
+.form textarea {resize:vertical;line-height:1.5;}
+.dot {display:inline-block;width:10px;height:10px;border:1px solid var(--dim);border-radius:50%;margin-right:6px;}
+@container editing (max-width:630px) {
+  .form input, .form textarea {font-size:16px; padding:6px;}
+}

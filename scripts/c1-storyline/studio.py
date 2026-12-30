@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Literal
 
 import av
 import httpx
@@ -42,6 +42,7 @@ from generation import MediaRequest, ProposalNode, media_capability, proposal_fo
 from layers import validate_layers, mix_effects
 from outputs import MAX_ITEMS, RawMedia
 from sound import has_foreground, prepare_sound
+from variants import variant_inputs
 from revisions import INLINE_INDEX_LIMIT, RevisionNode, StudioStore, timeline_index
 from run import save_json
 from shots import StudioShots, scene_times
@@ -127,6 +128,8 @@ class StudioPlan(PlanTimelineProNode):
 class StudioRenderInput(RenderVideoInput):
     """旧稿的画幅、声音和字幕样式按需调整，普通内容续改默认保持既有渲染设置。"""
 
+    typeface: Literal["Noto", "NotoBold", "NotoSerif"] = Field(
+        default="Noto", description="全片字幕字体，可选常规黑体、粗黑体或宋体")
     include_video_audio: bool = Field(default=True, description="保留原视频声音，除非用户要求静音")
     change_settings: bool = Field(default=False, description="仅在用户指定更改原稿画幅、画面样式、字幕样式或声音时启用")
 
@@ -141,7 +144,10 @@ class StudioRender(RenderVideoNode):
 
     async def process(self, node_state: NodeState, inputs: Data) -> Data:
         """限制资源与画幅参数，把真正用于渲染的原生轨道和样式随成片一起返回。"""
+        inputs = variant_inputs(inputs)
         style = self.input_schema.model_validate(inputs).model_dump(mode="json", exclude={"change_settings"})
+        if style["typeface"] not in self._pipeline._fontname2path:
+            raise ValueError("当前设备缺少所选字体，请使用 Noto")
         if style["aspect_ratio"] not in {None, "9:16", "16:9", "3:4", "4:3", "1:1"}:
             raise ValueError("画幅不受支持")
         style["output_max_dimension_px"] = max(360, min(1280, style["output_max_dimension_px"] or 1080))
@@ -174,7 +180,7 @@ class StudioRender(RenderVideoNode):
             ]
         params = {
             **style, "load_media": inputs["load_media"], "plan_timeline": {"tracks": ready},
-            "text_rec": [{"font_name": "Noto"}],
+            "text_rec": [{"font_name": style["typeface"]}],
         }
         mix = prepare_sound(params, generated)
         foreground = has_foreground(params)
@@ -213,6 +219,8 @@ async def server_for(cfg: Settings, job: Data | None = None, sources: Sources | 
         elif job.get("baseDir") and job.get("reference"):
             # 明确选中成片对象时沿用已有工程。全片自动选镜、分组和重建时间线留给未限定选区的创作。
             nodes = (StudioMedia, RevisionNode, StudioRender, ProposalNode)
+    if job and job.get("variant"):
+        nodes = tuple(node for node in nodes if node is not ProposalNode)
     cfg.local_mcp_server.available_node_pkgs = []
     cfg.local_mcp_server.available_nodes = [node.__name__ for node in nodes]
     server = create_server(cfg)
@@ -406,6 +414,8 @@ async def execute_tool(request: MCPToolCallRequest, handler: Any) -> Any:
         if previous:
             args = {**previous, **args} if args.get("change_settings") else previous.copy()
         args["authorizedLayers"] = store.generated
+        if store.variant:
+            args["variant"] = store.variant
     print(request.name, file=sys.__stdout__, flush=True)
     edit = node in (StudioPlan, RevisionNode)
     before = store.plan_time() if edit else 0
@@ -497,6 +507,11 @@ def messages_for(job: Data, sources: Sources, store: StudioStore) -> list[BaseMe
             "配音只用于朗读实际文稿，绝不能用来替代音乐或音效。缺能力时直接说明，不为无关素材报价。"
             "生成新素材用 propose_media 报价后结束本轮。费用授权只认系统回执。创意说明与建议交给你，实际入轨结果由系统展示。"
         )
+        if job.get("variant"):
+            instruction += ("本轮只做这一份候选，复用原稿已有素材、配乐及图层，禁止额外付费生成。"
+                            "已指定的画幅和门店样式由系统在渲染时应用。")
+        elif job.get("baseVersion"):
+            instruction += "用户想从同一版同时做多份成片时，可引导使用工作台的「多稿」入口。"
     if not job.get("readOnly") and not job.get("publish") and job.get("outputDir"):
         instruction += ("可直接用 compute_python 的 deliver 交付图片、短音效或短片。临时回看仅用 show。"
                         "只要候选时交付后结束，不改稿。需要使用时用返回的 id 叠加，独立镜头先重新 load_media 再用别名。")

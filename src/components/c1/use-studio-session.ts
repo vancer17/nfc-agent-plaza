@@ -6,13 +6,15 @@ import { createAnonymousId } from "@/lib/anonymous-id";
 import { studioHref, studioUrl } from "./studio-view";
 
 /** 相同内容的失败重发复用去重标识，避免首次创建时因回执丢失生成两个会话。 */
-type Prompt = Omit<Extract<StudioAction, { action: "create" }>, "requestId">;
+export type StudioSubmission = Omit<Extract<StudioAction,{action:"create"}>,"requestId">
+  | Omit<Extract<StudioAction,{action:"variants"}>,"requestId">
+  | Exclude<StudioAction,{action:"create"|"variants"}>;
 
 /** 一个已加载的工作台在会话切换后整体重建。 */
 export function useStudioSession(card: string, initial: StudioState): {
   state: StudioState; pending?: StudioTurn; sending: boolean; issue: string;
   addMusic: (music: StudioMusic) => void;
-  submit: (input: Prompt | Exclude<StudioAction, {action: "create"}>) => Promise<boolean>;
+  submit: (input: StudioSubmission) => Promise<boolean>;
 } {
   const [state, setState] = useState(initial);
   const [issue, setIssue] = useState("");
@@ -61,7 +63,7 @@ export function useStudioSession(card: string, initial: StudioState): {
   }, [url, task, sending, ready, waiting, verifyStop]);
 
   /** 回执成功后才清空输入框并更新可恢复地址。 */
-  async function submit(input: Prompt | Exclude<StudioAction, {action: "create"}>): Promise<boolean> {
+  async function submit(input: StudioSubmission): Promise<boolean> {
     if (writing.current) return false;
     // 报价确认必须对应当前挂起的一轮。放弃和同意也不能并发提交。
     if (input.action === "approve" || input.action === "decline") {
@@ -75,10 +77,11 @@ export function useStudioSession(card: string, initial: StudioState): {
     setIssue("");
     try {
       const payload = JSON.stringify(input);
-      if (input.action === "create" && previous.current?.input !== payload) {
+      const enqueue = input.action === "create" || input.action === "variants";
+      if (enqueue && previous.current?.input !== payload) {
         previous.current = {input: payload, requestId: createAnonymousId()};
       }
-      const body = input.action === "create" ? JSON.stringify({...input, requestId: previous.current?.requestId}) : payload;
+      const body = enqueue ? JSON.stringify({...input, requestId: previous.current?.requestId}) : payload;
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
       const response = await fetch(url, { method: "POST", signal, body, headers: {"Content-Type":"application/json"} });
       const next = await readStudioJson<StudioState>(response);

@@ -14,8 +14,8 @@ cp "$(command -v node)" "$temp/node"
 cp scripts/c1-worker/{*.mts,plaza-c1.service} "$temp/scripts/c1-worker/"
 git ls-files -z -- 'scripts/c1-storyline/*.py' ':!scripts/c1-storyline/test_*.py' |
   xargs -0 cp -t "$temp/scripts/c1-storyline/"
-cp src/domain/c1/studio.ts "$temp/src/domain/c1/"
-cp src/server/c1/{storage,jobs,charges}.ts "$temp/src/server/c1/"
+cp src/domain/c1/{studio,variants}.ts "$temp/src/domain/c1/"
+cp src/server/c1/{storage,jobs,charges,variants}.ts "$temp/src/server/c1/"
 cp -R node_modules/zod "$temp/node_modules/"
 printf '{"type":"module"}\n' > "$temp/package.json"
 (cd "$temp" && ./node --input-type=module -e 'await import("./scripts/c1-worker/engine.mts"); await import("./src/server/c1/jobs.ts")')

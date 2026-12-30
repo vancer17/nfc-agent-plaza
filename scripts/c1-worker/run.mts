@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { activeJob, authorizedShop, claimJob, failJob, finishJob, heartbeat, jobHistory,
   timedLines, previewMaterials, jobMaterials, originalBrief, shopContext, recoverInterrupted, reportJob, revisionContext, type Job } from "../../src/server/c1/jobs.ts";
+import { variantSettings } from "../../src/server/c1/variants.ts";
 import { quoteJob, consumeAuthorization } from "../../src/server/c1/charges.ts";
 import { latestMix, computationLimit, computedItems, generationReceipt, generationMessage, generatedMedia, originTask, initializeStudio, turnInput } from "../../src/server/c1/storage.ts";
 import { authorizedModels, cloudOptions } from "./bailian.mts";
@@ -95,9 +96,11 @@ async function prepare(job: Job, outputDir: string): Promise<Creation> {
     const brief = !photo && !asset.id.startsWith("usr_") ? originalBrief(db,shops,job,asset.id) : undefined;
     assets.push({ id: asset.id, name: asset.name, path, brief, logo: asset.logo });
   }
-  const { prompt, assetIds, readOnly, publish, speech, sound, onlySelected } = turnInput(job);
+  const { prompt, assetIds, readOnly, publish, speech, sound, onlySelected, batch } = turnInput(job);
+  const variant = variantSettings(batch);
+  const localVariant = variant && !variant.creative;
   const { base, previous, reference, generated: records, preview } = revisionContext(db, job);
-  const film = preview && {...previewMaterials(db, job), version: preview.version, durationMs:preview.durationMs, path: join(folder, preview.id, "video.mp4")};
+  const film = !localVariant && preview ? {...previewMaterials(db, job), version: preview.version, durationMs:preview.durationMs, path: join(folder, preview.id, "video.mp4")} : undefined;
   if (film && !(await lstat(film.path)).isFile()) throw new Error("预览成片不可用");
   let edit: Creation["speech"];
   if (speech?.action === "transcribe") edit = speech;
@@ -120,7 +123,7 @@ async function prepare(job: Job, outputDir: string): Promise<Creation> {
     if (musicId && !candidates.some(/** 续改时当前的背景轨必须仍在本作品中。 */ item => item.id === musicId))
       throw new Error("配乐已失效");
     for (const item of candidates) {
-      if ((sound || speech) && item.id !== musicId) continue;
+      if ((sound || speech || localVariant) && item.id !== musicId) continue;
       const id = String(item.id);
       if (!/^music_[0-9a-f-]{36}$/.test(id)) throw new Error("配乐编号无效");
       const path = join(folder,"music",job.session,id+".m4a");
@@ -146,11 +149,11 @@ async function prepare(job: Job, outputDir: string): Promise<Creation> {
     if (snapshot?.isFile()) versionRefs.push({ version: item.version, dir });
   }
   return {
-    capabilities:[...legacy,...(capabilities.generation ?? [])].filter(kind => kind !== "music" || (!onlySelected && music.length < 12)),
+    capabilities:variant ? [] : [...legacy,...(capabilities.generation ?? [])].filter(kind => kind !== "music" || (!onlySelected && music.length < 12)),
     musicPreview:turnInput(job).musicPreview,
     outputLimit:computationLimit - computedItems(db, job.session).length,
     outputDir, prompt, assets: publish || speech?.action === "transcribe" ? [] : assets, generated,
-    readOnly, publish, music, sound, preview: film, speech:edit, selectedAssetIds:assetIds, history:speech ? [] : jobHistory(db,job),
+    variant, readOnly, publish, music, sound, preview: film, speech:edit, selectedAssetIds:assetIds, history:speech || localVariant ? [] : jobHistory(db,job),
     reference, versionRefs, baseVersion: base?.version, baseDir: base ? join(folder, base.id) : undefined,
   };
 }

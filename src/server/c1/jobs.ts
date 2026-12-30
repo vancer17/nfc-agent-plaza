@@ -1,6 +1,7 @@
 /** C1 任务队列仓储。除了抢占、停止、交付等短事务，渲染期间不持有数据库锁。 */
 import { generationReceipt } from "./storage.ts";
 import type { DatabaseSync } from "node:sqlite";
+import { advanceVariant } from "./variants.ts";
 import { computedItems, computationLimit, turnExtras, readTurns, renderInfo, turnInput, type GeneratedItem, type TurnExtras, type RenderInfo, type TurnRow } from "./storage.ts";
 
 /** 工作进程获得的最小授权上下文。 */
@@ -10,12 +11,20 @@ export interface Material { id: string; name: string; kind: string; bytes: numbe
 
 /** 进程排他锁由服务入口持有，异常退出留下的运行任务不自动重复调用付费模型。 */
 export function recoverInterrupted(db: DatabaseSync): void {
-  db.exec(`UPDATE c1_turns SET status='queued',reply='已恢复原生成任务，等待查询…'
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.exec(`UPDATE c1_turns SET status='queued',reply='已恢复原生成任务，等待查询…'
     WHERE status='running' AND EXISTS(SELECT 1 FROM c1_polls p WHERE p.turn=c1_turns.id)`);
-  db.prepare(`UPDATE c1_turns SET status='failed',reply=CASE WHEN EXISTS
+    const rows = db.prepare(`UPDATE c1_turns SET status='failed',reply=CASE WHEN EXISTS
     (SELECT 1 FROM c1_charges WHERE turn=c1_turns.id AND state='used')
     THEN '创作服务已重启。已发出的生成请求仍可能计费，请核对后再试。' ELSE '创作服务已重启，请重新发送要求。' END
-    WHERE status='running'`).run();
+    WHERE status='running' RETURNING *`).all() as unknown as TurnRow[];
+    for (const row of rows) advanceVariant(db,row,turnInput(row).batch);
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
 }
 
 /** 保持在线状态，使页面可区分排队、离线和等待模型响应。 */
@@ -83,6 +92,7 @@ export function finishJob(db: DatabaseSync, job: Job, reply: string, result?: Re
     other.mix = true;
   }
   const content = result ?? (Object.keys(other).length ? other : undefined);
+  const batch = input.batch;
   db.exec("BEGIN IMMEDIATE");
   try {
     const number = result ? Number(db.prepare("SELECT max(version) AS n FROM c1_turns WHERE session=?")
@@ -103,7 +113,8 @@ export function finishJob(db: DatabaseSync, job: Job, reply: string, result?: Re
         }
       }
       db.prepare("UPDATE c1_sessions SET updated=?,base=coalesce(?,base) WHERE id=?")
-        .run(new Date().toISOString(), result?.editable ? number : null, job.session);
+        .run(new Date().toISOString(), result?.editable && !batch ? number : null, job.session);
+      advanceVariant(db,job,batch);
     }
     db.exec("COMMIT");
     return !!changed.changes;
@@ -120,7 +131,15 @@ export function reportJob(db: DatabaseSync, job: Job, message: string): void {
 
 /** 仅在尚未停止或完成时记录对外错误，日志和用户消息分开。 */
 export function failJob(db: DatabaseSync, job: Job, message: string): void {
-  db.prepare("UPDATE c1_turns SET status='failed',reply=? WHERE id=? AND status='running'").run(message, job.id);
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = db.prepare("UPDATE c1_turns SET status='failed',reply=? WHERE id=? AND status='running'").run(message,job.id);
+    if (result.changes) advanceVariant(db,job,turnInput(job).batch);
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
 }
 
 /** 从对应版本的已交付记录还原选区，当前要求和历史点评使用相同的时间坐标。 */
@@ -134,8 +153,9 @@ function resolvedPart(info: RenderInfo | null | undefined, ref: ReturnType<typeo
 /** 按提交顺序保留未完成的诉求。旧授权、停止决定和失败任务都不能变成已交付的版本。 */
 export function jobHistory(db: DatabaseSync, job: Job) {
   if (turnInput(job).onlySelected) return [];
+  const batch = turnInput(job).batch;
   const turns = readTurns(db,job.session).filter(/** 当前报价获批后仍为同一任务。 */ row =>
-    row.id !== job.id && !turnInput(row).soundPreview && (row.status === "completed" || row.status === "failed" || row.status === "stopped"));
+    row.id !== job.id && (!batch || turnInput(row).batch?.plan.requestId !== batch.plan.requestId) && !turnInput(row).soundPreview && (row.status === "completed" || row.status === "failed" || row.status === "stopped"));
   const versions = new Map(turns.map(/** 按成片版本定位，避免跨版本串用同名片段。 */ row => [row.version,row]));
   return turns.slice(-10).map(/** 历史选区仅供理解对话，不会变成本轮素材授权。 */ row => {
     const input = turnInput(row);
@@ -166,6 +186,7 @@ export function revisionContext(db: DatabaseSync, job: Job): {
   let base: {version: number; id: string} | undefined, reference: string | undefined;
   for (const row of parts) {
     if (!row.version || row.status !== "completed") continue;
+    if (input.batch && turnInput(row).batch?.plan.requestId === input.batch.plan.requestId) continue;
     const info = renderInfo(row);
     if (!info) continue;
     const version = {version: row.version, id: row.id};
