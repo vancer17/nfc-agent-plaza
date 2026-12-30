@@ -1,5 +1,5 @@
 /** B2 浏览器请求：统一错误信息，并在模型失败时带回已经持久保存的任务。 */
-import type { B2Task } from "@/domain/b2/schema";
+import type { B2Review, B2Task } from "@/domain/b2/schema";
 
 /** 业务错误可携带服务器保留的最新任务，避免失败后丢失用户补充。 */
 export class B2ApiError extends Error {
@@ -27,4 +27,11 @@ export function b2Time(value: string | null, short = false): string {
     timeZone: "Asia/Shanghai", month: "numeric", day: "numeric",
     ...(short ? {} : { hour: "2-digit", minute: "2-digit" }),
   }).format(date);
+}
+
+/** 仅有日期时保留原精度，缺少评价时间时明确标出回退的导入时间。 */
+export function b2ReviewTime({ submitted, importedAt }: B2Review): string {
+  if (submitted && /^\d{4}-\d\d-\d\d$/u.test(submitted)) return submitted + "（仅有日期）";
+  if (!submitted && importedAt) return b2Time(importedAt) + " 导入";
+  return b2Time(submitted);
 }
