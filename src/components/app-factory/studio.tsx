@@ -135,7 +135,7 @@ export function Studio({initial, live, api, open, library}: StudioProps): ReactE
   return <>
     <header className={s.toolbar}>
       <div className={s.row}>
-        <button type="button" className={s.icon} aria-label={panel ? "返回预览" : "返回我的应用"} disabled={locked}
+        <button type="button" className={s.icon} aria-label={panel ? "返回工作区" : "返回我的应用"} disabled={locked}
           onClick={panel ? back : exit}><ArrowLeft size={17} /></button>
         <strong className={s.title}>{spec?.title ?? "正式应用"}</strong>
         {!live && <span className={s.stamp + " " + s.neutral}>{app.active && app.changed ? "更新草稿" : "草稿"}</span>}
