@@ -140,12 +140,13 @@ class ProgressStore(ArtifactStore):
 
     def enable_progress(self, job: Data, aliases: dict[str, str]) -> Data | None:
         """核对只读回执后按依赖顺序写入新工作区，不沿用旧的元数据、绝对路径或工具摘要。"""
+        # 同轮重选始终作废下游结果。只有跨轮读写进度需要范围凭证。
+        self._inputs = aliases.copy()
         key = job.get("checkpointKey")
         if (not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key) or not aliases or not job.get("outputDir")
                 or job.get("readOnly") or job.get("publish") or (job.get("baseDir") and job.get("reference"))):
             return
         self._scope = key
-        self._inputs = aliases.copy()
         self._checkpoint = Path(job["outputDir"]) / "checkpoint.json"
         if not job.get("resumeCheckpoint"):
             return
@@ -174,8 +175,6 @@ class ProgressStore(ArtifactStore):
 
     def dependencies(self, name: str) -> tuple[Data | None, ...]:
         """原生工具可能并发运行。传回启动时的上游结果，供提交之前核对是否已被替换。"""
-        if not self._checkpoint:
-            return ()
         if name in ("plan_timeline_pro", "revise_timeline", "render_video"):
             # 并发重选即使得到相同描述，已作废的旧时间线也不能由迟到的编辑或渲染重新提交。
             return ({"replan_after": self.replan_after}, *self._steps.values())
@@ -193,7 +192,7 @@ class ProgressStore(ArtifactStore):
                     search_media_dir: Path | None = None) -> ArtifactMeta:
         """先由 FireRed 确认工具产物，重做一步即废弃旧的下游，重复加载同一组原片除外。"""
         meta = super().save_result(session_id, node_id, data, search_media_dir)
-        if self._checkpoint and node_id in STEPS:
+        if node_id in STEPS:
             payload = data["tool_excute_result"]
             if node_id == "load_media" and node_id in self._steps:
                 # 新加载可能多带 orig_path 等临时字段。只比较实际保存的素材和媒体属性。
@@ -203,7 +202,7 @@ class ProgressStore(ArtifactStore):
                         return meta
                 except INVALID:
                     pass
-            if self._draft or "group_clips" in self._steps:
+            if self._draft or "filter_clips" in self._steps:
                 self.replan_after = meta.created_at
             self._draft = None
             self.restored_draft = False

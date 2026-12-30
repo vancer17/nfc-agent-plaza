@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import sys
 from collections import Counter
@@ -84,6 +85,8 @@ class TurnEvents:
 
     def __init__(self) -> None:
         self.errors: set[str] = set()
+        # 同一条模型回复可能并发发出有依赖的操作。只在最外层排队，避免锁住 MCP 自动补齐的子调用。
+        self._turn_lock = asyncio.Lock()
         self.attempts: Counter[str] = Counter()
         self.last = "assistant"
 
@@ -101,9 +104,13 @@ class TurnEvents:
             field = reason = ""
             hint = "工具未完成。请检查输入和依赖，纠正后再试，不能据此声称已交付。"
             try:
-                message, kind = classify(await handler(request))
+                async with self._turn_lock:
+                    message, kind = classify(await handler(request))
                 if message is not None and not kind:
                     return message
+                if kind == "ToolError" and name == "revise_timeline":
+                    hint = ("时间线未修改。请核对授权素材别名、原片范围、镜头编号和图层时长。"
+                            "新建 video 只需列出 source 和原片 startMs、endMs，编号由系统分配。")
                 if kind == "ToolInvocationError":
                     hint = "工具调用未通过校验。请按参数定义核对类型、必填项和允许的值。"
             except GraphBubbleUp:

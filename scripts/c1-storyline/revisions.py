@@ -103,7 +103,8 @@ class ReviseInput(BaseModel):
         "等时替换指定 shot-N，使用操作前的镜头编号。保留其他镜头和图层"
     ))
     video: list[Shot] | None = Field(default=None, min_length=1, max_length=500, description=(
-        "新建或整轨重排时传完整列表。局部删段用 deleteRanges，等时换镜头用 replaceShots"
+        "新建或整轨重排时传完整列表。每段用 source 填素材别名（如 m1.mp4），startMs、endMs 为原片区间。"
+        "不传 id。新建镜头时将构图调色写入每段的 look。局部删段用 deleteRanges，等时换镜头用 replaceShots"
     ))
     subtitles: list[Caption] | None = Field(default=None, max_length=500, description=(
         "只有修改字幕文案或显示时间时才传。[] 清空，仅文字动效请省略此字段"
@@ -318,7 +319,7 @@ class RevisionNode(BaseNode):
             "可同时提交不相交的局部修改，不可与整轨操作混用。其余片段、图层及原速自动保留。"
             "不变的轨道必须省略，只改特效只传 effects，不要重写 video、subtitles。"
             "转场指向进入的镜头，例如第一、二镜头间叠化用 kind=dissolve、targetId=shot-2。"
-            "先 load_media。继续修改时携带最新 revision，完成后调用 render_video 导出。"
+            "尚未加载时先 load_media。继续修改时携带最新 revision，完成后调用 render_video 导出。"
         ),
         require_prior_kind=["load_media"], default_require_prior_kind=["load_media"],
         next_available_node=["render_video"],
@@ -339,7 +340,13 @@ class RevisionNode(BaseNode):
         tracks = copy.deepcopy(inputs.get("basis")) or {"video": [], "subtitles": [], "voiceover": [], "bgm": []}
         local = bool(patch.deleteRanges or patch.updateSubtitles or patch.replaceShots or patch.updateShots)
         files = {Path(item["path"]).name: item for item in inputs["load_media"]["media"]}
-        if local:
+        if (not tracks["video"] and patch.video and patch.updateShots
+                and not (patch.deleteRanges or patch.replaceShots or patch.updateSubtitles)):
+            # 仅新建空稿时编号无歧义，允许同时按新镜头顺序调色。已有稿仍禁止把旧编号套到新轨道。
+            tracks["video"] = revision_shots(patch.video, inputs["historyShots"], files)
+            edit_parts(tracks, ReviseInput(updateShots=patch.updateShots), inputs["historyShots"], files)
+            local = False
+        elif local:
             edit_parts(tracks, patch, inputs["historyShots"], files)
         elif patch.video is not None:
             tracks["video"] = revision_shots(patch.video, inputs["historyShots"], files)

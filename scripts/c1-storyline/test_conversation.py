@@ -76,7 +76,7 @@ class ConversationTests(unittest.TestCase):
 
     def replay(self, calls: list[tuple[str, dict[str, Any]]], final: str | list[Any],
                expected: dict[int, str] | None = None, repair_at: int | None = None,
-               drop_repair: bool = False) -> tuple[dict[str, Any], bool]:
+               drop_repair: bool = False, first_batch: int = 1) -> tuple[dict[str, Any], bool]:
         """按序回放模型请求，实际运行每个节点。若产品在最后一条回复后又唤起模型，测试直接失败。"""
         questions = {"previewVersion": 3, "reference": {"id": "shot-2", "kind": "clip", "version": 3}}
         job = {
@@ -116,9 +116,13 @@ class ConversationTests(unittest.TestCase):
                     self.assertTrue(messages[-1].additional_kwargs["isError"])
             index = step - int(repair_at is not None and step > repair_at)
             if index < len(calls):
-                node, args = calls[index]
-                name = next(tool["name"] for tool in tools if tool["name"].endswith(node))
-                response = AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": f"step-{step}"}])
+                group = calls[:first_batch] if not step else [calls[index]]
+                requested = []
+                for offset, (node, args) in enumerate(group):
+                    name = next(tool["name"] for tool in tools if tool["name"].endswith(node))
+                    requested.append({"name": name, "args": args, "id": f"step-{step + offset}"})
+                step += len(group) - 1
+                response = AIMessage(content="", tool_calls=requested)
             else:
                 response = AIMessage(content=final)
             step += 1
@@ -134,6 +138,17 @@ class ConversationTests(unittest.TestCase):
             self.assertEqual(step, len(calls) + 1 + int(repair_at is not None))
             self.assertEqual(bool(snapshot), bool(video and video.is_file()))
             return result, bool(video)
+
+    def test_dependent_tool_batch(self) -> None:
+        """模型同一条回复请求多步时，在同一原生工作区按发出顺序完成，下一步能看到已更新的依赖。"""
+        result, video = self.replay([
+            ("load_media", {}), ("split_shots", {"mode": "default"}),
+            ("understand_clips", {"mode": "default"}), ("filter_clips", {"mode": "default"}),
+            ("group_clips", {"mode": "default"}), ("generate_script", {"mode": "default"}),
+            ("plan_timeline_pro", {"use_beats": False}), ("render_video", {"output_max_dimension_px": 360}),
+        ], "原片全长", {7: "时间线已更新"}, first_batch=7)
+        self.assertTrue(video)
+        self.assertAlmostEqual(result["durationMs"], 12000, delta=80)
 
     def test_copy_only(self) -> None:
         """选镜、分组和写稿后交付模型文字，不能因为处理了素材就丢弃有效答案。"""
@@ -186,6 +201,41 @@ print(d['revision'], d['durationMs'], d['subtitles'][0]['text'])
         ], "修改完成。", {2: "revision=1", 3: "revision=2", 4: "修订号不匹配", 5: "2 500 乙", 6: "revision=3"})
         self.assertTrue(video)
         self.assertEqual([item["text"] for item in result["subtitles"]], ["乙改"])
+
+    def test_unavailable_music(self) -> None:
+        """不存在的配乐不能写入。允许纠正后沿用原片声音，不发起额外生成。"""
+        result, video = self.replay([
+            ("load_media", {}), ("revise_timeline", {"video": [{"source": "m1.mp4", "endMs": 500}]}),
+            ("revise_timeline", {"revision": 1, "sound": {"musicId": "music_unknown"}}),
+            ("render_video", {"output_max_dimension_px": 360}),
+        ], "保留原片声音", {3: "没有可用曲目时省略此项"})
+        self.assertTrue(video)
+        self.assertFalse(result.get("proposal"))
+
+    def test_repeated_source(self) -> None:
+        """相邻原片区间的实际重叠可供助手核对，有意的重复画面仍能导出。"""
+        result, video = self.replay([
+            ("load_media", {}), ("revise_timeline", {"video": [
+                {"source": "m1.mp4", "endMs": 500}, {"source": "m1.mp4", "startMs": 300, "endMs": 800},
+            ]}), ("render_video", {"output_max_dimension_px": 360}),
+        ], "重复回看", {2: "重复取用了同一原片的 0.2 秒"})
+        self.assertTrue(video)
+        self.assertAlmostEqual(result["durationMs"], 1000, delta=80)
+
+    def test_new_shot_style(self) -> None:
+        """空稿可在首次排镜时一并设置新镜头构图。已有工作稿仍拒绝用旧编号和新轨道混写。"""
+        patch = {"video": [{"source": "m1.mp4", "endMs": 500}],
+                 "updateShots": [{"id": "shot-1", "look": {"zoomPercent": 110}}]}
+        result, video = self.replay([
+            ("load_media", {}), ("revise_timeline", patch), ("render_video", {"output_max_dimension_px": 360}),
+        ], "镜头放大", {2: "zoomPercent"})
+        self.assertTrue(video)
+        self.assertEqual(result["clips"][0]["look"]["zoomPercent"], 110)
+        result, video = self.replay([
+            ("load_media", {}), ("revise_timeline", patch), ("revise_timeline", {"revision": 1, **patch}),
+        ], "已修改", repair_at=3)
+        self.assertFalse(video)
+        self.assertEqual(result["failure"]["stage"], "revise_timeline")
 
     def test_invalid_revision(self) -> None:
         """最后一次编辑失败时，禁止退回上一次成功的时间线或把模型自报视为已导出。"""

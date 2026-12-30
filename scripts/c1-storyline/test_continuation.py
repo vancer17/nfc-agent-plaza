@@ -53,7 +53,7 @@ class ContinuationTests(unittest.TestCase):
             history.append({"prompt": choice, "reply": "上次未交付新稿，时间线编排失败。", "context": {"status": "failed"}})
             third = self.turn(root / "resume", "继续", history, [
                 ("compute_python", {"code": "import json\nd = json.load(open('/input/analysis.json'))\n"
-                                             "print(d['selectedVideoMs'], d['script'][0]['raw_text'])"}),
+                                             "print(d['selected'][0], d['selectedVideoMs'], d['script'][0]['raw_text'])"}),
                 ("plan_timeline_pro", {"unused": True}), ("plan_timeline_pro", {"use_beats": False}),
                 ("render_video", {"output_max_dimension_px": 360}), note,
             ], resume=checkpoint)
@@ -90,16 +90,22 @@ class ContinuationTests(unittest.TestCase):
                     self.assertIn("generate_script", str(messages))
                     self.assertNotIn("今天想来点辣吗", str(messages))
                     selection = json.loads(messages[-1].content)["上次未交付的创作选择"]
-                    self.assertEqual(selection["选中原视频共毫秒"], 4000)
-                    self.assertEqual(selection["已选镜头"], ["clip_0002"])
+                    self.assertEqual(selection["上次自动筛选的原视频共秒数（非用户要求）"], 4)
+                    self.assertEqual(selection["原片可用视频共秒数"], 12)
+                    self.assertEqual(selection["完整原片按时间排列（前16段，相邻片段可连用）"][0],
+                                     {"source": "m1.mp4", "startMs": 0, "endMs": 4000, "画面": "窗边全景"})
             else:
                 self.assertIsInstance(messages[-1], ToolMessage)
                 if fail_plan and isinstance(steps[index - 1], str):
                     self.assertIn("本轮尚未交付视频", messages[0].content)
                 if resume and index == 1:
-                    self.assertIn("4000 今天想来点辣吗", messages[-1].content)
+                    self.assertIn("clip_0002 4000 今天想来点辣吗", messages[-1].content)
                 if resume and index == 2:
                     self.assertIn("不支持的工具参数", messages[-1].content)
+                if resume and index == 3:
+                    self.assertIn("实际总长 4 秒", messages[-1].content)
+                    self.assertIn("4–8 秒，画面细节", messages[-1].content)
+                    self.assertNotIn("窗边全景", messages[-1].content)
             step = steps[index]
             index += 1
             if isinstance(step, str):
