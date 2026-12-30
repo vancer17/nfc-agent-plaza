@@ -1,5 +1,6 @@
 /** 对已核实的回执继续调查。按供应方原始 ID 读取详情，按起点到店方向比较路网。 */
-import type { B1MapPlace, B1MapPoint, B1MapResult, MapReference } from "@/domain/b1/map-investigation";
+import type { B1MapPlace, B1MapPoint, B1MapResult, B1MapRoute, MapReference } from "@/domain/b1/map-investigation";
+import type { MapProvider } from "./providers";
 import { configuredProviders, mapReceipt } from "../map-investigation";
 
 export interface ReferencedPlace { reference: MapReference; place: B1MapPlace }
@@ -37,8 +38,23 @@ export async function investigatePlaceDetails(items: ReferencedPlace[], signal?:
   return result;
 }
 
-export async function investigateWalks(base: B1MapResult, origins: WalkingOrigin[], city: string, signal?: AbortSignal) {
-  const result: B1MapResult = {...base, label: "多起点步行比较"};
+/** 单起点优先获取可回看的路线。供应商未提供线路时仍可用路网矩阵核对步行时间。 */
+async function singleWalk(
+  provider: MapProvider, point: B1MapPoint, destination: B1MapPoint, signal?: AbortSignal,
+): Promise<B1MapRoute | undefined> {
+  try {
+    const route = await provider.walk(point, destination, signal);
+    if (route) return route;
+  } catch {
+    signal?.throwIfAborted();
+  }
+  return (await provider.walkingMatrix?.([point], destination, signal))?.[0];
+}
+
+/** 单个起点保留路线，多个起点按输入顺序比较到达同一目的地的步行距离与时间。 */
+export async function investigateWalks(base: B1MapResult, origins: WalkingOrigin[], city: string, signal?: AbortSignal): Promise<B1MapResult> {
+  const single = origins.length === 1;
+  const result: B1MapResult = {...base, label: single ? "步行路线核对" : "多起点步行比较"};
   if (!base.center) return result;
   const destination = base.center;
   const providers = configuredProviders();
@@ -63,13 +79,15 @@ export async function investigateWalks(base: B1MapResult, origins: WalkingOrigin
     const pending = [...points].filter(([i]) => walks[i].durationSeconds === undefined);
     if (!pending.length) break;
     let matrix;
-    if (provider.walkingMatrix) {
+    if (!single && provider.walkingMatrix) {
       try {matrix = await provider.walkingMatrix(pending.map(([,p]) => p), destination, signal);}
       catch {signal?.throwIfAborted();}
     }
     for (const [j, [i, point]] of pending.entries()) {
       try {
-        const path = matrix?.[j] ?? await provider.walk(point, destination, signal);
+        const path = single ? await singleWalk(provider, point, destination, signal)
+          : matrix?.[j] ?? await provider.walk(point, destination, signal);
+        if (single && path?.path.length) result.route = path;
         if (path) walks[i] = {origin: walks[i].origin, distanceMeters: path.distanceMeters,
           durationSeconds: path.durationSeconds, source: path.source};
       } catch {signal?.throwIfAborted();}

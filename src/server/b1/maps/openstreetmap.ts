@@ -16,6 +16,8 @@ import {
   word,
   type Coordinates,
   type MapProvider,
+  type Nearby,
+  type NearbyQuery,
 } from "./providers";
 
 const source = "OpenStreetMap";
@@ -135,26 +137,7 @@ function matchesFeature(
   );
 }
 
-/** 可直接按 OSM 标准标签查询的常见业态；其余词使用地名原文检索。 */
-const tagSets: Record<string, string[]> = {
-  咖啡: ["amenity:cafe"],
-  咖啡店: ["amenity:cafe"],
-  咖啡馆: ["amenity:cafe"],
-  餐饮: ["amenity:restaurant", "amenity:fast_food", "amenity:cafe", "amenity:food_court"],
-  餐厅: ["amenity:restaurant"],
-  餐馆: ["amenity:restaurant"],
-  快餐: ["amenity:fast_food"],
-  便利店: ["shop:convenience"],
-  超市: ["shop:supermarket"],
-  药店: ["amenity:pharmacy"],
-  面包店: ["shop:bakery"],
-  酒店: ["tourism:hotel"],
-  停车场: ["amenity:parking"],
-  公交站: ["highway:bus_stop"],
-  写字楼: ["building:office", "office"],
-  商场: ["shop:mall"],
-};
-
+/** 备用地图使用服务端配置的地名、类别检索和步行服务。 */
 export function openStreetMapProvider(): MapProvider {
   const maps = getServerRuntimeConfig().maps;
   const photon = (maps.photonUrl || publicPhoton).replace(/\/+$/, "");
@@ -163,6 +146,7 @@ export function openStreetMapProvider(): MapProvider {
   ).replace(/\/+$/, "");
   return {
     source,
+    supportsOsmTags: true,
     async geocode(address, city, signal, report) {
       const queries = geocodeQueries(address, city);
       const names = [address, ...queries.slice(1).filter((q) => !q.includes(" "))];
@@ -204,18 +188,20 @@ export function openStreetMapProvider(): MapProvider {
         category: [tags.amenity || tags.shop || tags.tourism || tags.building, tags.cuisine].map(word).filter(Boolean).join(" · ") || undefined,
         openingHours: word(tags.opening_hours) || undefined, limitations: ["OSM 标签由社区维护，本来源不提供用户评分、消费统计和评价正文。"]};
     },
-    async nearby(center, keyword, radius, signal) {
-      const c = wgs(center),
-        tags = tagSets[keyword],
-        limit = 30;
-      const url = buildUrl(photon + (tags ? "/reverse" : "/api/"), {
+    /** 概览不限定类别。定向检索按地图原生分类或名称查询，不根据门店行业改写查询。 */
+    async nearby(center: B1MapPoint, query: NearbyQuery, radius: number, signal?: AbortSignal): Promise<Nearby> {
+      const c = wgs(center);
+      const limit = 30;
+      const { keyword, osmTags } = query;
+      const byName = keyword && !osmTags;
+      const url = buildUrl(photon + (byName ? "/api/" : "/reverse"), {
         lat: String(c.lat),
         lon: String(c.lng),
         limit: String(limit),
       });
-      if (tags) {
+      if (!byName) {
         url.searchParams.set("radius", String(radius / 1000));
-        for (const tag of tags) url.searchParams.append("osm_tag", tag);
+        for (const tag of new Set(osmTags)) url.searchParams.append("osm_tag", tag);
       } else {
         const dLat = radius / 109000,
           dLng = dLat / Math.max(0.05, Math.cos((c.lat * Math.PI) / 180));
@@ -228,7 +214,10 @@ export function openStreetMapProvider(): MapProvider {
       for (const raw of data.features) {
         const f = parseFeature(raw);
         if (!f || distance(f.at, center) > radius) continue;
-        places.push(place(source, f.id, f.name, f.at, f.address, center));
+        const record = place(source, f.id, f.name, f.at, f.address, center);
+        const key = word(f.properties.osm_key), value = word(f.properties.osm_value);
+        if (key && value) record.category = key + ":" + value;
+        places.push(record);
       }
       return { raw: data.features.length, places, limited: data.features.length >= limit };
     },
