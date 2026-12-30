@@ -20,14 +20,13 @@ from langchain.tools import ToolRuntime
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_mcp_adapters.interceptors import MCPToolCallRequest
 from mcp.server.fastmcp import FastMCP
-from pydantic import Field
+from pydantic import Field, ValidationError
 from open_storyline.nodes.node_schema import RenderVideoInput
 from open_storyline.agent import ClientContext, build_agent
 from open_storyline.config import Settings
 from open_storyline.mcp.hooks.node_interceptors import ToolInterceptor
-from open_storyline.mcp.hooks.chat_middleware import set_mcp_log_sink, reset_mcp_log_sink
 from langgraph.errors import GraphRecursionError
-from turn_outcome import VIDEO_TOOLS, TurnEvents, InvalidEdit, MissingTimeline, failed_tool
+from turn_outcome import VIDEO_TOOLS, TurnEvents, InvalidEdit, MissingTimeline, failed_tool, parameter_error, diagnostic
 from open_storyline.mcp.server import create_server
 from open_storyline.nodes.core_nodes.filter_clips import FilterClipsNode
 from open_storyline.nodes.core_nodes.generate_script import GenerateScriptNode
@@ -285,6 +284,9 @@ async def server_for(cfg: Settings, job: Data | None = None, sources: Sources | 
 
 async def check(cfg: Settings) -> None:
     """在实际工作环境验证镜头检测、原生工具及中文字体，无需调用外部模型。"""
+    from inspect import signature
+    if "tool_middleware" not in signature(build_agent).parameters:
+        raise RuntimeError("创作环境缺少工具回执适配，请按安装说明更新 FireRed")
     if scene_times(None) != [0.5]:
         raise RuntimeError("FFmpeg 镜头检测不可用")
     server = await server_for(cfg)
@@ -381,7 +383,10 @@ async def execute_tool(request: MCPToolCallRequest, handler: Any) -> Any:
     if set(request.args) - set(schema.model_fields):
         raise InvalidEdit("不支持的工具参数")
     validate_keys(request.args)
-    args = schema.model_validate(request.args).model_dump(exclude_unset=True)
+    try:
+        args = schema.model_validate(request.args).model_dump(exclude_unset=True)
+    except ValidationError as exc:
+        raise parameter_error(exc, schema) from None
     if node is ProposalNode and store.repairing:
         raise ValueError("本次仅纠正现有剪辑，不能追加报价")
     if node is ProposalNode and store.candidates:
@@ -605,10 +610,11 @@ def delivery(render: Data, reply: str, sources: Sources) -> tuple[Data, Data | N
     return result, snapshot, video
 
 
-async def connect(cfg: Settings, store: StudioStore) -> tuple[Any, ClientContext]:
+async def connect(cfg: Settings, store: StudioStore, events: TurnEvents | None = None) -> tuple[Any, ClientContext]:
     """通过原生客户端绑定会话存储、MCP 拦截器和受限的工作区。"""
     hooks = [restricted]
-    agent, manager = await build_agent(cfg, SESSION, store, hooks, httpx_client_factory=client)
+    agent, manager = await build_agent(cfg, SESSION, store, hooks, httpx_client_factory=client,
+                                       tool_middleware=[(events or TurnEvents()).middleware()])
     context = ClientContext(cfg=cfg, session_id=SESSION, media_dir=cfg.project.media_dir,
                             bgm_dir=cfg.project.bgm_dir, outputs_dir=cfg.project.outputs_dir,
                             node_manager=manager, chat_model_key=cfg.llm.model, vlm_model_key=cfg.vlm.model)
@@ -677,10 +683,10 @@ async def create_turn(cfg: Settings, job: Data, sources: Sources,
     """在同一任务的临时文件和工作稿上编排，候选回执由外层与成片一并交付。"""
     job = {**job, "documents": documents_for(job, store)}
     async with private_server(cfg, job, sources, store):
-        agent, context = await connect(cfg, store)
         events = TurnEvents()
-        token = set_mcp_log_sink(events.observe)
+        agent, context = await connect(cfg, store, events)
         messages = messages_for(job, sources, store)
+        failure = None
         try:
             # 仍由原生 Agent 决定每一步。只有制作已中断时才额外给一次短的纠错机会。
             for attempt in range(2):
@@ -688,6 +694,9 @@ async def create_turn(cfg: Settings, job: Data, sources: Sources,
                     result = await agent.ainvoke({"messages": messages}, context=context,
                                                  config={"recursion_limit": 46 if not attempt else 10})
                 except GraphRecursionError:
+                    diagnostic(events.last, "GraphRecursionError", attempt + 1)
+                    if failure:
+                        return {"failure": failure}, None, None
                     if not (store.standalone or latest(store, "propose_media")):
                         return {"failure": {"stage": events.last, "reason": "limit"}}, None, None
                     result = {"messages": messages}
@@ -722,8 +731,12 @@ async def create_turn(cfg: Settings, job: Data, sources: Sources,
                 messages = [messages[0].model_copy(update={"content": messages[0].content + "\n" + guidance}), *messages[1:]]
                 store.repairing = True
                 print("repair_edit", file=sys.__stdout__, flush=True)
-        finally:
-            reset_mcp_log_sink(token)
+        except Exception as exc:
+            # 纠错阶段的模型请求出错时保留原始失败，不把失败算成成功或重发报价。
+            if store.repairing and failure:
+                diagnostic("assistant", type(exc).__name__, 2)
+                return {"failure": failure}, None, None
+            raise
         final = messages[-1]
         content = final.content if isinstance(final, AIMessage) else ""
         # 只读用户可见的文字块，忽略工具、推理及其他结构化内容。

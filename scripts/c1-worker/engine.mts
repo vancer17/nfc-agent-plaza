@@ -146,6 +146,26 @@ const progress = new Map<string, string>([
   ["repair_edit", "正在按工具反馈修正剪辑…"],
 ]);
 
+/** 进程间只允许传递节点、异常类别、声明过的参数路径和校验规则，禁止转发异常文本。 */
+const diagnosticSchema = z.object({
+  stage:z.string().refine(/** 复用受控进度表中的工具名。 */ name => name === "assistant" || progress.has(name)),
+  errorType:z.enum(["ValidationError","InvalidEdit","MissingTimeline","ToolInvocationError","ToolError","InvalidReceipt",
+    "GraphRecursionError","TimeoutError","ReadTimeout","ConnectError","ConnectionError","APIConnectionError","APITimeoutError",
+    "BadRequestError","AuthenticationError","RateLimitError","InternalServerError","APIStatusError","PermissionDeniedError",
+    "ValueError","TypeError","SyntaxError","KeyError","RuntimeError","ExceptionGroup","FileNotFoundError","CalledProcessError",
+    "OSError","MemoryError","AbortError","JSONDecodeError","EngineError"]).catch("EngineError"),
+  attempt:z.number().int().min(1).max(100),
+  field:z.string().max(100).regex(/^[a-zA-Z0-9_.]*$/).optional(),
+  reason:z.string().max(64).regex(/^[a-z0-9_]*$/).optional(),
+}).strict();
+
+/** 畸形或过长的诊断直接丢弃，不影响正常进度、计费回执与交付。 */
+export function engineDiagnostic(line:string) {
+  if (!line.startsWith("c1_error:") || line.length > 512) return;
+  try { return diagnosticSchema.safeParse(JSON.parse(line.slice(9))).data; }
+  catch { return; }
+}
+
 /** 停止、超时或退出时结束整组渲染子进程。禁止把模型请求、素材或上游日志透传给浏览器。 */
 export async function runEngine(runtime: Runtime, request: Creation, signal: AbortSignal,
   report: (message: string) => void, onProviderTask?: () => void): Promise<void> {
@@ -160,19 +180,20 @@ export async function runEngine(runtime: Runtime, request: Creation, signal: Abo
       for (const k of ["C1_AUDIO_OSS_ID", "C1_AUDIO_OSS_SECRET", "C1_AUDIO_OSS_BUCKET"]) env[k] = process.env[k];
     }
     const child = spawn("bwrap", args, { env, stdio: ["ignore", "pipe", "ignore"], detached: true });
-    let pending = "";
+    let pending = "", last = "assistant";
+    const task = request.outputDir.split("/").at(-1);
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", /** 原生节点标识可能在两次读之间被切开，不接收其他动态文本。 */ (chunk: string) => {
       const lines = (pending + chunk).split("\n");
-      pending = (lines.pop() ?? "").slice(0, 128);
+      pending = (lines.pop() ?? "").slice(0, 513);
       for (const line of lines) {
         const node = line.trim();
         // 先保存任务号，再更新可见进度，用户此时停止也能直接查询原任务。
         if (request.generateOnly && (node === "provider_task" || node === "provider_failure")) onProviderTask?.();
-        if (/^edit_error:(plan_timeline_pro|revise_timeline|render_video)$/.test(node))
-          console.warn("[C1] 剪辑工具未完成",request.outputDir.split("/").at(-1),node.slice(11));
+        const event = engineDiagnostic(node);
+        if (event) console.warn("[C1] 执行异常",task,event);
         const label = progress.get(node);
-        if (label) report(label);
+        if (label) { last = node; report(label); }
       }
     });
     /** 进程组已结束时无需再次发送信号。 */
@@ -182,8 +203,9 @@ export async function runEngine(runtime: Runtime, request: Creation, signal: Abo
     }
     signal.addEventListener("abort", cancel, { once: true });
     child.once("error", reject);
-    child.once("close", /** 按退出状态区分正常结束和失败。 */ code => {
+    child.once("close", /** 按退出状态区分正常结束和失败。 */ (code,exitSignal) => {
       signal.removeEventListener("abort", cancel);
+      if (!signal.aborted && code !== 0) console.warn("[C1] 沙箱异常退出",task,{last,code,exitSignal});
       if (signal.aborted || code !== 0) reject(new Error("创作进程退出 " + code));
       else accept();
     });

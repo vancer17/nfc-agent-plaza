@@ -75,7 +75,8 @@ class ConversationTests(unittest.TestCase):
             asyncio.run(check(cfg))
 
     def replay(self, calls: list[tuple[str, dict[str, Any]]], final: str | list[Any],
-               expected: dict[int, str] | None = None, repair_at: int | None = None) -> tuple[dict[str, Any], bool]:
+               expected: dict[int, str] | None = None, repair_at: int | None = None,
+               drop_repair: bool = False) -> tuple[dict[str, Any], bool]:
         """按序回放模型请求，实际运行每个节点。若产品在最后一条回复后又唤起模型，测试直接失败。"""
         questions = {"previewVersion": 3, "reference": {"id": "shot-2", "kind": "clip", "version": 3}}
         job = {
@@ -108,8 +109,11 @@ class ConversationTests(unittest.TestCase):
                     return ChatResult(generations=[ChatGeneration(message=AIMessage(content=final))])
                 if step == (repair_at or -2) + 1:
                     self.assertIn("本轮尚未交付视频", messages[0].content)
-                if calls[step - 1 - int(repair_at is not None and step > repair_at)][0] != "revise_timeline":
-                    self.assertEqual(messages[-1].status, "success", messages[-1].content)
+                    if drop_repair:
+                        step += 1
+                        raise ConnectionError("模拟纠正时断开")
+                if messages[-1].status == "error":
+                    self.assertTrue(messages[-1].additional_kwargs["isError"])
             index = step - int(repair_at is not None and step > repair_at)
             if index < len(calls):
                 node, args = calls[index]
@@ -201,6 +205,36 @@ print(d['revision'], d['durationMs'], d['subtitles'][0]['text'])
         ], "已导出", repair_at=2)
         self.assertTrue(video)
         self.assertAlmostEqual(result["durationMs"], 500, delta=80)
+
+    def test_invalid_values_then_render(self) -> None:
+        """无效的嵌套特效、字体和颜色都要回到同一对话，工作稿仍可继续渲染。"""
+        result, video = self.replay([
+            ("load_media", {}),
+            ("revise_timeline", {"video": [{"source": "m1.mp4", "endMs": 500}]}),
+            ("revise_timeline", {"revision": 1, "effects": [{"kind": "blur", "targetId": "shot-1"}]}),
+            ("render_video", {"typeface": "MissingFont"}),
+            ("render_video", {"font_color": "#ffffff"}),
+            ("render_video", {"typeface": "Noto", "font_color": [255, 255, 255, 255], "output_max_dimension_px": 360}),
+        ], "已更正。", {3: "effects", 4: "typeface", 5: "font_color"})
+        self.assertTrue(video)
+        self.assertAlmostEqual(result["durationMs"], 500, delta=80)
+
+    def test_invalid_value_in_repair(self) -> None:
+        """用户原案例中的参数值错误不能覆盖已有失败或绕过有限纠错。"""
+        result, video = self.replay([
+            ("load_media", {}), ("revise_timeline", {"video": [{"source": "m1.mp4", "endMs": 500}]}),
+            ("render_video", {"font_color": "#ffffff"}), ("render_video", {"typeface": "MissingFont"}),
+        ], "已交付", {3: "font_color", 5: "typeface"}, repair_at=3)
+        self.assertFalse(video)
+        self.assertEqual(result, {"failure": {"stage": "render_video", "reason": "parameters"}})
+
+    def test_interrupted_repair(self) -> None:
+        """纠正时模型连接失败也要保留最初的参数错误。"""
+        result, video = self.replay([
+            ("load_media", {}), ("render_video", {"font_color": "#ffffff"}),
+        ], "已完成", repair_at=2, drop_repair=True)
+        self.assertFalse(video)
+        self.assertEqual(result, {"failure": {"stage": "render_video", "reason": "parameters"}})
 
     def test_preflight_failure(self) -> None:
         """错误消息虽送达成功，仍应区分缺少依赖和未知参数，纠正期间禁止转为新报价。"""

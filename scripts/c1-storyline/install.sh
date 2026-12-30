@@ -66,6 +66,7 @@ if [[ ${1:-} == --offline ]]; then
   bundle=${2:?请提供离线包目录}
   [[ $# == 2 && "$home" == /* && ! -e "$home" && ! -L "$home" ]]
   (cd "$bundle" && sha256sum --quiet -c SHA256SUMS)
+  cmp "$code/agent.patch" "$bundle/worker/scripts/c1-storyline/agent.patch"
   cmp "$code/requirements.txt" "$bundle/worker/scripts/c1-storyline/requirements.txt"
   if [[ "$oss" == 1 ]]; then
     test -d "$bundle/oss-wheels" || { echo '离线包未包含 OSS SDK，请用 C1_INSTALL_OSS=1 重新打包' >&2; exit 1; }
