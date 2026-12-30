@@ -856,3 +856,57 @@ test("默认可见所有星级，按钮旁筛选临时选择，应用、重置�
     expect((await workspace(page.request, shop.merchant.id)).tasks).toEqual([]);
   },
 );
+
+test("加载计数和切换评价时页签、列表与翻页按钮不闪动",
+  /** 在响应返回前主动取样，避免最终页面正确却漏掉中间帧的闪灰和跳位。 */
+  async ({ page, isMobile }): Promise<void> => {
+    const shop = await createShop(page.request);
+    await addFeedback(page.request, shop, 5, "窗前的座位很舒服。");
+    await addFeedback(page.request, shop, 4, "燕麦拿铁很好喝。");
+    if (isMobile) {
+      for (let n = 1; n <= 6; n++) await addFeedback(page.request, shop, 5, "来过第 " + n + " 次。");
+    }
+    const firstLoad = Promise.withResolvers<void>();
+    await page.route("**/api/b2/workspace?*", async route => {
+      await firstLoad.promise;
+      await route.continue();
+    }, { times: 1 });
+    await page.goto("/agents/review-reply?shop=" + shop.merchant.id);
+    const follow = button(page, "需跟进");
+    await expect(follow).toBeDisabled();
+    const tabBefore = await follow.boundingBox();
+    firstLoad.resolve();
+    await expect(follow).toBeEnabled();
+    expect(await follow.boundingBox()).toEqual(tabBefore);
+
+    const reviews = page.locator("article[data-feedback-id] button");
+    const target = isMobile ? reviews.last() : reviews.first();
+    if (isMobile) await target.evaluate(/** 末尾最容易被详情变高的布局截断。 */ (el: Element): void =>
+      el.scrollIntoView({ block: "end", behavior: "instant" }));
+    const rowBefore = await target.boundingBox();
+    const next = button(page, "下一条");
+    const arrowBefore = isMobile ? null : await next.boundingBox();
+    const opening = Promise.withResolvers<void>();
+    await page.route("**/api/b2/tasks", async route => {
+      await opening.promise;
+      await route.continue();
+    }, { times: 1 });
+    await target.click();
+    try {
+      await expect(target).toBeDisabled();
+      await expect(target).toHaveCSS("opacity", "1");
+      await expect(follow).toHaveCSS("opacity", "1");
+      expect(await target.boundingBox()).toEqual(rowBefore);
+      if (!isMobile) await expect(next).toHaveCSS("opacity", "1");
+    } finally {
+      opening.resolve();
+    }
+    await expect(button(page, "更多")).toBeVisible();
+    if (isMobile) {
+      await button(page, "列表").click();
+      await expect(target).toBeVisible();
+      expect(await target.boundingBox()).toEqual(rowBefore);
+    } else {
+      expect(await next.boundingBox()).toEqual(arrowBefore);
+    }
+  });

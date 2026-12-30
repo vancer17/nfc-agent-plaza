@@ -7,6 +7,13 @@
 .page > header { flex-shrink: 0; }
 .page :is(button,select,input,summary):not(:disabled) { cursor: pointer; }
 .page button:disabled { cursor: not-allowed; opacity: .5; }
+/* 读取时保留原有控件位置和明暗。正文操作和分页边界仍展示真实禁用状态。 */
+.page > header .scope button:disabled,
+.queue[aria-busy=true] :is(.tabs, .bar, .summary, .list) button:disabled {
+  opacity: 1; cursor: pointer;
+}
+.page select:disabled { opacity: 1; color: inherit; -webkit-text-fill-color: currentColor; }
+.page .shopSelect select:disabled { color: var(--ink); }
 .page :is(h1,h2,h3,p) { margin: 0; }
 .scope, .shopSelect, .iconButton, .tabs, .toolbar, .receipt, .pagination {
   display: flex; align-items: center; gap: .65rem;
@@ -32,19 +39,12 @@
   border-radius: 14px; overflow: clip;
 }
 .queue { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--line); }
-.list { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; overscroll-behavior: contain; scrollbar-width: thin; }
+.list { flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; overflow-anchor: none; overscroll-behavior: contain; scrollbar-width: thin; }
 .reviewActions { flex-shrink: 0; }
 .reviewActions:empty, .progressPanel:empty { display: none; }
 .placeholder { display: grid; align-content: center; justify-items: center; gap: 14px; color: var(--muted); font-size: 14px; }
-.preview { overflow-y: auto; }
-.preview header { display: flex; align-items: center; gap: 6px; height: 58px; border-bottom: 1px solid var(--line); padding: 0 24px 0 28px; }
-.preview h2 { font-size: 16px; font-weight: 650; }
-.preview header span { margin-left: auto; color: var(--muted); font-size: 13px; margin-right: 6px; }
-.preview header button { padding: 0; width: 32px; min-height: 32px; }
-.preview > div { padding: 24px 28px; }
-.origin { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; color: var(--muted); font-size: 13px; }
-.preview .reminder { padding: 10px 12px; margin-bottom: 20px; color: #87500f; border-radius: 8px; background: #fff6e4; font-size: 13px; }
-.preview blockquote { margin: 12px 0 24px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 15px; line-height: 1.75; }
+.page .reminder { padding: 10px 12px; margin-top: 16px; color: #87500f; border-radius: 8px; background: #fff6e4; font-size: 13px; }
+.previewActions { display: flex; gap: 8px; margin-top: 20px; }
 .tabs .refresh:hover { color: var(--accent-deep); }
 .toolbar { background: #f6f8fc; padding: .55rem 1.1rem .55rem .55rem; flex-wrap: wrap; }
 .selection, .batchButtons, .batch, .batchResult, .scoreHead { display: flex; align-items: center; gap: .65rem; }
@@ -106,7 +106,11 @@
 .field textarea { resize: vertical; min-height: 5rem; }
 .spinner { animation: spin .9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .spinner { animation: none; }
+  /* 全局的极短过渡也会让首帧沿用上一屏的间距，恢复滚动位置前需同步得到最终尺寸。 */
+  :global(.b-workspace-content):has(> .page), .page, .main { transition-property: none; }
+}
 .scope .primary { white-space: nowrap; min-height: 2.55rem; }
 .receipt { padding: .35rem .85rem; gap: .5rem; flex-wrap: wrap; }
 .toolbar { gap: .15rem; padding: 0 .55rem .5rem .12rem; }
@@ -165,7 +169,8 @@
   border-bottom: 2px solid transparent; color: #536480; font-weight: 550; font-size: .86rem;
 }
 .tabs button[aria-pressed=true] { color: var(--accent-deep); border-color: var(--accent); font-weight: 650; }
-.tabs span { padding: 1px 5px; border-radius: 6px; color: #63738c; background: #f0f3f8; font-size: .72rem; }
+.tabs span:empty { visibility: hidden; }
+.tabs span { min-width: calc(3ch + 8px); padding: 1px 4px; text-align: center; font-variant-numeric: tabular-nums; font-weight: 600; border-radius: 6px; color: #63738c; background: #f0f3f8; font-size: .72rem; }
 .tabs [aria-pressed=true] span { color: var(--accent-deep); background: #edf2ff; }
 .tabs button [data-tab=follow] { color: #93520b; background: #fff4e0; }
 .tabs .refresh { width: 25px; margin-left: auto; }
@@ -213,7 +218,7 @@
   .bar { min-height: 48px; padding-block: 3px; }
 }
 @media (max-width: 410px) {
-  .tabs { gap: 10px; padding-inline: 12px 5px; }
+  .tabs { gap: clamp(4px, calc(10vw - 28px), 10px); padding-inline: 12px 5px; }
   .tabs button { font-size: .81rem; gap: 4px; }
   .bar { gap: 4px; padding-inline: 10px 6px; }
 }

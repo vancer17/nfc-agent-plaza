@@ -3,14 +3,15 @@
 
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, type ReactElement } from "react";
-import { ChevronLeft, ChevronRight, Inbox, ListChecks, LoaderCircle, Plus, RefreshCw, Settings2, Store, X } from "lucide-react";
+import { Inbox, ListChecks, LoaderCircle, Plus, RefreshCw, Settings2, Store, X } from "lucide-react";
 import {
   B2_PAGE_SIZE, b2BatchState, b2ContentFlag, b2Status, type B2BatchInput, type B2BatchItem, type B2BatchProgress, type B2Filters,
   type B2Review, type B2ReviewInput, type B2ShopOption, type B2Task, type B2Workspace as WorkspaceData,
 } from "@/domain/b2/schema";
 import { MerchantPageHeader } from "@/components/merchant-dashboard/page-header";
-import { B2ApiError, b2Request, b2ReviewTime } from "./api";
-import { ReplyLaunch } from "./reply-launch";
+import { B2ApiError, b2Request } from "./api";
+import { OriginalReview, ReviewHeader } from "./review-detail";
+import detail from "./task-editor.module.css";
 import { PreferencesDialog } from "./preferences-dialog";
 import { canSelectFeedback, FeedbackRow } from "./feedback-row";
 import { TaskEditor } from "./task-editor";
@@ -90,6 +91,12 @@ async function readTask(shopId: string, taskId?: string, feedbackId?: string, si
   return result.task;
 }
 
+/** 将详情请求得到的任务和当前页一并提交，无任务的原评也只更新一次。 */
+function withTask(data: WorkspaceData, task: B2Task): WorkspaceData {
+  if (!data.feedbacks.some(/** 深链可能指向其他分页。 */ (entry): boolean => entry.id === task.review.id)) return data;
+  return { ...data, tasks: [...data.tasks.filter(/** 替换旧任务。 */ (entry): boolean => entry.id !== task.id), task] };
+}
+
 /** 同步任务深链，关闭详情时将地址恢复为当前门店。 */
 function address(shop: string, task?: string): void {
   const query = new URLSearchParams({ shop });
@@ -108,6 +115,7 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
   const [data, setData] = useState<WorkspaceData>();
   const [tab, setTab] = useState<Tab>("pending");
   const [task, setTask] = useState<B2Task>();
+  const [resolvingLink, setResolvingLink] = useState(Boolean(initialTaskId || initialFeedbackId));
   const wide = useWideWorkspace();
   const pageRoot = useRef<HTMLDivElement>(null);
   useEffect(/** 软键盘压缩可视区时保持详情底部操作可达。 */ (): (() => void) | undefined => {
@@ -143,17 +151,19 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
   const [busy, setBusy] = useState(false);
   const request = useRef<AbortController | null>(null);
   const live = useRef(true);
-  const { list, capture, reset, scrollTop, restoreOnRefresh } = useListPosition(data);
+  const mobileDetail = !wide && !!task;
+  const { list, capture, reset, scrollTop, restoreOnRefresh, beforeDetail } = useListPosition(data, mobileDetail);
   const progressPanel = useRef<HTMLDivElement>(null);
   const page = data?.page ?? 1;
   const pages = Math.max(1, Math.ceil((data?.total ?? 0) / B2_PAGE_SIZE));
   const history = tab === "history";
   const rows = pageItems(data);
   // 桌面首项复用只读列表快照。仅手动点开、起草或手写时为无任务原评建档。
-  const current = task ?? (wide ? rows[0]?.task : undefined);
+  const showFirst = wide && !resolvingLink;
+  const current = task ?? (showFirst ? rows[0]?.task : undefined);
   const index = current ? rows.findIndex(/** 以反馈为稳定键。 */ (row): boolean =>
-    row.review.id === current.review.id) : wide && rows.length ? 0 : -1;
-  const preview = !current && wide ? rows[0]?.review : undefined;
+    row.review.id === current.review.id) : showFirst && rows.length ? 0 : -1;
+  const preview = !current && showFirst ? rows[0]?.review : undefined;
   const position = index >= 0 ? (page - 1) * B2_PAGE_SIZE + index + 1 : undefined;
   const eligible = tab !== "pending" ? [] : rows.filter(/** 未同步的本地手稿不能沿用服务器旧稿的资格。 */ (row: QueueRow): boolean =>
     !pendingDrafts.has(row.review.id) && canSelectFeedback(row.state));
@@ -184,7 +194,10 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
     }, []);
 
   /** 较迟完成的旧请求不能覆盖切页和审核后的队列。空白末页自动回退。 */
-  const load = useCallback(async (target: Tab, number: number, quiet = false, next = applied.current, preservePosition = true): Promise<WorkspaceData | undefined> => {
+  const load = useCallback(async (
+    target: Tab, number: number, quiet = false, next = applied.current,
+    view: "keep" | "list" | "previous" | "next" = "keep",
+  ): Promise<WorkspaceData | undefined> => {
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
@@ -200,6 +213,16 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
       const last = Math.max(1, Math.ceil(result.total / B2_PAGE_SIZE));
       if (result.page > last && !controller.signal.aborted) result = await getPage(last);
       if (controller.signal.aborted || !live.current) return;
+      // 跨页时等目标任务就绪再同时替换列表和详情，不能先展示列表或新页首项。
+      let destination: B2Task | undefined;
+      if (view === "previous" || view === "next") {
+        const row = pageItems(result).at(view === "previous" ? -1 : 0);
+        if (row) {
+          destination = await readTask(shop.id, row.task?.id, row.review.id, controller.signal);
+          if (controller.signal.aborted || !live.current) return;
+          result = withTask(result, destination);
+        }
+      }
       const buffered = new Set<string>(), saved = new Set<string>();
       for (const entry of result.tasks) {
         const status = localDraftStatus(entry);
@@ -215,6 +238,7 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
         /** 翻页由显式导航清空，刷新仅剔除版本或资格失效的勾选。 */
         (previous: Map<string, B2BatchItem>): Map<string, B2BatchItem> => {
           const kept = new Map<string, B2BatchItem>();
+          if (view !== "keep") return kept;
           for (const { state, item } of pageItems(result)) {
             if (!buffered.has(item.feedbackId) && canSelectFeedback(state) && matches(previous, item)) kept.set(item.feedbackId, item);
           }
@@ -226,16 +250,17 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
         pendingView.current = { filters: next, page: result.page };
       }
       if (target !== "pending" || !result.feedbacks.length) setBatchMode(false);
-      if (preservePosition) {
+      if (view === "keep") {
         capture();
         setTask(/** 只接受当前详情的同版或更新快照。 */ (previous): B2Task | undefined =>
           result.tasks.find(/** 保留不在当前页的深链详情。 */ (item): boolean =>
             item.id === previous?.id && item.revision >= previous.revision) ?? previous);
       } else {
         reset();
-        setTask(undefined);
+        if (view === "list") setReceipt(undefined);
+        setTask(destination);
         setAutoGenerate(false);
-        address(shop.id);
+        address(shop.id, destination?.id);
       }
       applied.current = next;
       setFilters(next);
@@ -255,21 +280,21 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
   }, [capture, reset, shop.id, sync]);
 
   /** 详情按需挂载。已排队、生成中、失败或有历史稿件的任务不自动重复请求。 */
-  const open = useCallback(async (id?: string, feedbackId?: string, signal?: AbortSignal, generate = false): Promise<void> => {
+  const open = useCallback(async (id?: string, feedbackId?: string, signal?: AbortSignal, generate = false): Promise<boolean> => {
     setBusy(true);
     setError("");
     try {
       const current = await readTask(shop.id, id, feedbackId, signal);
-      if (!live.current || signal?.aborted) return;
+      if (!live.current || signal?.aborted) return false;
       setAutoGenerate(generate && !id && Boolean(feedbackId) && b2Status(current) === "pending" && !current.draftVersion);
       setTask(current);
-      setData(/** 新建任务后同一反馈只能按任务版本选择。 */ (previous): WorkspaceData | undefined => {
-        if (!previous?.feedbacks.some(/** 深链可指向其他分页。 */ (entry): boolean => entry.id === current.review.id)) return previous;
-        return { ...previous, tasks: [...previous.tasks.filter(/** 替换旧快照。 */ (entry): boolean => entry.id !== current.id), current] };
-      });
+      setData(/** 新建任务后同一反馈只能按任务版本选择。 */ (previous): WorkspaceData | undefined =>
+        previous && withTask(previous, current));
       address(shop.id, current.id);
+      return true;
     } catch (failure) {
       if (!signal?.aborted && live.current) setError(failure instanceof Error ? failure.message : "暂时无法打开反馈。");
+      return false;
     } finally {
       if (!signal?.aborted && live.current) setBusy(false);
     }
@@ -281,7 +306,12 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
     queueMicrotask(/** 跳过已卸载的初始化，避免重复创建反馈任务或触发起草。 */ (): void => {
       if (controller.signal.aborted) return;
       void load("pending", 1);
-      if (initialTaskId || initialFeedbackId) void open(initialTaskId, initialFeedbackId, controller.signal, true);
+      if (initialTaskId || initialFeedbackId) {
+        void open(initialTaskId, initialFeedbackId, controller.signal, true).finally(
+          /** 链接失败时才回到普通列表，不能先闪现首条。 */ (): void => {
+            if (!controller.signal.aborted) setResolvingLink(false);
+          });
+      }
     });
     return /** 切店时中止原有读请求。 */ (): void => {
       live.current = false;
@@ -306,11 +336,9 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
     previous.current = signature;
   }, [signature]);
 
-  /** 切换列表或分页前清空本页选择和已有操作回执。 */
+  /** 切换成功后随新列表清空勾选和回执，等待期间保持原布局。 */
   function navigate(target: Tab, number: number, next = filters): void {
-    setSelected(new Map());
-    setReceipt(undefined);
-    void load(target, number, false, next, false);
+    void load(target, number, false, next, "list");
   }
 
   /** 连续点选以当前可见选项为准。只采用最后一次请求的结果，失败时恢复与列表一致的筛选。 */
@@ -338,19 +366,13 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
   /** 详情分步切换可跨页。翻页先按当前条件查询，再请求那一页的目标任务。 */
   async function step(direction: -1 | 1): Promise<void> {
     if (blocked || index === -1) return;
-    let row = rows[index + direction];
-    if (!row) {
-      setSelected(new Map());
-      const result = await load(tab, page + direction, false, filters, false);
-      if (!result || !live.current) return;
-      const entries = pageItems(result);
-      row = entries[direction === 1 ? 0 : entries.length - 1];
-    }
+    const row = rows[index + direction];
     if (row) await open(row.task?.id, row.review.id);
+    else await load(tab, page + direction, false, filters, direction === 1 ? "next" : "previous");
   }
 
-  const canGoBack = !!position && position > 1 && !blocked;
-  const canGoNext = !!position && position < (data?.total ?? 0) && !blocked;
+  const canGoBack = !!position && position > 1;
+  const canGoNext = !!position && position < (data?.total ?? 0);
   const previousEntry = canGoBack ?
     /** 保留筛选进入上一条。 */ (): void => { void step(-1); } : undefined;
   const nextEntry = canGoNext ?
@@ -387,9 +409,7 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
       options.find(/** 找出当前条件下仍存在的相邻项。 */ (entry): boolean => entry.review.id === row.review.id))
       .find(Boolean) ?? options[0];
     if (next && !next.task) {
-      setTask(undefined);
-      address(shop.id);
-      await open(undefined, next.review.id);
+      if (!await open(undefined, next.review.id) && live.current) update(finished);
     } else {
       setTask(next?.task);
       setAutoGenerate(false);
@@ -547,7 +567,6 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
     setSelected(next);
   }
 
-  const mobileDetail = !wide && !!task;
   const banner = <>
     {receipt && <div className={styles.receipt}><span role="status">{receipt.message}</span>
           {receipt.undo && <button type="button" className={styles.textButton} disabled={blocked}
@@ -558,7 +577,7 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
         {(error || loadError) && <div className={styles.notice + " " + styles.error} role="alert">{error || loadError}</div>}
   </>;
 
-  return <div ref={pageRoot} className={"b-workspace-page " + styles.page} data-focused={!!task}>
+  return <div ref={pageRoot} className={"b-workspace-page " + styles.page} data-focused={!!task || resolvingLink}>
     <MerchantPageHeader title="评价回复">
       <div className={styles.scope}>
         <label className={styles.shopSelect}><Store size={16} aria-hidden="true" />
@@ -577,12 +596,12 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
     </MerchantPageHeader>
     {mobileDetail && banner}
     <div className={styles.main}>
-    <section className={styles.queue} aria-label="评价处理列表" aria-busy={refreshing}>
+    <section className={styles.queue} aria-label="评价处理列表" aria-busy={blocked}>
       <div className={styles.tabs} role="group" aria-label="反馈列表">
         {queues.map(/** 计数是本店整个队列的总数，不随临时筛选改变。 */ ({ key, name, count }): ReactElement =>
           <button key={key} type="button" aria-label={name} disabled={blocked} aria-pressed={tab === key}
             onClick={/** 新队列从全部条件的首页开始。 */ (): void => navigate(key, 1, ALL)}>
-            {name}{data && <span data-tab={key}>{data[count] ?? 0}</span>}
+            {name}<span data-tab={key}>{data ? data[count] ?? 0 : null}</span>
           </button>)}
         <button type="button" className={styles.refresh} disabled={blocked} aria-label="刷新评价列表"
           onClick={/** 重读当前范围。 */ (): void => { void load(tab, page); }}>
@@ -591,7 +610,7 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
       </div>
       <ReviewFilters tab={tab} filters={choosing ?? filters} disabled={blocked && !choosing}
         onReturn={returnToList} onChange={changeFilters}>
-        {tab === "pending" && rows.length > 0 ? <button type="button" disabled={blocked}
+        {tab === "pending" && (loading || rows.length > 0) ? <button type="button" disabled={blocked}
           onClick={/** 退出后不保留旧稿的勾选。 */ (): void => {
             setSelected(new Map());
             setBatchMode(!batchMode);
@@ -620,7 +639,10 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
           <FeedbackRow key={row.review.id} review={row.review} index={order} task={row.task} current={order === index}
             batchMode={batchMode} selected={matches(selected, row.item)} draftPending={pendingDrafts.has(row.review.id)}
             disabled={blocked} onToggle={/** 切换所见版本。 */ (): void => toggle(row.item)}
-            onOpen={/** 打开或建立当前反馈详情。 */ (): void => { void open(row.task?.id, row.review.id); }} />)}
+            onOpen={/** 打开或建立当前反馈详情。 */ (): void => {
+              if (!wide) beforeDetail();
+              void open(row.task?.id, row.review.id);
+            }} />)}
       {data && !data.feedbacks.length && !error && !loadError && <div className={styles.empty}>
         <Inbox size={24} aria-hidden="true" />
         {filters.importId ? "本次导入的评价已处理完毕" : Object.values(filters).some(Boolean) ? "没有符合条件的评价"
@@ -639,36 +661,26 @@ export function B2Workspace({ shop, shops, initialTaskId, initialFeedbackId }: W
       </nav>}
     </section>
     {current ? <TaskEditor task={current} onTask={update} onDismiss={dismiss} autoGenerate={!!task && autoGenerate}
-      position={position} count={data?.total} onPrevious={previousEntry} onNext={nextEntry}
+      position={position} count={data?.total} switching={blocked} onPrevious={previousEntry} onNext={nextEntry}
       onRecord={recorded} onDelivered={delivered}
       onDraftPending={draftPending}
       onActivate={task ? undefined : /** 首项一旦开始操作就固定，后台新评价不能调换输入中的详情。 */ (): void => setTask(current)}
       onReview={/** 详情提交前已串行保存最新草稿。 */ (action, saved, copied, copyUnsynced): Promise<void> =>
         submit(action, { scope: "single", items: [version(saved)] }, saved, copied, copyUnsynced)} /> :
-      preview ? <section className={styles.preview} aria-label="评价详情">
-        <header>
-          <h2>评价详情</h2><span>{position} / {data?.total}</span>
-          <button type="button" className={styles.secondary} aria-label="上一条" disabled={!canGoBack}
-            onClick={previousEntry}><ChevronLeft size={16} aria-hidden /></button>
-          <button type="button" className={styles.secondary} aria-label="下一条" disabled={!canGoNext}
-            onClick={nextEntry}><ChevronRight size={16} aria-hidden /></button>
-        </header>
-        <div>
-          <div className={styles.origin}>
-            <ReplyLaunch review={preview} />
-            <span>{preview.score === null ? "无评分" : preview.score + " 星"}</span>
-            <time dateTime={preview.submitted ?? preview.importedAt}>{b2ReviewTime(preview)}</time>
-          </div>
-          <blockquote>{preview.text}</blockquote>
+      preview ? <section className={detail.detail} aria-label="评价详情">
+        <ReviewHeader title="评价详情" position={position} count={data?.total} switching={blocked}
+          onPrevious={previousEntry} onNext={nextEntry} />
+        <div className={detail.body}>
+          <OriginalReview review={preview} />
           {b2ContentFlag(preview.text) && <p className={styles.reminder}>{b2ContentFlag(preview.text)}</p>}
-          <div className={styles.scope}>
+          <div className={styles.previewActions}>
             <button type="button" disabled={blocked} className={styles.secondary}
               onClick={/** 手写仅创建或读取任务。 */ (): void => { void open(undefined, preview.id); }}>手写回复</button>
             <button type="button" disabled={blocked} className={styles.primary}
               onClick={/** 有明确意图时才调用模型。 */ (): void => { void open(undefined, preview.id, undefined, true); }}>起草回复</button>
           </div>
         </div>
-      </section> : wide && <div className={styles.placeholder}><Inbox size={30} aria-hidden />{loading ? "正在读取评价…" : "暂无评价"}</div>}
+      </section> : (wide || resolvingLink) && <div className={styles.placeholder}><Inbox size={30} aria-hidden />{loading || resolvingLink ? "正在读取评价…" : "暂无评价"}</div>}
     </div>
     {importing && <B2ImportDialog shop={shop} onDismiss={() => setImporting(false)}
       onImported={result => {
