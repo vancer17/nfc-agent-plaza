@@ -1,13 +1,18 @@
 // @vitest-environment node
 /** B1 分析成果来源。通过真实目录检索、跨轮授权、成果发布与会话删除验证不同依赖的生命周期。 */
 import { randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import ExcelJS from "exceljs";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { z } from "zod";
+import { POST } from "@/app/api/internal/b1/analysis/route";
 import { workspaceMimes } from "@/domain/b1/workspace";
 import { withShopDb } from "@/server/shops/store";
 import { fieldOwner as owner, fieldShop, finishField, startField, type FieldJob } from "@/test/run-field";
 import { storeExports } from "./analysis-export";
+import { analyzeFiles } from "./analysis-worker";
 import { readRun, writeChat } from "./chat-store";
 import { deleteHistory } from "./history";
 import { runTool } from "./run-tools";
@@ -63,6 +68,20 @@ async function deliver(job: FieldJob): Promise<string> {
   return id;
 }
 
+/** 另读一份账单后交付，修订笔记始终阻止旧上下文续用，只有成果实际用过笔记正文时才阻止下载。 */
+async function verifyRevision(job: FieldJob, bill: string, noteId: string, used: boolean): Promise<void> {
+  expect(await read(job, bill)).toContain("销售额 100");
+  const saved = await deliver(job);
+  revise(noteId, 2);
+  /** 保留同一门店的实际下载校验，不凭来源表行数判断可读性。 */
+  const download = (): void => { getWorkspaceAttachments(owner, shop, {}, [saved]); };
+  if (used) expect(download).toThrow(expect.objectContaining({ status: 404 }));
+  else expect(download).not.toThrow();
+  const latest = startField(shop, { sessionId: job.sessionId });
+  expect(latest.native?.resume).toBeUndefined();
+  finishField(latest);
+}
+
 it.each(["目录", "标题匹配", "正文匹配", "读取正文"])("上轮%s中的笔记修订后，按实际内容交付情况核对已保存工作簿",
   /** 目录始终约束续聊，只有实读或依赖笔记内容的检索应影响下轮生成的成果。 */
   async (mode: string): Promise<void> => {
@@ -76,16 +95,50 @@ it.each(["目录", "标题匹配", "正文匹配", "读取正文"])("上轮%s中
     finishField(job);
     const next = startField(shop, { sessionId: job.sessionId, workspaceFileIds: [bill.id] });
     expect(next.native?.resume).toBeDefined();
-    expect(await read(next, bill.id)).toContain("销售额 100");
-    const saved = await deliver(next);
-    revise(noteId, 2);
-    /** 保留同一门店的实际下载校验，不凭来源表行数判断可读性。 */
-    const download = (): void => { getWorkspaceAttachments(owner, shop, {}, [saved]); };
-    if (mode === "正文匹配" || mode === "读取正文") expect(download).toThrow(expect.objectContaining({ status: 404 }));
-    else expect(download).not.toThrow();
-    const latest = startField(shop, { sessionId: job.sessionId });
-    expect(latest.native?.resume).toBeUndefined();
-    finishField(latest);
+    await verifyRevision(next, bill.id, noteId, mode === "正文匹配" || mode === "读取正文");
+  },
+);
+
+it.each(["转换失败", "目录发布失败", "装载成功", "已读后转换失败"])("笔记%s时，按正文是否实际可读决定交付依赖",
+  /** 原件先进入暂存区，另行触发不支持的转换或缺失的发布目录，确保部分装载不对模型可见。 */
+  async (mode: string): Promise<void> => {
+    const noteId = randomUUID(), note = revise(noteId, 1);
+    const bill = await saveWorkspaceUpload(owner, shop, {}, new File(["销售额 100"], "销售账单.txt"), "shop", randomUUID());
+    const job = startField(shop, {}), callId = randomUUID();
+    const installed = mode === "装载成功", prior = mode === "已读后转换失败", missing = mode === "目录发布失败";
+    if (prior) expect(await read(job, note)).toContain("培训日程");
+    const work = mkdtempSync(join(z.string().parse(process.env.SHOP_DATA_DIR), "load-")), input = join(work, "input");
+    if (!missing) mkdirSync(input);
+    let received = false;
+    vi.stubGlobal("fetch",
+      /** 真实工作台先返回原件，避免把授权或取件失败误判为后续转换、发布失败。 */
+      async (url: string | Request | URL, init?: RequestInit): Promise<Response> => {
+        const response = await POST(new Request(url, init));
+        if (response.ok && response.headers.get("X-File-Extension") === ".md") received = true;
+        return response;
+      },
+    );
+    const config = { origin: "http://127.0.0.1:3189", token: z.string().parse(process.env.B1_WORKER_TOKEN) };
+    const reply = await analyzeFiles(config, job.access, callId, {
+      fileIds: [note], renderIds: mode.endsWith("转换失败") ? [note] : [],
+    }, AbortSignal.timeout(15000), { work, input });
+    expect(received).toBe(true);
+    expect(reply.success).toBe(installed);
+    expect(readdirSync(work)).toEqual(missing ? [] : ["input"]);
+    if (installed) {
+      const file = z.object({ id: z.literal(note), path: z.string() });
+      const { files } = z.object({ files: z.tuple([file]) }).parse(JSON.parse(reply.text));
+      expect(readFileSync(join(work, files[0].path), "utf8")).toContain("岗前培训日程 1");
+    } else if (!missing) expect(readdirSync(input)).toEqual([]);
+    withShopDb(
+      /** 成功和失败都应释放执行位，发布失败不能登记为成功。 */
+      (db: DatabaseSync): void => {
+        expect(db.prepare("SELECT 1 FROM b1_run_tools WHERE run=? AND result IS NULL").get(job.runId)).toBeUndefined();
+        expect(db.prepare("SELECT outcome FROM b1_run_computations WHERE run=? AND call_id=? AND ended_ms IS NOT NULL")
+          .get(job.runId, callId)?.outcome).toBe(installed ? "completed" : "failed");
+      },
+    );
+    await verifyRevision(job, bill.id, noteId, installed || prior);
   },
 );
 

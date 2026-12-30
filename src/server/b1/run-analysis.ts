@@ -149,7 +149,7 @@ export async function runAnalysis(
         if (!extension || (item.mime.startsWith("image/") && item.kind !== "result") || item.size > workspaceFileLimit) {
           throw new ShopError(415, "该文件请使用资料阅读工具或本轮图片输入。");
         }
-        if (action.op === "start") bindContextFile(db, run, id, item.version, "content");
+        if (action.op === "start") bindContextFile(db, run, id, item.version);
         files.push({ fileId: id, version: item.version, extension });
       }
       if (action.op === "start") {
@@ -164,7 +164,13 @@ export async function runAnalysis(
         const data = workspaceBytesIn(db, run.owner, run.scope, { sessionId: run.session }, file.fileId);
         return action.asPdf ? { data, extension: file.extension } : download(data, file.extension);
       }
-      const { ok, output } = action.result;
+      // 暂存目录对原生命令不可见。未发布的装载不产生内容依赖，也不清除以前已读的标记。
+      if (action.op === "ready") return new Response(null, { status: 204 });
+      if (!action.result.ok) {
+        finishComputation(db, run, callId, "failed", "");
+        return new Response(null, { status: 204 });
+      }
+      const { output } = action.result;
       // 与正文阅读同样处理，程序和临时输出不作为永久经营结果归档。需要列依据时引用已核对的文件编号。
       const text = saveResult(db, run, "file", "资料计算", {}, {
         files: files.map(
@@ -172,11 +178,11 @@ export async function runAnalysis(
           ({ fileId, version }): { fileId: string; version: number } => ({ fileId, version }),
         ),
         result: {
-          status: ok ? "ready" : "unavailable", summary: ok ? "已装载只读资料。" : "装载未完成，可以修正后重试。",
+          status: "ready", summary: "已装载只读资料。",
           data: { output }, coverage: { files: files.length }, limitations: [], truncated: false,
         },
       });
-      finishComputation(db, run, callId, ok ? "completed" : "failed", text);
+      finishComputation(db, run, callId, "completed", text);
       return receipt(text);
     },
   );

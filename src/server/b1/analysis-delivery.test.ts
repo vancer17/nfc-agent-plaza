@@ -2,7 +2,7 @@
 /** B1 成果交付联测。通过真实工作目录、内部接口和门店库验证计量、回执及版本。 */
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
-import { truncate, writeFile } from "node:fs/promises";
+import { mkdir, readdir, truncate, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import ExcelJS from "exceljs";
@@ -144,6 +144,39 @@ it("装载已获准但执行进程失联时，轮次终态结清挂起的预留"
         bytes: Buffer.byteLength(payload), digest: createHash("sha256").update(payload).digest("hex") }),
     }));
     expect(response.ok).toBe(true);
+    controlRun({ op: "report", runId: job.runId, attempt: job.attempt, ticket: job.ticket, eventKey: 2,
+      event: { kind: "failed", reason: "runtime" } });
+    checkSettled(job, 1);
+  },
+);
+
+it.each(["暂存中止", "发布后失联"])("%s时，已开放文件的依赖不能被错误结算为未读",
+  /** 在发布前停止，或丢弃发布后的确认请求。前者应退还额度，后者必须停止本轮。 */
+  async (failure: string): Promise<void> => {
+    const { job, id } = await fieldUpload(shop, new File(["库存 10"], "库存.txt"), "store");
+    const input = join(work, "input"), controller = new AbortController();
+    await mkdir(input);
+    const transport = fetch;
+    vi.stubGlobal("fetch",
+      /** 直接转交正常请求，包括已经取消后的独立失败结算。 */
+      async (url: Request | string | URL, init?: RequestInit): Promise<Response> => {
+        const { action } = analysisCommand.parse(JSON.parse(String(init?.body)));
+        if (action.op === "finish" && action.result.ok) throw new Error("工作台失联");
+        const response = await transport(url, init);
+        if (action.op === "ready" && failure === "暂存中止") controller.abort();
+        return response;
+      },
+    );
+    const task = analyzeFiles({ origin, token }, job.access, randomUUID(), { fileIds: [id] }, controller.signal, { input, work });
+    if (failure === "暂存中止") {
+      await expect(task).rejects.toMatchObject({ name: "AbortError" });
+      expect(await readdir(input)).toEqual([]);
+      checkSettled(job, 1);
+    } else {
+      await expect(task).rejects.toThrow("工作台失联");
+      expect(await readdir(input)).toHaveLength(1);
+      expect(requests).toEqual(["start", "read", "ready"]);
+    }
     controlRun({ op: "report", runId: job.runId, attempt: job.attempt, ticket: job.ticket, eventKey: 2,
       event: { kind: "failed", reason: "runtime" } });
     checkSettled(job, 1);

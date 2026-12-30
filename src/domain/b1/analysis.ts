@@ -30,6 +30,8 @@ export const analysisCommand = z.strictObject({
     z.strictObject({ op: z.literal("start") }),
     /** 只取本次计算选中的原件，必要时由工作台离线生成只读 PDF。 */
     z.strictObject({ op: z.literal("read"), index: z.int().nonnegative(), asPdf: z.literal(true).optional() }),
+    /** 暂存完毕，在整批文件首次可见前复核授权。 */
+    z.strictObject({ op: z.literal("ready") }),
     /** 只确认装载结果，不上传原生命令和输出。 */
     z.strictObject({ op: z.literal("finish"), result: z.strictObject({ ok: z.boolean(), output: z.string().max(512) }) }),
     /** 内容独立传输，按任务、文件名和调用编号共同核验。 */

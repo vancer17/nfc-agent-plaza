@@ -74,7 +74,7 @@ export async function analyzeFiles(
     }
     return response;
   }
-  let loading = false;
+  let loading = false, published = false;
   try {
     active.throwIfAborted();
     if (outputName) {
@@ -94,18 +94,16 @@ export async function analyzeFiles(
       }
       return { success: true, text };
     }
+    loading = true;
     try { await send({ op: "start" }); }
     catch (error) {
-      if (error instanceof Rejected) return { success: false, text: "无法开始装载。请核对编号、类型、授权和可用额度。" };
-      loading = true;
+      if (error instanceof Rejected) loading = false;
       throw error;
     }
-    loading = true;
     const group = randomUUID().slice(0, 12);
     const directory = join(workspace.input, "..", group);
     await mkdir(directory, { mode: 0o700 });
     const loaded = [];
-    let ok = false;
     try {
       for (let index = 0; index < fileIds.length; index++) {
         const id = fileIds[index];
@@ -119,19 +117,20 @@ export async function analyzeFiles(
           loaded.push({ id, path: "/input/" + group + "/" + name, rendered: asPdf || undefined });
         }
       }
-      ok = true;
-    } catch {
+      // 在不可见的临时目录装齐全部原件。再次验权后一次性发布，失败不留下半批输入。
+      await send({ op: "ready" });
       active.throwIfAborted();
-      await rm(directory, { recursive: true, force: true });
+      await rename(directory, join(workspace.input, group));
+      published = true;
+    } finally {
+      if (!published) await rm(directory, { recursive: true, force: true });
     }
-    const output = ok ? "已准备只读文件。" : "未取得全部原件。核对编号或去掉 renderIds 分别重试。";
-    const reply = await send({ op: "finish", result: { ok, output } });
+    const reply = await send({ op: "finish", result: { ok: true, output: "已准备只读文件。" } });
     await boundedBody(reply, executionLimits.receiptBytes);
-    if (!ok) return { success: false, text: output };
-    // 整批授权完成后再发布目录，避免运行中的原生命令读到未核准的部分结果。
-    await rename(directory, join(workspace.input, group));
     return { success: true, text: JSON.stringify({ files: loaded }) };
-  } catch {
+  } catch (error) {
+    // 发布之后原生命令可能已经读到文件。若工作台无法确认依赖，停止本轮，禁止按失败装载继续交付。
+    if (published) throw error;
     // 工作目录异常或请求超时仍须释放装载预留。回执已结算时工作台拒绝覆盖，失联由轮次终态兜底。
     if (loading) {
       try {
@@ -141,6 +140,6 @@ export async function analyzeFiles(
     }
     signal.throwIfAborted();
     if (outputName) return { success: false, text: "未确认交付。请核对 /work 直属文件、大小和类型，移除公式、外链、脚本或宏后重试。临时资料不能导出。" };
-    return { success: false, text: "未能装载文件。请核对编号、类型、授权和可用额度。照片请用随附的画面。" };
+    return { success: false, text: "未能装载文件。请核对编号、类型、授权和可用额度，或去掉 renderIds 分别重试。照片请用随附的画面。" };
   }
 }
