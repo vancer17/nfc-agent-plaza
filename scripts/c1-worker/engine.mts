@@ -12,13 +12,14 @@ import type { RenderInfo } from "../../src/server/c1/storage.ts";
 export interface Runtime {
   home: string;
   scripts: string;
-  environment: Record<string, string>;
+  environment: NodeJS.ProcessEnv;
 }
 
 /** 引擎只接收指定素材、当前会话的原生快照和对话。 */
 export interface Creation {
   outputDir: string;
   prompt: string;
+  selectedAssetIds: string[];
   assets: { id: string; name: string; path: string }[];
   history: { prompt: string; reply: string }[];
   baseDir?: string;
@@ -49,8 +50,8 @@ async function isolate(runtime: Runtime, request?: Creation): Promise<string[]> 
   const link = await readlink(python).catch(/** 解释器也可以直接安装在虚拟环境中。 */ () => "");
   if (link && !resolve(dirname(python), link).startsWith("/usr/"))
     dirs.add(dirname(dirname(resolve(dirname(python), link))));
-  if (request?.baseDir) dirs.add(request.baseDir);
-  for (const ref of request?.versionRefs ?? []) dirs.add(ref.dir);
+  if (request?.baseDir) dirs.add(join(request.baseDir, "snapshot.json"));
+  for (const ref of request?.versionRefs ?? []) dirs.add(join(ref.dir, "snapshot.json"));
   for (const asset of request?.assets ?? []) dirs.add(asset.path);
   const args = ["--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
     "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
@@ -78,6 +79,7 @@ const progress = new Map<string, string>([
   ["group_clips", "正在整理镜头…"],
   ["generate_script", "正在编排短片内容…"],
   ["plan_timeline_pro", "正在安排镜头和字幕…"],
+  ["revise_timeline", "正在修改时间线…"],
   ["render_video", "正在渲染成片…"],
 ]);
 

@@ -1,6 +1,6 @@
 /** 内容工作台的页面与媒体展示规则。工作台时间轴统一使用毫秒。 */
 import { A2_FPS, type A2Asset } from "@/domain/a2/model";
-import type { StudioState, StudioVersion } from "@/domain/c1/studio";
+import type { StudioReference, StudioState, StudioVersion } from "@/domain/c1/studio";
 import { workspace } from "./navigation";
 
 /** 新作品或历史会话的可刷新地址，明确区分老项目库的点位链接。 */
@@ -47,4 +47,16 @@ export function aspect({width, height}: A2Asset | StudioVersion): string {
   let a = width, b = height;
   while (b > 0) [a, b] = [b, a % b];
   return a > 0 && width / a < 100 && height / a < 100 ? width / a + ":" + height / a : width + "×" + height;
+}
+
+/** 同一引用在待发输入框与历史记录中使用同一条真实轨道信息。 */
+export function referenceName(reference: StudioReference, versions: StudioVersion[]): string {
+  const version = versions.find(/** 仅翻译引用自己的版本。 */ item => item.version === reference.version);
+  const prefix = "第 " + reference.version + " 版 · ";
+  if (reference.kind === "subtitle") {
+    const cue = version?.subtitles.find(/** 查找真实追加的文字。 */ item => item.id === reference.id);
+    return prefix + "字幕" + (cue ? "「" + cue.text + "」" : "");
+  }
+  const index = version?.clips.findIndex(/** 按工程中的位置显示镜头序号。 */ item => item.id === reference.id) ?? -1;
+  return prefix + "镜头" + (version && index >= 0 ? " " + (index + 1) + " " + version.clips[index].label : "");
 }

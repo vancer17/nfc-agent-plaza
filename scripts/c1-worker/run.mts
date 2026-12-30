@@ -4,7 +4,7 @@ import { access, lstat, mkdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { activeJob, authorizedShop, claimJob, failJob, finishJob, heartbeat, jobHistory,
-  jobMaterials, recoverInterrupted, reportJob, type Job } from "../../src/server/c1/jobs.ts";
+  jobMaterials, recoverInterrupted, reportJob, revisionContext, type Job } from "../../src/server/c1/jobs.ts";
 import { initializeStudio, turnInput } from "../../src/server/c1/storage.ts";
 import { checkEngine, inspectOutput, runEngine, type Creation, type Runtime } from "./engine.mts";
 
@@ -21,7 +21,7 @@ const root = resolve(required("A2_DATA_DIR"));
 const runtime: Runtime = {
   home, scripts: resolve(import.meta.dirname, "../c1-storyline"),
   environment: {
-    PATH: "/usr/bin:/bin", LANG: "C.UTF-8", HOME: "/tmp", TMPDIR: "/tmp", PYTHONDONTWRITEBYTECODE: "1",
+    NODE_ENV: "production", PATH: "/usr/bin:/bin", LANG: "C.UTF-8", HOME: "/tmp", TMPDIR: "/tmp", PYTHONDONTWRITEBYTECODE: "1",
     OPENBLAS_NUM_THREADS: "2", OMP_NUM_THREADS: "2", C1_STORYLINE_HOME: home,
     C1_MODEL_API_KEY: required("C1_MODEL_API_KEY"),
   },
@@ -52,8 +52,18 @@ async function prepare(job: Job, outputDir: string): Promise<Creation> {
     if (!info.isFile() || info.size !== asset.bytes) throw new Error("素材不可用");
     assets.push({ id: asset.id, name: asset.name, path });
   }
-  const { prompt } = turnInput(job);
-  return { outputDir, prompt, assets, history: jobHistory(db, job) };
+  const { prompt, assetIds } = turnInput(job);
+  const { base, previous, reference } = revisionContext(db, job);
+  const versionRefs: NonNullable<Creation["versionRefs"]> = [];
+  for (const item of previous) {
+    const dir = join(folder, item.id);
+    const snapshot = await lstat(join(dir, "snapshot.json")).catch(/** 不让旧稿缺失影响基础稿。 */ () => null);
+    if (snapshot?.isFile()) versionRefs.push({ version: item.version, dir });
+  }
+  return {
+    outputDir, prompt, assets, selectedAssetIds: assetIds, history: jobHistory(db, job),
+    reference, versionRefs, baseVersion: base?.version, baseDir: base ? join(folder, base.id) : undefined,
+  };
 }
 
 /** 停止、超时、门店转属都能撤回当前任务，未提交的工作目录随即回收。 */

@@ -11,7 +11,7 @@ import { insertAsset, withLibrary } from "@/server/a2/library";
 import { register } from "@/server/auth/accounts";
 import { SESSION_COOKIE } from "@/server/merchant-context";
 import { createShop, saveShop, withShopDb } from "@/server/shops/store";
-import { authorizedShop, claimJob, finishJob, heartbeat, jobMaterials, recoverInterrupted } from "./jobs";
+import { authorizedShop, claimJob, finishJob, heartbeat, jobMaterials, recoverInterrupted, revisionContext } from "./jobs";
 import { initializeStudio, type RenderInfo } from "./storage";
 
 let root: string, card: string, cookie: string;
@@ -120,4 +120,38 @@ it("停止与交付并发时保留停止结果，进程异常重启不重复发�
   expect(state.session?.turns).toMatchObject([{status:"stopped"},{status:"failed"}]);
   expect(state.session?.versions).toEqual([]);
   expect(withLibrary(claimJob)).toBeNull();
+});
+
+it("历史稿续改与采用分离，绑定字幕、镜头、原片和父版本，拒绝过期或无效引用", async () => {
+  const id = (await read(send(prompt()))).session!.id;
+  const first = withLibrary(claimJob)!;
+  withLibrary(/** 写入第一版成片。 */ db => finishJob(db,first,"初稿",output));
+  const adopted = await read(send({action:"adopt",version:1},id));
+  expect(adopted.session).toMatchObject({adoptedVersion:1,baseVersion:1});
+  expect((await send(prompt(),id)).status).toBe(409);
+  const second = {...prompt(),prompt:"改片尾字幕",assetIds:[],baseVersion:1,reference:{version:1,kind:"subtitle",id:"label"}};
+  expect((await send({...second,reference:{...second.reference,id:"unknown"}},id)).status).toBe(422);
+  await read(send(second,id));
+  const next = withLibrary(claimJob)!;
+  const source = withLibrary(/** 使用真实的队列还原局部引用。 */ db => revisionContext(db,next));
+  expect(source.base).toEqual({id:first.id,version:1});
+  expect(JSON.parse(source.reference!)).toMatchObject({text:"欢迎进店",kind:"subtitle",startMs:100,endMs:900,version:1});
+  withLibrary(/** 写入第二版成片。 */ db => finishJob(db,next,"片尾已改",output));
+  expect((await read(send(undefined,id))).session).toMatchObject({adoptedVersion:1,baseVersion:2});
+  await read(send({action:"adopt",version:2},id));
+  const branch = await read(send({action:"branch",version:1},id));
+  expect(branch.session).toMatchObject({adoptedVersion:2,baseVersion:1});
+  await read(send({...prompt(),baseVersion:1,reference:{kind:"clip",version:1,id:"clip1"}},id));
+  const third = withLibrary(claimJob)!;
+  const refs = withLibrary(/** 读取当前版本之外可以引用的其他稿件。 */ db => revisionContext(db,third));
+  expect(refs.previous).toEqual([{version:2,id:next.id}]);
+  expect(JSON.parse(refs.reference!)).toMatchObject({startMs:0,endMs:1200,assetId:"usr_first"});
+  withLibrary(/** 从第一版分支，不覆盖第二版。 */ db => finishJob(db,third,"已生成新稿",output));
+  const state = await read(send(undefined,id));
+  expect(state.session).toMatchObject({adoptedVersion:2,baseVersion:3,
+    versions:[{version:1,parentVersion:null},{version:2,parentVersion:1},{version:3,parentVersion:1}]});
+  await read(send({...prompt(),baseVersion:3},id));
+  const question = withLibrary(claimJob)!;
+  withLibrary(/** 追问不会新增空版本。 */ db => finishJob(db,question,"需要怎样的特写？"));
+  expect((await read(send(undefined,id))).session?.versions).toHaveLength(3);
 });
