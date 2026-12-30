@@ -31,6 +31,7 @@ COPY scripts/b1-worker/run.mts scripts/b1-worker/probe.mts ./scripts/b1-worker/
 COPY deploy/app-factory/sandbox.mts ./deploy/app-factory/
 COPY scripts/deploy/secrets.mts ./scripts/deploy/
 COPY src/config/runtime.ts ./src/config/
+COPY src/config/factory-sql-budget.ts ./src/config/
 COPY src/domain/b1/execution.ts src/domain/b1/chat-copy.ts ./src/domain/b1/
 COPY src/server/request.ts ./src/server/
 COPY src/server/b1/executor.ts src/server/b1/app-server.ts src/server/b1/app-server-protocol.ts src/server/b1/chat-copy-worker.ts ./src/server/b1/
