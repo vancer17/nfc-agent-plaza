@@ -1,6 +1,6 @@
 /** C1 任务队列仓储。除了抢占、停止、交付等短事务，渲染期间不持有数据库锁。 */
 import type { DatabaseSync } from "node:sqlite";
-import { readTurns, renderInfo, turnInput, type GeneratedItem, type RenderInfo, type TurnRow } from "./storage.ts";
+import { readTurns, renderInfo, turnInput, type GeneratedItem, type TurnExtras, type RenderInfo, type TurnRow } from "./storage.ts";
 
 /** 工作进程获得的最小授权上下文。 */
 export interface Job extends TurnRow { shop: string }
@@ -67,14 +67,14 @@ export function jobMaterials(db: DatabaseSync, job: Job, shops?: DatabaseSync): 
 }
 
 /** 真正生成且仍未被停止的成片才能更新续改基础，已采用版由用户单独决定。 */
-export function finishJob(db: DatabaseSync, job: Job, reply: string, result?: RenderInfo): boolean {
+export function finishJob(db: DatabaseSync, job: Job, reply: string, result?: RenderInfo, extras?: TurnExtras): boolean {
   if (result && turnInput(job).readOnly) throw new Error("只读请求不能新建版本");
   db.exec("BEGIN IMMEDIATE");
   try {
     const number = result ? Number(db.prepare("SELECT max(version) AS n FROM c1_turns WHERE session=?")
       .get(job.session)?.n ?? 0) + 1 : null;
     const changed = db.prepare(`UPDATE c1_turns SET reply=?,status='completed',version=?,result=?
-      WHERE id=? AND status='running'`).run(reply, number, result ? JSON.stringify(result) : null, job.id);
+      WHERE id=? AND status='running'`).run(reply, number, result || extras ? JSON.stringify(result ?? extras) : null, job.id);
     if (changed.changes) {
       db.prepare("UPDATE c1_sessions SET updated=?,base=coalesce(?,base) WHERE id=?")
         .run(new Date().toISOString(), result?.editable ? number : null, job.session);
@@ -109,7 +109,7 @@ export function jobHistory(db: DatabaseSync, job: Job): { prompt: string; reply:
 
 /** 工作进程按同一会话内的稳定编号读取改稿上下文，外部指令不能指定路径。 */
 export function revisionContext(db: DatabaseSync, job: Job): {
-  preview?: {version: number; id: string};
+  preview?: {version: number; id: string; durationMs: number};
   base?: {version: number; id: string}; reference?: string;
   generated: GeneratedItem[]; previous: {version: number; id: string}[];
 } {
@@ -118,14 +118,14 @@ export function revisionContext(db: DatabaseSync, job: Job): {
   const generated: GeneratedItem[] = [];
   if (input.onlySelected) return { previous, generated };
   const parts = readTurns(db, job.session).reverse();
-  let preview: {version: number; id: string} | undefined;
+  let preview: {version: number; id: string; durationMs: number} | undefined;
   let base: {version: number; id: string} | undefined, reference: string | undefined;
   for (const row of parts) {
     if (!row.version || row.status !== "completed") continue;
     const info = renderInfo(row);
     if (!info) continue;
     const version = {version: row.version, id: row.id};
-    if (row.version === input.previewVersion) preview = version;
+    if (row.version === input.previewVersion) preview = {...version, durationMs:info.durationMs};
     const ref = input.reference;
     if (ref?.version === row.version) {
       const items = ref.kind === "generated" ? info.generated ?? [] : ref.kind === "clip" ? info.clips : info.subtitles;

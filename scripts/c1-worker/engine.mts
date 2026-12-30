@@ -6,9 +6,9 @@ import { lstat, readFile, readlink, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { generatedKind } from "../../src/domain/c1/studio.ts";
+import { generatedKind, publicationSchema } from "../../src/domain/c1/studio.ts";
 import { proposalSchema, type Authorization } from "../../src/server/c1/charges.ts";
-import { generatedMedia, type GeneratedItem, type RenderInfo } from "../../src/server/c1/storage.ts";
+import { generatedMedia, type GeneratedItem, type RenderInfo, type TurnExtras } from "../../src/server/c1/storage.ts";
 
 /** 由启动入口固定的引擎目录和子进程白名单环境。 */
 export interface Runtime {
@@ -22,7 +22,8 @@ export interface Creation {
   outputDir: string;
   prompt: string;
   readOnly?: boolean;
-  preview?: {path: string; version: number};
+  preview?: {path: string; version: number; durationMs: number};
+  publish?: boolean;
   selectedAssetIds: string[];
   shop?: { name: string; address: string; hours: string; description: string };
   assets: { id: string; name: string; path: string; logo?: boolean; brief?: {intent: string; plan: string} }[];
@@ -152,10 +153,22 @@ async function regular(path: string, max: number): Promise<void> {
 }
 
 /** 只接收有效的视频、真实时长与可引用的时间段。原样导出不算修改成功。 */
-export async function inspectOutput(request: Creation): Promise<{ reply: string; info?: RenderInfo; proposal?: z.infer<typeof proposalSchema> }> {
+export async function inspectOutput(request: Creation): Promise<{ reply: string; info?: RenderInfo; extras?: TurnExtras; proposal?: z.infer<typeof proposalSchema> }> {
   const path = join(request.outputDir, "result.json"), video = join(request.outputDir, "video.mp4");
   await regular(path, 2 * 1024 * 1024);
   const raw: unknown = JSON.parse(await readFile(path, "utf8"));
+  if (request.publish && request.preview) {
+    const {reply} = question.parse(raw);
+    const text = reply.slice(reply.indexOf("{"), reply.lastIndexOf("}") + 1);
+    let suggestion: unknown;
+    try { suggestion = JSON.parse(text); } catch { return {reply}; }
+    const result = publicationSchema.safeParse(suggestion);
+    if (!result.success) return {reply:"未能整理出完整的发布草稿，可调整要求后重试。"};
+    const draft = result.data, end = request.preview.durationMs;
+    draft.candidates = [...new Set(draft.candidates.filter(/** 排除不属于这一版的时间点。 */ ms => ms < end))];
+    if (draft.coverMs >= end) draft.coverMs = draft.candidates[0] ?? 0;
+    return {reply:"已为第 " + request.preview.version + " 版准备好发布建议。",extras:{publication:draft}};
+  }
   if (request.readOnly) return question.parse(raw);
   if (!request.approved) {
     const quote = estimate.safeParse(raw);

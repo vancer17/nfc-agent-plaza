@@ -336,6 +336,7 @@
   .assets { gap: 10px 7px; }
 }
 @container editing (max-width: 935px) {
+  .bar .export span, .bar .adopted { display: none; }
   .studio { --assistant: clamp(252px,34cqw,310px); --lib: 240px; }
   .studio .workspace { grid-template-columns: minmax(0,1fr); }
   .studio .library { position: absolute; inset: 0 auto 0 0; width: min(100%,var(--lib)); z-index: 6; box-shadow: 6px 0 16px #0007; }
@@ -347,6 +348,7 @@
   .desk { grid-template-columns: minmax(0,1fr); grid-template-rows: minmax(0,54%) minmax(0,1fr); }
   .studio[data-zoom="true"] .desk { grid-template-rows: minmax(0,1fr); }
   .bar { gap: 4px; padding: 0 7px; }
+  .bar .export, .bar .projects { padding-inline: 4px; }
   .bar .title { font-size: 12px; }
   .bar select { max-width: 20%; }
   .bar .solid { padding-inline: 8px; }
@@ -366,6 +368,11 @@
   .chips button { flex: none; }
   .actions { margin-top: 2px; }
   .issue { max-height: 40px; }
+}
+@container editing (max-width: 350px) {
+  .bar { gap: 1px; padding-inline: 4px; }
+  .bar :is(a,button) { padding-inline: 4px; }
+  .bar select { max-width: 16%; }
 }
 @container preview (max-width: 355px) {
   .display span, .secondary svg { display: none; }

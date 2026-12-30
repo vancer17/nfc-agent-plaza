@@ -3,7 +3,7 @@ import { rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { studioAssetLimit, type StudioAction, type StudioSession, type StudioSource,
+import { studioAssetLimit, type StudioPublication, type StudioAction, type StudioSession, type StudioSource,
   type StudioState, type StudioTurn, type StudioVersion } from "@/domain/c1/studio";
 import { currentA2Entry, requireContentCard } from "@/server/a2/entry-scope";
 import { assetView, dataRoot, transaction, type AssetRow } from "@/server/a2/library";
@@ -12,7 +12,7 @@ import { resolveMerchantContext } from "@/server/merchant-context";
 import { RequestError } from "@/server/request";
 import { listStudioSources } from "./projects";
 import { decideQuote, pendingQuote, releaseQuotes } from "./charges";
-import { generatedMedia, originTask, initializeStudio, readTurns, renderInfo, turnInput, workerReady, type CreateTurn,
+import { turnExtras, generatedMedia, originTask, initializeStudio, readTurns, renderInfo, turnInput, workerReady, type CreateTurn,
   type SessionRow, type TurnRow } from "./storage";
 
 /** 每次请求重新核验门店身份。传入任何卡都不能改变账号。 */
@@ -145,6 +145,8 @@ function update(db: DatabaseSync, scope: Scope, action: StudioAction, sources: S
     return session.id;
   }
   if (action.baseVersion !== session.base) throw new RequestError(409, "创作基础版已在其他页面更改，请刷新后再发。");
+  if (action.publish && (!action.previewVersion || !action.readOnly || action.assetIds.length || action.reference))
+    throw new RequestError(422, "发布准备只使用指定版本的成片。");
   if (action.previewVersion !== undefined) checkedVersion(db, session.id, action.previewVersion);
   if (action.reference) {
     const ref = action.reference;
@@ -175,7 +177,7 @@ function details(db: DatabaseSync, scope: Scope): StudioSession {
   for (const row of readTurns(db, session.id)) {
     const input = turnInput(row);
     const quote = pending?.request === row.request ? pending.quote : undefined;
-    turns.push({ requestId: row.request, prompt: input.prompt, reply: row.reply, createdAt: row.created,
+    turns.push({ ...turnExtras(row), publish:input.publish, requestId: row.request, prompt: input.prompt, reply: row.reply, createdAt: row.created,
       status: quote ? "confirming" : row.status, quote, version: row.version, baseVersion: input.baseVersion,
       onlySelected: input.onlySelected, reference: input.reference, assetIds: input.assetIds, previewVersion: input.previewVersion, readOnly: input.readOnly });
     const result = renderInfo(row);
@@ -213,22 +215,64 @@ export function studioState(request: Request, action?: StudioAction): StudioStat
   });
 }
 
-/** 按当前用户、门店、作品与版本查找成片，禁止客户端传入文件名或任务路径。 */
-export function studioVideo(request: Request): { file: string; headers: Headers } {
+/** 每次使用指定预览版时重查门店、会话和完成状态。数据库事务中只处理记录，不读写媒体文件。 */
+function withPreview<T>(request: Request, run: (db: DatabaseSync, row: TurnRow, version: number, params: URLSearchParams) => T): T {
   const scope = scopeOf(request);
   const params = new URL(request.url).searchParams, version = Number(params.get("version"));
   if (!Number.isSafeInteger(version) || version < 1 || params.getAll("version").length !== 1)
     throw new RequestError(400, "请选择一个成片版本。");
   return withGenerationLibrary(/** 数据库记录是可导出版本的唯一来源。 */ db => {
     initializeStudio(db);
-    const session = requireSession(db, scope);
-    const row = db.prepare("SELECT id FROM c1_turns WHERE session=? AND version=? AND status='completed'").get(session.id, version);
-    if (!row) throw new RequestError(404, "找不到这个版本。");
+    return transaction(db, /** 保存草稿和核验版本不可被并发删除打断。 */ () => {
+      const session = requireSession(db, scope);
+      const row = db.prepare("SELECT * FROM c1_turns WHERE session=? AND version=? AND status='completed'")
+        .get(session.id, version) as unknown as TurnRow | undefined;
+      if (!row?.result) throw new RequestError(404, "找不到这个版本。");
+      return run(db,row,version,params);
+    });
+  });
+}
+
+/** 保留每版独立的手工编辑，比较浏览器打开时读取的修订号防止过期写入。 */
+export function studioPublication(request: Request, change?: {revision:number; draft:StudioPublication}) {
+  return withPreview(request, /** 只有已存在的成片才能拥有发布草稿。 */ (db,row,version) => {
+    const saved = db.prepare("SELECT revision,draft FROM c1_publications WHERE session=? AND version=?").get(row.session,version);
+    const revision = Number(saved?.revision ?? 0);
+    if (!change) return {revision, draft:saved ? JSON.parse(String(saved.draft)) as StudioPublication : null};
+    if (change.revision !== revision) throw new RequestError(409,"草稿已被修改，请重新打开后再保存。");
+    const draft = change.draft, duration = renderInfo(row)!.durationMs;
+    if ([draft.coverMs,...draft.candidates].some(/** 画面时间不能超出这一版。 */ ms => ms >= duration))
+      throw new RequestError(422,"封面时间超出了这一版的时长。");
+    db.prepare(`INSERT INTO c1_publications(session,version,revision,draft) VALUES(?,?,?,?)
+      ON CONFLICT(session,version) DO UPDATE SET revision=excluded.revision,draft=excluded.draft`)
+      .run(row.session,version,revision+1,JSON.stringify(draft));
+    return {revision:revision+1,draft};
+  });
+}
+
+/** 直接序列化已交付的独立字幕轨，时间与原版相同，不再调用模型。 */
+export function studioCaptions(request: Request): Response {
+  return withPreview(request, /** 只导出当前成片中确实存在的字幕。 */ (_db,row,version) => {
+    const lines = renderInfo(row)!.subtitles;
+    if (!lines.length) throw new RequestError(404,"这一版没有独立字幕。");
+    /** 作品最长十分钟，使用 UTC 格式化毫秒，避免本地时区偏移。 */
+    const time = (ms:number): string => new Date(ms).toISOString().slice(11,23).replace(".",",");
+    const data = lines.sort(/** 先出现的字幕先导出。 */ (a,b) => a.startMs-b.startMs)
+      .map(/** 保留中文与单行换行，空行仅用于字幕分隔。 */ (line,i) =>
+        [i+1, time(line.startMs)+" --> "+time(line.endMs), line.text.trim().replace(/\r?\n\s*\n/g,"\n")].join("\r\n")).join("\r\n\r\n");
+    return new Response(data+"\r\n",{headers:{"Content-Type":"application/x-subrip; charset=utf-8",
+      "Content-Disposition":'attachment; filename="studio-v'+version+'.srt"'}});
+  });
+}
+
+/** 禁止客户端传入文件名或任务路径，所有读取以已交付任务为准。 */
+export function studioVideo(request: Request): {file:string; headers:Headers} {
+  return withPreview(request, /** 按受控任务编号定位对应版本文件。 */ (db,row,version,params) => {
     const asset = params.get("asset");
     if (asset !== null) {
-      const item = checkedVersion(db, session.id, version).generated?.find(
+      const item = renderInfo(row)!.generated?.find(
         /** 历史文件不能借其他版本的地址越权打开。 */ media => media.id === asset);
-      const task = item && originTask(db, session.id, item.id);
+      const task = item && originTask(db, row.session, item.id);
       if (!item || !task || !/^g-[0-9a-f-]{36}$/.test(asset)) throw new RequestError(404, "本版没有这份素材。");
       const {suffix,type} = generatedMedia(item.kind);
       return { file: join(dataRoot(), "c1", task, "generated", item.id + suffix),

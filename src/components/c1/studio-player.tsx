@@ -1,6 +1,6 @@
 /** 内容工作台的单一预览区。播放位置和时间线只来自当前原片或真实渲染版本。 */
 import Image from "next/image";
-import { useEffect, useRef, useState, type ChangeEvent, type ReactElement, type ReactNode } from "react";
+import { useEffect, useImperativeHandle, useRef, useState, type ChangeEvent, type ReactElement, type ReactNode, type Ref } from "react";
 import {
   ChevronDown, ChevronUp, Download, GalleryHorizontalEnd, Maximize, MessageSquarePlus, Minimize, Pause, Play, SkipBack, Sparkles,
   SkipForward, Type, Volume2, VolumeX,
@@ -55,6 +55,7 @@ function Filmstrip({version}: {version: StudioVersion}): ReactElement {
 /** 播放器的上方提供和当前素材或版本配套的操作。 */
 interface PlayerProps {
   media: A2Asset | StudioVersion;
+  capture: Ref<() => number | undefined>;
   zoomed: boolean;
   header: ReactNode;
   zoom: () => void;
@@ -64,7 +65,7 @@ interface PlayerProps {
 }
 
 /** 单击播放或暂停，可通过时间尺、键盘和相邻镜头按钮定位。 */
-export function StudioPlayer({media, header, zoomed, zoom, reference, quote, position}: PlayerProps): ReactElement {
+export function StudioPlayer({media, capture, header, zoomed, zoom, reference, quote, position}: PlayerProps): ReactElement {
   const video = useRef<HTMLVideoElement>(null);
   const [time, setTime] = useState(0);
   const [playing, setPlaying] = useState(false);
@@ -77,6 +78,14 @@ export function StudioPlayer({media, header, zoomed, zoom, reference, quote, pos
   const label = "name" in media ? media.name : "第 " + media.version + " 版";
   const progress = Math.min(100, time / Math.max(1, length) * 100);
   const ticks = Math.max(1, Math.min(8, Math.round(length / 1000)));
+
+  useImperativeHandle(capture, /** 封面选帧只读取播放器的成片时间。 */ () =>
+    /** 暂停并取得当前毫秒时刻，未解码时不伪造候选帧。 */ () => {
+      const element = video.current;
+      if (!element || element.readyState < HTMLMediaElement.HAVE_METADATA) return;
+      element.pause();
+      return Math.max(0, Math.min(length - 1, Math.floor(element.currentTime * 1000)));
+    }, [length]);
 
   useEffect(/** 点对话里的时间标记时，切到对应稿并停在该帧，等待跨版换源后的元数据。 */ () => {
     const element = video.current;
