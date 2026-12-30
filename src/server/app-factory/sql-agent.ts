@@ -44,7 +44,9 @@ SELECT 'table' AS component;
 SELECT item AS 名称,fee AS 金额 FROM items ORDER BY id DESC LIMIT 100;
 写入页 INSERT OR IGNORE INTO ... SELECT ... WHERE ...; 之后 SELECT 'alert' AS component, CASE WHEN changes()=1 THEN '保存成功' ELSE '未保存，请核对输入' END AS title;
 SELECT 'button' AS component; SELECT '返回首页' AS title,'/index.sql' AS link;
-也可用 SELECT 'redirect' AS component, '/index.sql' AS link; 搜索用 GET 表单，常见输入类型有 text、number、date、time。`;
+搜索必须显式指定 'get' AS method 和 '/index.sql' AS action，读取 $q。table 的文字和 URL 不可点击，详情、编辑、取消入口用列表链接，按具体记录操作时需实际用 browser 打开详情、提交表单核对结果：
+SELECT 'list' AS component, '记录' AS title; SELECT item AS title, '/view.sql?id='||id AS link FROM items ORDER BY id DESC LIMIT 50;
+详情页按 $id 查，在 POST 表单中 SELECT 'id' AS name,'hidden' AS type,$id AS value; 提交页按 :id 更新，不能通过 GET 链接修改数据。`;
 
 /** 原生线程只消费经过编排方授权的图文和工具。回执负责交付，模型自然语言不能直接成为项目。 */
 export async function generateSql(input: BuildInput): Promise<CheckedDraft> {
