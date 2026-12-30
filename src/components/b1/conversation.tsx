@@ -593,6 +593,11 @@ export function Conversation(props:Props):ReactElement {
         (turn:Exchange,i:number):ReactElement=>{
         const running=busy && i===thread.turns.length-1;
         const disconnected=Boolean(unconfirmed && turn.requestId===unconfirmed.submission.requestId);
+        const delivered=!!turn.turnId && !running && !disconnected && !turn.error && !turn.errorCode;
+        const processTurn=delivered || !turn.sources?.length ? turn : { ...turn, sources: turn.sources.filter(
+          /** 在途事件和旧历史可能含有未交付的成果，分析过程里也不能展示其下载入口。 */
+          (source: ChatSource): boolean => !source.generated,
+        ) };
         const hasFiles = !!shopId && Boolean(turn.workspaceFileIds?.length);
         const showQuestion=turn.question && !(hasFiles && turn.attachmentsOnly);
         return <article className={styles.exchange} key={i} id={turn.turnId?"b1-turn-"+turn.turnId:undefined}>
@@ -611,12 +616,12 @@ export function Conversation(props:Props):ReactElement {
           </div>}
           <div className={styles.reply}>
             {(running || disconnected || turn.errorCode || turn.progress.length>0 || turn.elapsedMs!==undefined ||
-              !!turn.sources?.length || !!turn.fieldEvidence?.length) &&
-              <Process turn={turn} shopId={shopId} sessionId={thread.sessionId} windowLabel={windowLabel} running={running} waiting={Boolean(question && turn===completed)} disconnected={disconnected}/>}
+              !!processTurn.sources?.length || !!turn.fieldEvidence?.length) &&
+              <Process turn={processTurn} shopId={shopId} sessionId={thread.sessionId} windowLabel={windowLabel} running={running} waiting={Boolean(question && turn===completed)} disconnected={disconnected}/>}
             {turn.clarification?<div className={styles.pending}><strong>{turn.answer}</strong>
               {turn.clarification.questions.map((q,j)=><div key={j}>{q!==turn.answer && <p>{q}</p>}{turn.clarification?.descriptions?.[j] && <p>{turn.clarification.descriptions[j]}</p>}</div>)}</div>
               : turn.answer && <Answer text={turn.answer}/>}
-            {shopId && thread.sessionId && turn.sources && !running &&
+            {shopId && thread.sessionId && turn.sources && delivered &&
               <AnalysisCards shopId={shopId} sessionId={thread.sessionId} sources={turn.sources}/>}
             {shopId && thread.sessionId && turn.turnId && turn.report && !running && <ReportCard key={turn.turnId}
               report={turn.report} answer={turn.answer} shopId={shopId} sessionId={thread.sessionId} turnId={turn.turnId}/>}

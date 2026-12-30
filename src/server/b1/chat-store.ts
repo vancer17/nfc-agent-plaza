@@ -10,6 +10,7 @@ import { ShopError } from "@/server/shops/http";
 import { historySchema, requestTitle, transaction } from "./history-store";
 import { lifetimeEnd, resourceSchema } from "./run-resources";
 import { currentScope } from "./group-scope";
+import { discardPendingExports } from "./workspace-purge";
 
 // 存量在途任务没有区分目录和内容。缺少记录时从严保留全部依赖，避免升级扩大既有授权。
 const contentColumn = "content INTEGER NOT NULL DEFAULT 1 CHECK(content IN (0,1))";
@@ -261,6 +262,10 @@ export function finish(db: DatabaseSync, run: Run, outcome: Outcome): void {
     append(db, run.id, { type: "answer", text: visible.answer, turnId: run.turn_id });
     append(db, run.id, { type: "done", text: visible.answer, turnId: run.turn_id, report: visible.report });
   } else {
+    visible.sources = visible.sources?.filter(
+      /** 未提交的成果不会进入资料空间，保留已读的原件和经营依据。 */
+      (source: ChatSource): boolean => !source.generated,
+    );
     visible.error = outcome.status === "stopped" ? "已停止本轮诊断。" : outcome.text;
     visible.errorCode = outcome.status === "stopped" ? "user_stopped" : outcome.code;
     append(db, run.id, { type: "error", ...delivery, text: visible.error, code: visible.errorCode, partialText: visible.answer || undefined });
@@ -269,6 +274,7 @@ export function finish(db: DatabaseSync, run: Run, outcome: Outcome): void {
     WHERE id=? AND attempt=? AND status IN ('accepted','running','stopping')`)
     .run(outcome.status, JSON.stringify(visible), run.id, run.attempt);
   if (!result.changes) throw new ShopError(409, "本轮运行已结束。");
+  if (outcome.status !== "done") discardPendingExports(db, run.owner, run.scope, run.session, run.turn_id);
   db.prepare("UPDATE b1_sessions SET status=?,updated_at=?,pending=NULL WHERE id=?").run(
     outcome.status === "done" ? "done" : "interrupted", now.toISOString(), run.session,
   );

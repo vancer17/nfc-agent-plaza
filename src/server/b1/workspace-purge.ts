@@ -35,6 +35,15 @@ export function discardUnreferencedBlobs(db: DatabaseSync, removed: readonly Rec
   for (const { digest } of removed) discard.run(digest, digest);
 }
 
+/** 回收本轮未交付的分析文件。报告有独立的交付回执，同轮已登记的报告仍可下载。 */
+export function discardPendingExports(db: DatabaseSync, owner: string, shop: string, sessionId: string, turnId: string): void {
+  const exists = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?");
+  if (!exists.get("b1_workspace_items")) return;
+  const removed = db.prepare(`DELETE FROM b1_workspace_items WHERE owner=? AND shop=? AND sessionId=? AND turnId=?
+    AND scope='session' AND kind='result' AND origin LIKE 'b1-analysis/%' RETURNING digest`).all(owner, shop, sessionId, turnId);
+  if (removed.length && exists.get("b1_workspace_blobs")) discardUnreferencedBlobs(db, removed);
+}
+
 /** 在调用方已核实的经营者、门店、会话范围内删除私有版本和授权关系，允许旧库缺少后建的表。 */
 export function purgeWorkspaceSession(db: DatabaseSync, owner: string, shop: string, sessionId: string): void {
   const exists = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?");

@@ -34,6 +34,8 @@ import { shareWorkspaceItem, getWorkspaceAttachments, getWorkspaceItem, insertWo
 import { deleteHistory, historyDetail } from "./history";
 import { seedLegacyWaiting } from "./legacy-waiting.fixture";
 import { findRun } from "./chat-runs";
+import { readRun } from "./chat-store";
+import { storeExports } from "./analysis-export";
 import { claimJob } from "./chat-execution";
 import { diagnosisCapabilities } from "./capabilities";
 import type { Supplement } from "@/domain/b1/supplement";
@@ -1988,6 +1990,44 @@ it("分析成果按版本归档，导出工作表可复读且依赖撤销后不�
     expect(() => getWorkspaceItem(owner, shop, {}, ids[0])).toThrow();
     seedNote({ ...note, revision: 2, markdown: "已修订" });
     expect(() => getWorkspaceAttachments(owner, shop, context, ids)).toThrow();
+  },
+);
+
+it.each(["stopped", "failed"])("分析文件登记后进入 %s，回收未交付的版本并保留其他资料引用的内容",
+  /** 使用同一会话重新生成同名文件，验证失败不会占用版本号或丢失已有原件。 */
+  async (state: string): Promise<void> => {
+    const note = seedNote({ noteId: randomUUID(), title: "库存", revision: 1, markdown: "库存十件" });
+    const { sessionId, runId } = await accept({ message: "导出库存" });
+    const job = await claim();
+    await report(job, 1, started);
+    expect(await tool(job.access, "open_workspace_file", { id: note.id })).toContain("库存十件");
+    const product = { title: "库存.txt", mime: "text/plain", bytes: Buffer.from("盘点完成") };
+    withShopDb(
+      /** 登记一份新内容和一份与现有笔记共用字节的成果。 */
+      (db: DatabaseSync): void => {
+        storeExports(db, readRun(db, runId), [product, { ...product, title: "备份.txt", bytes: Buffer.from("库存十件") }]);
+      },
+    );
+    if (state === "stopped") {
+      expect((await DELETE(req("/", "DELETE"), params(runId))).status).toBe(200);
+      await report(job, 2, done);
+    } else await report(job, 2, { kind: "failed", reason: "runtime" });
+    const [turn] = historyDetail(owner, shop, sessionId).turns;
+    expect(turn.sources).toMatchObject([{ fileId: note.id }]);
+    expect(getWorkspaceAttachments(owner, shop, {}, [note.id])[0].bytes.toString()).toBe("库存十件");
+    const next = await accept({ sessionId, message: "再导出一次" });
+    const retry = await claim();
+    await report(retry, 1, started);
+    withShopDb(
+      /** 独有字节和来源关联随未交付成果一同释放。 */
+      (db: DatabaseSync): void => {
+        expect(db.prepare("SELECT 1 FROM b1_workspace_blobs WHERE bytes=?").get(product.bytes)).toBeUndefined();
+        expect(db.prepare("SELECT 1 FROM b1_analysis_sources").get()).toBeUndefined();
+        expect(storeExports(db, readRun(db, next.runId), [product])).toMatchObject([{ version: 1 }]);
+      },
+    );
+    await report(retry, 2, done);
+    expect(historyDetail(owner, shop, sessionId).turns[1].sources).toMatchObject([{ generated: true, version: 1 }]);
   },
 );
 
