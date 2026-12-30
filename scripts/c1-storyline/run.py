@@ -189,6 +189,9 @@ if __name__ == "__main__":
     except Exception as exc:
         # 上游异常文本可能包含文件路径、用户输入及服务端配置，不直接交给客户端。
         kind = type(exc).__name__
+        if sys.argv[1] != "--check":
+            print("c1_error:" + json.dumps({"stage": "assistant", "errorType": kind, "attempt": 1}),
+                  file=sys.__stdout__, flush=True)
         if isinstance(exc, subprocess.CalledProcessError) and sys.argv[1] == "--check":
             kind += f" {exc.cmd[0]} exit={exc.returncode}"
         print(f"C1 Storyline failed ({kind})", file=sys.stderr)
