@@ -516,7 +516,7 @@ it("跨店只读经营查询固定本轮快照，门店增减后目录、调用�
     expect(records).not.toMatch(/外部店铺|912345/);
     save(shop, 654);
     expect(await tool(job.access, "get_business_records")).toBe(records);
-    expect(await tool(job.access)).not.toMatch(/open_workspace_file|generate_report|propose_operating_note/);
+    expect(await tool(job.access)).not.toMatch(/open_workspace_file|generate_report|propose_operating_note|locate_store|discover_store_surroundings|search_nearby_by_category|investigate_store_area/);
     expect((await eventsGET(req("/"), params(run.runId))).status).toBe(404);
     const before = await groupEvents(req(path), params(run.runId));
     const reader = before.body!.getReader();
@@ -538,6 +538,75 @@ const ask = {
     { question: "包括哪些渠道？", choices: ["线上", "到店"], multiSelect: true },
   ],
 };
+
+it("地图工具区分定位、无关键词概览和定向检索。无效参数不发请求也不登记调查",
+  /** 通过真实 MCP 核对工具目录、参数、调用复用、独立地点检索和经营者看到的进度。 */
+  async (): Promise<void> => {
+    vi.stubEnv("B1_OSM_FALLBACK", "1");
+    vi.stubEnv("B1_PHOTON_URL", "https://store-discovery.invalid");
+    for (const key of ["B1_AMAP_WEB_KEY", "AMAP_WEB_SERVICE_KEY", "AMAP_MAPS_API_KEY", "B1_TENCENT_MAP_KEY", "TENCENT_MAP_KEY"]) vi.stubEnv(key, "");
+    const calls: URL[] = [];
+    const external = vi.spyOn(globalThis, "fetch").mockImplementation(
+      /** 概览取到真实格式的命名地点，随后按指定名称查询没有匹配点位。 */
+      async (url: RequestInfo | URL): Promise<Response> => {
+        if (!(url instanceof URL)) throw new Error("预期地图请求地址。");
+        calls.push(url);
+        const coordinates = [Number(url.searchParams.get("lon")), Number(url.searchParams.get("lat"))];
+        return Response.json({ features: url.pathname === "/reverse" ? [{
+          geometry: { coordinates },
+          properties: { name: "测试地点", osm_type: "W", osm_id: 123, osm_key: "building", osm_value: "yes" },
+        }] : [] });
+      },
+    );
+    const run = await accept({ message: "帮我摸一下周边圈子，看看有没有要改的",
+      location: { label: "测试入口", latitude: 31, longitude: 120 } });
+    const job = await claim();
+    await report(job, 1, started);
+    const directory = await tool(job.access);
+    expect(directory).toContain('"name":"locate_store"');
+    expect(directory).toContain('"name":"discover_store_surroundings"');
+    expect(directory).toContain('"name":"investigate_store_area"');
+    expect(directory).toContain('"name":"search_nearby_by_category"');
+    expect(await tool(job.access, "search_nearby_by_category", { keyword: "建筑" })).toContain("osmTags");
+    for (const input of [{}, { keyword: "  " }]) {
+      expect(await tool(job.access, "investigate_store_area", input)).toContain("keyword");
+    }
+    expect(await tool(job.access, "locate_store", { keyword: "测试地点" })).toContain("keyword");
+    expect(await tool(job.access, "discover_store_surroundings", { keyword: "测试地点" })).toContain("keyword");
+    const pin = await tool(job.access, "locate_store");
+    expect(pin).toContain("尚未检索周边");
+    expect(external).not.toHaveBeenCalled();
+    const nearby = await tool(job.access, "discover_store_surroundings");
+    expect(JSON.parse(nearby)).toMatchObject({ status: "ready", coverage: { totalPlaces: 1, returnedPlaces: 1 },
+      data: { radiusMeters: 800, places: [{ name: "测试地点" }] } });
+    expect(nearby).not.toContain('"keyword"');
+    expect(calls[0].pathname).toBe("/reverse");
+    expect(calls[0].searchParams.get("radius")).toBe("0.8");
+    expect(calls[0].searchParams.has("osm_tag")).toBe(false);
+    expect(calls[0].searchParams.has("q")).toBe(false);
+    expect(await tool(job.access, "discover_store_surroundings")).toEqual(nearby);
+    const empty = await tool(job.access, "investigate_store_area", { keyword: " 其他地点 " });
+    expect(JSON.parse(empty)).toMatchObject({ status: "ready", coverage: { totalPlaces: 0, returnedPlaces: 0 },
+      data: { keyword: "其他地点", places: [] } });
+    expect(calls[1].searchParams.get("q")).toBe("其他地点");
+    expect(await tool(job.access, "investigate_store_area", { keyword: "其他地点" })).toEqual(empty);
+    const category = await tool(job.access, "search_nearby_by_category", { keyword: "建筑", osmTags: ["building"] });
+    expect(JSON.parse(category)).toMatchObject({
+      data: { keyword: "建筑", places: [{ name: "测试地点", category: "building:yes" }] },
+    });
+    expect(calls[2].searchParams.get("osm_tag")).toBe("building");
+    expect(calls[2].searchParams.has("q")).toBe(false);
+    expect(external).toHaveBeenCalledTimes(3);
+    await report(job, 2, done);
+    const turn = historyDetail(owner, shop, run.sessionId).turns[0];
+    expect(turn.fieldEvidence).toHaveLength(4);
+    expect(turn.fieldEvidence?.[3]).toMatchObject({ places: [{ category: "building:yes" }] });
+    expect(turn.progress).toEqual(expect.arrayContaining([
+      { kind: "tool", text: "正在核对门店位置" }, { kind: "tool", text: "正在查找周边地点" },
+      { kind: "tool", text: "正在检索周边的「其他地点」" },
+    ]));
+  },
+);
 
 it("单店诊断主动取得最小门店概况，误调旧工具不会结束任务或产生追问",
   /** 核对精确字段、真实 MCP 目录与错误回执，随后仍能核对门店并正常完成。 */
@@ -770,7 +839,7 @@ it("仅附件通过真实 MCP 核对第二页取消率，复用同轮结果并�
     const run = await accept({ draftId, message: "比较两周取消率", workspaceFileIds: [file.id], evidenceScope: "selectedFiles",
       period: "lastWeek", asOf: "2026-12-08T04:00:00.000Z" });
     const job = await claim();
-    expect(await tool(job.access)).not.toMatch(/get_store_overview|investigate_store_area|inspect_field_photo|propose_operating_note/);
+    expect(await tool(job.access)).not.toMatch(/get_store_overview|locate_store|discover_store_surroundings|search_nearby_by_category|investigate_store_area|inspect_field_photo|propose_operating_note/);
     expect(JSON.parse(job.prompt)).toMatchObject({ 工具默认区间: { 适用: "compare_periods" } });
     expect(job.prompt).not.toMatch(/统计截止|可用数据|填报区间/);
     await report(job, 1, started);

@@ -4,6 +4,8 @@ import {describe,expect,it} from "vitest";
 import type {B1View} from "@/domain/b1/diagnosis";
 import type {TrafficMetrics,TrafficSeries} from "@/domain/b1/traffic";
 import {diagnosisWindows} from "@/domain/b1/evidence";
+import type {B1MapResult} from "@/domain/b1/map-investigation";
+import {FieldEvidenceList} from "./field-evidence";
 import {EvidencePanel} from "./evidence-panel";
 
 const time=new Date("2026-12-08T03:15:00Z");
@@ -140,3 +142,21 @@ it("没有评价任务时显示业务原因，未采集的周期单独标记",()
   expect(row.getByRole("cell",{name:"暂无评价任务"})).toBeVisible();
   expect(container).not.toHaveTextContent(/分母/);
 });
+
+it("现场依据区分已保存入口、已查无匹配和没有获得响应",
+  /** 历史定位也带默认半径与空列表。只有服务返回有效的地点数才能显示未匹配。 */
+  ():void=>{
+    const pin:B1MapResult={
+      kind:"map",label:"门店周边调查",status:"ready",observedAt:time.toISOString(),crs:"gcj02",keyword:"",
+      center:{lat:31,lng:120,name:"入口"},source:"商户提供的门店位置",radiusMeters:800,notes:[],places:[],
+    };
+    render(<FieldEvidenceList items={[
+      pin,
+      {...pin,source:"地图",keyword:"指定地点",counts:{unique:0,raw:0,removed:0,merged:0,ambiguous:0}},
+      {...pin,source:"地图",keyword:"另一地点",status:"unavailable"},
+    ]}/>);
+    expect(screen.getByText("仅定位")).toBeVisible();
+    expect(screen.getByText("未匹配").closest("summary")).toHaveTextContent("指定地点");
+    expect(screen.getByText("暂不可用").closest("summary")).toHaveTextContent("另一地点");
+  },
+);

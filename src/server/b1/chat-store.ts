@@ -260,7 +260,7 @@ export function finish(db: DatabaseSync, run: Run, outcome: Outcome): void {
         AND json_extract(input,'$.captureText') IS NULL
         AND NOT EXISTS(SELECT 1 FROM b1_run_results WHERE run=r.id AND operation='supplement'
           AND json_extract(parameters,'$.saveToShop') IS NOT 1)
-        AND NOT EXISTS(SELECT 1 FROM b1_run_computations WHERE run=r.id AND operation IN ('area','place','walk'))`).run(run.id);
+        AND NOT EXISTS(SELECT 1 FROM b1_run_computations WHERE run=r.id AND operation IN ('locate','area','place','walk'))`).run(run.id);
   }
   db.prepare("DELETE FROM b1_run_locations WHERE run=?").run(run.id);
   db.prepare("DELETE FROM b1_run_context_files WHERE run=?").run(run.id);

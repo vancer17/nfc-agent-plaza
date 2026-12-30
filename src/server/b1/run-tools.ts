@@ -247,7 +247,10 @@ export async function runTool(token: string, callId: unknown, tool: RunTool, sig
       }
       const active = db.prepare("SELECT count(*) n FROM b1_run_tools WHERE run=? AND result IS NULL").get(run.id);
       if (Number(active?.n) > parallelTools) throw new ShopError(429, "仍有多个查询在执行，请等待结果。");
-      publish(db, run, { type: "progress", kind: "tool", text: "正在核对" + tool.name });
+      // 检索词只出现在本次对话中，异常日志沿用固定工具名。
+      const text = tool.kind !== "area" ? "正在核对" + tool.name
+        : "keyword" in tool.input ? "正在检索周边的「" + tool.input.keyword + "」" : "正在查找周边地点";
+      publish(db, run, { type: "progress", kind: "tool", text });
       return run;
     },
   );
