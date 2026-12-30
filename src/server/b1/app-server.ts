@@ -90,6 +90,9 @@ const nativeRequest = requestSchema.extend({
   tools: z.array(z.object({ type: z.string(), name: z.string().optional() })),
 });
 
+/** 仅开放本地计算、读取执行结果及查看本地画面。实际参数契约从固定版本的原生目录取得。 */
+const runtimeTools = new Set(["exec_command", "write_stdin", "view_image"]);
+
 type Views = NonNullable<Extract<RunReport, { kind: "sending" }>["views"]>;
 
 /** 只允许受信沙箱工具的图像回执，按真实编码字节数登记。授权和原件版本由 Web 在出站前再次验证。 */
@@ -97,12 +100,12 @@ function toolViews(input: z.infer<typeof nativeRequest>["input"], options: AppSe
   const calls = new Set<string>(), views: Views = [];
   let bytes = 0;
   for (const item of input) {
-    if (item.type === "function_call" && item.name === "analyze_files") calls.add(item.call_id);
+    if (item.type === "function_call" && (item.name === "analyze_files" || (options.workspace && item.name === "view_image"))) calls.add(item.call_id);
     if (item.type !== "function_call_output" || typeof item.output === "string") continue;
     let size = 0;
     for (const block of item.output) {
       if (block.type !== "input_image") continue;
-      if (!calls.has(item.call_id) || !/^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(block.image_url)) {
+      if (!calls.has(item.call_id) || !/^data:image\/(?:jpeg|png);base64,[A-Za-z0-9+/]+={0,2}$/.test(block.image_url)) {
         throw new ImageInputError();
       }
       size += Buffer.byteLength(block.image_url);
@@ -113,7 +116,7 @@ function toolViews(input: z.infer<typeof nativeRequest>["input"], options: AppSe
       bytes += size;
     }
   }
-  if (views.length && !options.tools.some(
+  if (views.length && !options.workspace && !options.tools.some(
     /** 禁止不具备通用计算权限的其他应用、跨店范围或已停用的调用携带图像。 */
     (tool: AppServerTurn["tools"][number]): boolean => tool.name === "analyze_files",
   )) throw new ImageInputError();
@@ -128,6 +131,14 @@ function nativeBody(raw: unknown, options: AppServerTurn): ReturnType<typeof pro
   for (const item of packet.data.tools) if (item.type === "function" && item.name) registered.add(item.name);
   const tools = [];
   if (packet.data.tools.length) {
+    if (options.workspace) {
+      const schema = requestSchema.shape.tools.element;
+      for (const item of z.object({ tools: z.array(z.unknown()) }).parse(raw).tools) {
+        const tool = schema.safeParse(item).data;
+        if (tool && runtimeTools.has(tool.name)) tools.push(tool);
+      }
+      if (tools.length !== runtimeTools.size) throw new ProviderError("context_changed");
+    }
     for (const tool of options.tools) {
       if (!registered.has(tool.name)) throw new ProviderError("context_changed");
       tools.push({ type: "function", name: tool.name, description: tool.description, parameters: tool.inputSchema, strict: false });
@@ -144,7 +155,7 @@ function nativeBody(raw: unknown, options: AppServerTurn): ReturnType<typeof pro
 export function providerBody(
   raw: unknown, options: AppServerTurn, previous?: ReadonlyMap<string, string>,
 ): { body: string; imageBytes: number; bodyBytes: number; views?: Views; completed: ReadonlyMap<string, string> } {
-  if (options.native) return nativeBody(raw, options);
+  if (options.native || options.workspace) return nativeBody(raw, options);
   const parsed = requestSchema.safeParse(raw);
   const expected = options.images ?? [];
   if (!parsed.success) {
@@ -318,21 +329,37 @@ export async function* responseFrames(
 }
 
 /** 在独立文件与网络命名空间启动唯一的 stdio 子进程，内部回环只连本轮 Unix 套接字。 */
-function launch(binary: string, socket: string, home?: string): ChildProcessWithoutNullStreams {
+function launch(binary: string, socket: string, home?: string, workspace?: AppServerTurn["workspace"]): ChildProcessWithoutNullStreams {
   return spawn("/usr/bin/bwrap", [
     "--unshare-all", "--die-with-parent", "--new-session",
-    // 原生程序只需通过 readlink 定位自身。沙箱仅提供固定路径，不挂载 procfs 或暴露父进程信息。
-    "--symlink", "/bin/codex", "/proc/self/exe", "--dev", "/dev", "--tmpfs", "/tmp",
+    // 只有计算轮需要嵌套沙箱。proc 属于新 PID 命名空间，宿主的进程和业务目录都不挂载。
+    ...(workspace ? [
+      "--proc", "/proc", "--ro-bind", "/usr/bin/bwrap", "/bin/bwrap", "--ro-bind", "/bin/bash", "/bin/bash",
+      "--ro-bind", "/usr/bin/python3", "/bin/python3", "--ro-bind", "/usr/share", "/usr/share",
+      "--ro-bind-try", "/etc/fonts", "/etc/fonts", "--ro-bind", "/etc/alternatives", "/etc/alternatives",
+      "--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache",
+      "--ro-bind", workspace.input, "/input", "--bind", workspace.work, "/work",
+      ...["ls", "cat", "mkdir", "head", "tail", "wc", "mv", "cp", "rm", "grep", "sed", "find"].flatMap(
+        /** 仅映射计算和本地文件操作所需命令。 */
+        (name: string): string[] => ["--ro-bind", "/usr/bin/" + name, "/bin/" + name],
+      ),
+    ] : ["--symlink", "/bin/codex", "/proc/self/exe", "--dir", "/work"]),
+    "--dev", "/dev", "--size", "33554432", "--tmpfs", "/tmp",
     "--ro-bind", "/usr/lib", "/usr/lib", "--symlink", "usr/lib", "/lib",
     "--ro-bind-try", "/usr/lib64", "/usr/lib64", "--symlink", "usr/lib64", "/lib64",
     "--ro-bind", "/bin/sh", "/bin/sh", "--ro-bind", "/usr/bin/systemd-socket-activate", "/bin/listen",
     "--ro-bind", binary, "/bin/codex", "--ro-bind", socket, "/provider.sock",
-    ...(home ? ["--bind", home] : ["--dir"]), "/home/runner/.codex", "--dir", "/work", "--chdir", "/work",
+    ...(home ? ["--bind", home] : ["--dir"]), "/home/runner/.codex", "--chdir", "/work",
     "--", "/bin/sh", "-ec",
     '/bin/listen -l 127.0.0.1:8080 /usr/lib/systemd/systemd-socket-proxyd /provider.sock </dev/null >&2 & exec /bin/codex app-server --listen stdio:// "$@"',
     "b1", "-c", 'model_provider="plaza"',
     "-c", 'model_providers.plaza={name="plaza",base_url="http://127.0.0.1:8080/v1",wire_api="responses",request_max_retries=0,stream_max_retries=0}',
-    "-c", 'approval_policy="never"', "-c", 'sandbox_mode="read-only"',
+    "-c", 'approval_policy="never"', ...(workspace ? [
+      // workspace-write 的默认读取范围包含原生线程存储。显式收窄为运行库、只读原件和当前尝试的工作目录。
+      "-c", 'default_permissions="b1"', "-c", 'permissions.b1.network.enabled=false',
+      "-c", 'permissions.b1.filesystem={":minimal"="read","/bin"="read","/lib"="read","/lib64"="read","/usr/lib"="read","/usr/lib64"="read","/usr/share"="read","/etc/fonts"="read","/etc/alternatives"="read","/etc/ld.so.cache"="read","/input"="read","/work"="write"}',
+      "-c", 'shell_environment_policy.set={HOME="/work",TMPDIR="/work",MPLCONFIGDIR="/work/.mpl",OPENBLAS_NUM_THREADS="1",OMP_NUM_THREADS="1",LANG="C.UTF-8",TZ="Asia/Shanghai"}',
+    ] : ["-c", 'sandbox_mode="read-only"']),
     ...(home ? ["-c", "model_auto_compact_token_limit=45000", "-c", "features.memories=false", "-c", "features.multi_agent=false"] : []),
     "-c", 'web_search="disabled"', "-c", "analytics.enabled=false", "-c", "check_for_update_on_startup=false",
   ], {
@@ -362,7 +389,7 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
   let budget = executionLimits.requestBytes;
   for (const url of options.images ?? []) budget += Buffer.byteLength(url);
   if (budget > executionLimits.requestBytes + executionLimits.imageBytes) throw new ImageInputError();
-  if (options.tools.some(
+  if (options.workspace || options.tools.some(
     /** 本地计算可返回额外图块，正文和全部图像仍在逐包解析后分别计量。 */
     (tool: AppServerTurn["tools"][number]): boolean => tool.name === "analyze_files",
   )) budget = executionLimits.requestBytes + executionLimits.imageBytes;
@@ -374,7 +401,7 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
   const signal = AbortSignal.any([options.signal, stop.signal, AbortSignal.timeout(executionLimits.lifetimeMs)]);
   const ready = Promise.withResolvers<void>();
   const transfers = new Set<Promise<void>>();
-  const allowed = options.native ? new Set<string>() : undefined;
+  const allowed = options.native || options.workspace ? new Set<string>(options.workspace ? runtimeTools : []) : undefined;
   for (const tool of options.tools) allowed?.add(tool.name);
   let sequence = 0;
   let previous: ReadonlyMap<string, string> | undefined;
@@ -459,7 +486,7 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
   try {
     await once(server.listen(socket), "listening", { signal });
     signal.throwIfAborted();
-    child = launch(binary, socket, options.native && await threadHome(options.native));
+    child = launch(binary, socket, options.native && await threadHome(options.native), options.workspace);
     /** 启动错误、管道错误和写入已关闭连接统一终止当前运行。 */
     function brokenPipe(): void {
       stop.abort(new Error("经营分析进程连接失败"));

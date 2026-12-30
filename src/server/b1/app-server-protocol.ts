@@ -20,6 +20,8 @@ export interface ToolReply {
 export interface AppServerTurn {
   /** 只能由执行进程传入，业务指令、模型和外部调用均不能指定存储路径。 */
   native?: NonNullable<Job["native"]> & { root: string };
+  /** 按尝试创建的隔离目录。缺少时保持原生只读模式，不下发执行工具。 */
+  workspace?: { input: string; work: string };
   model: string;
   prompt: string;
   /** Worker 按本次许可和文件版本取得的有序图块，仅用于原生用户输入。 */
@@ -48,7 +50,11 @@ const initialized = z.object({ userAgent: z.string().startsWith("plaza/0.180.0 "
 const threadStarted = z.object({
   isolatedDynamicTools: z.boolean().optional(), model: z.string(), modelProvider: z.literal("plaza"),
   thread: z.object({ id: z.string().min(1), ephemeral: z.boolean(), environments: z.array(z.unknown()) }),
-  approvalPolicy: z.literal("never"), sandbox: z.object({ type: z.literal("readOnly"), networkAccess: z.literal(false) }),
+  approvalPolicy: z.literal("never"), sandbox: z.discriminatedUnion("type", [
+    z.object({ type: z.literal("readOnly"), networkAccess: z.literal(false) }),
+    z.object({ type: z.literal("workspaceWrite"), writableRoots: z.tuple([]), networkAccess: z.literal(false),
+      excludeTmpdirEnvVar: z.literal(true), excludeSlashTmp: z.literal(true) }),
+  ]),
 });
 const turnStarted = z.object({ turn: z.object({ id: z.string().min(1), status: z.literal("inProgress") }) });
 const owned = z.object({ threadId: z.string(), turnId: z.string() });
@@ -145,7 +151,7 @@ class TurnAnswer {
   finish(items: z.infer<typeof item>[], tools: number): string {
     let terminal: z.infer<typeof item> | undefined;
     for (const event of items) {
-      if (event.type === "dynamicToolCall") terminal = undefined;
+      if (["dynamicToolCall", "commandExecution", "imageView"].includes(event.type)) terminal = undefined;
       if (event.type !== "agentMessage") {
         this.record(event, tools, true);
         continue;
@@ -322,15 +328,19 @@ export async function runTurn(
           } });
         } else {
           send({ id: 2, method: "thread/start", params: {
-            ...setup, ephemeral: !options.native, environments: [], isolatedDynamicTools: options.native ? undefined : true, dynamicTools,
+            ...setup, ephemeral: !options.native, environments: options.workspace ? undefined : [], isolatedDynamicTools: options.native || options.workspace ? undefined : true, dynamicTools,
           } });
         }
       } else if (id === 2) {
         const started = checked(threadStarted, result);
         const resume = options.native?.resume;
         // resume 回执会列出默认环境，turn/start 再明确关闭。本地命令在上游返回时即被拦截。
-        if (started.thread.ephemeral !== !options.native || (!options.native && !started.isolatedDynamicTools) ||
-            (resume ? started.thread.id !== resume.threadId : started.thread.environments.length > 0)) {
+        if (started.thread.ephemeral !== !options.native || (!options.native && !options.workspace && !started.isolatedDynamicTools) ||
+            started.sandbox.type !== (options.workspace ? "workspaceWrite" : "readOnly") ||
+            (resume && started.thread.id !== resume.threadId) ||
+            (options.workspace ? !z.tuple([z.object({ environmentId: z.literal("local"), cwd: z.literal("/work"),
+              runtimeWorkspaceRoots: z.tuple([z.literal("/work")]) })]).safeParse(started.thread.environments).success
+              : !resume && started.thread.environments.length > 0)) {
           throw new ProviderError("context_changed");
         }
         if (started.model !== model) throw new Error("经营分析模型不匹配");
@@ -338,7 +348,7 @@ export async function runTurn(
         threadId = started.thread.id;
         const content: ({ type: "text"; text: string } | { type: "image"; url: string })[] = [{ type: "text", text: options.prompt }];
         for (const url of options.images ?? []) content.push({ type: "image", url });
-        send({ id: 3, method: "turn/start", params: { threadId, input: content, environments: options.native ? [] : undefined } });
+        send({ id: 3, method: "turn/start", params: { threadId, input: content, environments: options.native && !options.workspace ? [] : undefined } });
       } else if (id === 3) {
         expected = undefined;
         turnId = checked(turnStarted, result).turn.id;
@@ -354,6 +364,9 @@ export async function runTurn(
           continue;
         }
         if (!belongs(event)) throw new Error("经营分析消息不属于当前回合");
+        if (options.workspace && method === "item/started" && ["commandExecution", "imageView"].includes(event.item.type)) {
+          calls.add(event.item.id);
+        }
         answer.record(event.item, calls.size, method === "item/completed");
       } else if (method === "item/agentMessage/delta") {
         const event = checked(messageDelta, params);
