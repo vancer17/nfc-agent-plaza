@@ -36,6 +36,7 @@ from open_storyline.storage.agent_memory import ArtifactStore
 from open_storyline.utils.media_handler import scan_media_dir
 from open_storyline.utils.prompts import get_prompt
 from open_storyline.utils.register import NODE_REGISTRY
+from effects import EffectsPipeline
 from revisions import RevisionNode, StudioStore
 
 # 每次执行均使用进程隔离的媒体目录、MCP 套接字、会话与工作副本。
@@ -139,10 +140,18 @@ class StudioRender(RenderVideoNode):
                     raise ValueError("原片区间无效")
             video.append({**item, "source_path": media["path"], "fps": min(item.get("fps") or 25, 60)})
         ready = {**tracks, "video": video}
-        output = await super().process(node_state, {
+        params = {
             **style, "load_media": inputs["load_media"], "plan_timeline": {"tracks": ready},
             "text_rec": [{"font_name": "Noto"}],
-        })
+        }
+        if tracks.get("effects"):
+            pipeline = EffectsPipeline(self._pipeline, tracks, style)
+            if any(fx["kind"].startswith("text_") for fx in tracks["effects"]):
+                # 动效字幕与静态字幕一起按原有层级绘制，避免原生流程再次绘制同一条。
+                ready["subtitles"] = []
+            output = await pipeline.render(node_state=node_state, inputs=params)
+        else:
+            output = await super().process(node_state, params)
         return {**output, "snapshot": {"tracks": tracks, "style": style}}
 
 
@@ -248,6 +257,8 @@ def messages_for(job: Data, cfg: Settings, sources: Sources, store: StudioStore)
             "保留已有原声，除非明确要求静音。无声原片保持无声。不添加外部素材、音乐、配音，不杜撰门店经营信息。"
             "在本轮返回之前完成实际处理，调用技能只会加载说明，不会产生视频。"
             "指定时长、修改现有稿或引用历史镜头时，可用 revise_timeline 直接更新轨道，再调用 render_video。"
+            "根据创作目标、画面节奏和用户偏好自主决定是否在 revise_timeline 的 effects 添加首尾淡入淡出、"
+            "镜头间叠化或擦除、镜头推拉及字幕动效。可在自动排片后单独调整，局部修改时保留未涉及的效果。"
             "更改现有稿时以续改基础版为准，必须先 load_media。"
             "历史镜头依次为镜头编号、素材别名、原片起止毫秒、在作品中的播放时长毫秒。"
             "字幕依次为文字、开始毫秒、结束毫秒。"
@@ -297,7 +308,7 @@ def delivery(render: Data, reply: str, sources: Sources) -> tuple[Data, Data | N
         "startMs": item["timeline_window"]["start"], "endMs": item["timeline_window"]["end"],
     } for index, item in enumerate(tracks["subtitles"], 1)]
     result = {"reply": reply or "成片已生成。", "durationMs": duration, "width": frame.width,
-              "height": frame.height, "clips": clips, "subtitles": subtitles}
+              "height": frame.height, "clips": clips, "subtitles": subtitles, "effects": tracks.get("effects", [])}
     return result, snapshot, video
 
 

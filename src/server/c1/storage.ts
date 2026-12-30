@@ -5,7 +5,7 @@ import type { StudioAction, StudioTurn, StudioVersion } from "../../domain/c1/st
 /** 每轮请求的用户输入。 */
 export type CreateTurn = Extract<StudioAction, { action: "create" }>;
 /** 只持久化工程和视频元数据。可访问的链接按请求身份生成。 */
-export type RenderInfo = Pick<StudioVersion, "durationMs" | "width" | "height" | "clips" | "subtitles" | "editable">;
+export type RenderInfo = Pick<StudioVersion, "durationMs" | "width" | "height" | "clips" | "subtitles" | "editable" | "effects">;
 /** 会话绑定内容归属和门店，不绑定可能停用的单个点位。 */
 export interface SessionRow {
   id: string; owner: string; shop: string; title: string; updated: string;

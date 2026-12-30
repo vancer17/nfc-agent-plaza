@@ -70,6 +70,7 @@ it("回看旧稿不覆盖采用版，续改会连同该版的字幕标识和本�
       url: "/video/" + version, downloadUrl: "/download/" + version, durationMs: 6000,
       width: 720, height: 1280, editable: true, clips: [],
       subtitles: [{id:"sub" + version, startMs:4000, endMs:6000, text:"新书第" + version + "辑"}],
+      effects: version === 1 ? [{kind:"text_rise",targetId:"sub1",durationMs:500}] : [],
     })),
   }};
   vi.stubGlobal("fetch", /** 按明确操作分别更新续改或采用状态。 */ async (_url: string, init?: RequestInit): Promise<Response> => {
@@ -84,7 +85,8 @@ it("回看旧稿不覆盖采用版，续改会连同该版的字幕标识和本�
   render(<CreativeStudio shops={shops} cardId="BOOKS" sessionId="session"/>);
   fireEvent.click(await screen.findByRole("button", {name:"版本"}));
   fireEvent.click(screen.getByRole("button", {name:/第 1 版/}));
-  fireEvent.click(screen.getByRole("button", {name:"新书第1辑"}));
+  fireEvent.click(screen.getByRole("button", {name:"新书第1辑 · 字幕上浮"}));
+  expect(screen.getByLabelText("清除片段引用")).toHaveTextContent("字幕上浮");
   fireEvent.change(screen.getByRole("textbox"), {target:{value:"这句改成周末到店"}});
   expect(screen.getByLabelText("发送")).toBeDisabled();
   expect(actions).toHaveLength(0);

@@ -42,11 +42,13 @@ export interface StudioClip {
 }
 /** 可以单独引用的新增字幕。 */
 export interface StudioSubtitle { id: string; text: string; startMs: number; endMs: number }
+/** 时间线上的画面、转场和文字效果以原镜头或字幕的稳定编号为目标。 */
+export interface StudioEffect { kind: string; targetId: string; durationMs: number }
 /** 按升序展示的真实成片版本。 */
 export interface StudioVersion {
   version: number; parentVersion: number | null; createdAt: string;
   url: string; downloadUrl: string; durationMs: number; width: number; height: number;
-  clips: StudioClip[]; subtitles: StudioSubtitle[]; editable: boolean;
+  clips: StudioClip[]; subtitles: StudioSubtitle[]; editable: boolean; effects?: StudioEffect[];
 }
 /** 一次对话，失败、停止和仅回复时不分配版本。 */
 export interface StudioTurn {

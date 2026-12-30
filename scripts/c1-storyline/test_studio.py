@@ -29,6 +29,7 @@ class StudioTests(unittest.TestCase):
     async def exercise(self, cfg: Settings) -> None:
         """用私有套接字复用生产工具，离线端点不可访问，执行中无需凭据。"""
         import av
+        import numpy as np
         from langchain.tools import ToolRuntime
         from revisions import StudioStore
         from studio import SESSION, connect, delivery, latest, private_server
@@ -52,8 +53,10 @@ class StudioTests(unittest.TestCase):
                 runtime = ToolRuntime(state={}, context=context, config={}, stream_writer=print,
                                       tool_call_id=name, store=store)
                 tool = context.node_manager.get_tool(name)
+                prior = store.get_latest_meta(session_id=SESSION, node_id=name)
                 result = await tool.arun({"runtime": runtime, **kwargs})
-                self.assertTrue(latest(store, name), str(result)[:1200])
+                current = store.get_latest_meta(session_id=SESSION, node_id=name)
+                self.assertTrue(current and current != prior, str(result)[:1200])
 
             await invoke("load_media")
             await invoke("revise_timeline", video=[
@@ -98,6 +101,49 @@ class StudioTests(unittest.TestCase):
                 "versionRefs": [{"version": 1, "dir": str(first)}],
             }, {"m1.mp4": sources["m1.mp4"]})
             self.assertEqual(reduced.shots, {})
+
+            # 真正编码一条同时有首尾淡入淡出、缩放、叠化与文字动效的成片。
+            effects = [
+                {"targetId": "shot-1", "kind": "fade_in", "durationMs": 150},
+                {"targetId": "shot-1", "kind": "zoom_in", "durationMs": 500},
+                {"targetId": "shot-2", "kind": "dissolve", "durationMs": 200},
+                {"targetId": "shot-2", "kind": "fade_out", "durationMs": 150},
+                {"targetId": "text-1", "kind": "text_rise", "durationMs": 200},
+            ]
+            await invoke("revise_timeline", effects=effects)
+            await invoke("render_video")
+            c, styled, path = delivery(latest(store, "render_video"), "", sources)
+            self.assertEqual(c["effects"], effects)
+            self.assertEqual(c["durationMs"], a["durationMs"])
+            with av.open(str(path)) as movie:
+                frames = [frame.to_ndarray(format="rgb24") for frame in movie.decode(video=0)]
+            self.assertLess(frames[0].mean(), 2)
+            self.assertGreater(frames[6].mean(), 20)
+            self.assertLess(frames[-1].mean(), frames[-6].mean() / 2)
+            third = Path.cwd() / "third"
+            save_json(third / "snapshot.json", styled)
+            store = StudioStore(Path.cwd() / "fourth", SESSION, {"baseDir": str(third), "baseVersion": 3}, sources)
+            await invoke("load_media")
+            await invoke("revise_timeline", subtitles=[{"text": "尝鲜", "startMs": 0, "endMs": 500}])
+            self.assertEqual(store.current_tracks()["effects"], effects)
+            for direction in ("wipe_left", "wipe_right"):
+                await invoke("revise_timeline", effects=[
+                    {"targetId": "shot-2", "kind": direction, "durationMs": 400},
+                    {"targetId": "text-1", "kind": "text_fade"},
+                    {"targetId": "shot-1", "kind": "zoom_out"},
+                ])
+                await invoke("render_video")
+                _, _, wipe = delivery(latest(store, "render_video"), "", sources)
+                with av.open(str(wipe)) as movie:
+                    scene = [frame.to_ndarray(format="rgb24").astype(float) for frame in movie.decode(video=0)]
+                middle = len(scene) // 2
+                diff = np.abs(scene[middle + 4] - scene[middle - 1])
+                left, right = diff[:, :40].mean(), diff[:, -40:].mean()
+                changed, held = (right, left) if direction == "wipe_left" else (left, right)
+                self.assertGreater(changed, held * 2)
+            await invoke("revise_timeline", effects=[])
+            self.assertEqual(store.current_tracks()["effects"], [])
+            self.assertEqual(store.current_tracks()["subtitles"][0]["text"], "尝鲜")
 
 
 if __name__ == "__main__":

@@ -34,6 +34,9 @@ const track = z.object({
   reply: z.string().max(16000),
   width: z.number().int().positive(), height: z.number().int().positive(),
   durationMs: z.number().int().positive(),
+  effects: z.array(z.object({
+    kind: z.string().min(1).max(40), targetId: z.string().min(1).max(180), durationMs: z.number().int().nonnegative(),
+  })).max(1000).optional(),
   clips: z.array(interval.extend({
     assetId: z.string().min(1).max(180), label: z.string().max(240),
     sourceStartMs: z.number().int().nonnegative(), sourceEndMs: z.number().int().nonnegative(),
