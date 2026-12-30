@@ -1,9 +1,13 @@
 // @vitest-environment node
 /**
- * 真实运行服务 + 隔离 Chromium 的无模型集成试验，仅接受专用的测试套接字。
+ * 真实运行服务、隔离 Chromium 和本地合成模型集成试验，仅接受专用的测试套接字。
  * 记录经过实际浏览器表单和网关写入，SQLite 读回核对后才能交付新草稿。
  */
+import { once } from "node:events";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { expect, it, vi } from "vitest";
+import { respond } from "../../test/b1-responses";
+import { generateSql } from "./sql-agent";
 import { createSqlRuntime } from "./sql-runtime";
 import { sqlTools, type TrialContext } from "./sql-tools";
 
@@ -68,4 +72,68 @@ it.skipIf(!socket || !browser)("修改代码会撤销既有检查，新增项目
       vi.unstubAllEnvs();
     }
   }, 85000,
+);
+
+const binary = process.env.B1_CODEX_BINARY;
+it.skipIf(!socket || !browser || !binary)("原生编程线程按包反馈剩余预算，交付成功立即释放模型，首页坏链接不得交付",
+  /** 使用固定程序和真实副本触发一次首页修复，确保最后一条工具回执不需要额外的模型续答。 */
+  async (): Promise<void> => {
+    if (!socket || !browser || !binary) throw new Error("缺少独立的工厂测试服务。");
+    const runtime = createSqlRuntime(socket);
+    const index = {
+      path: "index.sql",
+      sql: "SELECT 'button' AS component; SELECT '详单' AS title, '/details.sql' AS link;",
+    };
+    const details = {
+      path: "details.sql",
+      sql: "SELECT 'text' AS component, '门店明细' AS contents;",
+    };
+    const finish = { title: "明细", summary: "展示门店明细" };
+    const steps = [
+      { name: "write_project", input: { files: [index] } },
+      { name: "finish_project", input: finish },
+      { name: "write_project", input: { files: [details] } },
+      { name: "finish_project", input: finish },
+    ];
+    const bodies: string[] = [];
+    const provider = createServer(
+      /** 只接收合成的测试提示和工具结果，不连接任何实际模型。 */
+      async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+        let body = "";
+        req.setEncoding("utf8");
+        for await (const part of req) body += part;
+        const step = steps[bodies.length];
+        bodies.push(body);
+        if (!step) { res.writeHead(400).end(); return; }
+        respond(res, true, step.name, step.input, "", "check-" + bodies.length);
+      },
+    );
+    try {
+      await once(provider.listen(0, "127.0.0.1"), "listening");
+      const address = provider.address();
+      if (!address || typeof address === "string") throw new Error("测试模型未启动");
+      vi.stubEnv("FACTORY_BROWSER_SOCKET", browser);
+      vi.stubEnv("FACTORY_SANDBOX_DIR", undefined);
+      vi.stubEnv("FACTORY_CODEX_BINARY", binary);
+      vi.stubEnv("FACTORY_RESPONSES_URL", "http://127.0.0.1:" + address.port);
+      vi.stubEnv("FACTORY_RESPONSES_API_KEY", "fixture-only");
+      const candidate = await generateSql({
+        runtime, signal: AbortSignal.timeout(45000), prompt: "门店明细",
+        /** 仅在本机的临时试验目录授权。 */
+        authorize(): void {},
+        /** 试验检查工具调用和最终交付，不依赖进度文案。 */
+        progress(): void {},
+      });
+      try {
+        expect(candidate.title).toBe(finish.title);
+        expect(bodies).toHaveLength(4);
+        expect(bodies[1]).toContain("剩余 29 次");
+        expect(bodies[2]).toContain("没有对应页面");
+      } finally { await runtime.drop(candidate.ref); }
+    } finally {
+      vi.unstubAllEnvs();
+      provider.closeAllConnections();
+      await provider[Symbol.asyncDispose]();
+    }
+  }, 55000,
 );
