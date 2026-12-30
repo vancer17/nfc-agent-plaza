@@ -1,4 +1,4 @@
-/* B1 草稿版本、消息附件和照片预览，资料范围由会话输入框控制。 */
+/* B1 草稿版本、消息附件和照片预览。 */
 .inputFiles{max-width:100%;min-width:0;color:#566981;font-size:.8rem}
 .historyStrip,.tray{display:flex;align-items:center;gap:7px;max-width:100%;min-width:0;overflow-x:auto;scrollbar-width:thin;overscroll-behavior-x:contain}
 .historyStrip{width:max-content;padding:2px}

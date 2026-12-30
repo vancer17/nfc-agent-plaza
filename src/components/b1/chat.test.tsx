@@ -608,36 +608,36 @@ it("多文件引用随追问恢复，发送时保留真实问题和资料 ID",
   act(()=>open.mock.calls[0][0].onChoose!([{id:"a",title:"预约.csv"},{id:"b",title:"变更说明.md"}]));
   first.unmount();render(app);
   expect(await screen.findByText("预约.csv")).toBeVisible();expect(screen.getByText("变更说明.md")).toBeVisible();
-  fireEvent.click(screen.getByRole("radio",{name:"同时使用门店资料"}));
+  expect(screen.queryByRole("radio")).toBeNull();
   fireEvent.change(screen.getByRole("textbox",{name:"有预约表吗？"}),{target:{value:"两份都有，请一起看"}});
   fireEvent.click(screen.getByRole("button",{name:"提交补充信息"}));await screen.findByText("已对照两份资料。");
-  expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({message:"两份都有，请一起看",clarificationId:"c3",workspaceFileIds:["a","b"],sessionId:"files"});
+  expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({message:"两份都有，请一起看",clarificationId:"c3",workspaceFileIds:["a","b"],sessionId:"files",evidenceScope:"store"});
 });
 
-it("收窄为选中文件后只提交独立目标，受理前被拒仍可重试，受理后换草稿",
-  /** 原题、选项与未提交的手填答案均含本店数字，不能自动转给仅文件请求。 */
+it("追问移除原件后只提交独立目标，受理前被拒仍可重试，受理后换草稿",
+  /** 原题、选项与未提交的手填答案均含已移除文件的数字，不能自动带入新目标。 */
   async (): Promise<void> => {
     const open = vi.fn<(request: SpaceRequest) => void>();
     const processor = { id: "b".repeat(64), label: "模型服务甲" };
     const pending = clarification("limit", ["当日营业额 27193 元？"], [["确认 27193 元"]]);
-    fetchMock.mockResolvedValueOnce(response({ type: "session", sessionId: "s" },
-      { type: "clarification", text: "请核对。", ...pending }))
-      .mockResolvedValueOnce(Response.json({ error: "文件版本暂不可用。" }, { status: 409 }))
+    histories.set("s", {
+      id: "s", title: "核对营业额", period: "week", asOf: props.asOf, updatedAt: props.asOf, status: "waiting", kind: "diagnosis",
+      turns: [{ question: "实收为什么少了？", answer: "请核对。", progress: [], turnId: "initial",
+        evidenceScope: "store", workspaceFileIds: ["old"], clarification: pending }],
+    });
+    window.history.replaceState({}, "", "?sessionId=s");
+    fetchMock.mockResolvedValueOnce(Response.json({ error: "文件版本暂不可用。" }, { status: 409 }))
       .mockResolvedValueOnce(response({ type: "session", sessionId: "s" }, { type: "error", text: "分析中断。" }));
     render(<SpaceContext.Provider value={{ open, register: vi.fn() }}>
       <DiagnosisChat {...props} processor={processor}/>
     </SpaceContext.Provider>);
-    fireEvent.click(await screen.findByRole("button", { name: "资料使用说明" }));
-    expect(await screen.findByText(/模型服务甲/)).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "关闭说明" }));
-    fireEvent.click(screen.getByRole("button", { name: "实收为什么少了？" }));
     fireEvent.click(await screen.findByRole("button", { name: "确认 27193 元" }));
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "临时填报 27193" } });
     chooseFiles();
     const pick = open.mock.calls[0][0];
     expect(pick).toMatchObject({ sessionId: "s", draftId: expect.any(String) });
     act(
-      /** 同一会话新文件只能随已确认的独立目标一并提交。 */
+      /** 用另一份文件替换原件后须重新确认独立目标。 */
       (): void => pick.onChoose?.([{ id: "a", title: "预约.csv", version: 2 }]),
     );
     expect(screen.getByRole("button", { name: "提交补充信息" })).toBeDisabled();
@@ -650,22 +650,23 @@ it("收窄为选中文件后只提交独立目标，受理前被拒仍可重试�
     fireEvent.click(screen.getByRole("button", { name: "提交补充信息" }));
     await screen.findByText("分析中断。");
     expect(screen.getByRole("textbox", { name: "想分析的经营问题" })).toHaveValue(goal);
-    expect(screen.getByRole("radio", { name: "仅用选中文件" })).toBeChecked();
+    expect(screen.queryByRole("radio")).toBeNull();
     const draft = screen.getByRole("group", { name: "本轮所选资料" });
     expect(within(draft).getByRole("link")).toHaveAttribute("href", expect.stringContaining("sessionId=s&id=a&format=preview"));
     chooseFiles();
     expect(open.mock.calls[1][0].draftId).not.toBe(pick.draftId);
-    for (const [, options] of fetchMock.mock.calls.slice(1)) {
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const [, options] of fetchMock.mock.calls) {
       const body = String(options?.body);
       expect(JSON.parse(body)).toMatchObject({ sessionId: "s", processorId: processor.id, draftId: pick.draftId,
-        clarificationId: "limit", evidenceScope: "selectedFiles", message: goal, confirmedGoal: goal, workspaceFileIds: ["a"] });
+        clarificationId: "limit", evidenceScope: "store", message: goal, confirmedGoal: goal, workspaceFileIds: ["a"] });
       expect(body).not.toMatch(/27193|responses|location|supplement|captureText|实收为什么少了/);
     }
   },
 );
 
 it("跳过只续用已获准的内容，处理方沿用可见配置",
-  /** 选入新文件之后明确回到本店范围，跳过不附带待选文件和填写过的答复。 */
+  /** 跳过不附带新选文件、图片许可和填写过的答复。 */
   async (): Promise<void> => {
     const open = vi.fn<(request: SpaceRequest) => void>();
     const processor = { id: "c".repeat(64), label: "模型服务乙" };
@@ -682,7 +683,6 @@ it("跳过只续用已获准的内容，处理方沿用可见配置",
       /** 保留尚未提交的新增附件，随后直接跳过本次追问。 */
       (): void => open.mock.calls[0][0].onChoose?.([{ id: "draft-photo", title: "门店.jpg", mime: "image/jpeg" }]),
     );
-    fireEvent.click(screen.getByRole("radio", { name: "同时使用门店资料" }));
     fireEvent.click(screen.getByRole("checkbox", { name: /门店.jpg/ }));
     fireEvent.click(screen.getByRole("button", { name: "本次跳过" }));
     await screen.findByText("已按原问题回答。");
@@ -692,7 +692,7 @@ it("跳过只续用已获准的内容，处理方沿用可见配置",
   },
 );
 
-it("拒绝外发后可从原问题重新选图，逐张授权不扩大查阅范围，停止时撤回",
+it("拒绝外发后可从原问题重新选图，逐张授权不随本店范围自动开启，停止时撤回",
   /** 以相同的文件版本发起两个独立运行，查看原件与重选都不能代替授权。 */
   async (): Promise<void> => {
     const open = vi.fn<(request: SpaceRequest) => void>();
@@ -736,16 +736,18 @@ it("拒绝外发后可从原问题重新选图，逐张授权不扩大查阅范�
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "只看这条文字" } });
     fireEvent.click(screen.getByRole("button", { name: "发送经营问题" }));
     await screen.findByText("本次只使用了文字。");
-    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).not.toHaveProperty("imageFileIds");
+    const sent = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    expect(sent).toMatchObject({ evidenceScope: "store", workspaceFileIds: [first, second] });
+    expect(sent).not.toHaveProperty("imageFileIds");
     fireEvent.click(await screen.findByRole("button", { name: "重新选择图片" }));
-    expect(screen.getByRole("radio", { name: "仅用选中文件" })).toBeChecked();
+    expect(screen.queryByRole("radio")).toBeNull();
     expect(screen.getByRole("textbox")).toHaveValue("");
     for (const checkbox of screen.getAllByRole("checkbox")) expect(checkbox).not.toBeChecked();
     fireEvent.click(screen.getByRole("checkbox", { name: /过道.jpg/ }));
     fireEvent.click(screen.getByRole("button", { name: "发送经营问题" }));
     expect(await screen.findByText(/停止诊断会撤回本问图片授权/)).toBeVisible();
     expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({
-      imageFileIds: [second], workspaceFileIds: [first, second], evidenceScope: "selectedFiles", processorId: processor.id,
+      imageFileIds: [second], workspaceFileIds: [first, second], evidenceScope: "store", processorId: processor.id,
     });
     fireEvent.click(screen.getByRole("button", { name: "停止诊断" }));
     expect(fetchMock.mock.calls[2][1]?.method).toBe("DELETE");
@@ -1082,10 +1084,8 @@ it("只答第二题并附文件，首题保留空值，选项和自填文字仍�
       /** 使用资料面板实际交给输入区的已选文件。 */
       (): void => open.mock.calls[0][0].onChoose?.([{ id: "a", title: "预约.csv" }]),
     );
-    expect(screen.getByRole("radio", { name: "仅用选中文件" })).toBeChecked();
-    expect(screen.queryByRole("button", { name: /补录经营数据|授权自动整理/ })).toBeNull();
-    expect(screen.queryByRole("button", { name: "在地图上标注门店入口" })).toBeNull();
-    fireEvent.click(screen.getByRole("radio", { name: "同时使用门店资料" }));
+    expect(screen.queryByRole("radio")).toBeNull();
+    expect(screen.getByRole("button", { name: "在地图上标注门店入口" })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "提交补充信息" }));
     await screen.findByText("已核对本次预约范围。");
     expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({
@@ -1099,23 +1099,25 @@ it("只答第二题并附文件，首题保留空值，选项和自填文字仍�
   },
 );
 
-it.each([false, true])("附件范围同样约束推荐问题，主动授权同时使用门店资料为 %s",
-  /** 推荐问题不能绕开已选文件及范围，也不能丢失附件。 */
-  async (includeStore: boolean): Promise<void> => {
+it("推荐问题默认结合本店资料和所选文件，不要求额外选择资料范围",
+  /** 加号选入的资料应随推荐问题一起发送。 */
+  async (): Promise<void> => {
     const open = vi.fn<(request: SpaceRequest) => void>();
     fetchMock.mockResolvedValueOnce(response({ type: "session", sessionId: "files" }, { type: "done", text: "已回复。" }));
     render(<SpaceContext.Provider value={{ open, register: vi.fn() }}><DiagnosisChat {...props}/></SpaceContext.Provider>);
     await screen.findByRole("button", { name: "添加资料" });
     chooseFiles();
     act(
-      /** 模拟用户选择同一份附件，保持两次测试除授权选择外完全相同。 */
+      /** 从资料空间选择一份历史版本。 */
       (): void => open.mock.calls[0][0].onChoose?.([{ id: "a", title: "预约.csv" }]),
     );
-    if (includeStore) fireEvent.click(screen.getByRole("radio", { name: "同时使用门店资料" }));
+    expect(screen.queryByRole("button", { name: "资料使用说明" })).toBeNull();
+    expect(screen.queryByRole("radio")).toBeNull();
+    expect(screen.queryByText("本轮资料范围")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "实收为什么少了？" }));
     await screen.findByText("已回复。");
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({
-      message: "实收为什么少了？", evidenceScope: includeStore ? "store" : "selectedFiles",
+      message: "实收为什么少了？", evidenceScope: "store",
       workspaceFileIds: ["a"], attachmentsOnly: false,
     });
   },
@@ -1126,25 +1128,16 @@ it("换设备后仍能查看本轮依据并在仅文件范围内继续作答",
   async (): Promise<void> => {
     const source = { id: "source", name: "预约记录", summary: "本期有 8 条预约，缺少渠道。" };
     const pending = clarification("pending", ["门店位置和渠道？"], [["线上", "线下"]]);
-    const open = vi.fn<(request: SpaceRequest) => void>();
-    const app = <SpaceContext.Provider value={{ open, register: vi.fn() }}><DiagnosisChat {...props}/></SpaceContext.Provider>;
-    fetchMock.mockResolvedValueOnce(response({ type: "session", sessionId: "files" }, { type: "source", source },
-      { type: "clarification", text: "请核实渠道。", ...pending }))
-      .mockResolvedValueOnce(response({ type: "session", sessionId: "files" }, { type: "done", text: "已核对渠道。" }));
-    const page = render(app);
-    await screen.findByRole("button", { name: "添加资料" });
-    chooseFiles();
-    act(
-      /** 一份资料足以发起仅文件模式，展示占位不能代表授权。 */
-      (): void => open.mock.calls[0][0].onChoose?.([{ id: "a", title: "预约.csv" }]),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "发送经营问题" }));
-    await openSources(1);
-    expect(screen.getByText(source.summary)).toBeVisible();
-    page.unmount();
-    sessionStorage.clear();
+    histories.set("files", {
+      id: "files", title: "已授权预约表", period: "week", asOf: props.asOf, updatedAt: props.asOf,
+      status: "waiting", kind: "diagnosis", turns: [{
+        turnId: "prior", question: "这份预约表里有几笔？", answer: "请核实渠道。", progress: [], sources: [source],
+        evidenceScope: "selectedFiles", workspaceFileIds: ["a"], clarification: pending,
+      }],
+    });
+    fetchMock.mockResolvedValueOnce(response({ type: "session", sessionId: "files" }, { type: "done", text: "已核对渠道。" }));
     window.history.replaceState({}, "", "?sessionId=files");
-    render(app);
+    render(<DiagnosisChat {...props}/>);
     await openSources(1);
     expect(screen.getByText(source.summary)).toBeVisible();
     expect(await screen.findByText("沿用原问题范围，仅用选中文件")).toBeVisible();
@@ -1154,8 +1147,8 @@ it("换设备后仍能查看本轮依据并在仅文件范围内继续作答",
     fireEvent.click(screen.getByRole("button", { name: "线上" }));
     fireEvent.click(screen.getByRole("button", { name: "提交补充信息" }));
     await screen.findByText("已核对渠道。");
-    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({
-      evidenceScope: "selectedFiles", clarificationId: "pending",
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({
+      evidenceScope: "selectedFiles", clarificationId: "pending", workspaceFileIds: ["a"],
       responses: [{ questionId: "q1", choiceIds: ["c1-1"], text: "" }],
     });
   },
@@ -1589,7 +1582,7 @@ it("追问与报告互不阻塞，拒绝草案不改变补录回执和待答问�
   },
 );
 
-it("普通续问刷新后仍只用上次选中文件，图片须单独重选，移除文件后明确切换才能查店",
+it("旧文件范围的续问在刷新后仍受限，移除文件不能查店，新建诊断恢复默认",
   /** 通过真实会话恢复与连续两次提交检查范围，旧草稿的门店选项不得扩大本轮范围。 */
   async (): Promise<void> => {
     const sessionId = "restricted";
@@ -1606,13 +1599,13 @@ it("普通续问刷新后仍只用上次选中文件，图片须单独重选，�
     window.history.replaceState({}, "", "?sessionId=" + sessionId);
     fetchMock.mockResolvedValueOnce(response({ type: "session", sessionId },
       { type: "done", text: "周二多了两笔。", turnId: "more" }))
-      .mockResolvedValueOnce(response({ type: "session", sessionId },
+      .mockResolvedValueOnce(response({ type: "session", sessionId: "new-store" },
         { type: "done", text: "已结合门店核对。", turnId: "store" }));
     const view = render(<DiagnosisChat {...props} processor={processor}/>);
     const tray = await screen.findByRole("group", { name: "本轮所选资料" });
     expect(within(tray).getByText("预约.csv")).toBeVisible();
     expect(within(tray).queryByLabelText("预览 入口.jpg")).toBeNull();
-    expect(screen.getByRole("radio", { name: "仅用选中文件" })).toBeChecked();
+    expect(screen.getByText("沿用原问题范围，仅用选中文件")).toBeVisible();
     expect(screen.queryByRole("checkbox")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "添加资料" }));
     expect(screen.queryByRole("button", { name: /补录经营数据|授权自动整理/ })).toBeNull();
@@ -1624,7 +1617,7 @@ it("普通续问刷新后仍只用上次选中文件，图片须单独重选，�
     }));
     render(<DiagnosisChat {...props} processor={processor}/>);
     expect(await screen.findByRole("textbox", { name: "想分析的经营问题" })).toHaveValue("周二呢？");
-    expect(screen.getByRole("radio", { name: "仅用选中文件" })).toBeChecked();
+    expect(screen.getByText("沿用原问题范围，仅用选中文件")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "发送经营问题" }));
     await screen.findByText("周二多了两笔。");
     const sent = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
@@ -1633,15 +1626,19 @@ it("普通续问刷新后仍只用上次选中文件，图片须单独重选，�
     fireEvent.click(await screen.findByRole("button", { name: "移除 预约.csv" }));
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "结合门店资料再看" } });
     expect(screen.getByRole("button", { name: "发送经营问题" })).toBeDisabled();
-    expect(screen.getByText("请重新选择文件，或明确改用本店资料。")).toBeVisible();
+    expect(screen.getByText("请重新选择文件，或新建诊断。")).toBeVisible();
     fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
     expect(fetchMock).toHaveBeenCalledOnce();
-    fireEvent.click(screen.getByRole("radio", { name: "改用本店资料" }));
+    fireEvent.click(screen.getByRole("button", { name: "新建诊断" }));
+    const input = await screen.findByRole("textbox", { name: "想分析的经营问题" });
+    expect(input).toHaveValue("");
+    fireEvent.change(input, { target: { value: "本店今天多少预约？" } });
     fireEvent.click(screen.getByRole("button", { name: "发送经营问题" }));
     await screen.findByText("已结合门店核对。");
-    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({
-      sessionId, message: "结合门店资料再看", evidenceScope: "store", workspaceFileIds: [],
-    });
+    const next = JSON.parse(String(fetchMock.mock.calls[1][1]?.body));
+    expect(next).toMatchObject({ message: "本店今天多少预约？", evidenceScope: "store" });
+    expect(next).not.toHaveProperty("sessionId");
+    expect(next).not.toHaveProperty("workspaceFileIds");
   },
 );
 
@@ -1668,7 +1665,7 @@ it("历史附件读取失败时仅文件边界不变，可移除后重新选择"
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "月度呢？" } });
     expect(screen.getByRole("button", { name: "发送经营问题" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: /移除 原文件/ }));
-    expect(screen.getByRole("radio", { name: "仅用选中文件" })).toBeChecked();
+    expect(screen.getByText("请重新选择文件，或新建诊断。")).toBeVisible();
     expect(screen.getByRole("button", { name: "发送经营问题" })).toBeDisabled();
     expect(fetchMock).not.toHaveBeenCalled();
   },

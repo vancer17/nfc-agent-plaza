@@ -72,7 +72,13 @@ it("普通粘贴保留原生文本，图文混合替换选区，重复的剪贴�
   expect(data.get("draftId")).toBe("A");expect(data.get("scope")).toBe("session");
   finish(received("门头.png"));await screen.findByRole("button",{name:"预览 门头.png"});
   fireEvent.click(screen.getByRole("button",{name:"发送经营问题"}));
-  await waitFor(()=>expect(props.onSend).toHaveBeenCalledWith(expect.objectContaining({message:"原有图明",workspaceFileIds:["ref-门头.png"]})));
+  await waitFor(
+    /** 粘贴图片和文字沿用本店数据，文件引用不代表图片发送许可。 */
+    (): void => expect(props.onSend).toHaveBeenCalledWith(expect.objectContaining({
+      message: "原有图明", workspaceFileIds: ["ref-门头.png"], evidenceScope: "store",
+    })),
+  );
+  expect(JSON.stringify(props.onSend.mock.calls)).not.toContain("imageFileIds");
 });
 
 it("澄清附件失败逐项重试，切换草稿不会串入迟到回执，同一原件沿用上传标识",
@@ -137,7 +143,12 @@ it("两份附件并发逆序返回时，提交仍沿用店主原来的选取顺�
     within(tray).getByRole("link",{name:"账单.pdf"}))&Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   pending[0](received("门头.png"));await screen.findByRole("button",{name:"预览 门头.png"});
   fireEvent.click(screen.getByRole("button",{name:"发送经营问题"}));
-  await waitFor(()=>expect(props.onSend).toHaveBeenCalledWith(expect.objectContaining({message:"请查看本次所附资料。",attachmentsOnly:true,workspaceFileIds:["ref-门头.png","ref-账单.pdf"]})));
+  await waitFor(
+    /** 仅上传附件也沿用默认范围，仍按用户选择顺序传递版本编号。 */
+    (): void => expect(props.onSend).toHaveBeenCalledWith(expect.objectContaining({
+      message:"请查看本次所附资料。", attachmentsOnly:true, evidenceScope:"store", workspaceFileIds:["ref-门头.png","ref-账单.pdf"],
+    })),
+  );
 });
 
 it("澄清草稿中按实际顺序预览图片，移除仅影响本次附件",
@@ -214,14 +225,66 @@ it("入口仅在本次答复的位置字段传递，刷新不恢复临时授权"
     const pin = { lat: 30, lng: 110, label: "新入口", source: "manual" as const, crs: "wgs84" as const };
     const page = render(<ReplyComposer {...props} onSend={send} question={question} rejected={{ pin }}/>);
     fireEvent.click(screen.getByRole("button", { name: "提交补充信息" }));
-    expect(send).toHaveBeenCalledWith(expect.objectContaining({
-      location: { label: pin.label, latitude: 30, longitude: 110 }, message: "请结合本轮标注的门店入口分析。",
-    }));
+    await waitFor(
+      /** 入口坐标仅出现在本轮单独的位置字段。 */
+      (): void => expect(send).toHaveBeenCalledWith(expect.objectContaining({
+        location: { label: pin.label, latitude: 30, longitude: 110 }, message: "请结合本轮标注的门店入口分析。",
+      })),
+    );
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "工作日" } });
     expect(sessionStorage.getItem(props.storageKey) ?? "").not.toContain(pin.label);
     page.unmount();
     render(<ReplyComposer {...props} onSend={send} question={question}/>);
     expect(screen.queryByText(/新入口/)).toBeNull();
-    expect(await screen.findByText(/上轮的临时补录和入口标注不会沿用/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "移除入口标注" })).toBeNull();
+    expect(screen.getByRole("button", { name: "在地图上标注门店入口" })).toBeVisible();
+    expect(screen.getByRole("textbox")).toHaveValue("工作日");
+  },
+);
+
+it("从设备添加文件保留本轮入口和原话，画面需要重新确认",
+  /** 图片许可绑定附件清单，入口与原话授权独立于附件。 */
+  async (): Promise<void> => {
+    const pin = { lat: 30, lng: 110, label: "东侧入口", source: "manual" as const, crs: "wgs84" as const };
+    const captureText = "东门施工";
+    const send = vi.fn<(input: UserInput) => Promise<boolean>>().mockResolvedValue(true);
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(received("门头.png"))
+      .mockResolvedValueOnce(received("账单.pdf")));
+    render(<ReplyComposer {...props} sessionId="orders" onSend={send} rejected={{ pin, captureText }}
+      processor={{ id: "a".repeat(64), label: "图文模型甲" }}/>);
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "东门施工期间客流如何？" } });
+    fireEvent.change(screen.getByLabelText("选择本机资料文件"), { target: { files: [photo()] } });
+    fireEvent.click(await screen.findByRole("checkbox", { name: /门头.png/ }));
+    expect(screen.getByRole("checkbox", { name: /门头.png/ })).toBeChecked();
+    fireEvent.change(screen.getByLabelText("选择本机资料文件"), { target: { files: [pdf()] } });
+    await screen.findByRole("button", { name: "移除 账单.pdf" });
+    expect(screen.getByRole("checkbox", { name: /门头.png/ })).not.toBeChecked();
+    expect(screen.queryByRole("radio")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "发送经营问题" }));
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      message: "东门施工期间客流如何？", workspaceFileIds: ["ref-门头.png", "ref-账单.pdf"], evidenceScope: "store", captureText,
+      location: { label: pin.label, latitude: 30, longitude: 110 },
+    }));
+    expect(send.mock.calls[0][0].imageFileIds).toBeUndefined();
+  },
+);
+
+it("旧版仅选文件草稿追加账单仍保持原限制",
+  /** 兼容普通续问之外的本地旧草稿，不能因新增附件而放宽授权。 */
+  async (): Promise<void> => {
+    sessionStorage.setItem(props.storageKey, JSON.stringify({
+      text: "两周合计多少？", includeStore: false, references: [{ id: "old", title: "上周.csv" }],
+    }));
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(received("账单.pdf")));
+    render(<ReplyComposer {...props}/>);
+    expect(screen.getByRole("textbox")).toHaveValue("两周合计多少？");
+    fireEvent.change(screen.getByLabelText("选择本机资料文件"), { target: { files: [pdf()] } });
+    await screen.findByRole("button", { name: "移除 账单.pdf" });
+    expect(screen.getByText("沿用原问题范围，仅用选中文件")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "发送经营问题" }));
+    expect(props.onSend).toHaveBeenCalledWith(expect.objectContaining({
+      message: "两周合计多少？", workspaceFileIds: ["old", "ref-账单.pdf"], evidenceScope: "selectedFiles",
+    }));
   },
 );

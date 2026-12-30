@@ -2,15 +2,13 @@
 "use client";
 
 import {useCallback,useContext,useEffect,useImperativeHandle,useLayoutEffect,useRef,useState,useSyncExternalStore,type ChangeEvent,type ClipboardEvent,type FormEvent,type KeyboardEvent,type ReactElement,type Ref} from "react";
-import {ArrowUp,Camera,ChevronDown,FolderOpen,ImagePlus,ListPlus,MapPin,NotebookPen,Paperclip,Plus,Store,Upload,X} from "lucide-react";
+import {ArrowUp,Camera,FolderOpen,ImagePlus,MapPin,NotebookPen,Paperclip,Plus,Upload,X} from "lucide-react";
 import {
   chatMessageLimit, responseTextLimit, type B1Processor, type Clarification, type ClarificationResponse,
   type ClientRun, type EvidenceScope,
 } from "@/domain/b1/chat";
 import type {ShopMapPin} from "@/domain/shops";
-import type { B1Period } from "@/domain/b1/evidence";
-import type { Supplement } from "@/domain/b1/supplement";
-import { CaptureEditor, SupplementEditor } from "./composer-extras";
+import { CaptureEditor } from "./composer-extras";
 import writeStyles from "./write-card.module.css";
 import {pinToWgs84} from "@/domain/shop-map";
 import {attachmentOnlyPrompt,workspaceAttachmentLimit} from "@/domain/b1/workspace";
@@ -31,7 +29,6 @@ export interface UserInput {
   message: string;
   confirmedGoal?: string;
   evidenceScope: EvidenceScope;
-  supplement?: Supplement;
   captureText?: string;
   responses?: ClarificationResponse[];
   clarificationId?: string;
@@ -48,19 +45,21 @@ interface StoredDraft {
   text: string;
   responses: ClarificationResponse[];
   references: DraftFile[];
+  /** 兼容旧草稿的明确限制，新增附件不会改变门店权限。 */
   includeStore?: boolean;
   confirmedGoal?: string;
 }
 /** 图片按最终资料清单的序号展示，夹在中间的文档也占用序号。 */
 interface ImageChoice { file: DraftFile; position: number }
 const empty: StoredDraft = { text: "", responses: [], references: [] };
+const noInheritedIds: string[] = [];
 /** 输入区只恢复尚未提交的文字及附件，不允许从本地草稿复原位置或写入许可。 */
 function restore(key: string): StoredDraft | undefined {
   try {
     const saved: Partial<StoredDraft> | null = JSON.parse(sessionStorage.getItem(key) || "null");
     if (!saved) return;
     return { text: saved.text ?? "", references: saved.references ?? [], responses: saved.responses ?? [],
-      confirmedGoal: saved.confirmedGoal, includeStore: saved.includeStore };
+      confirmedGoal: saved.confirmedGoal, includeStore: saved.includeStore ?? !saved.references?.length };
   } catch { return; }
 }
 /** 已成功或主动停止的草稿不再作为可重发输入出现。 */
@@ -96,14 +95,14 @@ export function bindComposer(from: string, to: string, run: ClientRun, shopId?: 
 /** 由会话传入待答事项及其允许的最大资料范围。 */
 interface ComposerProps {
   storageKey:string;question?:Clarification;hasThread:boolean;formId?:string;
-  period?: B1Period; asOf?: string; sessionId?: string;
+  sessionId?: string;
   processor?: B1Processor;
-  /** 普通续聊保留上轮的文件范围，允许经营者明确切换回门店。 */
+  /** 旧版受限会话继续只读获准的附件，新建诊断恢复正常的单店提问。 */
   continueRestricted?: boolean;
   inheritedIds?: string[];
   inheritedFiles?: FileRef[];
   reselectRef?: Ref<(files: FileRef[]) => void>;
-  rejected?: Pick<UserInput, "supplement" | "captureText" | "pin">;
+  rejected?: Pick<UserInput, "captureText" | "pin">;
   address?:string;shopId?:string;shopName:string;mapPin?:ShopMapPin;inheritedScope?:EvidenceScope;
   getLocation:()=>SpaceLocation;onSend:(input:UserInput)=>Promise<boolean>;
 }
@@ -136,8 +135,8 @@ export function ReplyComposer(props:ComposerProps):ReactElement|null{
 /** 结合当前追问与已选择的文件组装提交，位置必须由经营者主动标注。 */
 function DraftComposer({
   storageKey, question, hasThread, formId, onSend, address = "", shopId, shopName, mapPin,
-  inheritedScope = "store", getLocation, period, asOf, sessionId, rejected, processor,
-  inheritedIds = [], inheritedFiles = [], reselectRef, continueRestricted = false,
+  inheritedScope = "store", getLocation, sessionId, rejected, processor,
+  inheritedIds = noInheritedIds, inheritedFiles = [], reselectRef, continueRestricted = false,
 }: ComposerProps): ReactElement {
   const [draft,setDraft]=useState(
     /** 跨店草稿移除所有单店专属信息。 */
@@ -160,23 +159,22 @@ function DraftComposer({
   });
   const [error,setError]=useState(""),[picker,setPicker]=useState(false),[camera,setCamera]=useState(false);
   // 写入权限只存在于本次编辑，不从本地存储或其他会话恢复。
-  const [editor, setEditor] = useState<"supplement" | "capture">();
-  const [supplement, setSupplement] = useState<Supplement | undefined>(rejected?.supplement);
+  const [editingCapture, setEditingCapture] = useState(false);
   const [marked, setMarked] = useState<ShopMapPin | undefined>(rejected?.pin);
   const [captureText, setCaptureText] = useState(rejected?.captureText ?? "");
   // 画面许可仅存在于当前输入框，不能从草稿、历史消息或预览状态恢复。
   const [allowedImages, setAllowedImages] = useState<string[]>([]);
   const imagePicker = useRef<HTMLFieldSetElement>(null);
-  /** 取消单店专属操作，切回含门店的范围时需要重新指定。 */
+  /** 清空已提交的授权，或在旧问题缺少原件时取消前一范围的附加操作。 */
   const clearExtras = useCallback(
     /** 关闭可能仍在编辑的授权框并释放尚未发送的内容。 */
     (): void => {
-      setEditor(undefined); setSupplement(undefined); setCaptureText(""); setMarked(undefined); setPicker(false);
+      setEditingCapture(false); setCaptureText(""); setMarked(undefined); setPicker(false);
       setAllowedImages([]);
     }, [],
   );
   /** 取消编辑不影响此前已附到本轮的内容。 */
-  function closeEditor(): void { setEditor(undefined); }
+  function closeEditor(): void { setEditingCapture(false); }
   const capture=useRef<HTMLInputElement>(null),album=useRef<HTMLInputElement>(null),localFiles=useRef<HTMLInputElement>(null);
   const sending=useRef(false), mounted=useRef(true);
   const space=useContext(SpaceContext);
@@ -189,7 +187,7 @@ function DraftComposer({
     try{sessionStorage.setItem(storageKey,JSON.stringify(merged));}catch{/* 保留内存草稿。 */}
   },[storageKey]);
   const onUploaded=useCallback(
-    /** 新增引用时恢复仅用文件，需再次明确授权才能使用门店资料。 */
+    /** 单店问题可同时分析所附文件。附件变更后按新清单重新确认图片。 */
     (file:FileRef,order:number):void=>{
     const existing=current.current.references;
     if(!existing.some(
@@ -197,17 +195,17 @@ function DraftComposer({
       (item:DraftFile):boolean=>item.id===file.id,
     )){
       const refs=[...existing,{...file,order}];
-      clearExtras();
-      update({includeStore:false,references:refs.sort(
+      setAllowedImages([]);
+      update({references:refs.sort(
         /** 根据选入顺序还原异步上传的文件。 */
         (a:DraftFile,b:DraftFile):number=>(a.order??0)-(b.order??0),
       )});
     }
-  },[update, clearExtras]);
+  },[update]);
   const uploads=useComposerUploads(storageKey,shopId?"/api/merchant/shops/"+encodeURIComponent(shopId)+"/diagnosis/workspace":null,onUploaded);
   const pending=uploads.jobs;
   const setReferences=useCallback(
-    /** 合并资料空间的选择，仅新增文件才收窄当前资料范围。 */
+    /** 合并资料空间的选择，不因附件变化改变提问范围。 */
     (items: FileRef[], queued: PendingFile[]): void => {
     const unique = new Map<string, FileRef>();
     for (const file of items) unique.set(file.id, file);
@@ -226,19 +224,25 @@ function DraftComposer({
       (job: PendingFile): number => job.order ?? 0,
     ));
     const references: DraftFile[] = [];
-    let includeStore = current.current.includeStore;
     for (const file of unique.values()) {
-      if (!previous.has(file.id)) { includeStore = false; clearExtras(); }
       references.push({ ...file, order: previous.get(file.id) ?? ++order });
     }
     references.sort(
       /** 重选旧文件不改变原文件序号，上传和资料选择共用同一顺序。 */
       (left: DraftFile, right: DraftFile): number => (left.order ?? 0) - (right.order ?? 0),
     );
-    if (references.length < previous.size) clearExtras();
+    const removedOriginal = question && inheritedIds.some(
+      /** 替换旧追问的原件后，临时标注和整理许可不能进入新的问题。 */
+      (id: string): boolean => !unique.has(id),
+    );
+    if (removedOriginal) clearExtras();
+    else if (unique.size !== previous.size || references.some(
+      /** 以版本编号判断清单是否变化，新增文件不能沿用之前的图片许可。 */
+      (file: DraftFile): boolean => !previous.has(file.id),
+    )) setAllowedImages([]);
     setError("");
-    update({ references, includeStore, confirmedGoal: undefined });
-  },[update,clearExtras]);
+    update({ references, confirmedGoal: undefined });
+  },[update,clearExtras,question,inheritedIds]);
   useImperativeHandle(reselectRef,
     /** 向原问题提供重新选图入口，仅追加当前会话仍可读的版本。 */
     (): ((files: FileRef[]) => void) =>
@@ -308,8 +312,8 @@ function DraftComposer({
     if(/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)||(navigator.platform==="MacIntel"&&navigator.maxTouchPoints>1))capture.current?.click();else setCamera(true);
   }
   const withFiles = draft.references.length > 0;
-  const chooseScope = withFiles || continueRestricted || draft.includeStore === false;
-  const filesOnly = inheritedScope === "selectedFiles" || (chooseScope && draft.includeStore !== true);
+  // 普通单店问题始终能结合门店和选中资料，旧授权不能因上传或移除附件而扩大。
+  const filesOnly = inheritedScope === "selectedFiles" || continueRestricted || draft.includeStore === false;
   const evidenceScope = filesOnly ? "selectedFiles" : "store";
   const selected = new Set<string>();
   for (const file of draft.references) selected.add(file.id);
@@ -326,8 +330,7 @@ function DraftComposer({
   );
   const narrowed = Boolean(question && (inheritedScope !== evidenceScope || removed));
   const pin = filesOnly || narrowed ? undefined : marked;
-  const maySupplement = shopId && !filesOnly && !narrowed && period && asOf;
-  const mayCapture = shopId && sessionId && !filesOnly && !narrowed && (!supplement || supplement.saveToShop);
+  const mayCapture = shopId && sessionId && !filesOnly && !narrowed;
   const answered = responses?.some(
     /** 允许部分作答，至少一题有文字或选项即可继续。 */
     (item: ClarificationResponse): boolean => Boolean(item.text.trim() || item.choiceIds.length),
@@ -346,19 +349,9 @@ function DraftComposer({
   }
   const onlyPreviews = withFiles && photos.length === draft.references.length && !imageFileIds.length;
   const canSubmit = !uploads.pending.length && !unavailable && (!filesOnly || withFiles) && Boolean(
-    narrowed ? draft.confirmedGoal?.trim() : (added && !onlyPreviews) || imageFileIds.length || pin || (maySupplement && supplement) ||
+    narrowed ? draft.confirmedGoal?.trim() : (added && !onlyPreviews) || imageFileIds.length || pin ||
       (question ? answered : draft.text.trim() || (mayCapture && captureText)),
   );
-
-  /** 收窄本轮范围，临时补录和入口标注不会随附件提交。 */
-  function selectFilesOnly(): void {
-    clearExtras();
-    update({ includeStore: false, confirmedGoal: undefined });
-  }
-  /** 只有显式操作可以允许本轮混用已选择文件和门店资料。 */
-  function selectStore(): void {
-    if (inheritedScope === "store") update({ includeStore: true, confirmedGoal: undefined });
-  }
 
   /** 浏览资料空间时只合并明确选入的版本，保留输入区的并发增删。 */
   function pickFiles(): void {
@@ -381,7 +374,7 @@ function DraftComposer({
   }
 
   const messageBox = useRef<HTMLTextAreaElement>(null);
-  const expanded = Boolean(chooseScope || uploads.pending.length || question || pin || supplement || captureText || error);
+  const expanded = Boolean(withFiles || filesOnly || uploads.pending.length || question || pin || captureText || error);
   useLayoutEffect(
     /** 按单行可用宽度测量换行，保持同一个文本节点、光标与中文输入法状态。 */
     (): (() => void) | undefined => {
@@ -477,7 +470,6 @@ function DraftComposer({
       }
       if (!question && !lines[0]?.includes(captureText)) lines.push(captureText);
     }
-    if (maySupplement && supplement && !lines.length) lines.push("请结合本轮补录数据分析。");
     const point = pin ? pinToWgs84(pin) : undefined;
     if (pin && !lines.length) lines.push("请结合本轮标注的门店入口分析。");
     const attachmentsOnly = withFiles && !lines.length;
@@ -490,7 +482,6 @@ function DraftComposer({
     void send({
       message,
       evidenceScope,
-      ...(maySupplement && supplement ? { supplement } : {}),
       ...(mayCapture && captureText ? { captureText } : {}),
       ...(question ? { clarificationId: question.id, skip: false, ...(narrowed ? { confirmedGoal } : { responses: replies }) } : {}),
       ...(withFiles || inheritedIds.length ? {
@@ -519,13 +510,9 @@ function DraftComposer({
       {space && <button type="button" onClick={pickFiles} aria-haspopup="dialog">
         {space.compact ? <><Paperclip/>文件</> : <><FolderOpen/>添加资料空间文件</>}
       </button>}
-      {maySupplement && <button type="button" aria-haspopup="dialog" onClick={
-        /** 仅在单店、门店资料范围内开放补录。 */
-        (): void => setEditor("supplement")
-      }><ListPlus/>补录经营数据</button>}
       {mayCapture && <button type="button" aria-haspopup="dialog" onClick={
         /** 会话授权与本轮原话均由经营者主动指定。 */
-        (): void => setEditor("capture")
+        (): void => setEditingCapture(true)
       }><NotebookPen/>授权自动整理</button>}
     </ActionMenu>}
     <div className={styles.composerFields}>
@@ -539,17 +526,9 @@ function DraftComposer({
         ), pending.current)
       } onCancel={uploads.remove} onRetry={uploads.retry}/>}
     {unavailable && <p className={styles.scopeHint} role="alert">原文件不可用，请重新读取或移除后再继续。</p>}
-    {shopId && chooseScope && inheritedScope === "store" ? (
-      <fieldset className={styles.scopePicker}>
-        <legend className={styles.srOnly}>本轮资料范围</legend>
-        <label><input type="radio" name="evidenceScope" checked={filesOnly} onChange={selectFilesOnly}/>仅用选中文件</label>
-        <label><input type="radio" name="evidenceScope" checked={!filesOnly} onChange={selectStore}/>{withFiles ? "同时使用门店资料" : "改用本店资料"}</label>
-      </fieldset>
-    ) : question && <p className={styles.scopeHint}>
-      {filesOnly ? withFiles ? "沿用原问题范围，仅用选中文件" : "请添加文件，仅使用所选资料" :
-        shopId ? "沿用原问题范围，使用本店资料" : "沿用原问题范围，使用所有门店的经营资料"}
+    {filesOnly && <p className={styles.scopeHint}>
+      {withFiles ? "沿用原问题范围，仅用选中文件" : "请重新选择文件，或新建诊断。"}
     </p>}
-    {!question && !withFiles && filesOnly && <p className={styles.scopeHint}>请重新选择文件，或明确改用本店资料。</p>}
     {!!photos.length && (processor ? <fieldset className={styles.imagePicker} ref={imagePicker} tabIndex={-1}>
       <legend>本问发送给 {processor.label} 的图片</legend>
       <div className={styles.imageChoices}>{photos.map(
@@ -585,20 +564,10 @@ function DraftComposer({
         ? "将发送 " + imageFileIds.length + " 张图片。本问分析中可能重复发送，停止诊断可撤回授权，已发送的内容无法追回。"
         : "未勾选的图片仅供预览，可用文字或其他资料继续提问。"}</p>
     </fieldset> : <p className={styles.scopeHint}>图片仅供预览，暂时无法确认处理方。可用文字或其他资料继续提问。</p>)}
-    {maySupplement && supplement && <div className={writeStyles.chip}>
-      <button type="button" onClick={
-        /** 发送前可核对精确期间和指标。 */
-        (): void => setEditor("supplement")
-      }>{supplement.scope} · {supplement.metrics.length} 项补录 · {supplement.saveToShop ? "发送时保存到本店" : "仅本轮使用"}</button>
-      <button type="button" aria-label="移除补录" onClick={
-        /** 清除本轮补录和它附带的写入选择。 */
-        (): void => setSupplement(undefined)
-      }><X size={15}/></button>
-    </div>}
     {mayCapture && captureText && <div className={writeStyles.chip}>
       <button type="button" onClick={
         /** 重新核对本轮获准整理的原话。 */
-        (): void => setEditor("capture")
+        (): void => setEditingCapture(true)
       }>授权长期保存 · {captureText}</button>
       <button type="button" aria-label="移除本轮整理授权" onClick={
         /** 清空待整理内容，不修改本会话开关。 */
@@ -616,7 +585,6 @@ function DraftComposer({
           }/>
       </fieldset>
     </div> : question && responses ? <div className={styles.clarify}><h3>你的答复</h3>
-      {shopId && !filesOnly && <p className={styles.scope}>上轮的临时补录和入口标注不会沿用，如需使用请重新补录或标注。</p>}
       {question.questions.map(
         /** 使用问题编号保持表单控件和已填写答案的对应关系。 */
         (item: string, i: number): ReactElement =>
@@ -677,23 +645,6 @@ function DraftComposer({
     {camera&&<DesktopCamera onPhoto={file=>addFiles([file])} onChoose={()=>album.current?.click()} onClose={()=>setCamera(false)}/>}</>}
     {error&&<p className={styles.error} role="alert">{error}</p>}
     </div>
-    <ActionMenu className={styles.scopeButton} label="资料使用说明" heading="本轮资料范围" trigger={<>
-      {filesOnly ? "仅选文件" : shopId ? "本店资料" : "所有门店"}<ChevronDown size={15}/>
-    </>}>
-      {shopId && inheritedScope === "store" && <>
-        <button type="button" aria-pressed={!filesOnly} onClick={selectStore}><Store/>本店资料</button>
-        {(withFiles || space) && <button type="button" aria-pressed={filesOnly} onClick={withFiles ? selectFilesOnly : pickFiles}>
-          <Paperclip/>仅选文件
-        </button>}
-      </>}
-      <p>{filesOnly ? "仅用选中文件" : shopId ? "本问使用本店资料" : "本问使用所有门店的经营资料"}</p>
-      <p>接收方 · {processor?.label ?? "主模型"}</p>
-      <p>提交的文字、{shopId && "所选文件名、"}获准的工具结果将发送给模型。</p>
-      {shopId && <p>选中的新文件在发送时保存到会话。移除附件只取消本次引用，使用本店资料时仍可查询已保存的文件。</p>}
-      {asOf && <p>统计截止 {new Date(asOf).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}（北京时间）</p>}
-      {!shopId && <p>切换到单店后可添加文件。</p>}
-      <button type="button">关闭说明</button>
-    </ActionMenu>
     <div className={styles.actions}>
       {question && !narrowed && <button type="button" className={styles.skip} disabled={!!uploads.pending.length || unavailable} onClick={
         /** 明确跳过仅沿用原问题范围，不提交未确认的回答、位置或新附件。 */
@@ -702,16 +653,7 @@ function DraftComposer({
       <button disabled={!canSubmit} className={question?styles.continue:styles.send} aria-label={question?"提交补充信息":"发送经营问题"}>{question?"提交并继续":<ArrowUp size={22} aria-hidden/>}</button>
     </div>
   </form>
-  {editor === "supplement" && maySupplement && <SupplementEditor value={supplement} period={period} asOf={asOf}
-    onClose={closeEditor} onApply={
-      /** 仅供本轮使用的补录不能与长期整理混用。 */
-      (value: Supplement): void => {
-        if (!value.saveToShop) setCaptureText("");
-        setSupplement(value);
-        closeEditor();
-      }
-    }/>}
-  {editor === "capture" && mayCapture && <CaptureEditor shopId={shopId} sessionId={sessionId} value={captureText}
+  {editingCapture && mayCapture && <CaptureEditor shopId={shopId} sessionId={sessionId} value={captureText}
     replying={!!question} onClose={closeEditor} onChange={setCaptureText}/>}
   </>;
 }

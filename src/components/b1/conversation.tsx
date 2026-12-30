@@ -260,7 +260,7 @@ export function Conversation(props:Props):ReactElement {
   // 游标只与本页内已应用的内容配对，刷新后由服务端历史和完整回放恢复。
   const [unconfirmed,setUnconfirmed]=useState<{ submission: Submission; after: number }>();
   // 仅在本页明确未受理时恢复对应输入框，已受理和待对账的写入不带到下轮。
-  const [rejected, setRejected] = useState<Pick<UserInput, "supplement" | "captureText" | "pin"> & { key: string }>();
+  const [rejected, setRejected] = useState<Pick<UserInput, "captureText" | "pin"> & { key: string }>();
   const [stopping,setStopping]=useState(false);
   const [recoveryFailed,setRecoveryFailed]=useState(false);
   const recoveryCallback=useRef<()=>void>(()=>{});
@@ -313,7 +313,7 @@ export function Conversation(props:Props):ReactElement {
         draftId: submission.draftId, confirmedGoal: input.confirmedGoal,
         workspaceFileIds: input.workspaceFileIds, imageFileIds: input.imageFileIds,
         attachmentsOnly: input.attachmentsOnly, location: input.location,
-        supplement: input.supplement, captureText: input.captureText,
+        captureText: input.captureText,
       } : {}),
     });
     const replyId = submission.clarificationId;
@@ -474,8 +474,8 @@ export function Conversation(props:Props):ReactElement {
     }catch(error){
       if(!current())return false;
       if(admitted || error instanceof PendingReceipt){uncertain=true;setUnconfirmed({submission,after:cursor});}
-      else if (input?.supplement || input?.captureText || input?.pin) {
-        setRejected({ key: composerKey, supplement: input.supplement, captureText: input.captureText, pin: input.pin });
+      else if (input?.captureText || input?.pin) {
+        setRejected({ key: composerKey, captureText: input.captureText, pin: input.pin });
       }
       turn.error=error instanceof Error?error.message:"暂时无法读取诊断，请重试。";
       wasFailure=true;
@@ -669,7 +669,7 @@ export function Conversation(props:Props):ReactElement {
       <ReplyComposer formId={formId} key={composerKey} storageKey={composerKey} question={question} hasThread={hasTurns}
         getLocation={fileDraft.getLocation} processor={processor} inheritedIds={visibleIds} reselectRef={reselectRef}
         continueRestricted={continueRestricted} inheritedFiles={inheritedFiles}
-        shopId={shopId} shopName={shopName} mapPin={mapPin} period={period} asOf={asOf} sessionId={thread.sessionId}
+        shopId={shopId} shopName={shopName} mapPin={mapPin} sessionId={thread.sessionId}
         rejected={rejected?.key === composerKey ? rejected : undefined}
         inheritedScope={question ? completed?.evidenceScope : undefined}
         address={shopAddress||location?.label} onSend={send}/>)}

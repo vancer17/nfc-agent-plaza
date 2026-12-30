@@ -180,51 +180,38 @@ it("未开通跨店模型不读取各门店资料",
   },
 );
 
-it("同一经营窗口补录两期指标，允许只填一期，发送前明确选择持久化",
-  /** 实际工作台表单通过受理路由发送零、缺失、自定义指标和经营范围。 */
+it("店主在原对话里补充数字只提交普通消息，不写入经营记录",
+  /** 恢复一句自然追问，不要求选择指标、填写表单或长期保存。 */
   async (): Promise<void> => {
-    const server = fetch;
+    const server = fetch, sessionId = crypto.randomUUID();
+    const answer = "午市一共付了多少单？";
+    const message = "一共 80 单，其中外卖 0 单，都是堂食。";
+    record = { id: sessionId, kind: "diagnosis", title: "每单实收", status: "done", period: "week", asOf, updatedAt: asOf,
+      turns: [{ question: "午市实收 12000 元，每单多少？", answer, progress: [], evidenceScope: "store" }] };
+    history.replaceState({}, "", "?sessionId=" + sessionId);
     const post = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ error: "未受理" }, { status: 422 }));
     vi.stubGlobal("fetch",
-      /** 保留会话列表和草稿入口，只截取提交请求。 */
+      /** 只截取提交，保留原会话的恢复过程。 */
       (url: RequestInfo | URL, options?: RequestInit): Promise<Response> =>
         options?.method === "POST" ? post(url, options) : server(url, options),
     );
     render(<B1Workspace {...props} chatEnabled/>);
-    fireEvent.click(await screen.findByRole("button", { name: "添加资料" }));
-    fireEvent.click(await screen.findByRole("button", { name: "补录经营数据" }));
-    const editor = within(screen.getByRole("dialog", { name: "补录经营数据" }));
-    expect(editor.getByText(/本期 ·/)).toBeVisible();
-    expect(editor.getByText(/上期 ·/)).toBeVisible();
-    fireEvent.change(editor.getByLabelText("统计范围"), { target: { value: "午市" } });
-    fireEvent.change(editor.getByRole("combobox", { name: "指标 1" }), { target: { value: "orders" } });
-    fireEvent.change(editor.getByLabelText("上期（单）"), { target: { value: "0" } });
-    fireEvent.click(editor.getByRole("button", { name: "添加指标" }));
-    fireEvent.change(editor.getByRole("combobox", { name: "指标 2" }), { target: { value: "custom" } });
-    fireEvent.change(editor.getByLabelText("指标名称"), { target: { value: "营业时长" } });
-    fireEvent.change(editor.getByLabelText("单位"), { target: { value: "小时" } });
-    fireEvent.change(editor.getByLabelText("本期（小时）"), { target: { value: "2.5" } });
-    fireEvent.click(editor.getByLabelText("商家估算"));
-    const save = editor.getByLabelText("发送时保存到本店");
-    expect(save).not.toBeChecked();
-    fireEvent.click(save);
-    fireEvent.click(editor.getByRole("button", { name: "附到本轮问题" }));
-    expect(post).not.toHaveBeenCalled();
+    await screen.findByText(answer);
+    const input = screen.getByRole("textbox", { name: "想分析的经营问题" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.change(input, { target: { value: message } });
     fireEvent.click(screen.getByRole("button", { name: "发送经营问题" }));
     await screen.findByText("未受理");
-    const payload = JSON.parse(String(post.mock.calls[0][1]?.body));
-    expect(payload.supplement).toEqual({ scope: "午市", saveToShop: true, estimated: true,
-      metrics: [{ metric: "orders", previous: 0 }, { label: "营业时长", unit: "小时", current: 2.5 }] });
-    expect(screen.queryByText(/已保存到本店/)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /午市 · 2 项补录/ }));
-    expect(screen.getByLabelText("本期（小时）")).toHaveValue(2.5);
-    expect(screen.getByLabelText("上期（单）")).toHaveValue(0);
-    expect(screen.getByLabelText("本期（单）")).toHaveValue(null);
     expect(post).toHaveBeenCalledOnce();
+    expect(String(post.mock.calls[0][0])).toContain("/diagnosis/chat/runs");
+    expect(JSON.parse(String(post.mock.calls[0][1]?.body))).toEqual({
+      message, sessionId, period: "week", asOf, evidenceScope: "store",
+    });
+    expect(screen.getByRole("textbox", { name: "想分析的经营问题" })).toHaveValue(message);
   },
 );
 
-it("会话开关之外还须手填本轮长期授权原话，发送前可以移除或改为仅本轮补录",
+it("开启会话整理后仍须手填授权原话，重试时可以单独撤回",
   /** 已开启自动整理也不默认选中原问题，只有明确填写的内容才能送达会话受理接口。 */
   async (): Promise<void> => {
     const server = fetch, sessionId = crypto.randomUUID();
@@ -266,15 +253,9 @@ it("会话开关之外还须手填本轮长期授权原话，发送前可以移�
       sessionId, captureText: "东门施工", message: "帮我查看客流\n东门施工", evidenceScope: "store",
     });
     expect(screen.getByRole("button", { name: /授权长期保存 · 东门施工/ })).toBeVisible();
-    fireEvent.click(await screen.findByRole("button", { name: "添加资料" }));
-    fireEvent.click(screen.getByRole("button", { name: "补录经营数据" }));
-    fireEvent.change(screen.getByLabelText("统计范围"), { target: { value: "全天" } });
-    fireEvent.change(screen.getByRole("combobox", { name: "指标 1" }), { target: { value: "visitors" } });
-    fireEvent.change(screen.getByLabelText("本期（人）"), { target: { value: "6" } });
-    fireEvent.click(screen.getByRole("button", { name: "附到本轮问题" }));
-    expect(screen.queryByRole("button", { name: /授权自动整理|授权长期保存/ })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "移除补录" }));
+    fireEvent.click(screen.getByRole("button", { name: "移除本轮整理授权" }));
     expect(screen.queryByRole("button", { name: /授权长期保存/ })).toBeNull();
+    expect(screen.getByRole("textbox", { name: "想分析的经营问题" })).toHaveValue("帮我查看客流");
     fireEvent.click(await screen.findByRole("button", { name: "添加资料" }));
     fireEvent.click(screen.getByRole("button", { name: "授权自动整理" }));
     expect(await screen.findByLabelText("本轮授权原话")).toHaveValue("");
@@ -294,6 +275,8 @@ it.each([true, false])("从加号打开资料空间并取消，保留问题和�
     const input = await screen.findByRole("textbox", { name: "想分析的经营问题" });
     fireEvent.change(input, { target: { value: "昨天实收多少？" } });
     fireEvent.click(screen.getByRole("button", { name: "添加资料" }));
+    expect(screen.queryByRole("button", { name: /补录经营数据|资料使用说明/ })).toBeNull();
+    expect(screen.queryByText("本轮资料范围")).toBeNull();
     expect(Boolean(screen.queryByRole("button", { name: "从设备上传文件" }))).toBe(!compact);
     fireEvent.click(screen.getByRole("button", { name: compact ? "文件" : "添加资料空间文件" }));
     const panel = within(await screen.findByRole("dialog", { name: compact ? "添加文件" : "从资料空间添加" }));
