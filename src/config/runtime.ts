@@ -99,6 +99,17 @@ export const plazaConfigFileSchema = z
         a2Generation: generationSchema.optional(),
         /** A2 剪辑意图模型；未填写时沿用 A1。 */
         a2Edit: modelConfigSchema.default({}),
+        /** 店长模型与每店资源上限。未启用的门店不会发起模型调用。 */
+        a5: z.strictObject({
+          model: z.string().trim().min(1).max(100).optional(),
+          timeoutMs: z.number().int().min(1000).max(60000).optional(),
+          maxSteps: z.number().int().min(2).max(8).optional(),
+          maxTurns: z.number().int().min(1).max(80).optional(),
+          maxMinutes: z.number().int().min(1).max(60).optional(),
+          maxConcurrent: z.number().int().min(1).max(16).optional(),
+          dailyTurns: z.number().int().min(1).max(50000).optional(),
+          voiceEnabled: z.boolean().optional(),
+        }).default({}),
         /** B1 经营诊断模型；未填写时沿用 A1。 */
         b1: modelConfigSchema.default({}),
         /** A1 图文生成与资料识别共用的视觉模型。 */
@@ -110,7 +121,7 @@ export const plazaConfigFileSchema = z
         }).default({}),
       })
       .strict()
-      .default({ a1: {}, a2Edit: {}, b1: {}, b1Vision: {}, b2: {} }),
+      .default({ a1: {}, a2Edit: {}, a5: {}, b1: {}, b1Vision: {}, b2: {} }),
     b1: z
       .object({
         /** 显式配置时部署独立执行服务。 */
@@ -289,6 +300,18 @@ export function getServerRuntimeConfig() {
     ai: {
       alibabaApiKey,
       a1: { apiKey: alibabaApiKey, baseUrl: a1Base, model: a1Model, timeoutMs: a1TimeoutMs },
+      a5: {
+        baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        apiKey: env("A5_API_KEY") ?? alibabaApiKey,
+        model: file.ai.a5.model ?? "qwen-plus",
+        timeoutMs: file.ai.a5.timeoutMs ?? 25000,
+        maxSteps: file.ai.a5.maxSteps ?? 5,
+        maxTurns: file.ai.a5.maxTurns ?? 24,
+        maxMinutes: file.ai.a5.maxMinutes ?? 12,
+        maxConcurrent: file.ai.a5.maxConcurrent ?? 4,
+        dailyTurns: file.ai.a5.dailyTurns ?? 500,
+        voiceEnabled: file.ai.a5.voiceEnabled ?? true,
+      },
       a2Edit: { baseUrl: a2Base, model: a2Model },
       a2Generation: file.ai.a2Generation && {
         ...file.ai.a2Generation,

@@ -4,6 +4,7 @@ import {
   Clapperboard,
   FileVideo2,
   Gift,
+  Headset,
   LayoutPanelTop,
   MessageCircleMore,
   MessageSquareText,
@@ -22,6 +23,8 @@ export const AGENT_ICONS: Record<AgentManifest["iconKey"], LucideIcon> = {
   [AGENT_ICON_KEY.MEMBER]: Gift,
   /** 互动任务 Agent。 */
   [AGENT_ICON_KEY.TASK]: Target,
+  /** 碰卡 AI 店长。 */
+  [AGENT_ICON_KEY.MANAGER]: Headset,
   /** 经营诊断 Agent。 */
   [AGENT_ICON_KEY.DIAGNOSIS]: BarChart3,
   /** 评价回复 Agent。 */

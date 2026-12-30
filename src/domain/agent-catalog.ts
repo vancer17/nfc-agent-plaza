@@ -96,6 +96,8 @@ export const AGENT_ICON_KEY = {
   MEMBER: "member",
   /** 任务与选择。 */
   TASK: "task",
+  /** 虚拟店长与语音接待。 */
+  MANAGER: "manager",
   /** 诊断与分析。 */
   DIAGNOSIS: "diagnosis",
   /** 回复与口碑。 */
@@ -221,6 +223,22 @@ export const AGENT_CATALOG: AgentManifest[] = z
       iconKey: AGENT_ICON_KEY.TASK,
       ctaLabel: "后续接入",
       disabledReason: "任务题库与回传链路尚未接入。",
+    },
+    {
+      id: "a5",
+      slug: "tap-manager",
+      name: "A5 碰卡 AI 店长",
+      summary: "让虚拟店长小禾接待顾客、解答咨询、推荐项目",
+      description: "经营者确认门店公开资料后，顾客碰卡即可通过语音或文字咨询小禾，按需整理本次意向。",
+      category: AGENT_CATEGORY.EXPERIENCE,
+      status: AGENT_STATUS.AVAILABLE,
+      version: "v0.1",
+      dataAnchors: [AGENT_DATA_ANCHOR.NFC_TAP, AGENT_DATA_ANCHOR.CONTENT_ASSET],
+      capabilities: ["语音接待", "门店问答", "项目对比", "意向整理"],
+      policyNotes: ["只采用本店公开资料", "不代客下单或预约"],
+      iconKey: AGENT_ICON_KEY.MANAGER,
+      entryHref: SHOP_APPLICATIONS.a5.workspace,
+      ctaLabel: "打开应用",
     },
     {
       id: "b1",
