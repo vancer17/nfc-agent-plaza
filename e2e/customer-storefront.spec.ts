@@ -533,3 +533,40 @@ test("商家体验拒绝串店卡号和未开放服务，广场评价与手机�
   await page.getByRole("navigation", { name: "工作台导航" }).getByRole("link", { name: "到店评价" }).click();
   await expect(page).toHaveURL("/agents/experience-assistant?from=workspace");
 });
+
+test("顾客无需点位即可选店，只有实体链接才记录对应点位",
+  /** 用全新的匿名浏览器验证列表、线上入口和实体入口的访问归属。 */
+  async ({ browser, request, baseURL }): Promise<void> => {
+    const first = await newStore(request);
+    const second = await newStore(request, ["a3"]);
+    const card = first.cards[0].cardId;
+    const customer = await browser.newContext({ baseURL, viewport: { width: 390, height: 844 } });
+    try {
+      const page = await customer.newPage();
+      const visits = watchVisits(page);
+      // 历史表单参数不再影响选店，也不能把直接访问变成实体点位访问。
+      await page.goto("/customer?point=" + card);
+      await expect(page.getByRole("heading", { name: "选择门店" })).toBeVisible();
+      await expect(page.locator("input, form")).toHaveCount(0);
+      await expect(page.locator("body")).not.toContainText(/点位码|扫码|NFC/);
+      await expect(page.getByRole("link").filter({ hasText: first.merchant.name })).toHaveAttribute("href", home(first.merchant.id));
+      const destination = page.getByRole("link").filter({ hasText: second.merchant.name });
+      await expect(destination).toContainText(second.merchant.address);
+      for (const width of [320, 390, 1440]) await noOverflow(page, width);
+      expect(visits).toHaveLength(0);
+
+      await destination.click();
+      await expect(page).toHaveURL(/** 只选择门店，不附加实体点位。 */ url => url.pathname === home(second.merchant.id));
+      await expect(page.getByRole("heading", { name: second.merchant.name, exact: true })).toBeVisible();
+      await expect.poll(/** 等待线上入口提交访问。 */ () => visits.length).toBe(1);
+      expect(visits[0].card).not.toBe(card);
+      expect(visits[0].card).not.toBe(second.cards[0].cardId);
+
+      await page.goto("/t/" + card);
+      await expect(page.getByRole("heading", { name: first.merchant.name, exact: true })).toBeVisible();
+      await expect.poll(/** 切换到原实体卡后，使用其真实来源。 */ () => visits.at(-1)?.card).toBe(card);
+    } finally {
+      await customer.close();
+    }
+  },
+);
