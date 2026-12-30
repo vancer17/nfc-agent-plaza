@@ -1234,3 +1234,70 @@ test("评价回复角标只计待审核草稿，详情采用后反馈入口与�
     await record.getByRole("link", { name: "查看回复" }).click();
     await expect(page.getByRole("region", { name: "回复记录" })).toContainText(selected);
   });
+
+test("碰卡 AI 店长的商家预览、发布、独立顾客入口和停用",
+  /** 使用自定义业态验证真实门店授权和点位。直接选项目无需调用外部模型。 */
+  async ({ page, browser, baseURL }): Promise<void> => {
+    test.setTimeout(75_000);
+    const created = await page.request.post("/api/merchant/shops", { data: { name: "向日工坊", category: "other" } });
+    expect(created.status()).toBe(201);
+    const { shop: draft }: { shop: ShopConfig } = await created.json();
+    const id = draft.merchant.id;
+    test.info().annotations.push({ type: "createdShop", description: id });
+    const shop = await saveStore(page, { ...draft, status: "active", items: [
+      { id: "workshop", merchantId: id, name: "版画体验", type: "custom", typeLabel: "课程", description: "内部打标信息" },
+    ] });
+    let visits = 0;
+    page.on("request", /** 预览期间禁止产生真实访问。 */ request => {
+      if (request.method() === "POST" && request.url().includes("/api/shop-visits/")) visits++;
+    });
+    await page.goto("/agents/tap-manager?shop=" + id);
+    await page.getByLabel("经营内容").fill("手工版画与作品展览");
+    await page.getByRole("button", { name: "项目与价格" }).click();
+    await page.getByRole("button", { name: "编辑说明与价格 · 版画体验" }).click();
+    const drawer = page.getByRole("dialog", { name: "版画体验" });
+    await drawer.getByLabel("报价方式").selectOption("fixed");
+    await drawer.getByLabel("金额（元）").fill("39.50");
+    await drawer.getByLabel("计价单位").fill("人");
+    await drawer.getByRole("button", { name: "加入接待草稿" }).click();
+    await page.getByRole("button", { name: "点位指引" }).click();
+    await page.getByLabel("选择点位").selectOption(shop.cards[0].pointId);
+    await page.getByLabel(/专属说明/).fill("按指示牌左转");
+    await page.getByRole("button", { name: "预览接待" }).click();
+    const preview = page.getByRole("dialog", { name: "预览小禾接待" });
+    await preview.getByRole("button", { name: "打字聊" }).click();
+    await preview.getByRole("button", { name: "门店资料" }).click();
+    await expect(preview).toContainText("按指示牌左转");
+    await expect(preview).not.toContainText("内部打标信息");
+    await preview.getByRole("button", { name: "关闭面板" }).click();
+    await preview.getByRole("button", { name: "关闭预览" }).click();
+    expect(visits).toBe(0);
+    await page.getByRole("button", { name: "发布并开通" }).click();
+    await expect(page.getByText("接待中", { exact: true })).toBeVisible();
+    const guest = await browser.newContext({ baseURL, viewport: { width: 390, height: 844 } });
+    try {
+      const customer = await guest.newPage();
+      await customer.goto("/t/" + shop.cards[0].cardId);
+      await customer.getByRole("link", { name: "和小禾聊聊" }).click();
+      await expect(customer.getByRole("navigation", { name: "工作台导航" })).toHaveCount(0);
+      await customer.getByRole("button", { name: "打字聊" }).click();
+      await customer.getByRole("button", { name: "门店资料" }).click();
+      const sheet = customer.getByRole("dialog", { name: "门店资料" });
+      await expect(sheet).toContainText("按指示牌左转");
+      await sheet.getByRole("button", { name: "添加版画体验" }).click();
+      await sheet.getByRole("button", { name: "已选 1 项" }).click();
+      await expect(customer.getByRole("dialog", { name: "我的选择" })).toContainText("预计 39.5 元");
+      await customer.goto("/s/" + id + "/manager");
+      await customer.getByRole("button", { name: "打字聊" }).click();
+      await customer.getByRole("button", { name: "门店资料" }).click();
+      await expect(sheet).toContainText("手工版画与作品展览");
+      await expect(sheet).not.toContainText("按指示牌左转");
+      await page.getByRole("button", { name: "停用接待" }).click();
+      await page.getByRole("button", { name: "确认停用" }).click();
+      await expect(page.getByText("已停用接待，草稿保留。")).toBeVisible();
+      await customer.reload();
+      await expect(customer.getByRole("heading", { name: "这项服务暂未开放" })).toBeVisible();
+    } finally {
+      await guest.close();
+    }
+  });

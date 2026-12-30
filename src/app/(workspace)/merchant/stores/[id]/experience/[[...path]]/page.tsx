@@ -6,6 +6,7 @@ import { ArrowLeft } from "lucide-react";
 import { TapRecorder } from "@/components/a1/tap-recorder";
 import { ExperienceFlow } from "@/components/a1/experience-flow";
 import { VideoStudio } from "@/components/a2/video-studio";
+import { XiaoheCall } from "@/components/a5/call/xiaohe-call";
 import { MemberFlow } from "@/components/a3/member-flow";
 import { AgentExperienceLayout } from "@/components/agent-experience/agent-experience-layout";
 import { ReviewSetupHint } from "@/components/agent-experience/review-setup-hint";
@@ -103,7 +104,10 @@ export default async function MerchantExperience({ params, searchParams }: Props
         content = <VideoStudio surface="tap" cardId={code} merchantName={name} merchantId={id}
           basePath={basePath} initialJobId={source.job} />;
       } else if (app === "a5") {
-        content = <Link className="b-button-secondary" href={workspaceAppHref("a5", id)}>管理小禾接待资料</Link>;
+        content = <div className="h-[max(32rem,calc(100dvh-19rem))] min-w-0 overflow-hidden rounded-2xl">
+          <XiaoheCall key={code} entry={{ cardId: code }} shopName={name}
+            pointLabel={card.pointType === "online" ? undefined : card.pointLabel} backHref={basePath} />
+        </div>;
       } else {
         content = <MemberFlow surface="workspace" cardId={code} shopId={id} shopName={name}
           pointLabel={card.pointLabel} hidePoint={card.pointType === "online"} homeHref={workspaceAppHref("a3", id)} />;

@@ -1,7 +1,7 @@
 /** 顾客门店主页与草稿预览。服务入口按来源派生，项目仅投影供顾客浏览的资料。 */
 import type { ReactElement } from "react";
 import Link from "next/link";
-import { Clapperboard, CreditCard, ChevronRight, Clock3, MessageSquareText, ScanLine } from "lucide-react";
+import { Clapperboard, CreditCard, ChevronRight, Clock3, Headset, MessageSquareText, ScanLine } from "lucide-react";
 import { isShopAppOpen, SHOP_APPLICATIONS, type ShopApp, type ShopConfig } from "@/domain/shops";
 import { StorefrontAlbumSection, StorefrontCatalog } from "./storefront-sections";
 import { StorefrontHero } from "./storefront-hero";
@@ -30,6 +30,8 @@ const services = [
   { app: "a2", label: "AI 帮我出片", Icon: Clapperboard },
   /** 会员登记。 */
   { app: "a3", label: "加入本店会员", Icon: CreditCard },
+  /** 门店 AI 店长接待。 */
+  { app: "a5", label: "和小禾聊聊", Icon: Headset },
 ] as const;
 
 /** 先按门店可见性拆分照片，再生成与实际栏目一致的锚点和内容。 */

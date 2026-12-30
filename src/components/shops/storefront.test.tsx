@@ -67,7 +67,15 @@ it("服务地址按来源生成，商家体验优先使用指定路径，后台�
   const serviceHrefs = { a1: path + "/review", a2: path + "/video", a3: path + "/member", a5: path + "/manager" };
   rerender(<Storefront shop={shop} card={card} basePath={path} serviceHrefs={serviceHrefs} />);
   expect(hrefs()).toEqual([serviceHrefs.a1, serviceHrefs.a2, serviceHrefs.a3]);
-  rerender(<Storefront shop={shop} card={card} serviceHrefs={serviceHrefs} preview />);
+  const withManager: ShopConfig = { ...shop, enabledApps: [...shop.enabledApps, "a5"] };
+  rerender(<Storefront shop={withManager} card={card} serviceHrefs={serviceHrefs} />);
+  expect(hrefs()).toEqual(Object.values(serviceHrefs));
+  rerender(<Storefront shop={withManager} card={card} />);
+  expect(screen.getByRole("link", { name: "和小禾聊聊" })).toHaveAttribute("href", "/t/ABCDEF/manager");
+  rerender(<Storefront shop={withManager} card={card} basePath="/s/store" />);
+  expect(screen.getByRole("link", { name: "和小禾聊聊" })).toHaveAttribute("href", "/s/store/manager");
+  rerender(<Storefront shop={withManager} card={card} serviceHrefs={serviceHrefs} preview />);
+  expect(button("和小禾聊聊")).toBeDisabled();
   expect(screen.queryByRole("link")).not.toBeInTheDocument();
   expect(button("AI 帮我出片")).toBeDisabled();
 });

@@ -228,7 +228,7 @@ export const AGENT_CATALOG: AgentManifest[] = z
       id: "a5",
       slug: "tap-manager",
       name: "A5 碰卡 AI 店长",
-      summary: "让虚拟店长小禾接待顾客，介绍门店、解答问题、比较项目",
+      summary: "让虚拟店长小禾接待顾客、解答咨询、推荐项目",
       description: "经营者确认门店公开资料后，顾客碰卡即可通过语音或文字咨询小禾，按需整理本次意向。",
       category: AGENT_CATEGORY.EXPERIENCE,
       status: AGENT_STATUS.AVAILABLE,
