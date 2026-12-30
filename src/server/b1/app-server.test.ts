@@ -715,12 +715,13 @@ it.skipIf(!binary)("持久线程跨进程恢复历史和工具，拒绝原生命
         request.setEncoding("utf8");
         for await (const chunk of request) body += chunk;
         packets.push(body);
-        // 第三包回报超过原生阈值的用量，下一轮先触发无工具的压缩请求。
+        // 第八包由升级前的只读线程在恢复计算权限后发出。
         if (packets.length === 8) {
-        respond(response, true, "exec_command", { cmd: "python3 -I -c 'print(67*91)'" }, "", "verify");
-        return;
-      }
-      const denied = packets.length === 7;
+          respond(response, true, "exec_command", { cmd: "python3 -I -c 'print(67*91)'" }, "", "verify");
+          return;
+        }
+        // 第三包回报超过原生阈值的用量，下一轮先触发无工具的压缩请求。
+        const denied = packets.length === 7;
         respond(response, packets.length === 1 || denied, denied ? "exec_command" : "get_records", {},
           packets.length === 4 ? "压缩后的约定725" : "本期预约17笔。", "c", "complete", undefined, packets.length === 3 ? 46900 : 10);
       },
