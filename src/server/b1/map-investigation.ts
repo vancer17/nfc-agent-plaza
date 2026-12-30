@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { B1MapPoint, B1MapRequest, B1MapResult } from "@/domain/b1/map-investigation";
 import { wgs84ToGcj02 } from "../../../third-party/site-selection/geo";
 import { createDomesticProvider } from "./maps/domestic";
+import { baiduMapProvider } from "./maps/baidu";
 import { getServerRuntimeConfig } from "@/config/runtime";
 import { openStreetMapProvider } from "./maps/openstreetmap";
 import { reconcilePlaces } from "./maps/merge";
@@ -37,6 +38,8 @@ export const mapRequestSchema = z
 export function configuredProviders(): MapProvider[] {
   const providers: MapProvider[] = [];
   const maps = getServerRuntimeConfig().maps;
+  // 选定百度后不将同一门店的位置并发或自动转交其他平台。
+  if (maps.baiduServerAk) return [baiduMapProvider(maps.baiduServerAk)];
   const amap = maps.amapKey;
   const qq = maps.tencentKey;
   if (amap) providers.push(createDomesticProvider("amap", amap));

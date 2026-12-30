@@ -1,4 +1,9 @@
 /** 门店周边调查的输入、地图要素和来源。返回要素统一为 GCJ-02 坐标。 */
+
+/** 百度地点引用、步行路线和商户地图链接共用的来源标识。 */
+export const baiduMapSource = "百度地图";
+
+/** 单次定位、概览或定向检索使用的地点条件。 */
 export interface B1MapRequest {
   address?: string;
   shopName?: string;

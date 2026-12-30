@@ -4,7 +4,7 @@
 import {useState} from "react";
 import {MessageSquare,Camera,ChevronRight,ExternalLink,Footprints,MapPin} from "lucide-react";
 import type {FieldEvidence} from "@/domain/b1/history";
-import type {B1MapResult} from "@/domain/b1/map-investigation";
+import {baiduMapSource,type B1MapResult,type B1MapRoute} from "@/domain/b1/map-investigation";
 import type {FieldPhotoEvidence} from "@/domain/b1/field-photo";
 import {ReviewEvidenceView} from "./review-evidence";
 import styles from "./field.module.css";
@@ -12,8 +12,26 @@ import styles from "./field.module.css";
 const distance=(n:number)=>n>=1000?(n/1000).toFixed(1)+" 公里":Math.round(n)+" 米";
 const stamp=(value:string)=>new Date(value).toLocaleString("zh-CN",{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit",timeZone:"Asia/Shanghai"});
 type Point={lng:number;lat:number;name:string};
-function mapLink(p:Point){
+/** 百度调起链接直接声明证据使用的坐标系，无需传递应用密钥。 */
+function baiduLink(action:"marker"|"direction",params:Record<string,string>):string{
+  return "https://api.map.baidu.com/"+action+"?"+new URLSearchParams({
+    ...params,coord_type:"gcj02",output:"html",src:"webapp.nfc.agentplaza",
+  });
+}
+/** 点位与路线均使用实际来源的地图，历史记录沿用原有跳转方式。 */
+function mapLink(p:Point,baidu:boolean):string{
+  if(baidu)return baiduLink("marker",{location:p.lat+","+p.lng,title:p.name,content:"经营诊断 · 地图位置"});
   return "https://uri.amap.com/marker?"+new URLSearchParams({position:p.lng+","+p.lat,name:p.name,coordinate:"gaode"});
+}
+/** 以回执中的真实起终点打开步行导航，避免按同名地点重新定位。 */
+function walkLink({origin,destination,source}:B1MapRoute):string{
+  if(source===baiduMapSource)return baiduLink("direction",{
+    origin:origin.lat+","+origin.lng,destination:destination.lat+","+destination.lng,mode:"walking",
+  });
+  return "https://uri.amap.com/navigation?"+new URLSearchParams({
+    from:[origin.lng,origin.lat,origin.name].join(","),to:[destination.lng,destination.lat,destination.name].join(","),
+    mode:"walk",coordinate:"gaode",
+  });
 }
 function MapView({item}:{item:B1MapResult}){
   const [index,setIndex]=useState<number|null>(null);
@@ -32,7 +50,8 @@ function MapView({item}:{item:B1MapResult}){
   const xy=(x:number,y:number):[number,number]=>[160+(x-(east+west)/2)*scale*cos,96-(y-(north+south)/2)*scale];
   const point=(p:Point)=>xy(p.lng,p.lat);
   const current=selected??center;
-  const embedded=route&&!selected?"https://www.amap.com/ssr/embed/dir?"+new URLSearchParams({
+  const baidu=item.source===baiduMapSource;
+  const embedded=baidu?undefined:route&&!selected?"https://www.amap.com/ssr/embed/dir?"+new URLSearchParams({
     from:[route.origin.lng,route.origin.lat,route.origin.name].join(","),to:[route.destination.lng,route.destination.lat,route.destination.name].join(","),type:"walk",platform:"pc",
   }):current?"https://www.amap.com/ssr/embed/place?"+new URLSearchParams({lng:String(current.lng),lat:String(current.lat),name:current.name,platform:"pc"}):undefined;
   return <div className={styles.fact}>
@@ -51,14 +70,14 @@ function MapView({item}:{item:B1MapResult}){
     </figure>}
     {embedded&&<div className={styles.baseWrap}><button type="button" className={styles.sourceLink} aria-expanded={basemap} onClick={()=>setBasemap(!basemap)}>{basemap?"收起高德道路地图":"展开高德道路地图"}</button>
       {basemap&&<iframe loading="lazy" referrerPolicy="no-referrer" title="高德道路底图" src={embedded}/>}</div>}
-    {current&&<a className={styles.sourceLink} href={mapLink(current)} target="_blank" rel="noreferrer">在高德地图查看{selected?selected.name:"门店位置"}<ExternalLink size={12}/></a>}
+    {current&&<a className={styles.sourceLink} href={mapLink(current,baidu)} target="_blank" rel="noreferrer">在{baidu?baiduMapSource:"高德地图"}查看{selected?selected.name:"门店位置"}<ExternalLink size={12}/></a>}
     {selected&&<dl className={styles.trace}>
       {selected.address&&<><dt>地址</dt><dd>{selected.address}{selected.floor&&" · "+selected.floor}</dd></>}
       <dt>点位来源</dt><dd>{selected.references.length?selected.references.map(ref=>ref.source+" · "+ref.id).join("；"):selected.source}</dd>
     </dl>}
     {route&&<div className={styles.route}><Footprints size={16}/><div><strong>{route.origin.name} → {route.destination.name}</strong>
       <p>{distance(route.distanceMeters)} · 约 {Math.max(1,Math.round(route.durationSeconds/60))} 分钟 · {route.source}</p>
-      <a className={styles.sourceLink} href={"https://uri.amap.com/navigation?"+new URLSearchParams({from:[route.origin.lng,route.origin.lat,route.origin.name].join(","),to:[route.destination.lng,route.destination.lat,route.destination.name].join(","),mode:"walk",coordinate:"gaode"})} target="_blank" rel="noreferrer">在高德查看走法<ExternalLink size={12}/></a></div></div>}
+      <a className={styles.sourceLink} href={walkLink(route)} target="_blank" rel="noreferrer">在{route.source===baiduMapSource?baiduMapSource:"高德"}查看走法<ExternalLink size={12}/></a></div></div>}
     {item.locationIssue?.address&&<dl className={styles.trace}><dt>本次查询地址</dt><dd>{item.locationIssue.address}</dd>{item.locationIssue.scope&&<><dt>城市范围</dt><dd>{item.locationIssue.scope}</dd></>}</dl>}
     {item.matchedStore&&<dl className={styles.trace}><dt>匹配到的本店</dt><dd>{item.matchedStore.name}</dd><dt>点位来源</dt><dd>{item.matchedStore.references.map(r=>r.source+" · "+r.id).join("，")}</dd></dl>}
     {item.details?.map(d=><section key={d.reference.source+":"+d.reference.id} className={styles.route}><div><strong>{d.name}</strong><p>{[d.category,d.address,d.rating!=null?"评分 "+d.rating:"",d.averagePrice!=null?"人均 "+d.averagePrice+" 元":"",d.openingHours].filter(Boolean).join(" · ")}</p><small>{d.reference.source} · {d.reference.id}</small>{d.limitations.map(n=><p key={n} className={styles.note}>{n}</p>)}</div></section>)}
