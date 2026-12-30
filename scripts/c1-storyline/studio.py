@@ -34,6 +34,7 @@ from open_storyline.storage.agent_memory import ArtifactStore
 from open_storyline.utils.media_handler import scan_media_dir
 from open_storyline.utils.prompts import get_prompt
 from open_storyline.utils.register import NODE_REGISTRY
+from revisions import RevisionNode, StudioStore
 
 # 每次执行均使用进程隔离的媒体目录、MCP 套接字、会话与工作副本。
 SESSION = "draft"
@@ -138,7 +139,7 @@ class StudioRender(RenderVideoNode):
 
 # 明确列出允许模型使用的本地能力，禁止动态扫描第三方包和通用历史文件访问。
 NODES = (StudioMedia, SplitShotsNode, UnderstandClipsNode, FilterClipsNode,
-         GroupClipsNode, GenerateScriptNode, StudioPlan, StudioRender)
+         GroupClipsNode, GenerateScriptNode, StudioPlan, RevisionNode, StudioRender)
 
 
 async def server_for(cfg: Settings) -> FastMCP:
@@ -208,11 +209,23 @@ async def restricted(request: MCPToolCallRequest, handler: Any) -> Any:
         raise ValueError("不支持的工具参数")
     validate_keys(request.args)
     args = schema.model_validate(request.args).model_dump(exclude_unset=True)
+    store: StudioStore = request.runtime.store
+    if node is RevisionNode:
+        args.update(basis=store.current_tracks(), historyShots=store.shots)
+    if node is StudioRender:
+        plan = store.current_tracks()
+        if not plan:
+            raise ValueError("请先调用 plan_timeline_pro 或 revise_timeline 安排本次镜头，再渲染。")
+        for upstream in ("generate_script", "group_clips"):
+            changed = store.get_latest_meta(session_id=SESSION, node_id=upstream)
+            if changed and changed.created_at > store.plan_time():
+                raise ValueError("文案或选镜已改变，但时间线尚未更新。请重建时间线后渲染。")
+        args = {**store.snapshot.get("style", {}), **args}
     print(request.name, file=sys.__stdout__, flush=True)
     return await handler(request.override(args=args))
 
 
-def messages_for(job: Data, cfg: Settings, sources: Sources) -> list[BaseMessage]:
+def messages_for(job: Data, cfg: Settings, sources: Sources, store: StudioStore) -> list[BaseMessage]:
     """沿用官方剪辑指令和默认工作流，补充商户已授权的输入、预览和输出边界。"""
     status = {**scan_media_dir(cfg.project.media_dir), "Number of media carried in this message sent by the user": len(sources)}
     messages: list[BaseMessage] = [
@@ -222,14 +235,25 @@ def messages_for(job: Data, cfg: Settings, sources: Sources) -> list[BaseMessage
             "这是商户自助创作工作台。用户发起剪辑即授权直接制作一份可预览的独立草稿，"
             "已确认默认工作流，无需另行确认计划。素材只限本次提供的文件，可用工具以实际列表为准。"
             "保留已有原声，除非明确要求静音。无声原片保持无声。不添加外部素材、音乐、配音，不杜撰门店经营信息。"
+            "在本轮返回之前完成实际处理，调用技能只会加载说明，不会产生视频。"
+            "指定时长、修改现有稿或引用历史镜头时，可用 revise_timeline 直接更新轨道，再调用 render_video。"
+            "更改现有稿时以续改基础版为准，必须先 load_media。"
+            "历史镜头依次为镜头编号、素材别名、原片起止毫秒、在作品中的播放时长毫秒。"
+            "字幕依次为文字、开始毫秒、结束毫秒。"
             "只向商户简短说明结果，不要输出文件路径、链接或工具名。"
         )),
     ]
     for item in (job.get("history") or [])[-10:]:
         messages.extend([HumanMessage(content=item["prompt"]), AIMessage(content=item["reply"])])
     names = {key: value["name"] for key, value in sources.items()}
+    selected = [store.aliases[key] for key in job.get("selectedAssetIds") or []]
+    part = json.loads(job["reference"]) if job.get("reference") else None
+    if part and "assetId" in part:
+        part["source"] = store.aliases[part.pop("assetId")]
     messages.append(HumanMessage(content=json.dumps({
-        "素材名称": names, "引用": job.get("reference"), "本次要求": job["prompt"],
+        "素材名称": names, "本次指定素材（顺序有效）": [{name: names[name]} for name in selected],
+        "续改基础版": job.get("baseVersion"), "旧稿": store.context,
+        "引用": part, "本次要求": job["prompt"],
     }, ensure_ascii=False)))
     return messages
 
@@ -268,16 +292,29 @@ def delivery(render: Data, reply: str, sources: Sources) -> tuple[Data, Data | N
 
 async def create(cfg: Settings, job: Data, sources: Sources) -> tuple[Data, Data | None, Path | None]:
     """运行单轮原生 Agent。服务端取消或关闭任务时由父进程终止整个独立进程组。"""
-    store = ArtifactStore(cfg.project.outputs_dir, session_id=SESSION)
+    store = StudioStore(cfg.project.outputs_dir, SESSION, job, sources)
     hooks = [restricted, ToolInterceptor.inject_media_content_before, ToolInterceptor.save_media_content_after]
     async with private_server(cfg):
         agent, manager = await build_agent(cfg, SESSION, store, hooks, httpx_client_factory=client)
         context = ClientContext(cfg=cfg, session_id=SESSION, media_dir=cfg.project.media_dir,
                                 bgm_dir=cfg.project.bgm_dir, outputs_dir=cfg.project.outputs_dir,
                                 node_manager=manager, chat_model_key=cfg.llm.model, vlm_model_key=cfg.vlm.model)
-        result = await agent.ainvoke({"messages": messages_for(job, cfg, sources)}, context=context,
+        result = await agent.ainvoke({"messages": messages_for(job, cfg, sources, store)}, context=context,
                                      config={"recursion_limit": 46})
+        render = latest(store, "render_video")
+        tools_ran = any(getattr(msg, "tool_calls", None) for msg in result["messages"])
+        if not render and tools_ran:
+            # 上游有时在加载剪辑技能或描述计划后结束。当且仅当没有实际交付时续接一次原流程。
+            reminder = SystemMessage(content=(
+                "本轮已返回，渲染节点尚未产出视频，也没有后台任务。若用户要求制作，"
+                "请沿用已有节点产物继续执行并实际调用 render_video。若必须追问，请只提出具体问题。"
+            ))
+            result = await agent.ainvoke({"messages": [*result["messages"], reminder]},
+                                         context=context, config={"recursion_limit": 32})
+            render = latest(store, "render_video")
+            if not render:
+                return {"reply": "这次没能生成新视频。可以换个说法，或指出具体想改的片段再试。"}, None, None
         final = result["messages"][-1]
         reply = final.content if isinstance(final, AIMessage) and isinstance(final.content, str) else ""
         reply = re.sub(r"\S*[/\\]\S*\.mp4", "", reply)[:1800].strip()
-        return delivery(latest(store, "render_video"), reply, sources)
+        return delivery(render, reply, sources)

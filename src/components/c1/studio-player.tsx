@@ -2,11 +2,11 @@
 import Image from "next/image";
 import { useEffect, useRef, useState, type ChangeEvent, type ReactElement, type ReactNode } from "react";
 import {
-  ChevronDown, ChevronUp, Download, GalleryHorizontalEnd, Maximize, Minimize, Pause, Play, SkipBack,
+  ChevronDown, ChevronUp, Download, GalleryHorizontalEnd, Maximize, MessageSquarePlus, Minimize, Pause, Play, SkipBack,
   SkipForward, Type, Volume2, VolumeX,
 } from "lucide-react";
 import type { A2Asset } from "@/domain/a2/model";
-import type { StudioVersion } from "@/domain/c1/studio";
+import type { StudioReference, StudioVersion } from "@/domain/c1/studio";
 import { aspect, clock, durationMs } from "./studio-view";
 import s from "./creative-studio.module.css";
 
@@ -58,10 +58,12 @@ interface PlayerProps {
   zoomed: boolean;
   header: ReactNode;
   zoom: () => void;
+  reference?: StudioReference;
+  quote: (item: StudioReference) => void;
 }
 
 /** 单击播放或暂停，可通过时间尺、键盘和相邻镜头按钮定位。 */
-export function StudioPlayer({media, header, zoomed, zoom}: PlayerProps): ReactElement {
+export function StudioPlayer({media, header, zoomed, zoom, reference, quote}: PlayerProps): ReactElement {
   const video = useRef<HTMLVideoElement>(null);
   const [time, setTime] = useState(0);
   const [playing, setPlaying] = useState(false);
@@ -101,6 +103,14 @@ export function StudioPlayer({media, header, zoomed, zoom}: PlayerProps): ReactE
       : points.reverse().find(/** 留出播放时钟误差。 */ start => start < time - 250) ?? 0);
   }
 
+  /** 用版本和稳定轨道标识引用，不让助手根据拖动时间猜测。 */
+  function pick(kind: StudioReference["kind"], id: string, startMs: number): void {
+    video.current?.pause();
+    seek(startMs);
+    if (version?.editable) quote({kind, id, version:version.version});
+  }
+  const here = version?.clips.find(/** 结尾按最后一个可见帧定位。 */ clip =>
+    clip.startMs <= Math.min(time, length - 1) && Math.min(time, length - 1) < clip.endMs);
   const slider = <input type="range" className={s.scrub} aria-label="定位播放位置" max={length} min={0}
     step={1} value={time} onChange={scrub} aria-valuetext={clock(time)} />;
   return <>
@@ -137,6 +147,11 @@ export function StudioPlayer({media, header, zoomed, zoom}: PlayerProps): ReactE
     {version && !zoomed && <section className={s.rail} aria-label="镜头时间线">
       <div className={s.tools}>
         <strong><GalleryHorizontalEnd/>镜头</strong>
+        <button onClick={/** 定位片尾，便于检查字幕和收尾画面。 */ () => {
+          video.current?.pause(); seek(Math.max(0, length - 1200));
+        }}>看片尾</button>
+        {version.editable && here && <button onClick={/** 引用当前播放位置的镜头。 */ () =>
+          pick("clip", here.id, here.startMs)}><MessageSquarePlus/>问助手</button>}
         <button aria-label={folded ? "展开时间线" : "折叠时间线"} onClick={/** 收起镜头区获得更大的画面。 */ () => setFolded(!folded)}>
           {folded ? <ChevronUp/> : <ChevronDown/>}
         </button>
@@ -151,14 +166,17 @@ export function StudioPlayer({media, header, zoomed, zoom}: PlayerProps): ReactE
           <Filmstrip version={version}/>
           {version.clips.map(/** 真实输出区间决定镜头条的位置和宽度。 */ (clip, index) =>
             <button key={clip.id} title={clip.label} aria-label={"镜头 " + (index + 1) + " " + clip.label}
-              onClick={/** 定位当前段的第一帧。 */ () => seek(clip.startMs)}
+              aria-pressed={reference?.kind === "clip" && reference.id === clip.id}
+              onClick={/** 直接引用镜头。 */ () => pick("clip", clip.id, clip.startMs)}
               style={{left: clip.startMs / length * 100 + "%", width: (clip.endMs - clip.startMs) / length * 100 + "%"}}>
               <span>{clip.label || "镜头 " + (index + 1)} · {Number(((clip.endMs - clip.startMs) / 1000).toFixed(1))}s</span>
             </button>)}
         </div>
         {version.subtitles.length > 0 && <div className={s.subtitles}>
           {version.subtitles.map(/** 仅显示工程内额外添加的字幕。 */ subtitle =>
-            <button key={subtitle.id} title={subtitle.text} onClick={/** 定位到字幕开始。 */ () => seek(subtitle.startMs)}
+            <button key={subtitle.id} title={subtitle.text}
+              aria-pressed={reference?.kind === "subtitle" && reference.id === subtitle.id}
+              onClick={/** 指定某一条字幕。 */ () => pick("subtitle", subtitle.id, subtitle.startMs)}
               style={{left: subtitle.startMs / length * 100 + "%", width: (subtitle.endMs - subtitle.startMs) / length * 100 + "%"}}>
               <Type/><span>{subtitle.text}</span>
             </button>)}

@@ -58,3 +58,48 @@ it("从出片带入历史原片时只选对应任务；任务丢失时不能意�
   expect(screen.getByRole("alert")).toHaveTextContent("这条原片已不可用");
   expect(screen.getByLabelText("发送")).toBeDisabled();
 });
+
+it("回看旧稿不覆盖采用版，续改会连同该版的字幕标识和本轮附件顺序发送", /** 验证发送指向用户所看的稿件。 */ async () => {
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(/** 测试环境没有解码器。 */ () => {});
+  const actions: StudioAction[] = [];
+  const state: StudioState = {...initial, session: {
+    id:"session", title: "周末新书预告", updatedAt: "2026-12-30", assets: [sources[0].asset], turns: [],
+    adoptedVersion: 2, baseVersion: 2, versions: [1,2].map(/** 两版文案和可编辑字幕不同。 */ version => ({
+      version, parentVersion: version === 1 ? null : 1, createdAt: "2026-12-30",
+      url: "/video/" + version, downloadUrl: "/download/" + version, durationMs: 6000,
+      width: 720, height: 1280, editable: true, clips: [],
+      subtitles: [{id:"sub" + version, startMs:4000, endMs:6000, text:"新书第" + version + "辑"}],
+    })),
+  }};
+  vi.stubGlobal("fetch", /** 按明确操作分别更新续改或采用状态。 */ async (_url: string, init?: RequestInit): Promise<Response> => {
+    if (init?.method === "POST" && state.session) {
+      const action = studioActionSchema.parse(JSON.parse(String(init.body)));
+      actions.push(action);
+      if (action.action === "branch") state.session.baseVersion = action.version;
+      if (action.action === "adopt") state.session.adoptedVersion = action.version;
+    }
+    return Response.json(state);
+  });
+  render(<CreativeStudio shops={shops} cardId="BOOKS" sessionId="session"/>);
+  fireEvent.click(await screen.findByRole("button", {name:"版本"}));
+  fireEvent.click(screen.getByRole("button", {name:/第 1 版/}));
+  fireEvent.click(screen.getByRole("button", {name:"新书第1辑"}));
+  fireEvent.change(screen.getByRole("textbox"), {target:{value:"这句改成周末到店"}});
+  expect(screen.getByLabelText("发送")).toBeDisabled();
+  expect(actions).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", {name:"从第 1 版继续"}));
+  await screen.findByText("接着第 1 版改");
+  expect(screen.getByText("已采用第 2 版")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", {name:"素材"}));
+  fireEvent.click(screen.getByLabelText("引用 窗边"));
+  fireEvent.click(screen.getByLabelText("引用 新书架"));
+  fireEvent.click(screen.getByLabelText("发送"));
+  await waitFor(/** 等待本轮引用提交完成。 */ () => expect(screen.getByRole("textbox")).toHaveValue(""));
+  expect(actions).toEqual([
+    {action:"branch", version:1},
+    expect.objectContaining({action:"create", baseVersion:1, assetIds:["film2","film1"], reference:{version:1, kind:"subtitle", id:"sub1"}}),
+  ]);
+  fireEvent.click(screen.getByRole("button", {name:"采用这版"}));
+  expect(await screen.findByText("已采用第 1 版")).toBeVisible();
+});

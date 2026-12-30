@@ -22,19 +22,20 @@ export function useStudioSession(card: string, initial: StudioState): {
     turn.status === "queued" || turn.status === "running");
   const url = studioUrl(card, state.session?.id);
   const task = pending?.requestId;
+  const ready = state.ready;
 
   useEffect(/** 切换到其他门店、作品或离开时销毁旧请求。 */ () => {
     return /** 仅取消前端等待，任务由服务端管理。 */ (): void => { active.current?.abort(); };
   }, []);
 
-  useEffect(/** 只在生成期间串行轮询，写操作期间暂停，以免晚到的进度覆盖提交结果。 */ () => {
-    if (!task || sending) return;
+  useEffect(/** 生成期间串行轮询，离线时低频重连。写操作期间暂停，避免旧回执覆盖新状态。 */ () => {
+    if ((!task && ready) || sending) return;
     const controller = new AbortController();
     active.current = controller;
     let timer: ReturnType<typeof setTimeout>;
     /** 正常每两秒同步，网络故障时降低频率。 */
     async function update(): Promise<void> {
-      let delay = 2000;
+      let delay = task ? 2000 : 15000;
       try {
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
         const next = await readStudioJson<StudioState>(await fetch(url, { signal, cache: "no-store" }));
@@ -43,14 +44,14 @@ export function useStudioSession(card: string, initial: StudioState): {
         setIssue("");
       } catch {
         if (controller.signal.aborted) return;
-        delay = 5000;
+        delay = task ? 5000 : 15000;
         setIssue("暂时无法获取进度，正在重新连接…");
       }
       timer = setTimeout(update, delay);
     }
-    timer = setTimeout(update, 1200);
+    timer = setTimeout(update, task ? 1200 : 15000);
     return /** 离开任务后不再读取它的回执。 */ (): void => { clearTimeout(timer); controller.abort(); };
-  }, [url, task, sending]);
+  }, [url, task, sending, ready]);
 
   /** 回执成功后才清空输入框并更新可恢复地址。 */
   async function submit(input: Prompt | Exclude<StudioAction, {action: "create"}>): Promise<boolean> {

@@ -3,17 +3,18 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
-  ArrowLeft, ArrowUp, Check, ChevronRight, Clapperboard, Download, Film, FolderOpen, Import, LoaderCircle,
+  ArrowLeft, ArrowUp, Check, ChevronDown, ChevronRight, CircleCheck, History, Play, Clapperboard, Download, Film, FolderOpen, Import, LoaderCircle,
   PanelLeft, Plus, Sparkles, Square, Upload, X,
 } from "lucide-react";
 import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type ReactElement } from "react";
 import { uploadStudioFiles } from "@/components/a2/studio-media";
 import type { A2Asset } from "@/domain/a2/model";
-import { studioAssetLimit, studioPromptLimit, type StudioState } from "@/domain/c1/studio";
+import { studioAssetLimit, studioPromptLimit, type StudioReference, type StudioState } from "@/domain/c1/studio";
 import { workspace } from "./navigation";
 import { useStudioResource } from "./use-studio-resource";
 import { useStudioSession } from "./use-studio-session";
-import { aspect, clock, initialSelection, studioHref, studioMedia, studioUrl } from "./studio-view";
+import { aspect, clock, initialSelection, referenceName, studioHref, studioMedia, studioUrl } from "./studio-view";
+import { StudioHistory, StudioVersions } from "./studio-history";
 import { StudioMaterials } from "./studio-materials";
 import { StudioPlayer } from "./studio-player";
 import s from "./creative-studio.module.css";
@@ -64,30 +65,76 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   const [prompt, setPrompt] = useState("");
   const [preview, setPreview] = useState<string | null>(null);
   const [panel, setPanel] = useState<"open" | "closed" | "auto">("auto");
+  const [history, setHistory] = useState(false);
+  const [watch, setWatch] = useState<{version: number; latest: number | undefined}>();
+  const [quotation, setQuotation] = useState<StudioReference>();
+  const composer = useRef<HTMLTextAreaElement>(null);
   const [zoom, setZoom] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const messages = useRef<HTMLDivElement>(null);
+  const pinned = useRef(true);
   const exporting = useRef<HTMLDialogElement>(null);
   const library = useRef<HTMLElement>(null);
   const assets = studioMedia(state, files);
-  const attachments = assets.filter(/** 仅展示用户已选的素材。 */ item => selected.includes(item.id));
-  const version = session?.versions.at(-1);
+  const byId = new Map(assets.map(/** 按选择顺序而非素材入库顺序显示引用。 */ item => [item.id, item]));
+  const attachments = selected.flatMap(/** 避免将来源库里的其余文件纳入本轮。 */ id => byId.get(id) ?? []);
+  const newest = session?.versions.at(-1);
+  // 新稿到达时自动切到本轮成片。仅回看不改变服务器上的基础版本和采用版本。
+  const chosenVersion = watch && watch.latest === newest?.version ? watch.version : session?.baseVersion;
+  const version = session?.versions.find(/** 恢复上次继续创作的版本。 */ item => item.version === chosenVersion) ?? newest;
+  const reference = version && quotation?.version === version.version ? quotation : undefined;
+  const different = !!version && version.version !== session?.baseVersion;
+  const locked = !!pending || sending;
   const active = assets.find(/** 区分原片预览和工作稿预览。 */ item => item.id === preview) ??
     (!version ? attachments[0] ?? session?.assets[0] : undefined);
   const media = active ?? version;
   const chosen = !!active && selected.includes(active.id);
   const used = new Set([...(session?.assets ?? []).map(/** 会话中已有的素材只计一次。 */ asset => asset.id), ...selected]);
-  const canSend = !!prompt.trim() && !sending && !uploading && !pending && ready && used.size > 0;
+  const canSend = !!prompt.trim() && !locked && !uploading && ready && used.size > 0 &&
+    (!version || (version.editable && !different));
   const latest = session?.turns.at(-1);
-  const noSource = !!jobId && !session && !sources.some(/** 不将失效的原片替换为其他成片。 */ source => source.jobId === jobId);
+  const noSource = !!jobId && !session && !selected.length && !sources.some(/** 不将失效的原片替换为其他成片。 */ source => source.jobId === jobId);
 
   useEffect(/** 新消息或状态变化时显示最近回复，普通轮询不打断翻阅。 */ () => {
+    pinned.current = true;
     if (messages.current) messages.current.scrollTop = messages.current.scrollHeight;
   }, [latest?.requestId, latest?.status, latest?.reply]);
+
+  useEffect(/** 引用附件、收起面板或调整浏览器大小时，保持最近一轮可见。 */ () => {
+    const element = messages.current;
+    if (!element || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(/** 用户正在翻阅旧消息时保留当前位置。 */ () => {
+      if (pinned.current) element.scrollTop = element.scrollHeight;
+    });
+    observer.observe(element);
+    return /** 释放当前会话的尺寸观察。 */ () => observer.disconnect();
+  }, []);
 
   /** 窄屏素材为抽屉，选择后收起，不影响大屏固定三栏。 */
   function dismissDrawer(): void {
     if (library.current && getComputedStyle(library.current).position === "absolute") setPanel("auto");
+  }
+
+  /** 从对话或左侧选稿。切换镜头上下文时清除上一稿的局部引用。 */
+  function view(number: number): void {
+    setWatch({version: number, latest: newest?.version});
+    setPreview(null);
+    setQuotation(undefined);
+    setZoom(false);
+    dismissDrawer();
+  }
+  /** 查看、从旧稿继续与采用分别独立，不通过切换预览隐式写入。 */
+  async function change(action: "branch" | "adopt"): Promise<void> {
+    if (version && await submit({action, version: version.version})) {
+      setError("");
+      setPreview(null);
+      if (action === "adopt") setQuotation(undefined);
+    }
+  }
+  /** 点击成片片段后直接在右侧输入框内描述修改。 */
+  function quote(item: StudioReference): void {
+    setQuotation(item);
+    composer.current?.focus({preventScroll:true});
   }
 
   /** 在素材区和输入框之间同步选择，复用已授权的会话素材。 */
@@ -127,10 +174,12 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   /** 提交后清除本轮附件，历史素材由会话保留。 */
   async function send(): Promise<void> {
     if (!canSend) return;
-    if (await submit({action: "create", prompt: prompt.trim(), assetIds: selected, baseVersion: session?.baseVersion ?? null})) {
+    if (await submit({action: "create", prompt: prompt.trim(), assetIds: selected, reference, baseVersion: session?.baseVersion ?? null})) {
       setPrompt("");
       setError("");
       setSelected([]);
+      setWatch(undefined);
+      setQuotation(undefined);
       setPreview(null);
     }
   }
@@ -152,15 +201,16 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
         setPanel(library.current?.offsetWidth ? "closed" : "open");
         setZoom(false);
       }}><PanelLeft/></button>
-      <Link href={workspace + "?view=library&card=" + encodeURIComponent(cardId)} title="旧作品、母版和手动剪辑" className={s.crumb}>
-        <FolderOpen/>项目库<ChevronRight/>
-      </Link>
-      <h1 title={session?.title}>{session?.title ?? "新建作品"}</h1>
+      <h1 className={s.crumb}>内容工作台<ChevronRight/></h1>
+      <strong className={s.title} title={session?.title}>{session?.title ?? "新建作品"}</strong>
       <select aria-label="选择门店" value={cardId} onChange={/** 切店只传新的入口，不继承作品和选择。 */ event =>
         router.push(studioHref(event.target.value))}>
         {shops.map(/** 同店只展示一次。 */ shop => <option key={shop.cardId} value={shop.cardId}>{shop.name}</option>)}
       </select>
       <span className={s.spacer}/>
+      <Link href={workspace + "?view=library&card=" + encodeURIComponent(cardId)} title="旧作品、母版和手动剪辑"
+        className={s.projects} aria-label="项目库"><FolderOpen/><span>项目库</span></Link>
+      {session?.adoptedVersion && <span className={s.adopted}><CircleCheck/>已采用第 {session.adoptedVersion} 版</span>}
       <button className={s.solid} disabled={!version} onClick={/** 导出目标固定为当前工作稿。 */ () => exporting.current?.showModal()}>
         <Upload/>导出
       </button>
@@ -170,17 +220,27 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
         <button className={s.scrim} aria-label="关闭素材抽屉" onClick={dismissDrawer}/>
         <section ref={library} className={s.library} aria-label="本店素材">
           <div className={s.libHead}>
-            <button aria-pressed="true" onClick={/** 回到素材首项。 */ () => library.current?.lastElementChild?.scrollTo(0, 0)}><FolderOpen/>素材</button>
+            <button aria-pressed={!history} onClick={/** 切换回素材。 */ () => setHistory(false)}><FolderOpen/>素材</button>
+            <button aria-pressed={history} onClick={/** 在同一栏查看版本。 */ () => setHistory(true)}><History/>版本</button>
             <button aria-label="收起素材区" onClick={/** 折叠素材区。 */ () => setPanel("closed")}><X/></button>
           </div>
-          <StudioMaterials assets={assets} selected={selected} current={active?.id} sources={sources} upload={choose}
+          {history ? <StudioVersions session={session} current={active ? undefined : version?.version} view={view}/>
+          : <StudioMaterials assets={assets} selected={selected} current={active?.id} sources={sources} upload={choose}
             loading={uploading || sending} toggle={toggle} preview={/** 预览原片不自动添加引用。 */ id => {
               setPreview(id); dismissDrawer();
-            }}/>
+            }}/> }
         </section>
-        {media ? <StudioPlayer key={media.url} media={media} zoomed={zoom} zoom={/** 放大只影响工作台内部。 */ () => setZoom(!zoom)}
+        {media ? <StudioPlayer key={media.url} quote={quote} reference={reference} media={media} zoomed={zoom} zoom={/** 放大只影响工作台内部。 */ () => setZoom(!zoom)}
           header={<>
-            <strong><Clapperboard/>{active ? "原片预览" : "第 " + version?.version + " 版"}</strong>
+            {active ? <strong><Clapperboard/>原片预览</strong> : version && <>
+              <button className={s.watch} title="切换版本" onClick={/** 打开历史版本入口。 */ () => {
+                setZoom(false); setHistory(true); setPanel("open");
+              }}><Clapperboard/>第 {version.version} 版<ChevronDown/></button>
+              <button className={s.apply} disabled={locked || version.version === session?.adoptedVersion}
+                onClick={/** 仅显式操作才覆盖默认稿。 */ () => void change("adopt")}>
+                {version.version === session?.adoptedVersion ? "已采用" : "采用这版"}
+              </button>
+            </>}
             {active && version && <button className={s.secondary} onClick={/** 返回导出对应的稿件。 */ () => setPreview(null)}>
               <ArrowLeft/>回到作品
             </button>}
@@ -194,17 +254,30 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
           </section>}
       </div>
       <section className={s.copilot} aria-label="创作助手">
-        <div className={s.agentHead}><Sparkles/>创作助手</div>
-        <div className={s.dialog} ref={messages} role="log" aria-label="创作对话">
+        <div className={s.agentHead}><Sparkles/>创作助手<span className={s.spacer}/><StudioHistory state={state} card={cardId}/></div>
+        <div className={s.dialog} ref={messages} role="log" aria-label="创作对话"
+          onScroll={/** 记录用户是否停留在最新一条消息。 */ event => {
+            const box = event.currentTarget;
+            pinned.current = box.scrollHeight - box.scrollTop - box.clientHeight < 12;
+          }}>
           {!latest && <div className={s.welcome}><Sparkles/><h2>想做一条什么样的视频？</h2>
             <p>{selected.length ? "告诉我用途或想突出什么，我会用选中的素材剪出第一版。" : "先选一段视频或上传照片，再告诉我你的想法。"}</p>
           </div>}
           {session?.turns.map(/** 仅显示服务端确认的任务和回复。 */ turn =>
             <div key={turn.requestId} className={s.turn}>
-              <p className={s.ask}>{turn.prompt}</p>
+              <p className={s.ask}>
+                {turn.assetIds.length > 0 && <small>{turn.assetIds.map(/** 与助手收到的顺序保持一致。 */ id =>
+                  byId.get(id)?.name ?? "已移除的素材").join(" · ")}</small>}
+                {turn.reference && <small>{referenceName(turn.reference, session.versions)}</small>}
+                {turn.prompt}
+              </p>
               <div className={s.answer} data-failed={turn.status === "failed"}>
                 {pending?.requestId === turn.requestId ? <LoaderCircle className={s.spin}/> : <Sparkles/>}
                 {turn.reply || (turn.status === "queued" ? "等待开始…" : turn.status === "running" ? "正在创作…" : "")}
+                {turn.version !== null && turn.version !== version?.version &&
+                  <button onClick={/** 便于从某次回复直接定位当时的成片。 */ () => {
+                    if (turn.version !== null) view(turn.version);
+                  }}><Play/>第 {turn.version} 版</button>}
               </div>
             </div>)}
         </div>
@@ -213,17 +286,25 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
             {error || issue || (noSource ? "这条原片已不可用，请重新选择。" : "创作助手暂时离线，已有作品仍可查看和下载。")}
           </div>}
           <div className={s.box}>
-            {attachments.length > 0 && <div className={s.chips}>
+            {(attachments.length > 0 || reference) && <div className={s.chips}>
+              {reference && <button aria-label="清除片段引用" disabled={sending}
+                onClick={/** 重新针对整片提出要求。 */ () => setQuotation(undefined)}>
+                <Film/><span>{referenceName(reference, session?.versions ?? [])}</span><X/>
+              </button>}
               {attachments.map(/** 每个附件都能单独移除。 */ item =>
                 <button key={item.id} title={item.name} aria-label={"移除引用 " + item.name} disabled={uploading || sending}
                   onClick={/** 只改变本轮引用。 */ () => toggle(item.id)}><Film/><span>{item.name}</span><X/></button>)}
             </div>}
-            <textarea rows={2} value={prompt} maxLength={studioPromptLimit} disabled={sending} onKeyDown={key}
-              aria-label="向创作助手描述要求" placeholder={version ? "想怎么改？直接告诉我" : "描述你想要的视频"}
+            <textarea ref={composer} rows={2} value={prompt} maxLength={studioPromptLimit} disabled={sending} onKeyDown={key}
+              aria-label="向创作助手描述要求" placeholder={reference ? "想把这里改成什么样？" : version ? "想怎么改？直接告诉我" : "描述你想要的视频"}
               onChange={/** 保留尚未提交的想法。 */ event => setPrompt(event.target.value)}/>
             <div className={s.actions}>
               <button disabled={uploading || sending} onClick={choose} aria-label="添加本地照片或视频" title="添加本地照片或视频"><Plus/></button>
-              <span>{uploading ? "正在导入…" : version ? "接着第 " + version.version + " 版改" : "已选 " + selected.length + " 份素材"}</span>
+              {uploading ? <span>正在导入…</span> : !version ? <span>已选 {selected.length} 份素材</span>
+                : !version.editable ? <span>这版仅可预览和导出</span>
+                : different ? <button className={s.branch} disabled={locked}
+                  onClick={/** 继续旧稿不会改变已采用稿。 */ () => void change("branch")}>从第 {version.version} 版继续</button>
+                : <span>接着第 {version.version} 版改</span>}
               {pending ? <button className={s.go} disabled={sending} onClick={/** 停止真实任务。 */ () =>
                 void submit({action: "stop", requestId: pending.requestId})} title="停止创作" aria-label="停止创作"><Square fill="currentColor"/></button>
               : <button className={s.go} onClick={send} disabled={!canSend} title="发送" aria-label="发送"><ArrowUp/></button>}

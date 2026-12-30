@@ -1,6 +1,6 @@
 /** C1 任务队列仓储。除了抢占、停止、交付等短事务，渲染期间不持有数据库锁。 */
 import type { DatabaseSync } from "node:sqlite";
-import { readTurns, turnInput, type RenderInfo, type TurnRow } from "./storage.ts";
+import { readTurns, renderInfo, turnInput, type RenderInfo, type TurnRow } from "./storage.ts";
 
 /** 工作进程获得的最小授权上下文。 */
 export interface Job extends TurnRow { shop: string }
@@ -88,6 +88,37 @@ export function jobHistory(db: DatabaseSync, job: Job): { prompt: string; reply:
   return readTurns(db, job.session)
     .filter(/** 只保留实际返回的历史轮次。 */ row => row.status === "completed")
     .slice(-12).map(/** 给模型当前对话的自然语言上下文。 */ row => ({
-      prompt: turnInput(row).prompt, reply: row.reply,
+      prompt: turnInput(row).prompt, reply: row.version ? "第 " + row.version + " 版 · " + row.reply : row.reply,
     }));
+}
+
+/** 工作进程按同一会话内的稳定编号读取改稿上下文，外部指令不能指定路径。 */
+export function revisionContext(db: DatabaseSync, job: Job): {
+  base?: {version: number; id: string}; reference?: string;
+  previous: {version: number; id: string}[];
+} {
+  const input = turnInput(job);
+  const previous: {version: number; id: string}[] = [];
+  const parts = readTurns(db, job.session).reverse();
+  let base: {version: number; id: string} | undefined, reference: string | undefined;
+  for (const row of parts) {
+    if (!row.version || row.status !== "completed") continue;
+    const info = renderInfo(row);
+    if (!info?.editable) continue;
+    const version = {version: row.version, id: row.id};
+    if (row.version !== input.baseVersion) {
+      previous.push(version);
+      continue;
+    }
+    base = version;
+    const ref = input.reference;
+    if (ref) {
+      const items = ref.kind === "clip" ? info.clips : info.subtitles;
+      const part = items.find(/** 稳定编号来自服务端记录。 */ item => item.id === ref.id);
+      if (!part || base.version !== ref.version) throw new Error("版本引用不可用");
+      reference = JSON.stringify({ ...part, kind: ref.kind, version: ref.version });
+    }
+  }
+  if (input.baseVersion !== null && !base) throw new Error("不能读取续改版本");
+  return { base, previous, reference };
 }
