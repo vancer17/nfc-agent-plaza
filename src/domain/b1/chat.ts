@@ -98,12 +98,18 @@ export const sourceSchema = z.strictObject({
     /** 至少一包获得上游确认。 */
     "sent",
   ]).optional(),
+  /** 工作台已生成可预览和下载的分析成果。 */
+  generated: z.literal(true).optional(),
   fileId: z.uuid().optional(),
   fileName: nonblank.optional(),
   version: z.int().positive().optional(),
   sheet: nonblank.optional(),
   metric: nonblank.optional(),
   resultId: z.uuid().optional(),
+  /** 仅由服务端公开检索或正文读取产生，不从模型回答中提取网址。 */
+  publicLinks: z.array(z.strictObject({
+    index: z.int().positive(), title: nonblank, url: z.url({ protocol: /^https$/u }).max(1024),
+  })).max(8).optional(),
   details: z.array(nonblank).max(8).optional(),
   truncated: z.boolean().optional(),
   limitations: z.array(nonblank).optional(),

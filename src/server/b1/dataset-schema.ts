@@ -5,7 +5,7 @@
 import { z } from "zod";
 import type { SheetCell } from "../../domain/b1/workbook.ts";
 
-/** 聊天表格资源上限。超限拒绝整份输入，不将截断表当作完整数据。 */
+/** 聊天表格资源上限。超限拒绝对应页，不将截断表当作完整数据。 */
 export const datasetLimits = {
   /** 工作簿最多可枚举的工作表。 */
   sheets: 32,
@@ -44,8 +44,8 @@ export type DatasetKind = z.infer<typeof datasetKind>;
 const window = z.object({ start: z.string(), end: z.string(), label: z.string() });
 /** Web 写入、子进程核对的内部任务，仅支持固定格式和工具。 */
 export const datasetJobSchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("parse"), format: z.enum([
-    /** UTF-8 文本表格。 */
+  z.strictObject({ kind: z.literal("parse"), preview: z.boolean().optional(), format: z.enum([
+    /** 带编码识别的文本表格。 */
     "csv",
     /** Excel 多页工作簿。 */
     "xlsx",

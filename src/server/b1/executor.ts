@@ -15,6 +15,7 @@ import {
 } from "../../domain/b1/execution.ts";
 import { MissingAnswerError, type ToolReply } from "./app-server-protocol.ts";
 import { ImageInputError, isUserInputTool, ProviderError, runAppServer } from "./app-server.ts";
+import { analysisTool, analyzeFiles } from "./analysis-worker.ts";
 import { generateChatCopy } from "./chat-copy-worker.ts";
 
 /** 仅包含执行服务所需的已校验配置。 */
@@ -201,6 +202,11 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
       if (!description) throw new Error("经营工具缺少说明");
       tools.push({ name, description, inputSchema });
     }
+    const canAnalyze = tools.some(
+      /** 只有具备单店原件读取能力的会话才展示离线计算工具。 */
+      (tool: { name: string }): boolean => tool.name === "open_workspace_file",
+    );
+    if (canAnalyze) tools.push(analysisTool);
     const text = await runAppServer({
       binary: config.binary, model: config.model, baseUrl: config.baseUrl, apiKey: config.apiKey,
       native: job.native && { ...job.native, root: config.threadDir },
@@ -231,6 +237,9 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
       call: async (callId: string, name: string, args: unknown): Promise<ToolReply> => {
         const input = z.record(z.string(), z.unknown()).safeParse(args);
         if (!input.success) return { success: false, text: "请使用对象形式的工具参数。" };
+        if (canAnalyze && name === analysisTool.name) {
+          return { ...await analyzeFiles(config, job.access, callId, input.data, signal), resourceHint: control.resourceHint };
+        }
         let receipt: z.infer<typeof CallToolResultSchema>;
         try {
           receipt = CallToolResultSchema.parse(await client.callTool({

@@ -1,6 +1,5 @@
 /** B1 内部调度入口。仅供受控网络中的执行服务访问，不接受浏览器会话或模型的工具凭证。 */
-import { timingSafeEqual } from "node:crypto";
-import { getServerRuntimeConfig } from "@/config/runtime";
+import { requireWorker } from "@/server/b1/worker-auth";
 import { executionRequest } from "@/domain/b1/execution";
 import { controlRun, pollJob } from "@/server/b1/chat-execution";
 import { claimCopy, finishCopy } from "@/server/b1/chat-copy";
@@ -18,13 +17,7 @@ export function POST(request: Request): Promise<Response> {
   return shopEndpoint(
     /** 拒绝携带来源和浏览器凭证的跨用途请求，在读取请求体之前校验专用密钥。 */
     async (): Promise<Response> => {
-      const token = getServerRuntimeConfig().b1.workerToken;
-      const received = Buffer.from(request.headers.get("authorization") ?? "");
-      const required = Buffer.from("Bearer " + token);
-      if (!token || request.headers.has("origin") || request.headers.has("cookie") ||
-          received.length !== required.length || !timingSafeEqual(received, required)) {
-        throw new ShopError(403, "执行服务身份无效。");
-      }
+      requireWorker(request);
       const bytes = await boundedBody(request, 256 * 1024);
       let body: unknown;
       try { body = JSON.parse(bytes.toString("utf8")); }

@@ -11,10 +11,10 @@ async function execute(): Promise<object> {
   const bytes = await readFile("source");
   if (job.kind === "parse") {
     const { parseSheets } = await import("./dataset-parse.ts");
-    try { return { sheets: await parseSheets(bytes, job.format) }; }
+    try { return { sheets: await parseSheets(bytes, job.format, job.preview) }; }
     catch (error) {
       if (error instanceof DatasetError) throw error;
-      throw new DatasetError("无法解析表格，请检查 UTF-8 CSV 的行列格式或 XLSX 文件完整性。");
+      throw new DatasetError("无法解析表格，请检查 CSV 的编码和行列格式或 Excel 文件完整性。");
     }
   }
   const { analyzeDataset } = await import("./dataset-analysis.ts");

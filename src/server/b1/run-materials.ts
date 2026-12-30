@@ -6,7 +6,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import type { Job } from "@/domain/b1/execution";
 import { diagnosisWindows } from "@/domain/b1/evidence";
-import { workspaceKinds, workspaceMimes, type WorkspaceItem } from "@/domain/b1/workspace";
+import { workspaceFileLimit, workspaceKinds, isWorkspaceTable, type WorkspaceItem } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
 import { shopDataRoot, withShopDb } from "@/server/shops/store";
 import { contextSchema } from "./chat-input";
@@ -27,7 +27,7 @@ export const searchSchema = z.strictObject({
 /** 同一份文件通过原始版本编号读取，文本偏移不适用于表格和现场资料。 */
 export const openSchema = z.strictObject({
   id: z.uuid().describe("选中文件或搜索结果中的版本编号。"),
-  offset: z.int().nonnegative().max(500000).optional().describe("仅用于续读文本，填上一次返回的 nextOffset。"),
+  offset: z.int().nonnegative().max(workspaceFileLimit).optional().describe("可按字符偏移定位，续读时填上一次返回的 nextOffset。"),
 });
 /** 一次查询使用的文件版本和可选页签。回执及缓存命中必须逐个复核这些标识。 */
 export const fileRef = z.object({
@@ -179,7 +179,7 @@ export async function openMaterial(
     return { files, result: { status: "unavailable", summary, data: {}, coverage: {},
       limitations: [error.message], truncated: false } };
   }
-  if (item.mime === workspaceMimes[".xlsx"] || item.mime === workspaceMimes[".csv"]) {
+  if (isWorkspaceTable(item.mime)) {
     if (offset) throw new ShopError(422, "工作表请按页签编号查询。");
     let pages;
     try { pages = await parseDatasets(item.title, bytes, signal); }
@@ -219,8 +219,8 @@ export async function openMaterial(
   return { files, result: {
     status: !text.trim() ? "unavailable" : truncated || limitations.length ? "partial" : "ready",
     summary: text.trim() ? "已读取第 " + (offset + 1) + " 至 " + end + " 个字符。" : "未取得正文。",
-    data: { text, nextOffset }, coverage: { units: doc.units, inspected: doc.inspected, offset, end,
-      unit: item.mime === workspaceMimes[".pdf"] ? "页" : item.mime === workspaceMimes[".docx"] ? "段" : "字节" },
+    data: { text, nextOffset, characters: doc.text.length }, coverage: { units: doc.units, inspected: doc.inspected, offset, end,
+      unit: doc.unit },
     limitations, truncated,
   } };
 }

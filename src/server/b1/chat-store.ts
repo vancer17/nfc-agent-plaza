@@ -41,6 +41,11 @@ export function chatSchema(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS b1_run_context_files(
       run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, file TEXT NOT NULL, version INTEGER NOT NULL,
       PRIMARY KEY(run,file,version));
+    -- 旧库在途任务会先续租再访问工作区，故在调用工作区权限查询前就建好成果依赖表。
+    -- 计算成果依赖在原件删除后仍须保留，缺失的原件将阻断所有派生成果的读取。
+    CREATE TABLE IF NOT EXISTS b1_analysis_sources(
+      item TEXT NOT NULL REFERENCES b1_workspace_items(id) ON DELETE CASCADE,
+      source TEXT NOT NULL,version INTEGER NOT NULL,PRIMARY KEY(item,source));
     -- 仅在实际采用门店位置时登记来源版本摘要，不复制坐标和地址。
     CREATE TABLE IF NOT EXISTS b1_run_locations(
       run TEXT PRIMARY KEY REFERENCES b1_runs(id) ON DELETE CASCADE, version TEXT NOT NULL);

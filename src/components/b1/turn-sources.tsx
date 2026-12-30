@@ -80,6 +80,15 @@ function SourceList({ sources, shopId, sessionId }: TurnSourcesProps): ReactElem
             (note: string, index: number): ReactElement =>
               <dd className={styles.sourceAlert} key={index}>{note}</dd>,
           )}
+          {source.publicLinks?.map(
+            /** 用户主动点击才访问外部站点，不外发广场页面地址。 */
+            (item: NonNullable<ChatSource["publicLinks"]>[number]): ReactElement =>
+              <dd key={item.index} className={styles.sourceFiles}>
+                <a href={item.url} target="_blank" rel="noopener noreferrer">
+                  <ExternalLink size={13} aria-hidden/>{item.title} · {new URL(item.url).hostname}
+                </a>
+              </dd>,
+          )}
           {file && <dd className={styles.sourceFiles}>
             <a href={file + "&format=preview"} target="_blank" rel="noreferrer">
               <ExternalLink size={13} aria-hidden/>预览原件

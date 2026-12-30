@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import type { FieldEvidence } from "@/domain/b1/chat";
+import type { ChatSource, FieldEvidence } from "@/domain/b1/chat";
 import { businessTimestamp } from "@/domain/b1/evidence";
 import { ShopError } from "@/server/shops/http";
 import { bindContextFile, digest, publish, readSource, type Run } from "./chat-store";
@@ -113,7 +113,8 @@ export function searchResult(db: DatabaseSync, run: Run, ids: readonly string[])
 
 /** 原子提交页签、读取事实、结果、现场证据与可见摘要。原文片段和文件目录只在运行期间暂存。 */
 export function saveResult(
-  db: DatabaseSync, run: Run, operation: string, name: string, parameters: object, material: Material, evidence?: FieldEvidence,
+  db: DatabaseSync, run: Run, operation: string, name: string, parameters: object,
+  material: Material & Pick<ChatSource, "publicLinks">, evidence?: FieldEvidence,
 ): string {
   const { result, files, sheets } = material;
   const { summary, limitations, truncated, details } = result;
@@ -141,12 +142,15 @@ export function saveResult(
     if (page.datasetId) db.prepare("INSERT INTO b1_run_datasets(id,run,file_id,version,sheet) VALUES(?,?,?,?,?)")
       .run(page.datasetId, run.id, file.fileId, file.version, page.sheet);
   }
-  const sourceRefs = files.length || !persistent ? files : evidence ? [{ evidenceId: resultId }] :
+  const sourceRefs = files.length || !persistent ? files : evidence || material.publicLinks ? [{ evidenceId: resultId }] :
     [{ snapshot: digest(run.id + "-" + run.attempt), asOf: businessTimestamp(run.as_of) }];
   const text = JSON.stringify({ ...result, sourceRefs, resultId });
   if (resultId) {
     // 商业地点的评分、人均与营业时间只允许当轮查阅。持久化结果与历史共用同一份受限投影。
-    const archived = evidence?.kind === "map" && evidence.details
+    // 网页和搜索摘要仅作核实线索，业务存档保留访问日期和来源，不把外部正文写入报表。
+    const archived = material.publicLinks
+      ? JSON.stringify({ ...result, data: { links: material.publicLinks }, sourceRefs, resultId })
+      : evidence?.kind === "map" && evidence.details
       ? JSON.stringify({ ...result, data: { ...result.data, details: evidence.details }, sourceRefs, resultId }) : text;
     db.prepare("INSERT INTO b1_run_results(id,run,operation,revision,parameters,receipt) VALUES(?,?,?,?,?,?)")
       .run(resultId, run.id, operation, analysisRevision, JSON.stringify(parameters), archived);
@@ -159,7 +163,8 @@ export function saveResult(
       publish(db, run, { type: "evidence", text: summary, evidence });
     }
     publish(db, run, { type: "source", source: {
-      id: resultId, resultId, name, summary: summary.slice(0, 300), stage: result.status === "unavailable" ? "searched" : "read",
+      id: resultId, resultId, name, summary: summary.slice(0, 300), publicLinks: material.publicLinks,
+      stage: result.status === "unavailable" || operation === "public_search" ? "searched" : "read",
       fileId: file?.fileId, version: file?.version, sheet: file?.sheet, fileName, metric: result.metric, details, limitations, truncated,
     } });
   }

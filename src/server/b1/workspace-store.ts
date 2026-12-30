@@ -9,6 +9,7 @@ import { ShopError } from "@/server/shops/http";
 import { requireOwnedShop, withShopDb } from "@/server/shops/store";
 import { chatSchema } from "./chat-store";
 import { transaction } from "./history-store";
+import { validateWorkspaceFormat } from "./workspace-format";
 import { discardUnreferencedBlobs } from "./workspace-purge";
 import { hasWorkspaceSession, insertWorkspaceItem, workspaceStorageSchema } from "./workspace-storage";
 export { insertWorkspaceItem, insertWorkspaceNote } from "./workspace-storage";
@@ -73,11 +74,22 @@ function toItem(db:DatabaseSync,shop:string,row:Meta,ctx:WorkspaceContext): Work
     updatedAt:row.updatedAt,sessionId:row.sessionId,turnId:row.turnId,sourceNoteId:row.sourceNoteId,
     sourceIds,url:base+"&format=preview",downloadUrl:base+"&format=download"};
 }
+/** 计算成果只有在轮次成功且其全部直接或间接原件仍可用时才允许展示、下载和继续分析。 */
+const validExport = `(i.origin NOT LIKE 'b1-analysis/%' OR (
+  EXISTS(SELECT 1 FROM b1_runs r WHERE r.owner=i.owner AND r.scope=i.shop
+    AND r.session=i.sessionId AND r.turn_id=i.turnId AND r.status='done')
+  AND NOT EXISTS(SELECT 1 FROM b1_analysis_sources e LEFT JOIN b1_workspace_items s
+    ON s.id=e.source AND s.owner=i.owner AND s.shop=i.shop AND s.version=e.version
+      AND (s.scope='shop' OR s.sessionId=i.sessionId)
+    WHERE e.item=i.id AND (s.id IS NULL OR EXISTS(SELECT 1 FROM b1_workspace_items n
+      WHERE n.owner=i.owner AND n.shop=i.shop AND n.sourceNoteId=s.sourceNoteId AND n.version>s.version
+        AND (n.scope='shop' OR n.sessionId=i.sessionId))))))`;
+
 /** 退役或删除的会话编号不再授权私有资料。共享报告仅允许逐份只读访问已登记的直接来源。 */
 function visibleRow(db: DatabaseSync, owner: string, shop: string, ctx: WorkspaceContext, id: string): Meta {
   const sessionId = ctx.sessionId && hasWorkspaceSession(db, owner, shop, ctx.sessionId) ? ctx.sessionId : null;
   const draftId = ctx.sessionId && !sessionId ? undefined : ctx.draftId;
-  const row=db.prepare(`SELECT ${columns} FROM b1_workspace_items i WHERE id=? AND owner=? AND shop=? AND
+  const row=db.prepare(`SELECT ${columns} FROM b1_workspace_items i WHERE id=? AND owner=? AND shop=? AND ${validExport} AND
       (scope='shop' OR sessionId=? ${draftId ? "OR " + draftAccess : ""} OR EXISTS(
         SELECT 1 FROM b1_workspace_sources e JOIN b1_workspace_items p ON p.id=e.item
         WHERE p.id=? AND p.owner=i.owner AND p.shop=i.shop AND p.scope='shop' AND p.kind='result' AND e.source=i.id))`)
@@ -94,7 +106,7 @@ export function listWorkspace(owner:string,shop:string,ctx:WorkspaceContext,scop
     (db: DatabaseSync): WorkspaceItem[] => {
       workspaceSchema(db);
       if (ctx.sessionId) assertSession(db,owner,shop,ctx.sessionId);
-      const rows=db.prepare(`SELECT ${columns} FROM b1_workspace_items i WHERE owner=? AND shop=? AND
+      const rows=db.prepare(`SELECT ${columns} FROM b1_workspace_items i WHERE owner=? AND shop=? AND ${validExport} AND
         ((? IN ('all','shop') AND scope='shop') OR (? IN ('all','session') AND (sessionId=? OR ${draftAccess})))
         AND instr(lower(title),lower(?))>0 AND (sourceNoteId IS NULL OR NOT EXISTS
           (SELECT 1 FROM b1_workspace_items n WHERE n.shop=i.shop AND n.owner=i.owner AND n.sourceNoteId=i.sourceNoteId
@@ -183,6 +195,7 @@ export async function saveWorkspaceUpload(
   if (!mime || !title || title.length>240 || /[\p{Cc}]/u.test(title)) throw new ShopError(422,"不支持该文件名或资料类型。");
   if (!file.size || file.size>workspaceFileLimit) throw new ShopError(413,"请选择非空且不超过 16 MiB 的文件。");
   const bytes=Buffer.from(await file.arrayBuffer());
+  validateWorkspaceFormat(extname(title).toLowerCase(), bytes);
   return withShopDb(
     /** 读完请求体后再获取写锁，避免上传期间阻塞其他资料操作。 */
     (db: DatabaseSync): WorkspaceItem => {
@@ -280,7 +293,7 @@ export function searchWorkspaceForAgent(
       const keyword=query.trim().slice(0,160);
       const allowlist=allowedFileIds===undefined?null:JSON.stringify(allowedFileIds);
       const rows = db.prepare(`SELECT i.id,i.title,i.kind,i.scope,i.size,i.version,i.updatedAt,i.mime
-        FROM b1_workspace_items i WHERE i.owner=? AND i.shop=? AND (i.scope='shop' OR i.sessionId=?)
+        FROM b1_workspace_items i WHERE i.owner=? AND i.shop=? AND ${validExport} AND (i.scope='shop' OR i.sessionId=?)
           AND (? IS NULL OR i.id IN (SELECT value FROM json_each(?)))
           AND (? IS NULL OR i.kind=?) AND (instr(lower(i.title),lower(?))>0 OR
             (i.kind='note' AND EXISTS(SELECT 1 FROM b1_workspace_blobs b WHERE b.digest=i.digest

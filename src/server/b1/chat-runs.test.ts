@@ -6,6 +6,7 @@ import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import AdmZip from "adm-zip";
 import ExcelJS from "exceljs";
 import sharp from "sharp";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -13,6 +14,7 @@ import { z } from "zod";
 import { GET as getReport } from "@/app/api/merchant/shops/[id]/diagnosis/chat/report/route";
 import { POST as repair } from "@/app/api/merchant/shops/[id]/diagnosis/chat/report/repair/route";
 import { POST as execute } from "@/app/api/internal/b1/execution/route";
+import { POST as analysis } from "@/app/api/internal/b1/analysis/route";
 import { POST as submitGroup } from "@/app/api/merchant/diagnosis/chat/runs/route";
 import { GET as groupEvents } from "@/app/api/merchant/diagnosis/chat/runs/[runId]/events/route";
 import { POST as storePost } from "@/app/api/b1/store-tools/route";
@@ -1140,7 +1142,10 @@ it("无法提取的原件显示真实限制，再次搜索不覆盖缺口或伪�
   /** 通过真实 MCP 读取损坏文件和长文本，验证片段续读与回看、失败文件不可引用。 */
   async (): Promise<void> => {
     const draftId = randomUUID(), ids = [];
-    for (const file of [new File(["损坏的压缩包"], "损坏.xlsx"), new File(["缺少文字层"], "损坏.pdf"),
+    const damaged = new AdmZip();
+    damaged.addFile("[Content_Types].xml", Buffer.from("<Types/>"));
+    damaged.addFile("xl/workbook.xml", Buffer.from("<workbook>"));
+    for (const file of [new File([new Uint8Array(damaged.toBuffer())], "损坏.xlsx"), new File(["%PDF-1.4\n损坏"], "损坏.pdf"),
       new File(["甲".repeat(3499) + "🌱第二段"], "说明.txt")]) {
       ids.push((await saveWorkspaceUpload(owner, shop, { draftId }, file, "session", randomUUID())).id);
     }
@@ -1396,7 +1401,7 @@ it.each([undefined, "store", "selectedFiles"])("图片在 %s 范围内仅供预�
   async (evidenceScope: string | undefined): Promise<void> => {
     vi.stubEnv("B1_VISION_API_KEY", "other-service");
     const draftId = randomUUID();
-    const file = await saveWorkspaceUpload(owner, shop, { draftId }, new File(["仅本人可见"], "原件.jpg"), "session", randomUUID());
+    const file = await saveWorkspaceUpload(owner, shop, { draftId }, new File([new Uint8Array([255, 216, 255]), "仅本人可见"], "原件.jpg"), "session", randomUUID());
     const body = { draftId, message: "同意发送照片", workspaceFileIds: [file.id], evidenceScope };
     const ctx = { params: Promise.resolve({ id: shop }) };
     const photoInspection = { recipientId: "1".repeat(64), fileIds: [file.id] };
@@ -1588,7 +1593,9 @@ it("领取前校正方向并移除元数据，拒绝伪装格式、动画及超�
       frames.push(await sharp({ create: { width: 8, height: 8, channels: 3, background } }).png().toBuffer());
     }
     const webp = await sharp(frames, { join: { animated: true } }).webp().toBuffer();
-    for (const [name, bytes] of Object.entries({ "现场.jpg": jpeg, "伪装.png": jpeg, "动画.png": animated, "过宽.png": wide, "多帧.webp": webp })) {
+    const disguised = new File([new Uint8Array(jpeg)], "伪装.png");
+    await expect(saveWorkspaceUpload(owner, shop, { draftId }, disguised, "session", randomUUID())).rejects.toMatchObject({ status: 422 });
+    for (const [name, bytes] of Object.entries({ "现场.jpg": jpeg, "动画.png": animated, "过宽.png": wide, "多帧.webp": webp })) {
       const file = new File([new Uint8Array(bytes)], name);
       workspaceFileIds.push((await saveWorkspaceUpload(owner, shop, { draftId }, file, "session", randomUUID())).id);
     }
@@ -1824,5 +1831,101 @@ it.each(["跳过", "续答", "重新选择"])("临时入口和仅本轮补录在
     await report(next, 1, started);
     expect(await tool(next.access, "get_business_records")).not.toContain("27193");
     await report(next, 2, done);
+  },
+);
+
+it("隔离计算的每次取件和输出都受本轮授权、调用标识与文件版本约束",
+  /** 通过实际内部接口核对身份、授权范围、顺序、重放和中途撤权。 */
+  async (): Promise<void> => {
+    const note = { noteId: randomUUID(), title: "批次", revision: 1, markdown: "首批 18 件" };
+    const file = seedNote(note);
+    await accept({ message: "分析批次" });
+    const job = await claim();
+    await report(job, 1, started);
+    const command = { callId: randomUUID(), fileIds: [file.id], bytes: 120, digest: "a".repeat(64) };
+    /** 调用使用与 Worker 一致的双重凭据。 */
+    function invoke(action: object, patch: object = {}, key = token): Promise<Response> {
+      return analysis(new Request(base + "/api/internal/b1/analysis", {
+        method: "POST", headers: { Authorization: "Bearer " + key, [storeToolHeader]: job.access },
+        body: JSON.stringify({ ...command, ...patch, action }),
+      }));
+    }
+    const start = { op: "start" }, read = { op: "read", index: 0 };
+    expect((await invoke(start, {}, "invalid")).status).toBe(403);
+    expect((await invoke(read)).status).toBe(409);
+    expect((await invoke(start)).status).toBe(204);
+    expect((await invoke(start)).status).toBe(409);
+    expect((await invoke(read, { fileIds: [randomUUID()] })).status).toBe(409);
+    expect(await (await invoke(read)).text()).toBe(note.markdown);
+    const finish = { op: "finish", result: { ok: true, output: "18" } };
+    expect((await invoke(finish)).status).toBe(200);
+    expect((await invoke(finish)).status).toBe(409);
+    command.callId = randomUUID();
+    expect((await invoke(start)).status).toBe(204);
+    seedNote({ ...note, revision: 2, markdown: "新版" });
+    expect((await invoke(finish)).status).toBe(403);
+    expect((await invoke(read)).status).toBe(403);
+  },
+);
+
+it("分析成果按版本归档，导出工作表可复读且依赖撤销后不可下载",
+  /** 真实生成图表和工作簿，检验下载内容与会话边界。 */
+  async (): Promise<void> => {
+    const note = { noteId: randomUUID(), title: "入库", revision: 1, markdown: "两批" };
+    const file = seedNote(note);
+    const run = await accept({ message: "做一张趋势图，导出工作表" });
+    const job = await claim();
+    await report(job, 1, started);
+    const command = { callId: randomUUID(), fileIds: [file.id], bytes: 120, digest: "b".repeat(64) };
+    /** 生成数据只由已验权的计算请求提交。 */
+    function invoke(action: object): Promise<Response> {
+      return analysis(new Request(base + "/api/internal/b1/analysis", {
+        method: "POST", headers: { Authorization: "Bearer " + token, [storeToolHeader]: job.access },
+        body: JSON.stringify({ ...command, action }),
+      }));
+    }
+    const ids: string[] = [];
+    for (const version of [1, 2]) {
+      command.callId = randomUUID();
+      expect((await invoke({ op: "start" })).status).toBe(204);
+      const artifact = { name: "入库.png", rows: [["批次", "数量"], ["=1+1", 2], ["第二次", 12 + version]] };
+      const response = await invoke({ op: "finish", result: { ok: true, output: "已完成", artifact } });
+      expect(response.status).toBe(200);
+      const data = (await response.json()).data;
+      expect(data.artifacts).toMatchObject([{ title: "入库.png", version }, { title: "入库.xlsx", version }]);
+      ids.push(data.artifacts[0].id, data.artifacts[1].id);
+    }
+    const context = { sessionId: run.sessionId };
+    expect(() => getWorkspaceItem(owner, shop, context, ids[0])).toThrow();
+    await report(job, 2, done);
+    const records = getWorkspaceAttachments(owner, shop, context, ids);
+    expect((await sharp(records[0].bytes).metadata()).format).toBe("png");
+    const book = new ExcelJS.Workbook();
+    await book.xlsx.load(new Uint8Array(records[3].bytes).buffer);
+    expect(book.worksheets[0].getCell("A2").value).toBe("=1+1");
+    expect(book.worksheets[0].getCell("B3").value).toBe(14);
+    expect(() => getWorkspaceItem(owner, shop, {}, ids[0])).toThrow();
+    seedNote({ ...note, revision: 2, markdown: "已修订" });
+    expect(() => getWorkspaceAttachments(owner, shop, context, ids)).toThrow();
+  },
+);
+
+it("升级前在途任务可先续租再读取原件，无须先打开资料空间",
+  /** 从已读笔记的在途状态模拟旧库，第一条内部请求直接检查上下文版本。 */
+  async (): Promise<void> => {
+    const file = seedNote({ noteId: randomUUID(), title: "入库", revision: 1, markdown: "首批 7 件" });
+    await accept({ message: "查看入库批次" });
+    const job = await claim();
+    await report(job, 1, started);
+    expect(await tool(job.access, "open_workspace_file", { id: file.id })).toContain("首批");
+    withShopDb(
+      /** 还原既有会话、原件和运行记录都已存在但尚未生成任何成果的旧版结构。 */
+      (db: DatabaseSync): void => { db.exec("DROP TABLE b1_analysis_sources"); },
+    );
+    const { runId, attempt, ticket } = job;
+    const renewed = await internal({ op: "renew", runId, attempt, ticket });
+    expect(renewed.status).toBe(200);
+    expect(await renewed.json()).toEqual({ state: "running" });
+    await report(job, 2, done);
   },
 );

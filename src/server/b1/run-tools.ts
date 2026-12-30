@@ -1,13 +1,12 @@
 /** B1 会话业务工具。凭证绑定单次运行，查询前、异步完成后及缓存命中时复查授权，禁止按问句推断权限。 */
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { businessTimestamp, diagnosisWindows, type B1Window } from "@/domain/b1/evidence";
 import { executionLimits } from "@/domain/b1/execution";
-import { workspaceMimes } from "@/domain/b1/workspace";
+import { isWorkspaceTable } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
 import { withShopDb } from "@/server/shops/store";
+import { readMethod, type methodSchema } from "./analysis-methods";
 import { calculateMetrics, calculationSchema } from "./calculate-metrics";
 import { contextSchema, hasSelectedTable } from "./chat-input";
 import { digest, finish, publish, writeChat, type Run } from "./chat-store";
@@ -26,17 +25,8 @@ import {
 import { analysisRevision, checkReceipt, citeSchema, citeSources, saveResult, searchResult } from "./run-results";
 import { finishComputation, reserveComputation, reserveTransfer, settleTransfer } from "./run-resources";
 import { authorizedRun, prepareSnapshot } from "./run-snapshot";
+import { publicSearchEnabled, runPublicTool, type PublicTool } from "./run-web";
 import { runFiles, workspaceSchema } from "./workspace-store";
-
-/** 两份固定方法均为通用知识，不读取经营数据或执行文件中描述的动作。 */
-export const methodSchema = z.strictObject({
-  method: z.enum([
-    /** 渠道、增长与投放评估。 */
-    "b1-growth-pulse",
-    /** 评价样本、口碑与主题核对。 */
-    "b1-review-reputation",
-  ]),
-});
 
 /** 仅将目录所需能力送至注册层，不向模型交付凭证或任意门店标识。 */
 interface ToolScope {
@@ -75,6 +65,7 @@ export type RunTool = { name: string } & (
   | { kind: "proposal"; input: z.infer<typeof proposalSchema> }
   | { kind: "report"; input: ReportInput }
   | FieldTool
+  | PublicTool
 );
 
 const container = z.union([z.array(z.unknown()), z.record(z.string(), z.unknown())]);
@@ -107,6 +98,11 @@ type Commit = (db: DatabaseSync, run: Run) => string;
 async function compute(token: string, run: Run, tool: RunTool, signal: AbortSignal): Promise<Commit> {
   const { kind, name } = tool;
   const args = parameters(run, tool);
+  if (kind === "public_search" || kind === "public_page") {
+    const material = await runPublicTool(run, tool, signal);
+    /** 搜索结果仅在同轮可回查，正文不作为门店经营快照。 */
+    return (db: DatabaseSync, current: Run): string => saveResult(db, current, kind, name, args, material);
+  }
   if (kind === "report") return prepareReport(token, tool.input, signal);
   if (kind === "proposal") {
     /** 草案与可见卡片同事务发布，提交决定始终由商户登录入口处理。 */
@@ -125,11 +121,8 @@ async function compute(token: string, run: Run, tool: RunTool, signal: AbortSign
     return (): string => calculateMetrics(tool.input);
   }
   if (kind === "method") {
-    const { method } = methodSchema.parse(tool.input);
-    const path = join(process.cwd(), "scripts/b1-field-tools/methods", method, "SKILL.md");
-    const guide = await readFile(path, { encoding: "utf8", signal });
     /** 方法不冒充真实经营证据。 */
-    return (): string => guide;
+    return (): string => readMethod(tool.input);
   }
   if (kind === "search") {
     const ids = await searchMaterials(run, tool.input, signal);
@@ -165,8 +158,8 @@ async function compute(token: string, run: Run, tool: RunTool, signal: AbortSign
     return (db: DatabaseSync, current: Run): string => saveResult(db, current, kind, name, args, material);
   }
   const file = kind === "reviews" ? readOriginal(token, tool.input.id) : undefined;
-  if (file && file.item.mime !== workspaceMimes[".csv"] && file.item.mime !== workspaceMimes[".xlsx"]) {
-    throw new ShopError(415, "请使用 CSV 或 XLSX 评价表。");
+  if (file && !isWorkspaceTable(file.item.mime)) {
+    throw new ShopError(415, "请使用 CSV、XLS 或 XLSX 评价表。");
   }
   const { evidence, ...result } = await runField(run, tool, signal, token, file);
   const files = file ? [{ fileId: file.item.id, version: file.item.version }] : [];
@@ -180,17 +173,22 @@ function exhausted(db: DatabaseSync, run: Run): ShopError {
   return new ShopError(429, "本轮可用的处理额度不足。");
 }
 
-/** 一个地图动作可能拆成多个独立收费请求，每次实际发送前重新核权并登记。 */
-function mapMeter(token: string, callId: string): (sent: number, limit: number) => (received: number) => void {
+/** 地图、搜索与网页读取每次实际发送前重新核权并登记，跳转也占出站次数。 */
+function networkMeter(token: string, callId: string, web: boolean): (sent: number, limit: number) => (received: number) => void {
   let sequence = 0;
   /** 并行地图请求按出站顺序区分，响应可以乱序完成。 */
   return (sent: number, limit: number): (received: number) => void => {
-    const key = { operation: "map:" + callId, sequence: ++sequence };
+    const key = { operation: (web ? "public:" : "map:") + callId, sequence: ++sequence };
     const allowed = writeChat(
       /** 禁止在地图请求之间撤权后继续传输。 */
       (db: DatabaseSync): boolean | ShopError => {
         const run = authorizedRun(db, token);
         if (!checkContextFiles(db, run)) return new ShopError(403, "本轮资料已失效。");
+        if (web) {
+          if (!publicSearchEnabled()) return new ShopError(403, "已关闭公开检索。");
+          const count = db.prepare("SELECT count(*) n FROM b1_run_transfers WHERE run=? AND operation GLOB 'public:*'").get(run.id);
+          if (Number(count?.n) >= 12) return new ShopError(429, "本轮公开检索次数已用完，请基于已核实的资料回答。");
+        }
         return reserveTransfer(db, run, key, sent, limit) || exhausted(db, run);
       },
     );
@@ -209,11 +207,17 @@ const parallelTools = 4;
 /** 本轮工具调用按编号防重放，按不可变输入复用。目录搜索随可见资料变化，仅同一调用重试时复用。 */
 export async function runTool(token: string, callId: unknown, tool: RunTool, signal: AbortSignal): Promise<string> {
   if (typeof callId !== "string" || !callId.trim() || callId.length > 200) throw new ShopError(422, "缺少本轮工具调用标识。");
+  const web = tool.kind === "public_search" || tool.kind === "public_page";
+  if (web && !publicSearchEnabled()) throw new ShopError(403, "已关闭公开检索。");
   signal.throwIfAborted();
   const pending = writeChat(
     /** 每轮已有不可变范围、文件版本和快照，按租约代次隔离调用；进行中的查询拒绝并发重放。 */
     (db: DatabaseSync): Run | string | ShopError => {
       const run = authorizedRun(db, token);
+      if (tool.kind === "method") {
+        if (isGroupScope(run.scope)) throw new ShopError(403, "当前范围未开放分析方法。");
+        readMethod(tool.input);
+      }
       const operation = tool.kind === "store" ? tool.operation : tool.kind;
       const hash = digest(JSON.stringify([run.attempt, analysisRevision, operation, parameters(run, tool)]));
       const prior = db.prepare("SELECT digest,result FROM b1_run_tools WHERE run=? AND call_id=?").get(run.id, callId);
@@ -257,7 +261,7 @@ export async function runTool(token: string, callId: unknown, tool: RunTool, sig
   if (pending instanceof ShopError) throw pending;
   if (typeof pending === "string") return pending;
   try {
-    const commit = await mapTransfer.run(mapMeter(token, callId), compute, token, pending, tool, signal);
+    const commit = await mapTransfer.run(networkMeter(token, callId, web), compute, token, pending, tool, signal);
     signal.throwIfAborted();
     return writeChat(
       /** 停止、失租、转店或撤权均禁止发布。超限时整笔事务回滚，不留下半份依据。 */
