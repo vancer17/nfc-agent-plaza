@@ -1,0 +1,45 @@
+# 商户内容工作台
+
+从广场进入「内容工作台」可选择门店，查看有权使用的碰卡原片，也可导入照片、视频。默认选择最近两条可读原片，发送前可移除。从经营端出片记录进入时只带入指定成片。顾客入口、模拟顾客和无范围的历史点位链接继续使用原匿名归属，不能按门店或时间将游客作品并入商户。持有原文件的商户可以自行导入。
+
+## 创作和改稿
+
+素材区点开原片只预览，点击加号将其带入本轮。助手可以看到该作品此前已提交的素材和本轮选中的文件，点选顺序用于解释“第一条”“这条”。模型运行时会将创作指令和所需画面等内容发送到部署方配置的模型服务。任务提交后可以关掉页面，从本店「创作记录」继续。一次只处理同一作品的一项请求。
+
+左侧「版本」切换预览。「从这版继续」改变下一轮修改的基础，「采用这版」标记作品的默认稿并把可编辑版本设为基础。可直接点击镜头和独立字幕，让助手按引用修改。对已经压入视频画面的文字没有原始图层。导出下载预览稿对应的 MP4，无需先采用。失败、停止、追问或文件完全相同均不会替换历史稿。素材顺序、风格和修改效果仍需用户预览确认。
+
+「项目库」保留原有工程、母版及 OpenChatCut 手动编辑。新稿以独立的 FireRed 快照恢复，两个引擎不同时编辑同一工程。原片与导出文件可以分别下载。
+
+## 运行方式
+
+Web 通过 A2 的私有 SQLite 库收发任务。独立进程持有排他锁，每次将一个任务交给 Bubblewrap 内的 Python 进程。它只能访问本轮原片、同一作品的必要快照、只读运行资源及独立的工作目录。模型使用内部 Unix 套接字上的工具服务。工作进程在提交结果前复查门店权限。停止、超时或重启不自动重发有费用的模型请求。备份时一并保存 A2 数据库、media 原片目录和 c1 版本目录，恢复时保持文件与库一致。
+
+上游使用 [FireRed-OpenStoryline 固定版本](https://github.com/FireRedTeam/FireRed-OpenStoryline/tree/c9e945215586f45c12a61c1951ee9a8e9c43a027)。安装脚本保留源码和 LICENSE，补丁接入进程内配置与独立套接字客户端。应用在原生工具上补充授权素材映射、原片区间、快照与局部时间线编辑。默认模型是 qwen-plus 和 qwen3-vl-plus。未接入在线素材搜索、配乐、配音与自动发布。
+
+## 独立部署
+
+以下命令适用于 Debian 13 x86_64、部署账号 deploy、标准持久卷路径和 Node 24。Web 镜像沿用仓库发布工作流。工作进程还需要 uv、Python 3.11、FFmpeg、ffprobe、Noto CJK、Bubblewrap、flock、patch 和同一提交的 npm 依赖。首次使用前应已初始化门店和 A2 私有存储。非标准路径请同步调整服务单元的工作目录及环境变量。
+
+```sh
+umask 077
+export C1_STORYLINE_HOME="$HOME/.local/share/c1-storyline"
+bash scripts/c1-storyline/install.sh
+"$C1_STORYLINE_HOME/.venv/bin/python" scripts/c1-storyline/test_studio.py
+root=/var/lib/nfc-agent-plaza/c1-engine
+revision=$(git rev-parse HEAD)
+bash scripts/c1-worker/prepare.sh "$root/$revision"
+```
+
+在该服务的私有文件 `/var/lib/nfc-agent-plaza/c1-engine/worker.env` 设置 `C1_MODEL_API_KEY`，文件权限 0600。按需覆盖 `C1_MODEL_BASE_URL`、`C1_MODEL` 和 `C1_VISION_MODEL`。不要把 Web 的完整凭据文件加载给创作进程。首次发布前检查单元名和目录没有同名服务。升级前等待已有任务结束，并记录原 current 指针。
+
+```sh
+ln -s "$revision" "$root/next-$revision"
+mv -Tf "$root/next-$revision" "$root/current"
+sudo install -m 0644 scripts/c1-worker/plaza-c1.service /etc/systemd/system/plaza-c1.service
+sudo systemctl daemon-reload
+sudo systemctl enable plaza-c1.service
+sudo systemctl restart plaza-c1.service
+sudo systemctl status plaza-c1.service
+```
+
+启动时在与正式任务相同的沙箱检查可执行程序和工具依赖，无需请求外部模型。启动完成后查看服务日志及创作桌的可用状态。工作进程离线时，Web 仍能浏览和下载已有作品。回滚时停止该进程，将 current 切回上一目录并重启，保留成片和数据库。旧编辑器的依赖见 [OpenChatCut 安装说明](../third-party/openchatcut/README.md)。可选抠图资源缺失时，旧编辑器的实景换背景操作会提示无法使用。

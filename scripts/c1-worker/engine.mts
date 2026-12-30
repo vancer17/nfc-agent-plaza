@@ -45,7 +45,7 @@ const question = z.object({ reply: z.string().min(1).max(16000) }).strict();
 /** 子进程使用私有进程、临时目录和只读的运行环境，不能发现其他顾客的素材或配置。 */
 async function isolate(runtime: Runtime, request?: Creation): Promise<string[]> {
   const python = join(runtime.home, ".venv/bin/python");
-  const dirs = new Set(["/usr", "/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf", "/etc/ssl/certs",
+  const dirs = new Set(["/usr", "/etc/alternatives", "/etc/ld.so.cache", "/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf", "/etc/ssl/certs",
     "/etc/fonts", "/etc/localtime", "/var/cache/fontconfig", join(runtime.home, "upstream"), join(runtime.home, ".venv"), runtime.scripts]);
   const link = await readlink(python).catch(/** 解释器也可以直接安装在虚拟环境中。 */ () => "");
   if (link && !resolve(dirname(python), link).startsWith("/usr/"))

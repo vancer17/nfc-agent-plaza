@@ -10,7 +10,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 from open_storyline.nodes.core_nodes.base_node import BaseNode, NodeMeta
 from open_storyline.nodes.node_state import NodeState
-from open_storyline.storage.agent_memory import ArtifactStore
+from open_storyline.storage.agent_memory import ArtifactMeta, ArtifactStore
 from open_storyline.utils.register import NODE_REGISTRY
 
 Data = dict[str, Any]
@@ -172,7 +172,7 @@ class StudioStore(ArtifactStore):
         """比较工具产物更新时间，避免修改文案后又把上一次时间线导出。"""
         return max((meta.created_at for meta in self.plans()), default=0.0)
 
-    def plans(self) -> list[Any]:
+    def plans(self) -> list[ArtifactMeta]:
         """同一时刻只取两类时间线中各自最新的产物。"""
         candidates = [self.get_latest_meta(session_id=self.session_id, node_id=name)
                       for name in ("revise_timeline", "plan_timeline_pro")]

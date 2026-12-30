@@ -9,9 +9,13 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
-from typing import Any
+from typing import Any, Iterator, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from open_storyline.config import Settings
 
 ROOT = Path(os.environ.get("C1_STORYLINE_HOME", Path.home() / ".local/share/c1-storyline"))
 UPSTREAM = ROOT / "upstream"
@@ -55,8 +59,9 @@ def save_json(path: Path, data: dict[str, Any] | list[dict[str, str]]) -> None:
     temp.replace(path)
 
 
-def main() -> None:
-    """装配独立运行环境和模型配置。原生调试日志可能包含工具内容，仅转发进度。"""
+@contextlib.contextmanager
+def workspace() -> Iterator[Settings]:
+    """装配一次性的运行环境，进程退出时回收本次剪辑的所有工作文件。"""
     os.umask(0o077)
     os.environ.update({
         "OMP_NUM_THREADS": "2", "MKL_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "1",
@@ -76,7 +81,6 @@ def main() -> None:
             raise FileNotFoundError("缺少中文字体")
         save_json(work / "font.json", [{"font_name": "Noto", "font_path": str(FONT)}])
         from open_storyline.config import load_settings
-        from studio import check, create
 
         cfg = load_settings(UPSTREAM / "config.toml")
         cfg.developer.developer_mode = False
@@ -85,9 +89,22 @@ def main() -> None:
         cfg.local_mcp_server.server_cache_dir = str(work / "cache")
         cfg.skills.skill_dir = work / "skills"
         cfg.recommend_text.font_info_path = work / "font.json"
-        cfg.split_shots.transnet_weights = next(
-            (ROOT / ".venv/lib/python3.11/site-packages/transnetv2_pytorch").rglob("*.pth")
+        cfg.split_shots.transnet_weights = (
+            ROOT / ".venv/lib/python3.11/site-packages/transnetv2_pytorch/transnetv2-pytorch-weights.pth"
         )
+        yield cfg
+
+
+def main() -> None:
+    """装配运行配置。上游调试日志可能含工具内容，仅转发节点进度。"""
+    if sys.argv[1] == "--check":
+        # 必须在实际的文件系统隔离环境中启动，宿主机可用不代表沙箱里的动态库齐全。
+        for tool in ("ffmpeg", "ffprobe"):
+            subprocess.run([tool, "-version"], check=True, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=10)
+    with workspace() as cfg:
+        from studio import check, create
+
         if sys.argv[1] == "--check":
             asyncio.run(check(cfg))
             return
@@ -108,7 +125,7 @@ def main() -> None:
         output.mkdir(mode=0o700, parents=True, exist_ok=True)
         if any((output / name).exists() for name in ["result.json", "video.mp4", "snapshot.json"]):
             raise FileExistsError("禁止写入已有版本")
-        sources = stage_files(job, work)
+        sources = stage_files(job, Path.cwd())
         result, snapshot, video = asyncio.run(create(cfg, job, sources))
         if snapshot and video:
             shutil.copyfile(video, output / "video.mp4")
@@ -122,5 +139,8 @@ if __name__ == "__main__":
             main()
     except Exception as exc:
         # 上游异常文本可能包含文件路径、用户输入及服务端配置，不直接交给客户端。
-        print(f"C1 Storyline failed ({type(exc).__name__})", file=sys.stderr)
+        kind = type(exc).__name__
+        if isinstance(exc, subprocess.CalledProcessError) and sys.argv[1] == "--check":
+            kind += f" {exc.cmd[0]} exit={exc.returncode}"
+        print(f"C1 Storyline failed ({kind})", file=sys.stderr)
         sys.exit(1)
