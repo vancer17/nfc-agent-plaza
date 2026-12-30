@@ -59,6 +59,35 @@ it("从出片带入历史原片时只选对应任务；任务丢失时不能意�
   expect(screen.getByLabelText("发送")).toBeDisabled();
 });
 
+it("删除作品须二次确认，活跃任务不可删，删除其他作品保留当前创作", /** 只有确认后发送指定作品的删除请求。 */ async () => {
+  const current = {id:"active",title:"片头",updatedAt:"2026-12-30"};
+  const state: StudioState = {...initial, sessions:[current,{...current,id:"old",title:"旧稿"}], session:{
+    ...current, assets:[sources[0].asset], versions:[], baseVersion:null, adoptedVersion:null,
+    turns:[{requestId:"active",status:"running",prompt:"剪片头",reply:"创作中",assetIds:[],
+      baseVersion:null,version:null,createdAt:"2026-12-30"}],
+  }};
+  const deleted: string[] = [];
+  vi.stubGlobal("fetch", /** 只针对删除操作返回空回执。 */ async (url:string, init?:RequestInit): Promise<Response> => {
+    if (init?.method !== "DELETE") return Response.json(state);
+    deleted.push(url);
+    return new Response(null,{status:204});
+  });
+  render(<CreativeStudio shops={shops} cardId="BOOKS" sessionId="active"/>);
+  const dialog = await screen.findByLabelText<HTMLDialogElement>("创作记录",{selector:"dialog"});
+  dialog.showModal = /** 测试环境不支持原生模态框。 */ () => { dialog.open = true; };
+  fireEvent.click(screen.getByRole("button",{name:"创作记录"}));
+  fireEvent.click(screen.getByLabelText("删除作品 片头"));
+  expect(screen.getByText("确认删除")).toBeDisabled();
+  fireEvent.click(screen.getByText("取消"));
+  fireEvent.click(screen.getByLabelText("删除作品 旧稿"));
+  expect(dialog).toHaveTextContent("碰卡出片的原片会保留。此操作无法撤销");
+  expect(deleted).toEqual([]);
+  fireEvent.click(screen.getByText("确认删除"));
+  expect(await screen.findByLabelText("删除作品 片头")).toBeVisible();
+  expect(screen.queryByLabelText("删除作品 旧稿")).toBeNull();
+  expect(deleted).toEqual(["/api/c1/studio?cardId=BOOKS&sessionId=old"]);
+});
+
 it("回看旧稿不覆盖采用版，续改会连同该版的字幕标识和本轮附件顺序发送", /** 验证发送指向用户所看的稿件。 */ async () => {
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(/** 测试环境没有解码器。 */ () => {});

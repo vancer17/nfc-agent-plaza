@@ -174,6 +174,9 @@ class StudioRender(RenderVideoNode):
 # 明确列出允许模型使用的本地能力，禁止动态扫描第三方包和通用历史文件访问。
 NODES = (StudioMedia, SplitShotsNode, UnderstandClipsNode, FilterClipsNode,
          GroupClipsNode, GenerateScriptNode, StudioPlan, RevisionNode, StudioRender, ProposalNode)
+EDIT_TOOLS = {node.meta.name for node in (
+    FilterClipsNode, GroupClipsNode, GenerateScriptNode, StudioPlan, RevisionNode, StudioRender,
+)}
 
 
 async def server_for(cfg: Settings) -> FastMCP:
@@ -241,6 +244,11 @@ async def restricted(request: MCPToolCallRequest, handler: Any) -> Any:
     # 任何后续工具尝试（包括校验失败）都取消前一个剪辑步骤的自动收尾资格。
     store.pending_render = None
     node = next(node for node in NODES if node.meta.name == request.name)
+    # 上游只保存成功的产物。先取消旧导出的交付资格，校验失败或执行失败也不能回退到旧视频。
+    if request.name in EDIT_TOOLS:
+        store.edit_attempt += 1
+        store.render_receipt = None
+    attempt = store.edit_attempt
     schema = node.input_schema
     if set(request.args) - set(schema.model_fields):
         raise ValueError("不支持的工具参数")
@@ -260,10 +268,9 @@ async def restricted(request: MCPToolCallRequest, handler: Any) -> Any:
             raise ValueError("请先调用 plan_timeline_pro 或 revise_timeline 安排本次镜头，再渲染。")
         if not store.includes_approved(plan):
             raise ValueError("本轮获批素材还没有入片，请先通过 revise_timeline 将其放进对应轨道")
-        for upstream in ("generate_script", "group_clips"):
-            changed = store.get_latest_meta(session_id=SESSION, node_id=upstream)
-            if changed and changed.created_at > store.plan_time():
-                raise ValueError("文案或选镜已改变，但时间线尚未更新。请重建时间线后渲染。")
+        if store.upstream_time() > store.plan_time():
+            raise ValueError("文案或选镜已改变，但时间线尚未更新。请重建时间线后渲染。")
+        prior_render = store.get_latest_meta(session_id=SESSION, node_id=request.name)
         previous = store.snapshot.get("style")
         if previous:
             args = {**previous, **args} if args.get("change_settings") else previous.copy()
@@ -272,8 +279,14 @@ async def restricted(request: MCPToolCallRequest, handler: Any) -> Any:
     edit = node in (StudioPlan, RevisionNode)
     before = store.plan_time() if edit else 0
     response = await handler(request.override(args=args))
+    if attempt != store.edit_attempt:
+        return response
     if edit and store.plan_time() > before:
         store.pending_render = request.runtime.tool_call_id
+    if node is StudioRender:
+        exported = store.get_latest_meta(session_id=SESSION, node_id=request.name)
+        if exported and exported != prior_render:
+            store.render_receipt = (exported.artifact_id, request.runtime.tool_call_id)
     return response
 
 
@@ -365,19 +378,42 @@ async def connect(cfg: Settings, store: StudioStore) -> tuple[Any, ClientContext
     return agent, context
 
 
+def current_render(store: StudioStore, messages: list[BaseMessage] | None = None) -> Data:
+    """交付最后一次成功导出的新稿，拒绝导出后又编辑、重试失败或未进入 MCP 的无效请求。"""
+    if not store.render_receipt:
+        return {}
+    artifact_id, call_id = store.render_receipt
+    exported = store.get_latest_meta(session_id=SESSION, node_id="render_video")
+    if (not exported or exported.artifact_id != artifact_id
+            or exported.created_at <= max(store.plan_time(), store.upstream_time())):
+        return {}
+    for msg in reversed(messages or []):
+        if isinstance(msg, ToolMessage) and msg.tool_call_id == call_id and msg.status == "error":
+            return {}
+        if isinstance(msg, AIMessage):
+            edits = [call for call in (*msg.tool_calls, *msg.invalid_tool_calls) if call["name"] in EDIT_TOOLS]
+            if edits:
+                if len(edits) != 1 or edits[0]["id"] != call_id or edits[0]["name"] != "render_video":
+                    return {}
+                break
+    return store.load_result(artifact_id)[1]["payload"]
+
+
 async def render_pending(messages: list[BaseMessage], store: StudioStore, context: ClientContext) -> Data:
     """遗漏导出时仅收尾本轮最后一条已成功写入的时间线，拒绝并行、失败或中断的工具调用。"""
-    if not store.pending_render:
+    if not store.pending_render or store.upstream_time() > store.plan_time():
         return {}
     tool = next((msg for msg in reversed(messages) if isinstance(msg, ToolMessage)), None)
-    called = next((msg for msg in reversed(messages) if isinstance(msg, AIMessage) and msg.tool_calls), None)
+    called = next((msg for msg in reversed(messages)
+                   if isinstance(msg, AIMessage) and (msg.tool_calls or msg.invalid_tool_calls)), None)
     if (not tool or tool.status != "success" or tool.tool_call_id != store.pending_render
-            or not called or len(called.tool_calls) != 1 or called.tool_calls[0]["id"] != store.pending_render):
+            or not called or called.invalid_tool_calls or len(called.tool_calls) != 1
+            or called.tool_calls[0]["id"] != store.pending_render):
         return {}
     runtime = ToolRuntime(state={}, context=context, config={}, stream_writer=print,
                           tool_call_id="finish_render", store=store)
     await context.node_manager.get_tool("render_video").arun({"runtime": runtime})
-    return latest(store, "render_video")
+    return current_render(store)
 
 
 async def create(cfg: Settings, job: Data, sources: Sources) -> tuple[Data, Data | None, Path | None]:
@@ -387,18 +423,18 @@ async def create(cfg: Settings, job: Data, sources: Sources) -> tuple[Data, Data
         agent, context = await connect(cfg, store)
         result = await agent.ainvoke({"messages": messages_for(job, cfg, sources, store)}, context=context,
                                      config={"recursion_limit": 46})
-        render = latest(store, "render_video")
+        render = current_render(store, result["messages"])
         tools_ran = any(getattr(msg, "tool_calls", None) for msg in result["messages"])
         proposal = latest(store, "propose_media")
         if not render and not proposal and (tools_ran or store.approved_id):
             # 上游有时在加载剪辑技能或描述计划后结束。当且仅当没有实际交付时续接一次原流程。
             reminder = SystemMessage(content=(
-                "本轮已返回，渲染节点尚未产出视频，也没有后台任务。若用户要求制作，"
+                "本轮已返回，最后的编辑尚无可交付的视频，也没有后台任务。若用户要求制作，"
                 "请沿用已有节点产物继续执行并实际调用 render_video。若必须追问，请只提出具体问题。"
             ))
             result = await agent.ainvoke({"messages": [*result["messages"], reminder]},
                                          context=context, config={"recursion_limit": 32})
-            render = latest(store, "render_video")
+            render = current_render(store, result["messages"])
             proposal = latest(store, "propose_media")
             if not render and not proposal:
                 finished = await render_pending(result["messages"], store, context)

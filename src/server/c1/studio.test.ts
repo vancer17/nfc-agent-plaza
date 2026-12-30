@@ -1,13 +1,13 @@
 /** 在独立 SQLite 库中验证经营授权、队列幂等与受控媒体接口。 */
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { GET, POST } from "@/app/api/c1/studio/route";
+import { GET, POST, DELETE } from "@/app/api/c1/studio/route";
 import { GET as media } from "@/app/api/c1/studio/media/route";
 import type { StudioState } from "@/domain/c1/studio";
-import { insertAsset, withLibrary } from "@/server/a2/library";
+import { insertAsset, removeAsset, withLibrary } from "@/server/a2/library";
 import { register } from "@/server/auth/accounts";
 import { SESSION_COOKIE } from "@/server/merchant-context";
 import { createShop, saveShop, withShopDb } from "@/server/shops/store";
@@ -240,4 +240,37 @@ it("历史稿续改与采用分离，绑定字幕、镜头、原片和父版本�
   const question = withLibrary(claimJob)!;
   withLibrary(/** 追问不会新增空版本。 */ db => finishJob(db,question,"需要怎样的特写？"));
   expect((await read(send(undefined,id))).session?.versions).toHaveLength(3);
+});
+
+it("锁定工作台原片，移除本人已结束的作品后释放引用并保留当日生成用量", /** 模拟同一账号创建的两件不同作品。 */ async () => {
+  const {id,turn} = await quoteVoice();
+  /** 带实际经营点位发出删除请求。 */
+  function erase(point = card, from = origin): Promise<Response> {
+    return DELETE(new Request(origin + "/api/c1/studio?cardId=" + point + "&sessionId=" + id, {
+      method:"DELETE", headers:{cookie,origin:from},
+    }));
+  }
+  expect((await erase()).status).toBe(409);
+  await read(send({action:"approve", requestId:turn.requestId,quoteId:turn.quote!.id},id));
+  expect((await erase()).status).toBe(409);
+  const job = withLibrary(claimJob)!;
+  expect(/** 另一个账号不能探测使用者。 */ () => removeAsset("other", "usr_first")).toThrow("找不到");
+  expect(/** 旧素材库删除不能破坏正在处理的工程。 */ () => removeAsset("content", "usr_first")).toThrow("内容工作台");
+  withLibrary(/** 确认后已请求供应商的费用不可因删除而回退。 */ db => {
+    consumeAuthorization(db,job);
+    finishJob(db,job,"完成",output);
+  });
+  const folder = join(root,"c1",job.id);
+  mkdirSync(folder,{recursive:true});
+  writeFileSync(join(folder,"video.mp4"),"fixture");
+  expect((await erase(createStore("西街店"))).status).toBe(404);
+  expect((await erase(card,"https://example.invalid")).status).toBe(403);
+  expect(existsSync(folder)).toBe(true);
+  expect((await erase()).status).toBe(204);
+  expect(existsSync(folder)).toBe(false);
+  expect((await send(undefined,id)).status).toBe(404);
+  expect(removeAsset("content", "usr_first")).toContain("usr_first");
+  insertAsset("content",{id:"usr_first",name:"新原片",width:180,height:320,frames:36,kind:"video",bytes:16});
+  expect((await quoteVoice(40)).turn.status).toBe("confirming");
+  expect(/** 第二件作品仍持有独立引用。 */ () => removeAsset("content","usr_first")).toThrow("内容工作台");
 });
