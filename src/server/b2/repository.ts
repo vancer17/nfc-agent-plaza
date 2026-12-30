@@ -129,9 +129,9 @@ function revokeApproval(task: B2Task): void {
 }
 
 /** 只有审校成功写回才能签发正文版本。修改依据时撤销版本，保留核实要求。 */
-function updateReviewState(task: B2Task, delivery?: B2Delivery, fields: B2StoreField[] = []): void {
+function updateReviewState(task: B2Task, delivery?: B2Delivery, fields: B2StoreField[] = [], warning = false): void {
   task.reviewedDraft = delivery ? { draftVersion: task.draftVersion, revision: task.revision, fields } : null;
-  const needsHuman = delivery?.needsHuman ?? Boolean(task.analysis?.needsHuman || task.questions?.length);
+  const needsHuman = delivery?.needsHuman || task.analysis?.needsHuman || task.questions?.length || warning;
   task.analysis = needsHuman ? {
     summary: "", topics: [], usedSources: [], missingFacts: [], suggestedActions: [], needsHuman: true,
   } : null;
@@ -154,7 +154,8 @@ function appendAssistantMessage(task: B2Task, kind: B2Message["kind"], content: 
 }
 
 /** 终止一次执行，仅为仍可重试的手动失败保留请求。调用方在原事务中递增版本并落库。 */
-export function recordB2Failure(task: B2Task, message: string): void {
+export function recordB2Failure(task: B2Task, message: string, warning = false): void {
+  if (warning) updateReviewState(task, undefined, [], true);
   const request = task.automation ? null : task.request;
   stopRun(task);
   task.runError = message;
@@ -551,7 +552,7 @@ export function beginB2Run(owner: string, id: string, input: unknown): B2Task {
 }
 
 /** 生成器只接收写作输入。门店依据在最终提交事务中单独复核。 */
-type GenerationContext = B2GenerationInput & {
+export type GenerationContext = B2GenerationInput & {
   /** 返回已复核的配置组，未查配置时返回空数组，失效时返回 null。 */
   verifyStore(db: DatabaseSync): B2StoreField[] | null;
 };
@@ -583,14 +584,16 @@ export function finishB2Run(
 }
 
 /** 手动执行失败时登记可读错误，取消时传入空值并撤销重试资格。已有稿件、决定和输入均保留。 */
-export function failB2Run(owner: string, id: string, runId: string, message: string | null): B2Task {
+export function failB2Run(
+  owner: string, id: string, runId: string, message: string | null, verifyWarning?: GenerationContext["verifyStore"],
+): B2Task {
   return withB2Db(/** 只处理当前请求持有的运行。 */ (db: DatabaseSync): B2Task =>
     transaction(db, /** 迟到失败不得中断后来的生成。 */ (): B2Task => {
       const task = taskRow(db, owner, id);
       if (task.automation || task.run?.id !== runId || !matchesB2Batch(db, task)) return task;
       if (isExpiredManualRun(task)) return recoverExpired(db, owner, task);
       if (message === null) stopRun(task);
-      else recordB2Failure(task, message);
+      else recordB2Failure(task, message, Boolean(verifyWarning && activeB2Run(db, owner, id, runId) && verifyWarning(db)));
       touch(task);
       saveTask(db, owner, task);
       return task;

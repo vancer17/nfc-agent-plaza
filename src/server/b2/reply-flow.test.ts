@@ -11,7 +11,7 @@ import { POST as batch } from "@/app/api/b2/batch/route";
 import { POST as review } from "@/app/api/b2/review/route";
 import { POST as send } from "@/app/api/b2/tasks/[id]/messages/route";
 import {
-  B2_PAGE_SIZE, b2CanBatch, b2ContentRisk, b2TaskRisk, type B2ImportRow, type B2Message, type B2SendMessage, type B2Task,
+  B2_PAGE_SIZE, b2BatchState, b2CanBatch, b2ContentRisk, b2TaskRisk, type B2ImportRow, type B2Message, type B2SendMessage, type B2Task,
 } from "@/domain/b2/schema";
 import type { ShopConfig } from "@/domain/shops";
 import { recordVisit } from "@/server/shops/activity";
@@ -630,5 +630,47 @@ it("运行日志分别保留起草、续答及审校用量，隐去原评、说�
       expect(JSON.stringify([info.mock.calls, warn.mock.calls])).not.toContain(secret);
     } finally {
       vi.unstubAllGlobals();
+    }
+  });
+
+it.each(["detail", "auto", "batch"] as const)("%s 的合法拒稿独立保留核实标志，不能提交或批量重试需核实项",
+  /** 同一无规则命中的原评分别返回两种判断。走真实 API、工具循环、批次与数据库。 */
+  async (entry: string): Promise<void> => {
+    const script: Call[] = [];
+    const { owner, cookie } = await scriptedMerchant(script);
+    const shop = openB2Shop(owner);
+    const shopId = shop.merchant.id;
+    for (const warning of [true, false]) {
+      script.push(candidate, reviewed(null, warning));
+      const feedbackId = randomUUID();
+      const text = "饭里有半根铁钉，差点把牙磕坏。";
+      expect(b2ContentRisk(text)).toBeNull();
+      recordVisit(shop.cards[0].cardId, feedbackId, { score: entry === "auto" ? 2 : 5, text, itemId: null, tagIds: [] });
+      let batchId: string | undefined;
+      if (entry === "detail") {
+        const { id, revision } = createB2Task(owner, { shopId, mode: "feedback", feedbackId });
+        const response = await send(b2Post(cookie, "tasks/" + id + "/messages", { action: "draft", revision }),
+          { params: Promise.resolve({ id }) });
+        expect(response.status).toBe(502);
+      } else {
+        if (entry === "batch") {
+          const response = await batch(b2Post(cookie, "batch", { shopId, action: "draft", items: [{ feedbackId }] }));
+          batchId = z.object({ batchId: z.uuid() }).parse(await response.json()).batchId;
+        }
+        expect(await advanceB2Draft()).toBe(true);
+      }
+      const failed = getB2Workspace(owner, shopId).tasks.find(
+        /** 对照本轮的原评编号，排除上一轮结果。 */ (item: B2Task): boolean => item.review.id === feedbackId,
+      );
+      if (!failed) throw new Error("缺少失败记录");
+      expect(failed).toMatchObject({ draft: "", run: null, runError: expect.any(String) });
+      expect(failed.reviewedDraft).toBeFalsy();
+      expect(Boolean(b2TaskRisk(failed))).toBe(warning);
+      expect(b2BatchState(failed.review, failed)).toBe(warning ? "blocked" : "draft");
+      if (batchId) {
+        const progress = getB2BatchProgress(owner, { shopId, batchId });
+        expect(progress.failed).toBe(1);
+        expect(progress.retryItems ?? []).toHaveLength(warning ? 0 : 1);
+      }
     }
   });

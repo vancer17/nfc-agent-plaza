@@ -382,7 +382,7 @@ export function b2BatchState(review: B2Review, task?: B2Task): "draft" | "adopt"
   if (review.sourceKind !== "internal_feedback" && review.sourceKind !== "platform_review") return "blocked";
   if (!task) return b2ContentRisk(review.text) ? "blocked" : "draft";
   if (task.mode !== "feedback" || task.shopId !== review.shopId || task.review.shopId !== review.shopId || task.review.id !== review.id ||
-      task.review.sourceKind !== review.sourceKind || task.review.text !== review.text || b2TaskRisk(task)) return "blocked";
+      task.review.sourceKind !== review.sourceKind || task.review.text !== review.text || task.handlingStatus === "in_progress" || b2TaskRisk(task)) return "blocked";
   const status = b2Status(task);
   if (status === "ready") {
     return Number.isSafeInteger(task.draftVersion) && task.draftVersion > 0 &&
