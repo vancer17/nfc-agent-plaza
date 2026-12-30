@@ -2,15 +2,15 @@
 "use client";
 
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ChangeEvent, type FocusEvent, type FormEvent, type KeyboardEvent, type ReactElement } from "react";
-import { ArrowLeft, ArrowUp, Check, CheckCheck, ChevronLeft, ChevronRight, Copy, Ellipsis, FileClock, LoaderCircle, NotebookPen, RefreshCw, Scissors, ShieldAlert, Sparkles, Square, Star, Undo2 } from "lucide-react";
+import { ArrowUp, Check, CheckCheck, Copy, FileClock, LoaderCircle, NotebookPen, RefreshCw, Scissors, ShieldAlert, Sparkles, Square, Undo2 } from "lucide-react";
 import { copyText } from "@/lib/clipboard";
 import { RecordDialog, TaskDialog, type RecordAction } from "./task-editor-dialog";
-import { ReplyLaunch } from "./reply-launch";
+import { OriginalReview, ReviewHeader, type ReviewNavigation } from "./review-detail";
 import {
   b2ArchivedDraft, b2ComplaintSignal, b2MerchantMessages, b2RequestMessage, b2RequestSchema, b2TaskRisk, b2ShortcutSchema,
   type B2Message, type B2ReviewInput, type B2SendMessage, type B2Shortcut, type B2Task,
 } from "@/domain/b2/schema";
-import { B2ApiError, b2Request, b2ReviewTime, b2Time } from "./api";
+import { B2ApiError, b2Request, b2Time } from "./api";
 import { useTaskDraft } from "./use-task-draft";
 import styles from "./task-editor.module.css";
 
@@ -25,11 +25,9 @@ const shortcutLabels: Record<B2Shortcut, string> = {
 };
 
 /** 回执由列表同步，单条审核必须先取得最新已保存版本。 */
-interface TaskEditorProps {
+interface TaskEditorProps extends ReviewNavigation {
   task: B2Task; onTask: (next: B2Task) => void; autoGenerate?: boolean;
   onDismiss?: () => void;
-  position?: number; count?: number;
-  onPrevious?: () => void; onNext?: () => void;
   onRecord?: (next: B2Task) => void;
   onDelivered?: (next: B2Task) => void;
   onActivate?: () => void;
@@ -81,7 +79,7 @@ export function TaskEditor(props: TaskEditorProps): ReactElement {
 /** 保存、改写与处理记录共享服务器版本；复制不依赖保存或确认成功。 */
 function TaskEditorSession({
   task: incoming, onTask, autoGenerate = false, onDismiss, onReview, onRecord, onDelivered, onActivate, onDraftPending,
-  position, count, onPrevious, onNext,
+  position, count, onPrevious, onNext, switching,
 }: TaskEditorProps): ReactElement {
   const [busy, setBusy] = useState(""), [cancelling, setCancelling] = useState(false);
   const { state, latest, live, saving, endpoint, editDraft, matchesEdit, keepEdit, takeServer,
@@ -393,42 +391,13 @@ function TaskEditorSession({
   const recordOpen = overlay?.kind === "actual" || overlay?.kind === "memo";
   const navLocked = Boolean(busy) && busy !== "send";
   return <section className={styles.detail} aria-label={title} onChangeCapture={onActivate} onClickCapture={onActivate}>
-    <header className={styles.header}>
-      {onDismiss && <button className={styles.back} type="button" disabled={navLocked}
-        onClick={/** 回到刚才的列表位置。 */ (): void => navigate(onDismiss)}>
-        <ArrowLeft size={16} aria-hidden="true" />列表
-      </button>}
-      <h2>{title}</h2>
-      <div className={styles.stepper}>
-        {position && count ? <span>{position} / {count}</span> : null}
-        <button type="button" aria-label="上一条" disabled={!onPrevious || navLocked}
-          onClick={/** 切换前保存当前编辑。 */ (): void => navigate(onPrevious)}>
-          <ChevronLeft size={16} aria-hidden="true" />
-        </button>
-        <button type="button" aria-label="下一条" disabled={!onNext || navLocked}
-          onClick={/** 切换前保存当前编辑。 */ (): void => navigate(onNext)}>
-          <ChevronRight size={16} aria-hidden="true" />
-        </button>
-        {hasMore && <button type="button" aria-label="更多" title="更多" disabled={navLocked} className={styles.more}
-          onClick={/** 不占用日常写作空间的操作。 */ (): void => { setError(""); setOverlay({ kind: "more" }); }}>
-          <Ellipsis size={18} aria-hidden="true" />
-        </button>}
-      </div>
-    </header>
+    <ReviewHeader title={title} position={position} count={count} switching={switching} locked={navLocked}
+      onDismiss={onDismiss && (() => navigate(onDismiss))}
+      onPrevious={onPrevious && (() => navigate(onPrevious))}
+      onNext={onNext && (() => navigate(onNext))}
+      onMore={hasMore ? /** 打开当前评价的更多操作。 */ (): void => { setError(""); setOverlay({ kind: "more" }); } : undefined} />
     <div className={styles.body}>
-      <section className={styles.original} aria-label="顾客反馈原文">
-        <div className={styles.meta}>
-          <ReplyLaunch review={task.review} />
-          {task.review.score === null ? <span>无评分</span> :
-            <span className={styles.stars} role="img" aria-label={task.review.score + " 星"}>
-              {[1, 2, 3, 4, 5].map(/** 保留顾客的实际评分。 */ (n: number): ReactElement =>
-                <Star key={n} size={15} aria-hidden="true" fill="currentColor"
-                  className={n <= (task.review.score ?? 0) ? styles.rated : undefined} />)}
-            </span>}
-          <time dateTime={task.review.submitted ?? undefined}>{b2ReviewTime(task.review)}</time>
-        </div>
-        <blockquote>{task.review.text}</blockquote>
-      </section>
+      <OriginalReview review={task.review} />
       {tip && <div className={styles.warning}><ShieldAlert size={17} aria-hidden="true" /><span>{tip}</span></div>}
       {task.handlingNote && <p className={styles.memo}>
         <strong>{task.handlingStatus === "resolved" ? "已处理" : "备注"}</strong>　{task.handlingNote}
