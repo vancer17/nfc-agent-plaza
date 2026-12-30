@@ -357,7 +357,7 @@ class ConfigurationTests(unittest.TestCase):
         shutil.copytree(self.root / a1, image / a1)
         shutil.copytree(self.root / b2, image / b2)
         self.configure("--check", cwd=image)
-        for guide in ("SKILL.md", "reference/boundaries.md", "reference/factual-review.md"):
+        for guide in ("SKILL.md", "reference/boundaries.md"):
             with self.subTest(guide=guide):
                 file = image / b2 / guide
                 file.unlink()

@@ -21,12 +21,15 @@ import {
 } from "./repository";
 import { advanceB2Draft } from "./worker";
 
-vi.mock("./generate", /** 保留真实错误类型，便于区分临时失败与审校失败。 */ async original => ({
-  ...await original<typeof import("./generate")>(), generateB2Reply: vi.fn(),
-}));
+vi.mock(import("./generate"),
+  /** 保留真实错误类型，便于区分临时故障与模型拒绝交稿。 */
+  async (original): Promise<typeof import("./generate")> => ({
+    ...await original(), generateB2Reply: vi.fn<typeof generateB2Reply>(),
+  }),
+);
 
 let directory: string;
-const answer = b2DeliverySchema.parse({ canDeliver: true, needsHuman: false, draft: "让您等了这么久，实在抱歉。" });
+const answer = b2DeliverySchema.parse({ needsHuman: false, draft: "让您等了这么久，实在抱歉。" });
 
 beforeEach(/** 每例使用独立数据库和可控时钟。 */ (): void => {
   directory = mkdtempSync(join(tmpdir(), "b2-queue-"));
@@ -236,9 +239,9 @@ it.each(["model_timeout", "model_transient"] as const)("遇到 %s 只退避两�
     expect(b2Status(getB2Workspace("owner", store.merchant.id).tasks[0])).toBe("failed");
   });
 
-it("拒绝凭据、资料异常、非法提交和审校拒稿均不自动重试", /** 只有首轮允许领取，失败不能补造正文。 */ async (): Promise<void> => {
+it("拒绝凭据、资料异常、非法提交和明确拒稿均不自动重试", /** 只有首轮允许领取，失败不能补造正文。 */ async (): Promise<void> => {
   const store = shop();
-  const errors = ["model_auth", "model_unavailable", "instructions_unavailable", "material_unavailable", "invalid_reply", "review_rejected"] as const;
+  const errors = ["model_auth", "model_unavailable", "instructions_unavailable", "material_unavailable", "invalid_reply", "reply_declined"] as const;
   for (const code of errors) {
     vi.mocked(generateB2Reply).mockRejectedValueOnce(new B2GenerationError(code));
     submit(store);

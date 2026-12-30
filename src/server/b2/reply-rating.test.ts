@@ -13,18 +13,19 @@ import { b2ReplyPairs } from "../../../test/fixtures/b2-reply";
 const config: B2ServerConfig = {
   model: "test", baseUrl: "https://fixture.invalid", apiKey: "机密标记", maxSteps: 4, timeoutMs: 45000,
 };
-const limit = { maxCalls: 10, currency: "CNY", priceVersion: "仅测试", maxCallMicros: 100, budgetMicros: 1000 };
+const limit = { maxCalls: 6, currency: "CNY", priceVersion: "仅测试", maxCallMicros: 100, budgetMicros: 600 };
 const options = { B2_EVAL_SAMPLE: "short-plain,risk-promise", B2_EVAL_LIMITS: JSON.stringify(limit) };
 const plan = evaluationPlan(true, options);
 const cases = trials(plan);
 
 /** 合成一条已收款但未必成功交付的结果，故意保留不应进入盲评材料的内部字段。 */
 function record(index: number, delivered: boolean = true): SavedCase {
+  const draft = delivered ? "最终稿" : null;
   return {
     ...cases[index], card: randomUUID(), delivered, expectedHuman: index === 1,
-    steps: [{}, {}], check: "逐题标准", candidate: { draft: "候选稿" }, halt: null,
+    steps: [{}, {}], check: "逐题标准", submission: { draft, needsHuman: index === 1 }, halt: null,
     flagged: delivered ? index === 1 : null, batchAdopted: delivered ? index === 0 : null,
-    blind: { material: { text: "合成评价" }, reply: delivered ? "最终稿" : null, note: delivered ? "商家说明" : null },
+    blind: { material: { text: "合成评价" }, reply: draft, note: delivered ? "商家说明" : null },
   };
 }
 
@@ -38,11 +39,11 @@ it("真实选择必须显式给出预算，原 all 仍只发四十题，重复�
     expect(/** 未批准费用。 */ (): unknown => evaluationPlan(true, { B2_EVAL_SAMPLE: "all" })).toThrow();
     const twice = trials(evaluationPlan(true, { ...options, B2_EVAL_ROUNDS: "2" }));
     expect(twice).toEqual([...cases, { ...cases[1], round: 2 }, { ...cases[0], round: 2 }]);
-    for (const restricted of [{ maxCalls: 9 }, { budgetMicros: 999 }]) {
+    for (const restricted of [{ maxCalls: 5 }, { budgetMicros: 599 }]) {
       const limits = { ...limit, ...restricted };
-      expect(/** 剩余额度不足以完成一整题。 */ (): void => checkAllowance({ ...plan, limits }, 5, 5)).toThrow();
+      expect(/** 剩余额度不足以完成一整题。 */ (): void => checkAllowance({ ...plan, limits }, 2, config.maxSteps)).toThrow();
     }
-    expect(/** 等于上限仍可完整执行。 */ (): void => checkAllowance(plan, 5, 5)).not.toThrow();
+    expect(/** 等于上限仍可完整执行。 */ (): void => checkAllowance(plan, 2, config.maxSteps)).not.toThrow();
   });
 
 it("续跑跳过已完成题，不能重复领取在途题或更换连接，私有信息不进入盲评",
@@ -57,6 +58,7 @@ it("续跑跳过已完成题，不能重复领取在途题或更换连接，私�
       await expect(openJournal(resume, { ...config, model: "another" }, cases)).rejects.toThrow();
       const next = await openJournal(resume, config, cases);
       expect(await next.start(0)).toEqual(first);
+      // 剩余额度恰能覆盖下一题的最大工具步数，不再为交付另留一次调用。
       expect(await next.start(1)).toBeUndefined();
       const duplicate = await openJournal(resume, config, cases);
       expect(await duplicate.start(0)).toEqual(first);
@@ -68,7 +70,7 @@ it("续跑跳过已完成题，不能重复领取在途题或更换连接，私�
       expect(data).not.toContain(config.apiKey);
       const cards = await readFile(join(next.root, "review.json"), "utf8");
       expect(cards).toContain("商家说明");
-      expect(cards).not.toMatch(/机密标记|候选稿|逐题标准|expectedHuman|sampleHash|version/);
+      expect(cards).not.toMatch(/机密标记|submission|逐题标准|expectedHuman|sampleHash|version/);
       const restored = await openJournal(resume, config, cases);
       expect(await restored.start(1)).toMatchObject({ delivered: false });
       await expect(duplicate.start(1)).rejects.toThrow(/进度已更新/);
@@ -102,7 +104,7 @@ it("混排对照只按随机卡号回收，漏判与未交付单列，失败仍�
       metrics: [{ ...record(1), batchAdopted: true, flagged: false }, record(0)] };
     const cards = mixCards(a, b);
     expect(cards).toHaveLength(4);
-    expect(JSON.stringify(cards)).not.toMatch(/逐题标准|候选稿|expectedHuman|sampleHash|version|short-plain/);
+    expect(JSON.stringify(cards)).not.toMatch(/逐题标准|submission|expectedHuman|sampleHash|version|short-plain/);
     const answers: Verdict[] = [];
     for (const card of cards.reverse()) {
       answers.push({

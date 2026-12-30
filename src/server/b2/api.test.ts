@@ -42,7 +42,7 @@ function request(path: string, body?: unknown, headers: HeadersInit = { cookie }
 }
 
 const output = b2DeliverySchema.parse({
-  canDeliver: true, needsHuman: false,
+  needsHuman: false,
   draft: "很抱歉让您等了这么久，也谢谢您对菜品口味的认可。",
 });
 
@@ -140,6 +140,8 @@ it("模型调用期间用户消息已可恢复，并发请求不会重复运行�
   expect(response.status).toBe(200);
   const finished: B2Task = (await response.json()).task;
   expect(finished).toMatchObject({ run: null, draft: output.draft, draftVersion: 1, approvedVersion: null, analysis: null, questions: [], replyNote: "" });
+  expect(finished.generatedDraft).toEqual({ revision: finished.revision, draftVersion: 1, fields: [] });
+  expect(finished).not.toHaveProperty("reviewedDraft");
   expect(generate).toHaveBeenCalledTimes(1);
   const input: B2GenerationInput = generate.mock.calls[0][0];
   expect(input).not.toHaveProperty("shop");
@@ -168,7 +170,7 @@ it("失败接口保留用户补充和已有草稿，原始供应商异常不会�
   expect(body.task.run).toBeNull();
 });
 
-it("营业时间在审校结束后变化，最终提交仍拒绝基于旧时间的回复",
+it("营业时间在本轮查询后变化，最终提交仍拒绝基于旧时间的回复",
   /** 模拟生成器已完成最后一次检查，另一连接恰在写回前修改本轮使用的资料。 */
   async (): Promise<void> => {
     const store = requireOwnedShop(owner, shopId);
@@ -234,10 +236,12 @@ it("真实接口拒绝场景预演、旧确认写入和无效分页，不生成�
   });
 
 it("审核接口按来源与版本复核，手写稿可逐条采用但不能伪造批量资格",
-  /** 不接受客户端声明的审校版本。逐条决定、进入历史和撤销都不触发生成。 */ async (): Promise<void> => {
+  /** 不接受客户端声明的新旧交付记录。逐条决定、进入历史和撤销都不触发生成。 */ async (): Promise<void> => {
     const edit = { action: "save_draft", revision: task.revision, draft: "抱歉让您久等了。" };
-    const reviewedDraft = { revision: task.revision + 1, draftVersion: 1, fields: [] };
-    expect((await patch(request("/tasks/" + task.id, { ...edit, reviewedDraft }), context())).status).toBe(422);
+    const basis = { revision: task.revision + 1, draftVersion: 1, fields: [] };
+    for (const field of ["generatedDraft", "reviewedDraft"]) {
+      expect((await patch(request("/tasks/" + task.id, { ...edit, [field]: basis }), context())).status).toBe(422);
+    }
     const saved = await patch(request("/tasks/" + task.id, edit), context());
     const { task: current }: { task: B2Task } = await saved.json();
     const item = { id: current.id, revision: current.revision, draftVersion: current.draftVersion };
@@ -249,8 +253,10 @@ it("审核接口按来源与版本复核，手写稿可逐条采用但不能伪�
     vi.stubEnv("DEMO_MERCHANT_OWNER", "unrelated");
     expect((await review(request("/review", body))).status).toBe(404);
     vi.stubEnv("DEMO_MERCHANT_OWNER", owner);
-    const forged = { ...item, reviewedDraft: { revision: item.revision, draftVersion: item.draftVersion, fields: [] } };
-    expect((await review(request("/review", { ...body, items: [forged] }))).status).toBe(422);
+    for (const field of ["generatedDraft", "reviewedDraft"]) {
+      const forged = { ...item, [field]: { revision: item.revision, draftVersion: item.draftVersion, fields: [] } };
+      expect((await review(request("/review", { ...body, items: [forged] }))).status).toBe(422);
+    }
     expect((await review(request("/review", body))).status).toBe(409);
     expect((await review(request("/review", { ...body, action: "skip" }))).status).toBe(409);
     const single = { ...body, scope: "single" };

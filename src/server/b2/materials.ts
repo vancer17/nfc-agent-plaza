@@ -48,7 +48,7 @@ export function storeVersion(db: DatabaseSync, owner: string, shopId: string): n
 /** 只有工具查询和门店更新事务中的配置列允许拼入 SQL。 */
 type ConfigColumn = "config" | "OLD.config" | "NEW.config";
 
-/** 对同一份公开字段投影做读取和变更判断，照片、点位及评价项更新不撤销审校。 */
+/** 对同一份公开字段投影做读取和变更判断，照片、点位及评价项更新不撤销生成记录。 */
 function profile(config: ConfigColumn): string {
   return `json_extract(${config},'$.merchant.name','$.merchant.categoryLabel','$.merchant.description','$.merchant.address')`;
 }
@@ -67,16 +67,22 @@ function publicItems(config: ConfigColumn): string {
 /** 项目工具及变更判断共用的公开列。 */
 const itemColumns = "json_extract(i.value,'$.name') AS name, json_extract(i.value,'$.description') AS description";
 
-/** 门店写入与撤销对应审校依据必须同事务完成。仅扫描本店实际使用过配置的稿件，保留决定和核实标记。 */
-export function ensureStoreReviewGuard(db: DatabaseSync): void {
-  db.exec(`CREATE INDEX IF NOT EXISTS b2_store_reviews ON b2_reply_tasks(owner,shop)
-      WHERE json_array_length(payload,'$.reviewedDraft.fields')>0;
-    CREATE TRIGGER IF NOT EXISTS b2_store_review_change AFTER UPDATE OF config ON shops BEGIN
+/** 与门店写入同事务撤销已变更的生成依据，旧审校字段只在尚未改写的存量任务上有效。 */
+export function ensureStoreDraftGuard(db: DatabaseSync): void {
+  // 使用新名称让已有库安装新规则。回退时旧触发器仍可工作，先失效的记录不会重复推进版本。
+  // 旧程序重新生成时会保留未知的新字段。过期记录不得撤销后来那版稿件的说明和资格。
+  const record = "CASE WHEN json_type(payload,'$.generatedDraft') IS NULL THEN '$.reviewedDraft' ELSE '$.generatedDraft' END";
+  const fields = `(${record}) || '.fields'`;
+  const used = `json_array_length(payload,${fields})>0`;
+  db.exec(`CREATE INDEX IF NOT EXISTS b2_store_drafts ON b2_reply_tasks(owner,shop) WHERE ${used};
+    CREATE TRIGGER IF NOT EXISTS b2_store_draft_change AFTER UPDATE OF config ON shops BEGIN
       UPDATE b2_reply_tasks SET updated=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
-        payload=json_set(payload,'$.reviewedDraft',NULL,'$.replyNote','',
+        payload=json_set(json_remove(payload,'$.reviewedDraft'),'$.generatedDraft',NULL,'$.replyNote','',
           '$.revision',json_extract(payload,'$.revision')+1,'$.updatedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now'))
-      WHERE owner=NEW.owner AND shop=NEW.id AND json_array_length(payload,'$.reviewedDraft.fields')>0
-        AND EXISTS (SELECT 1 FROM json_each(payload,'$.reviewedDraft.fields') WHERE value IN (
+      WHERE owner=NEW.owner AND shop=NEW.id AND ${used}
+        AND json_extract(payload,(${record}) || '.revision')=json_extract(payload,'$.revision')
+        AND json_extract(payload,(${record}) || '.draftVersion')=json_extract(payload,'$.draftVersion')
+        AND EXISTS (SELECT 1 FROM json_each(payload,${fields}) WHERE value IN (
           SELECT 'profile' WHERE ${profile("OLD.config")} IS NOT ${profile("NEW.config")}
           UNION ALL SELECT 'hours' WHERE ${hours("OLD.config")} IS NOT ${hours("NEW.config")}
           UNION ALL SELECT 'items' WHERE ${publicItems("OLD.config")} IS NOT ${publicItems("NEW.config")}

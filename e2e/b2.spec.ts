@@ -66,14 +66,14 @@ async function createTask(request: APIRequestContext, shopId: string, feedbackId
   return (await response.json()).task;
 }
 
-/** 经详情请求、回环供应商和正式审校写回准备可批量决定的任务。 */
+/** 经详情请求、回环供应商和正式提交写回准备可批量决定的任务。 */
 async function reviewedReply(request: APIRequestContext, task: B2Task): Promise<B2Task> {
   const response = await request.post("/api/b2/tasks/" + task.id + "/messages", {
     data: { action: "draft", revision: task.revision },
   });
   expect(response.status(), await response.text()).toBe(200);
   const { task: reviewed }: { task: B2Task } = await response.json();
-  expect(reviewed.reviewedDraft).toMatchObject({ draftVersion: reviewed.draftVersion, revision: reviewed.revision });
+  expect(reviewed.generatedDraft).toMatchObject({ draftVersion: reviewed.draftVersion, revision: reviewed.revision });
   return reviewed;
 }
 
@@ -510,7 +510,7 @@ test("上一条反馈迟到的改写结果不会覆盖当前已切换的任务",
 });
 
 test("长列表刷新保留可见评价，翻页清空勾选，末页移出后回到有效页",
-  /** 使用已审校的两页真实任务验证刷新、翻页及批量撤销。 */
+  /** 使用已生成的两页真实任务验证刷新、翻页及批量撤销。 */
   async ({ page }: { page: Page }): Promise<void> => {
   const shop = await createShop(page.request);
   const shopId = shop.merchant.id;

@@ -1,7 +1,7 @@
 // @ts-check
 /**
  * B2 浏览器回归与服务集成共用的回环供应商，只模拟 Chat Completions 边界。
- * 每个服务独立选择工具回执，起草、工具执行、审校和入库仍走正式路径。
+ * 每个服务独立选择工具回执，起草、工具执行和入库仍走正式路径。
  * 回环没有计费和 Token 实测值，响应省略 usage。
  */
 import { createServer } from "node:http";
@@ -13,25 +13,13 @@ import { once } from "node:events";
  */
 
 /**
- * 浏览器用例按提交工具区分候选与审校，沿用改写故障场景。
+ * 浏览器用例直接提交固定正文和核实标记，沿用改写故障场景。
  * @param {string} body SDK 发出的请求正文
- * @returns {ToolCall | null} 交付对应阶段的工具参数或服务故障
+ * @returns {ToolCall | null} 本次提交的工具参数或服务故障
  */
 function browserReply(body) {
   if (body.includes("语气再温和一点。")) return null;
-  const { tools } = JSON.parse(body);
-  const review = tools.some(
-    /**
-     * 从已开放的工具中识别审校请求。
-     * @param {{function: {name: string}}} tool 请求中的一项工具声明
-     * @returns {boolean} 是否为审校交付工具
-     */
-    (tool) => tool.function.name === "submitReviewedDraft",
-  );
-  const draft = "让您久等了，耽误您的时间，实在不好意思。";
-  return review
-    ? { name: "submitReviewedDraft", input: { canDeliver: true, draft, needsHuman: false } }
-    : { name: "submitReply", input: { draft } };
+  return { name: "submitReply", input: { draft: "让您久等了，耽误您的时间，实在不好意思。", needsHuman: false } };
 }
 
 /**

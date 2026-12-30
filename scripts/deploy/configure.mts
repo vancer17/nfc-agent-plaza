@@ -175,7 +175,7 @@ async function configure(): Promise<void> {
     } else {
       await checkAlibaba(key, ai.a1.baseUrl, { A1: ai.a1.model });
       if (isAlibabaEndpoint(ai.b2.baseUrl)) await checkAlibaba(b2Key, ai.b2.baseUrl, { B2: ai.b2.model });
-      else console.info("B2 使用自定义端点，未查询模型目录，需单独验证工具调用与审校");
+      else console.info("B2 使用自定义端点，未查询模型目录，需单独验证工具调用与回复交付");
     }
   }
   const existing = process.argv.includes("--existing");

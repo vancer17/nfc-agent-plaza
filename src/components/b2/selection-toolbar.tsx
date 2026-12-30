@@ -2,7 +2,7 @@
 import { useEffect, useRef, type ReactElement } from "react";
 import styles from "./workspace.module.css";
 
-/** 起草与决定对应两个互斥集合，采用和无需回复只面向同一批已审校稿。 */
+/** 起草与决定对应两个互斥集合，采用和无需回复只面向同一批已生成稿。 */
 interface SelectionProps {
   disabled: boolean;
   eligible: number;
@@ -36,7 +36,7 @@ export function SelectionToolbar({ disabled, eligible, draftable, drafts, ready,
       </button>}
       {ready > 0 && <>
         <button type="button" className={drafts ? styles.secondary : styles.primary} disabled={disabled}
-          onClick={/** 采用已勾选且通过审校的当版稿。 */ (): void => onAction("adopt")}>采用所选 ({ready})</button>
+          onClick={/** 采用已勾选且可批量决定的当版稿。 */ (): void => onAction("adopt")}>采用所选 ({ready})</button>
         <button type="button" className={styles.secondary} disabled={disabled}
           onClick={/** 无稿项保留勾选，不参加本次跳过。 */ (): void => onAction("skip")}>无需回复 ({ready})</button>
       </>}

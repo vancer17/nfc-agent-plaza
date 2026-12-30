@@ -8,9 +8,9 @@ vi.mock("next/navigation", /** 隔离路由，列表按传入门店读取。 */ 
 const shop = { id: "store", name: "面馆", categoryLabel: "餐饮" };
 const timestamp = "2026-06-01T05:30:00.000Z";
 
-/** 模拟未查询公开配置的审校回执，任务和稿件版本均与本次返回的正文对应。 */
-function reviewedVersion(revision: number, draftVersion: number): Pick<B2Task, "revision" | "draftVersion" | "reviewedDraft"> {
-  return { revision, draftVersion, reviewedDraft: { revision, draftVersion, fields: [] } };
+/** 模拟未查询公开配置的生成回执，任务和稿件版本均与本次返回的正文对应。 */
+function reviewedVersion(revision: number, draftVersion: number): Pick<B2Task, "revision" | "draftVersion" | "generatedDraft"> {
+  return { revision, draftVersion, generatedDraft: { revision, draftVersion, fields: [] } };
 }
 
 const base: B2Task = {
@@ -21,7 +21,7 @@ const base: B2Task = {
   approvedVersion: null, approvedAt: null, copiedAt: null, manuallyRepliedAt: null, handlingStatus: "pending",
   handlingNote: "", analysis: null, questions: [], messages: [], run: null, runError: null, createdAt: timestamp, updatedAt: timestamp,
 };
-const undrafted: B2Task = { ...base, draft: "", draftVersion: 0, reviewedDraft: null };
+const undrafted: B2Task = { ...base, draft: "", draftVersion: 0, generatedDraft: null };
 const flagged: B2Task = { ...base, id: "second", review: { ...base.review, id: "visit2", text: "扫码后扣了两次款。" } };
 const { showModal, close } = HTMLDialogElement.prototype;
 
@@ -90,12 +90,12 @@ it("全选排除需核实反馈，刷新保留同版勾选，撤销使用审核�
   expect(JSON.parse(String(api.mock.calls[4][1]?.body))).toMatchObject({ action: "reopen", items: [{ id: base.id, revision: 3 }] });
 });
 
-/** 混选后仅提交两条无稿项，刷新只保留未参与操作的已审校稿。 */
+/** 混选后仅提交两条无稿项，刷新只保留未参与操作的已生成稿。 */
 it("五星、无评分和已有稿件混选时只起草无稿项，完成后不沿用起草勾选", async (): Promise<void> => {
   const five = { ...base.review, id: "five", score: 5, text: "很细心。" };
   const note = { ...base.review, id: "note", sourceKind: "platform_review" as const, score: null, text: "体验不错。" };
   const feedbacks = [five, note, base.review, flagged.review];
-  const generated = [five, note].map(/** 新稿已有审校记录，仍待商家重新勾选。 */
+  const generated = [five, note].map(/** 新稿已有生成记录，仍待商家重新勾选。 */
     (review: B2Review): B2Task => ({ ...base, review, id: "task-" + review.id }));
   const progress = { batchId: "drafts", total: 2, queued: 2, running: 0, ready: 0, failed: 0, cancelled: 0 };
   const api = respond(list([base, flagged], { feedbacks }),
@@ -203,11 +203,11 @@ it("无任务原评逐条跳过，撤销仍按单条范围使用新建任务的�
   });
 });
 
-it("混选跳过只处理已审校稿，即使只有一条也按批量决定和撤销",
-  /** 同时给出无稿、未审校稿和已审校稿，核对按钮计数、请求范围与回执后的选择。 */
+it("混选跳过只处理已生成稿，即使只有一条也按批量决定和撤销",
+  /** 同时给出无稿、手改稿和已生成稿，核对按钮计数、请求范围与回执后的选择。 */
   async (): Promise<void> => {
     const pending = { ...base.review, id: "pending" };
-    const manual = { ...base, id: "manual", review: { ...base.review, id: "manual" }, reviewedDraft: null };
+    const manual = { ...base, id: "manual", review: { ...base.review, id: "manual" }, generatedDraft: null };
     const feedbacks = [pending, manual.review, base.review];
     const skipped = { ...base, ...reviewedVersion(3, 1), decision: { kind: "skip", at: timestamp, draftVersion: 1, draft: base.draft } };
     const restored = { ...base, ...reviewedVersion(4, 1) };
@@ -242,11 +242,11 @@ it("混选跳过只处理已审校稿，即使只有一条也按批量决定和�
   },
 );
 
-it("批量决定遇到并发改稿时刷新资格，重新审校后也不恢复旧勾选",
+it("批量决定遇到并发改稿时刷新资格，重新生成后也不恢复旧勾选",
   /** 版本冲突整批未提交，刷新只剔除已失效的选择，同版的另一条仍待商家决定。 */
   async (): Promise<void> => {
     const other = { ...base, id: "other", review: { ...base.review, id: "other" } };
-    const changed = { ...base, revision: 3, draftVersion: 2, reviewedDraft: null, draft: "抱歉耽误您的时间了。" };
+    const changed = { ...base, revision: 3, draftVersion: 2, generatedDraft: null, draft: "抱歉耽误您的时间了。" };
     const reviewed = { ...changed, ...reviewedVersion(4, 2) };
     respond(list([base, other]), Response.json({ error: "回复内容或状态已有更新" }, { status: 409 }),
       list([changed, other]), list([reviewed, other]));
@@ -271,7 +271,7 @@ it("批量决定遇到并发改稿时刷新资格，重新审校后也不恢复�
 
 /** 手改后立即提交，审核必须等待最新正文落库。 */
 it("需要单条审核时在详情编辑，提交手动保存的新版本", async (): Promise<void> => {
-  const changed = { ...flagged, draft: "很抱歉，款项还需核实。", revision: 3, draftVersion: 2, reviewedDraft: null };
+  const changed = { ...flagged, draft: "很抱歉，款项还需核实。", revision: 3, draftVersion: 2, generatedDraft: null };
   const api = respond(list([flagged]), Response.json({ task: flagged }), Response.json({ task: changed }),
     Response.json({ tasks: [{ ...changed, revision: 4 }] }), list([]));
   render(<B2Workspace shop={shop} shops={[shop]} />);
@@ -479,7 +479,7 @@ it("导入预览明确列出疑似重复，没有可导入的行时可重新选�
   expect(api).toHaveBeenCalledTimes(2);
 });
 
-/** 手写入口只创建空任务，不会隐式请求模型审校。 */
+/** 手写入口只创建空任务，不会隐式请求模型生成。 */
 it("查看未起草原评可直接手写，不触发模型", async (): Promise<void> => {
   const api = respond(list([], { feedbacks: [base.review], total: 1 }), Response.json({ task: undrafted }));
   render(<B2Workspace shop={shop} shops={[shop]} />);

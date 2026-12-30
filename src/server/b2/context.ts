@@ -72,7 +72,7 @@ export interface FeedbackResult {
   excerpts: { text: string; truncated: boolean }[];
 }
 
-/** 起草与审校共用事件依据。商家原话、快捷操作和旧稿各自独立。 */
+/** 本轮请求的事件依据。商家原话、快捷操作和旧稿各自独立。 */
 export interface B2ReplyMaterials {
   review: Pick<B2Review, "sourceKind" | "sourceLabel" | "text" | "score" | "itemName" | "contentKind">;
   facts: { verifiedFacts?: string; completedActions?: string };
@@ -103,7 +103,7 @@ export interface B2GenerationInput {
   findRelatedFeedback?: (query: FeedbackQuery) => FeedbackResult;
 }
 
-/** 核对来源和本轮原话引用，按同一个快照为两阶段提供最小材料。 */
+/** 核对来源和本轮原话引用，从当前任务投影最小写作材料。 */
 export function replyMaterials(
   task: B2Task, preferences: Pick<B2ReplyMaterials, "voice" | "hasMerchantExamples">,
 ): B2ReplyMaterials {

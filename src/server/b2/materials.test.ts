@@ -19,7 +19,7 @@ import { b2DeliverySchema } from "./delivery";
 import { beginB2Run, finishB2Run, getB2GenerationContext, getB2Task, patchB2Task, reviewB2Tasks } from "./repository";
 
 const owner = "materials-owner";
-const delivery = b2DeliverySchema.parse({ canDeliver: true, needsHuman: false, draft: "谢谢您分享这次的感受。" });
+const delivery = b2DeliverySchema.parse({ needsHuman: false, draft: "谢谢您分享这次的感受。" });
 
 beforeEach(/** 每例独占门店库，不读取部署配置。 */ (): (() => void) => {
   const directory = mkdtempSync(join(tmpdir(), "b2-materials-"));
@@ -149,12 +149,12 @@ it("项目余量按筛选条件计算，首次出现额外命中即使前页未�
   },
 );
 
-it("交付后只撤销使用过已变更配置组的本店审校依据，旧勾选不能提交",
+it("交付后只撤销使用过已变更配置组的本店生成依据，旧勾选不能提交",
   /** 在真实门店保存事务里分别改变门店介绍、营业时间和项目，检查决定、正文和核实要求。 */
   (): void => {
     let shop = openB2Shop(owner);
     const shopId = shop.merchant.id;
-    /** 通过受控审校交付，保存使用的配置组，不落库模型检索词。 */
+    /** 通过受控工具交付，保存使用的配置组，不落库模型检索词。 */
     function deliver(store: ShopConfig, fields: B2StoreField[], needsHuman: boolean = false): B2Task {
       const { task, context } = start(store);
       for (const field of fields) context.readStore({ fields: [field] });
@@ -166,7 +166,12 @@ it("交付后只撤销使用过已变更配置组的本店审校依据，旧勾�
     const items = deliver(shop, ["items"]);
     const direct = deliver(shop, []);
     const other = deliver(openB2Shop(owner, "分店"), ["profile", "hours", "items"]);
-    expect(hours.reviewedDraft?.fields).toEqual(["hours"]);
+    const legacy = deliver(shop, ["hours"]);
+    withShopDb(/** 将仍未写回的新任务还原为仅有旧审校字段的存量行。 */ (db: DatabaseSync): void => {
+      db.prepare(`UPDATE b2_reply_tasks SET payload=json_remove(
+        json_set(payload,'$.reviewedDraft',json_extract(payload,'$.generatedDraft')),'$.generatedDraft') WHERE id=?`).run(legacy.id);
+    });
+    expect(hours.generatedDraft?.fields).toEqual(["hours"]);
     const copied = patchB2Task(owner, hours.id, { action: "copied", draftVersion: hours.draftVersion, revision: hours.revision });
     const selection = { shopId, scope: "batch", action: "adopt", items: [
       { id: copied.id, draftVersion: copied.draftVersion, revision: copied.revision },
@@ -175,22 +180,88 @@ it("交付后只撤销使用过已变更配置组的本店审校依据，旧勾�
       { id: profile.id, draftVersion: profile.draftVersion, revision: profile.revision },
     ] });
     shop = saveShop(owner, shopId, { ...shop, merchant: { ...shop.merchant, description: "新介绍" } });
-    expect(getB2Task(owner, profile.id)).toMatchObject({ decision: adopted.decision, reviewedDraft: null });
+    expect(getB2Task(owner, profile.id)).toMatchObject({ decision: adopted.decision, generatedDraft: null });
     expect(getB2Task(owner, hours.id)).toEqual(copied);
+    expect(getB2Task(owner, legacy.id)).toEqual(legacy);
     expect(getB2Task(owner, multi.id)).toEqual(multi);
     shop = saveShop(owner, shopId, { ...shop, merchant: { ...shop.merchant, businessHours: "每天 8 点至 15 点" } });
+    expect(getB2Task(owner, legacy.id)).toMatchObject({ draft: legacy.draft, generatedDraft: null, revision: legacy.revision + 1 });
     const changed = getB2Task(owner, hours.id);
-    expect(changed).toMatchObject({ reviewedDraft: null, draft: hours.draft, draftVersion: hours.draftVersion, copiedAt: copied.copiedAt });
+    expect(changed).toMatchObject({ generatedDraft: null, draft: hours.draft, draftVersion: hours.draftVersion, copiedAt: copied.copiedAt });
     expect(changed.revision).toBe(copied.revision + 1);
     expect(b2CanBatch(changed)).toBe(false);
     expect(/** 旧页面持有的版本已失效。 */ (): B2Task[] => reviewB2Tasks(owner, selection)).toThrow(/更新/);
-    expect(getB2Task(owner, multi.id)).toMatchObject({ reviewedDraft: null, analysis: { needsHuman: true } });
+    expect(getB2Task(owner, multi.id)).toMatchObject({ generatedDraft: null, analysis: { needsHuman: true } });
     expect(getB2Task(owner, items.id)).toEqual(items);
     saveShop(owner, shopId, { ...shop, items: [...shop.items, {
       id: randomUUID(), merchantId: shopId, name: "茶饮", description: "无糖", type: "custom",
     }] });
-    expect(getB2Task(owner, items.id).reviewedDraft).toBeNull();
+    expect(getB2Task(owner, items.id).generatedDraft).toBeNull();
     expect(getB2Task(owner, direct.id)).toEqual(direct);
     expect(getB2Task(owner, other.id)).toEqual(other);
   },
 );
+
+it("回退版本重新生成后修改地址，旧的地址查询不能撤销后来只查营业时间的稿件",
+  /** 旧程序保留未知字段。模拟它完成新请求后两个版本的依据共存，验证配置更新不会误删说明。 */
+  (): void => {
+    const shop = openB2Shop(owner);
+    const { task, context } = start(shop);
+    context.readStore({ fields: ["profile"] });
+    const first = finishB2Run(owner, task.id, context.runId, delivery, context.verifyStore);
+    const revision = first.revision + 2;
+    const note = "已按当前营业时间回复。";
+    withShopDb(/** 同文重新生成时正文版本不变，旧程序只签发自己的记录。 */ (db: DatabaseSync): void => {
+      db.prepare(`UPDATE b2_reply_tasks SET payload=json_set(payload,'$.replyNote',?,'$.revision',?,
+        '$.reviewedDraft',json(?)) WHERE id=?`).run(note, revision, JSON.stringify({
+        revision, draftVersion: first.draftVersion, fields: ["hours"],
+      }), first.id);
+    });
+    saveShop(owner, shop.merchant.id, { ...shop, merchant: { ...shop.merchant, address: "新址十七号" } });
+    const latest = getB2Task(owner, first.id);
+    expect(latest).toMatchObject({ revision, replyNote: note, draft: first.draft, generatedDraft: null });
+    expect(b2CanBatch(latest)).toBe(false);
+  },
+);
+
+it.each([true, false])("升级与回退时旧触发器先安装为 %s，变更一次营业时间仅推进一次版本",
+  /** 两个版本分别创建同名旧规则和候选新规则，模拟存量记录、新任务与回退后的混合记录。 */
+  (legacyFirst: boolean): void => {
+    let shop = openB2Shop(owner);
+    /** 在有效运行中取营业时间，留下可验证的生成记录。 */
+    function deliver(): B2Task {
+      const { task, context } = start(shop);
+      context.readStore({ fields: ["hours"] });
+      return finishB2Run(owner, task.id, context.runId, delivery, context.verifyStore);
+    }
+    const legacy = deliver(), fresh = deliver(), both = deliver();
+    withShopDb(/** 安装真实旧库中本测试涉及的营业时间分支与旧索引。 */ (db: DatabaseSync): void => {
+      if (legacyFirst) db.exec("DROP TRIGGER b2_store_draft_change; DROP INDEX b2_store_drafts");
+      db.exec(`CREATE INDEX b2_store_reviews ON b2_reply_tasks(owner,shop)
+          WHERE json_array_length(payload,'$.reviewedDraft.fields')>0;
+        CREATE TRIGGER b2_store_review_change AFTER UPDATE OF config ON shops BEGIN
+          UPDATE b2_reply_tasks SET payload=json_set(payload,'$.reviewedDraft',NULL,'$.replyNote','',
+              '$.revision',json_extract(payload,'$.revision')+1)
+            WHERE owner=NEW.owner AND shop=NEW.id AND json_array_length(payload,'$.reviewedDraft.fields')>0
+              AND EXISTS (SELECT 1 FROM json_each(payload,'$.reviewedDraft.fields') WHERE value='hours')
+              AND json_extract(OLD.config,'$.merchant.businessHours') IS NOT json_extract(NEW.config,'$.merchant.businessHours');
+        END;`);
+      db.prepare(`UPDATE b2_reply_tasks SET payload=json_set(payload,'$.reviewedDraft',json_extract(payload,'$.generatedDraft'))
+        WHERE id IN (?,?)`).run(legacy.id, both.id);
+      db.prepare("UPDATE b2_reply_tasks SET payload=json_remove(payload,'$.generatedDraft') WHERE id=?").run(legacy.id);
+    });
+    // 升级会重新安装候选触发器；回退版本仅读取旧字段，不能批准新稿。
+    for (const row of [legacy, fresh, both]) expect(b2CanBatch(getB2Task(owner, row.id))).toBe(true);
+    withShopDb(/** 旧程序只能按旧字段判定资格。 */ (db: DatabaseSync): void => {
+      expect(db.prepare("SELECT json_type(payload,'$.reviewedDraft') AS legacy FROM b2_reply_tasks WHERE id=?")
+        .get(fresh.id)?.legacy).toBeNull();
+    });
+    for (const hours of ["每天 9 点至 18 点", "每天 8 点至 17 点"]) {
+      shop = saveShop(owner, shop.merchant.id, { ...shop, merchant: { ...shop.merchant, businessHours: hours } });
+      for (const row of [legacy, fresh, both]) {
+        const saved = getB2Task(owner, row.id);
+        expect(saved).toMatchObject({ revision: row.revision + 1, draft: row.draft, generatedDraft: null });
+        expect(b2CanBatch(saved)).toBe(false);
+      }
+    }
+  });

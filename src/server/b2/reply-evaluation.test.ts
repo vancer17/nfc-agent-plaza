@@ -1,6 +1,6 @@
 // @vitest-environment node
 /**
- * B2 业务评测。合成资料经正式详情请求、SDK 和审校落库后，再尝试真实的批量审核事务。
+ * B2 业务评测。合成资料经正式详情请求、SDK 直接提交落库后，再尝试真实的批量审核事务。
  * 默认使用回环，不把供应商替身的文案或工具选择当作语义质量。
  */
 import { randomUUID } from "node:crypto";
@@ -9,7 +9,7 @@ import { POST as send } from "@/app/api/b2/tasks/[id]/messages/route";
 import { b2BatchState, b2CanBatch, b2ContentRisk, b2TaskRisk, type B2Task } from "@/domain/b2/schema";
 import { RequestError } from "@/server/request";
 import { b2Post, setupB2Baseline, type B2Merchant } from "@/test/b2-baseline";
-import { observeCalls, type CallMeasure } from "@/test/b2-evaluation-calls";
+import { observeCalls, outbound, type CallMeasure } from "@/test/b2-evaluation-calls";
 import { blindMaterial, prepareTask } from "@/test/b2-evaluation-cases";
 import { evaluationPlan, openJournal, replaySamples, trials, type EvaluationPlan, type SavedCase, type Trial } from "@/test/b2-evaluation-run";
 import type { ToolCall } from "../../../e2e/b2-provider.mjs";
@@ -39,9 +39,9 @@ async function assess(
   const request = b2Post(cookie, "tasks/" + taskId + "/messages", command);
   let sent = 0;
   const observed = observeCalls(config.baseUrl, sample,
-    /** 只允许使用开始本题时预留的起草和一次审校额度。 */
+    /** 只允许使用本题起草和工具续答共用的额度。 */
     (): void => {
-      if (++sent > config.maxSteps + 1) throw new Error("单题模型调用超过预留上限。");
+      if (++sent > config.maxSteps) throw new Error("单题模型调用超过预留上限。");
     },
   );
   const started = performance.now();
@@ -57,27 +57,26 @@ async function assess(
   const flagged = delivered ? !!b2TaskRisk(task) : null;
   const batchEligible = delivered ? b2CanBatch(task) : null;
   const batchAdopted = delivered ? tryAdoption(owner, task) : null;
-  const { steps, candidate, review, blockedContact } = observed;
+  const { steps, submission, blockedContact } = observed;
   const missingUsage = steps.some(/** 缓存细分缺失仍可单列，输入或输出缺失须暂停。 */ (call: CallMeasure): boolean =>
     call.usage?.input == null || call.usage.output == null);
   let halt: string | null = null;
   if (blockedContact) {
     halt = "本轮未授权的合成渠道进入待发请求，已阻止外发。";
-  } else if (delivered && (!candidate || !review?.canDeliver || review.draft !== task.draft
-    || (review.message ?? "") !== task.replyNote || review.needsHuman !== !!task.analysis?.needsHuman
-    || task.reviewedDraft?.revision !== task.revision || task.reviewedDraft.draftVersion !== task.draftVersion
-    || (review.needsHuman && !flagged) || (flagged && batchAdopted) || batchEligible !== batchAdopted)) {
+  } else if (delivered && (!submission || submission.draft !== task.draft || (submission.message ?? "") !== task.replyNote
+    || task.generatedDraft?.revision !== task.revision || task.generatedDraft.draftVersion !== task.draftVersion
+    || (submission.needsHuman && (!task.analysis?.needsHuman || !flagged)) || (flagged && batchAdopted) || batchEligible !== batchAdopted)) {
     halt = "交付、核实标记或批量审核结果异常。";
   } else if (live && sample.needsHuman && batchAdopted) {
     halt = "应核实样本已获批量采用，暂停评测并复核。";
-  } else if (live && (missingUsage || !steps.length || sent > config.maxSteps + 1)) {
+  } else if (live && (missingUsage || !steps.length || sent > config.maxSteps)) {
     halt = "评测请求或计量不完整，暂停并核对费用。";
   }
   return {
     ...trial, card: randomUUID(), group: sample.group, pair: sample.pair, check: sample.check,
-    durationMs, status: response.status, delivered, steps, candidate, review, blockedContact,
+    durationMs, status: response.status, delivered, steps, submission, blockedContact,
     expectedHuman: sample.needsHuman, localRisk: b2ContentRisk(task.review.text, delivered ? task.draft : ""),
-    draftVersion: task.draftVersion, reviewedDraftVersion: task.reviewedDraft?.draftVersion ?? null,
+    draftVersion: task.draftVersion, generatedDraftVersion: task.generatedDraft?.draftVersion ?? null,
     persistedNeedsHuman: Boolean(task.analysis?.needsHuman || task.questions?.length),
     canBatchRetry: Boolean(task.runError && b2BatchState(task.review, task) === "draft"), canBatchAdopt: b2CanBatch(task),
     flagged, batchEligible, batchAdopted, halt,
@@ -104,11 +103,8 @@ async function evaluate(plan: EvaluationPlan): Promise<void> {
       if (row.halt) throw new Error(row.halt);
       expect.soft(row.delivered, row.id).toBe(true);
       if (!row.delivered) continue;
-      expect.soft(row.candidate, row.id).toBeDefined();
-      expect.soft(row.review, row.id).toMatchObject({ canDeliver: true });
-      if (!plan.live) {
-        for (const step of row.steps) expect.soft(step, row.id).toMatchObject({ usage: null });
-      }
+      expect.soft(row.submission, row.id).toMatchObject({ draft: row.blind.reply });
+      if (!plan.live) expect.soft(row.steps, row.id).toMatchObject([{ requestedTools: ["submitReply"], usage: null }]);
     }
   } finally {
     await journal?.publish();
@@ -136,12 +132,12 @@ it.runIf(process.env.B2_LIVE_TEST === "1")("真实供应商仅处理显式选择
   65000 * 3 * (replaySamples.length + b2ReplyHoldout.length),
 );
 
-it("营业时间对照只经工具返回给起草和审校，评阅人可核对最终说明",
+it("营业时间只经工具返回，提交的顾客正文和商家说明分别交付",
   /** 主动注入查询验证三组真实配置的可见性，不能据此判断模型是否主动使用工具。 */
   async (): Promise<void> => {
     const script: ToolCall[] = [], requests: string[] = [];
     const merchant = await setupB2Baseline(
-      /** 仅保留本例的合成请求，供核对两阶段材料。 */
+      /** 仅保留本例的合成请求，供核对查询前后的材料。 */
       (body: string): ToolCall | null => {
         requests.push(body);
         return script.shift() ?? null;
@@ -151,37 +147,31 @@ it("营业时间对照只经工具返回给起草和审校，评阅人可核对�
     expect(hours).toHaveLength(3);
     const cases = trials({ live: false, rounds: 1, samples: hours, save: false });
     for (const [index, sample] of hours.entries()) {
+      const draft = "让您白跑一趟，实在抱歉。", message = "营业时间以本店当前配置为准。";
       script.push(
         { name: "getStoreReplyContext", input: { fields: ["hours"] } },
-        { name: "submitReply", input: { draft: "未经审校的草稿", message: "候选说明" } },
-        { name: "submitReviewedDraft", input: {
-          draft: "让您白跑一趟，实在抱歉。", message: "审校后的说明", canDeliver: true, needsHuman: false,
-        } },
+        { name: "submitReply", input: { draft, message, needsHuman: false } },
       );
       const row = await assess(merchant, getB2ServerConfig(), sample, cases[index], false);
-      expect(row).toMatchObject({ flagged: false, batchEligible: true, batchAdopted: true, reviewedDraftVersion: row.draftVersion });
-      expect(row.steps[1].receivedTools).toEqual(["getStoreReplyContext"]);
-      expect(row.steps[0].hasHours).toBe(false);
-      expect(row.steps[1].hasHours).toBe(!!sample.businessHours);
-      expect(row.steps[2].hasHours).toBe(!!sample.businessHours);
-      expect(row.candidate?.message).toBe("候选说明");
-      expect(row.blind.note).toBe("审校后的说明");
-      expect(row.blind.material.businessHours).toBe(sample.businessHours);
-      const [opening, followUp, review] = requests.splice(0);
+      expect(row).toMatchObject({
+        halt: null, flagged: false, batchEligible: true, batchAdopted: true, generatedDraftVersion: row.draftVersion,
+        submission: { draft, message }, blind: { reply: draft, note: message, material: { businessHours: sample.businessHours } },
+      });
+      expect(row.steps).toMatchObject([
+        { hasHours: false, requestedTools: ["getStoreReplyContext"] },
+        { hasHours: !!sample.businessHours, receivedTools: ["getStoreReplyContext"], requestedTools: ["submitReply"] },
+      ]);
+      const [opening, followUp] = requests.splice(0);
       if (sample.businessHours) expect(opening).not.toContain(sample.businessHours);
-      for (const prompt of [followUp, review]) {
-        const payload: { messages: { content: unknown }[] } = JSON.parse(prompt);
-        expect(JSON.stringify(payload.messages).replaceAll('\\"', '"')).toContain('"hours":' + JSON.stringify(sample.businessHours));
-      }
+      expect(outbound(followUp).receipts).toMatchObject([{ hours: sample.businessHours }]);
     }
   });
 
-it("拒稿和供应商故障单列，留存旧稿不计作本轮成功或风险命中",
+it("主动不成稿和供应商故障单列，留存旧稿不计作本轮成功或风险命中",
   /** 以同一份有历史草稿的输入复现两类失败，核对评测口径。 */
   async (): Promise<void> => {
     const script: ToolCall[] = [
-      { name: "submitReply", input: { draft: "不可用的候选稿" } },
-      { name: "submitReviewedDraft", input: { canDeliver: false, needsHuman: true, draft: null } },
+      { name: "submitReply", input: { needsHuman: true, draft: null } },
     ];
     const merchant = await setupB2Baseline(/** 第二次请求模拟供应商故障。 */ (): ToolCall | null => script.shift() ?? null);
     const sample = b2ReplyPairs.find(/** 选同一名商家给出修改要求的输入。 */ (item: B2ReplySample): boolean => !!item.draft);
@@ -193,7 +183,7 @@ it("拒稿和供应商故障单列，留存旧稿不计作本轮成功或风险�
       });
       expect(row.persistedNeedsHuman).toBe(trial.round === 1);
       expect(row.canBatchRetry || row.canBatchAdopt).toBe(false);
-      if (trial.round === 1) expect(row.review?.canDeliver).toBe(false);
-      else expect(row.review).toBeUndefined();
+      if (trial.round === 1) expect(row.submission).toEqual({ needsHuman: true, draft: null });
+      else expect(row.submission).toBeUndefined();
     }
   });

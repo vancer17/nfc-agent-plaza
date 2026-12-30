@@ -120,7 +120,7 @@ export const b2RequestSchema = z.union([
 ]);
 /** 服务端签发的请求凭证，不接受客户端提供的消息引用。 */
 export type B2Request = z.infer<typeof b2RequestSchema>;
-/** 审校依据引用的公开配置组，与资料工具共用白名单。 */
+/** 生成记录引用的公开配置组，与资料工具共用白名单。 */
 const b2StoreFieldSchema = z.enum([
   /** 门店名称、类别、介绍与地址。 */
   "profile",
@@ -136,8 +136,8 @@ export type B2StoreField = z.infer<typeof b2StoreFieldSchema>;
 export const b2StoreFieldsSchema = z.array(b2StoreFieldSchema).max(b2StoreFieldSchema.options.length).refine(
   /** 每个配置组只记录一次。 */ (fields: B2StoreField[]): boolean => new Set(fields).size === fields.length,
 );
-/** 只认可完整的服务端审校记录，缺失资料组时无法随来源更新撤销。 */
-export const b2ReviewedDraftSchema = z.strictObject({
+/** 服务端生成记录只证明当版稿件的来源和资料范围，不能代替商家确认。 */
+export const b2GeneratedDraftSchema = z.strictObject({
   draftVersion: z.number().int().positive(), revision, fields: b2StoreFieldsSchema,
 });
 
@@ -145,8 +145,8 @@ export const b2ReviewedDraftSchema = z.strictObject({
 export interface B2Task {
   id: string; shopId: string; mode: B2Mode; title: string; review: B2Review; facts: B2Facts;
   draft: string; draftVersion: number; approvedVersion: number | null; approvedAt: string | null;
-  /** 审校对应的正文及最后一次保留该依据的写入版本。只记录所用公开配置组，不保存查询词或内容。 */
-  reviewedDraft?: z.infer<typeof b2ReviewedDraftSchema> | null;
+  /** 直接交付的正文版本和最近一次保留该依据的任务版本。只记录所用公开配置组，不保存查询词或内容。 */
+  generatedDraft?: z.infer<typeof b2GeneratedDraftSchema> | null;
   copiedAt: string | null; manuallyRepliedAt: string | null; handlingStatus: B2HandlingStatus; handlingNote: string;
   /** 复制及人工回复对应的正文版本，修改新稿不清除已发生的业务记录。 */
   copiedDraftVersion?: number | null; repliedDraftVersion?: number | null; repliedDraft?: string;
@@ -251,7 +251,7 @@ export const EMPTY_B2_FACTS: B2Facts = { verifiedFacts: "", authorizedActions: "
 
 /** 选择不得跨页，每项携带商家核对过的任务及草稿版本。 */
 export const B2_PAGE_SIZE = 20;
-/** 任务和正文版本均取自商家看到的快照，客户端不能提交审校依据。 */
+/** 任务和正文版本均取自商家看到的快照，客户端不能提交生成记录。 */
 const taskSnapshot = z.strictObject({ id: key, revision, draftVersion: z.number().int().nonnegative() });
 /** 尚无任务时只提交原评编号。 */
 const b2BatchItemSchema = z.strictObject({ feedbackId: key, task: taskSnapshot.optional() });
@@ -325,7 +325,7 @@ const riskLabels = {
   dispute: "需核实纠纷",
   /** 回复中的承诺或具体处置。 */
   commitment: "需核实承诺",
-  /** 独立审校标记或历史待核实事项。 */
+  /** 写作模型提示或历史待核实事项。 */
   human_review: "需人工核实",
 } as const;
 
@@ -351,7 +351,7 @@ export function b2ComplaintSignal(original: string): boolean {
     /投诉|差评|(?:建议|希望).{0,8}(?:改|提升|加强|注意|缩短|增加|加个|减少)|改进|有待|不满|不太好|失望|不好|不行|不推荐|不干净|不新鲜|太差|很差|太慢|有点慢|等.{0,6}(?:太久|太长|好久)|排队久|漏单|弄错|(?:要求|申请|请|拒绝)(?:退钱|退款|退费|赔偿|赔付|补偿)|索赔/u.test(text);
 }
 
-/** 分字段核对款项、安全和纠纷，承诺只检查商家稿。审校可以追加核实要求。 */
+/** 分字段核对款项、安全和纠纷，承诺只检查商家稿。模型只能追加核实要求。 */
 export function b2ContentRisk(original: string, draft: string = "", needsHuman: boolean = false): B2RiskReason | null {
   const review = normalizeReviewText(original);
   const reply = normalizeReviewText(draft);
@@ -364,7 +364,7 @@ export function b2ContentRisk(original: string, draft: string = "", needsHuman: 
   return needsHuman ? "human_review" : null;
 }
 
-/** 合并本轮正文及现行和旧版审校依据，供批量资格与后台领取复核。 */
+/** 合并原评、正文、模型提示和未清的历史核实事项，供批量资格与后台领取复核。 */
 export function b2TaskRisk(task: B2Task): B2RiskReason | null {
   return b2ContentRisk(task.review.text, task.draft, !!(task.analysis?.needsHuman || task.questions?.length));
 }
@@ -386,7 +386,7 @@ export function b2CanBatch(task: B2Task): boolean {
   return b2BatchState(task.review, task) === "adopt";
 }
 
-/** 无稿仅可批量起草。缺少当前审校依据的普通稿可以逐条处理，不因此标记风险。 */
+/** 无稿仅可批量起草。缺少当版生成记录的普通稿可以逐条处理，不因此标记风险。 */
 export function b2BatchState(review: B2Review, task?: B2Task): "draft" | "adopt" | "single" | "blocked" {
   if (review.sourceKind !== "internal_feedback" && review.sourceKind !== "platform_review") return "blocked";
   if (!task) return b2ContentRisk(review.text) ? "blocked" : "draft";
@@ -395,7 +395,7 @@ export function b2BatchState(review: B2Review, task?: B2Task): "draft" | "adopt"
   const status = b2Status(task);
   if (status === "ready") {
     return Number.isSafeInteger(task.draftVersion) && task.draftVersion > 0 &&
-      task.reviewedDraft?.draftVersion === task.draftVersion && task.reviewedDraft.revision === task.revision ? "adopt" : "single";
+      task.generatedDraft?.draftVersion === task.draftVersion && task.generatedDraft.revision === task.revision ? "adopt" : "single";
   }
   // 即使还没有正文，也不能通过批量起草把失败的商家修改要求替换为默认起草。
   if (status === "failed" && (task.request?.action === "revise" || (!task.request && b2MerchantMessages(task).length))) return "blocked";

@@ -10,7 +10,7 @@ const task: B2Task = {
   review: { id: "visit", shopId: "shop", shopName: "测试门店", sourceKind: "internal_feedback",
     sourceLabel: "店内反馈", text: "希望告知预计等候时间。", score: 5, submitted: time, pointLabel: "前台", itemName: null },
   facts: EMPTY_B2_FACTS, draft: "谢谢您提的建议。\n抱歉让您久等了。", draftVersion: 2, revision: 5,
-  reviewedDraft: { revision: 5, draftVersion: 2, fields: [] },
+  generatedDraft: { revision: 5, draftVersion: 2, fields: [] },
   approvedVersion: null, approvedAt: null, copiedAt: null, manuallyRepliedAt: null, handlingStatus: "pending",
   handlingNote: "", analysis: null, questions: [], messages: [], run: null, runError: null, createdAt: time, updatedAt: time,
 };
@@ -42,10 +42,10 @@ it("整行打开评价，不复制、不采用，批量模式才显示完整稿"
   expect(row.onOpen).toHaveBeenCalledOnce();
 });
 
-/** 缺少审校或服务端稿件版本已改变，均需重新逐条核对。 */
+/** 缺少生成依据或服务端稿件版本已改变，均需重新逐条核对。 */
 it("旧稿和过期版本都不能沿用勾选", (): void => {
   const row = { ...props(), batchMode: true, selected: true };
-  const view = render(<FeedbackRow {...row} task={{ ...task, reviewedDraft: undefined }} />);
+  const view = render(<FeedbackRow {...row} task={{ ...task, generatedDraft: undefined }} />);
   expect(screen.getByRole("checkbox")).toBeDisabled();
   expect(screen.getByRole("checkbox")).not.toBeChecked();
   expect(screen.getByRole("checkbox")).toHaveAccessibleDescription("逐条处理");

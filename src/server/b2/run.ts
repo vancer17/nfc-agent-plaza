@@ -1,6 +1,6 @@
 /**
  * B2 详情改写和后台起草共用的运行边界。等待供应商时轮询数据库授权，
- * 审校成功后由仓储在事务内复核租约和依据，按最终写入结果记录本轮用量。
+ * 模型提交后由仓储在事务内复核租约和依据，按最终写入结果记录本轮用量。
  */
 import "server-only";
 import { b2TaskRisk, type B2Task } from "@/domain/b2/schema";
@@ -14,9 +14,9 @@ export const B2_POLL_MS = 1500;
 
 /** 仅合法拒稿可携带核实信号。失败写入在原事务内重新检查本轮实际使用的资料。 */
 export class B2RunWarning extends B2GenerationError {
-  /** 不传递候选正文和模型说明，复核函数限本次写入使用。 */
+  /** 不传递提交正文和模型说明，复核函数限本次写入使用。 */
   constructor(readonly verifyStore: ReturnType<typeof getB2GenerationContext>["verifyStore"]) {
-    super("review_rejected", true);
+    super("reply_declined", true);
   }
 }
 
@@ -37,7 +37,7 @@ export function b2FailureFrames(error: unknown): string[] {
   return frames;
 }
 
-/** 根据当前凭证取写作资料，合并取消信号，提交独立审校通过的结果。 */
+/** 根据当前凭证取写作资料，合并取消信号，提交通过协议校验的回复。 */
 export async function runB2Reply(
   owner: string, task: B2Task, { signal, queueWaitMs }: RunOptions,
 ): Promise<B2Task> {
@@ -77,12 +77,12 @@ export async function runB2Reply(
     if (outcome === "internal_error" || outcome === "model_unavailable" || outcome === "instructions_unavailable") {
       frames = b2FailureFrames(error);
     }
-    if (error instanceof B2GenerationError && error.code === "review_rejected" && error.needsHuman &&
+    if (error instanceof B2GenerationError && error.code === "reply_declined" && error.needsHuman &&
         verify && !signal?.aborted && !controller.signal.aborted) throw new B2RunWarning(verify);
     throw error;
   } finally {
     clearInterval(guard);
-    // 每次尝试只汇总一次。模型阶段成功但租约或资料已失效时，不记为已交付。
+    // 每次尝试只汇总一次。模型提交成功但租约或资料已失效时，不记为已交付。
     const event = JSON.stringify({
       runId: task.run?.id, requestId: task.request?.id ?? task.automation?.batchId ?? task.id,
       entry: task.request ? "detail" : task.automation?.batchId ? "batch" : "auto",
