@@ -108,6 +108,8 @@ label.field { display:flex; flex-direction:column; gap:5px; font-size:12px; colo
 .page button.item { border-radius:0; gap:10px; padding:14px 0; font-size:13px; justify-content:flex-start; }
 .item+.item { border-top:1px solid var(--stroke); }
 .item strong { font-weight:640; overflow-wrap:anywhere; }
+.item.wrap .grow { flex-basis:124px; }
+.item.wrap > .actions { margin-left:auto; }
 .stamp { font-size:11px; font-weight:600; padding:3px 8px; border-radius:7px; color:var(--blue); background:var(--pale); white-space:nowrap; }
 .stamp.ok { color:var(--ok); background:var(--ice); }
 .stamp.pending { color:var(--warn); background:var(--alert); }
@@ -144,7 +146,8 @@ label.field { display:flex; flex-direction:column; gap:5px; font-size:12px; colo
 .preview > *, .chat > * { flex-shrink:0; }
 .pvbody { flex:1 0 auto; }
 .chat .assistant, .bubble { white-space:pre-wrap; }
-.messages { display:flex; flex-direction:column; gap:16px; overflow-y:auto; }
+.chat .messages { display:flex; flex-direction:column; flex-shrink:1; min-height:74px; gap:16px; overflow-y:auto; }
+.messages > * { flex-shrink:0; }
 .compact { display:none; }
 .page [hidden] { display:none; }
 .full { max-width:950px; margin:0 auto; width:100%; }
