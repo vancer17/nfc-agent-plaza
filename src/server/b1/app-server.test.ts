@@ -293,6 +293,36 @@ it.each(["ask_clarification", "request_user_input"])("交互工具 %s 仅允许�
   },
 );
 
+it("工具前的助手正文可带空标注和概率列表，续答只转发正文",
+  /** 重放没有实际发送图块的门店查询，兼容范围仅限助手正文上的两个空数组。 */
+  (): void => {
+    const turn = turnOptions(new AbortController(), []);
+    const first = providerBody(packet(turn, []), turn);
+    const text = { type: "output_text", text: "我先核对一下经营记录。" };
+    const message = { type: "message", role: "assistant", status: "completed" };
+    const call = { type: "function_call", name: "get_records", call_id: "c", arguments: "{}" };
+    const receipt = { type: "function_call_output", call_id: "c", output: "预约17笔" };
+    /** 使用相同问答与完整回执，单独改变正文元数据。 */
+    function followUp(metadata: object): object {
+      return packet(turn, [], [{ ...message, content: [{ ...text, ...metadata }] }, call, receipt]);
+    }
+    for (const metadata of [{}, { annotations: [] }, { logprobs: [] }, { annotations: [], logprobs: [] }]) {
+      const next = providerBody(followUp(metadata), turn, first.completed);
+      expect(JSON.parse(next.body).input.slice(3)).toEqual([{ ...message, content: [text] }, call, receipt]);
+      expect(next.bodyBytes).toBe(Buffer.byteLength(next.body));
+    }
+    for (const metadata of [
+      { annotations: [{ type: "input_image", image_url: black }] }, { logprobs: [0] },
+      { annotations: {} }, { logprobs: null }, { annotations: [], extra: [] },
+    ]) {
+      expect(
+        /** 非空、错误类型和未知字段必须在出站前拒绝，不能直接丢弃。 */
+        (): unknown => providerBody(followUp(metadata), turn, first.completed),
+      ).toThrow("上下文无法核实");
+    }
+  },
+);
+
 it("逐包核对图块数量、顺序、内容和类型，不允许在其他位置补图或夹带额外调用",
   /** 即便是受信模板内的本轮工具，也不能以回执、过程消息或额外用户消息补入图片。 */
   (): void => {
@@ -581,7 +611,7 @@ it.skipIf(!binary).each([
         } else if (scenario === "无阶段双图分段") {
           await expect(result).resolves.toBe(observation + "\n\n图形如上，本期预约17笔。");
           expect(requests).toHaveLength(2);
-          expect(requests[1]).toContain(observation);
+          expect(JSON.parse(requests[1]).input[3].content).toEqual([{ type: "output_text", text: observation }]);
           expect(trace.join(" ")).not.toContain("正文");
         } else if (scenario === "双图续答") {
           await expect(result).resolves.toBe("本期预约17笔。");
