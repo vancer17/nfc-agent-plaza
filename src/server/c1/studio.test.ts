@@ -538,7 +538,18 @@ it("独立素材先于成片保存，中断后重建回执并跨轮复用，删�
       AbortSignal.timeout(2000), /** 只验证产物，不收集进度文案。 */ () => {});
     expect(input.generated).toMatchObject([item]);
     expect(input.approved?.assetId).toEqual(item.id);
-    finishJob(db,next,"原素材剪辑完成",{...output,generated:[item]});
+    finishJob(db,next,"时间线编排失败。",undefined,{failure:{stage:"plan_timeline_pro",reason:"execution"}});
+    const failed = (await read(send(undefined,id))).session!.turns.at(-1)!;
+    expect(failed.reply).toContain("时间线编排失败");
+    expect(failed.recovery?.asset).toMatchObject(item);
+    await read(send({...retry,requestId:randomUUID(),prompt:"继续"},id));
+    const resumed = claimJob(db)!;
+    expect(consumeAuthorization(db,resumed)).toBeUndefined();
+    const reused:Creation = {outputDir:join(root,"c1",resumed.id),prompt:"继续",assets:[],selectedAssetIds:[],history:[]};
+    await supplyAsset(db,join(root,"c1"),{home:"",scripts:"",environment:{NODE_ENV:"test"}},id,reused,item.id,
+      AbortSignal.timeout(2000),vi.fn());
+    expect(reused.generated).toMatchObject([item]);
+    finishJob(db,resumed,"原素材剪辑完成",{...output,generated:[item]});
     const saved = (await read(send(undefined,id))).session!.versions[0].generated![0];
     expect(await (await media(new Request(origin+saved.url,{headers:{cookie}}))).text()).toBe("test-audio");
     expect(db.prepare("SELECT count(*) AS n FROM c1_charges").get()?.n).toBe(1);

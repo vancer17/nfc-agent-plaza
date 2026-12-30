@@ -61,6 +61,15 @@ class MediaRequest(BaseModel):
     afterStartMs: int | None = Field(default=None, ge=0, description="后一段原片的起始毫秒，默认原片开头")
 
 
+def available_generation(job: Data, has_media: bool) -> list[str]:
+    """报价工具注册、模型可见清单与执行权限共用同一份本轮范围。"""
+    if any(job.get(mode) for mode in ("publish", "readOnly", "variant", "approved")):
+        return []
+    defaults = ["illustration", "decoration", "transition", "voice"] if has_media else []
+    known = set(NAMES) | {"rgba", "videoedit", "separation"} if has_media else {"music"}
+    return [kind for kind in job.get("capabilities", defaults) if kind in known]
+
+
 def media_capability(args: Data) -> str:
     """从工具的用途和源类型确定所需权限，不能用普通转场额度代替发送完整片段的授权。"""
     kind = args["kind"]
@@ -159,8 +168,10 @@ class ProposalNode(BaseNode):
             "生成式过渡镜头 transition、配音 voice（只朗读文稿）、原创纯音乐 music、音效 effect。"
             "rgba 可用时，插图或贴纸可设 rgba=true，用一张图改画时填 source。"
             "videoedit 可用时，镜头改画用 transition 加 source、startMs 和 stopMs，限定原片 2–10 秒。"
-            "以本轮可报价清单为准。music 只写原创风格与乐器，不传门店信息、歌词或参考曲。只用于确实需要生成的新素材，普通转场和动效请用"
-            " revise_timeline。不得虚构门店、商品、顾客、服务效果或未提供的经营信息。"
+            "separation 提取讲话用 effect 加 source 和精确区间，可能损伤现场声音。"
+            "以本轮可报价清单为准。music 只写原创风格与乐器，不传门店信息、歌词或参考曲。"
+            "先试听或只要候选时用 previewOnly。普通转场和动效无需生成。"
+            "不得虚构门店、商品、顾客、服务效果或未提供的经营信息。"
         ),
         require_prior_kind=["load_media"], default_require_prior_kind=["load_media"],
     )
