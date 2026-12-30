@@ -351,3 +351,24 @@ it("旧库没有全部资料表时只清理指定会话留下的草稿关联",
     } finally { db.close(); }
   },
 );
+
+it.each(["浏览", "上传"])("新店没有任何会话表时可直接%s资料并在首问中检索",
+  /** 独立门店库不预先建表，检查首次请求的初始化顺序和作用域。 */
+  async (operation: string): Promise<void> => {
+    withShopDb(
+      /** 新门店尚未发起经营诊断。 */
+      (db: DatabaseSync): void => {
+        expect(db.prepare("SELECT name FROM sqlite_schema WHERE name IN ('b1_runs','b1_analysis_sources')").all()).toEqual([]);
+      },
+    );
+    const draftId = randomUUID();
+    if (operation === "浏览") expect(listWorkspace(owner, shop, { draftId }, "all", "清单")).toEqual([]);
+    const response = await stage(draftId, "清单.txt");
+    expect(response.status).toBe(201);
+    const { item }: { item: WorkspaceItem } = await response.json();
+    expect(listWorkspace(owner, shop, { draftId }, "session", "清单")).toMatchObject([{ id: item.id }]);
+    const job = startField(shop, { draftId, workspaceFileIds: [item.id] });
+    expect(searchWorkspaceForAgent(owner, shop, job.sessionId, "清单")).toMatchObject([{ id: item.id }]);
+    finishField(job);
+  },
+);

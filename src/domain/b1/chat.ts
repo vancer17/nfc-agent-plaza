@@ -98,6 +98,8 @@ export const sourceSchema = z.strictObject({
     /** 至少一包获得上游确认。 */
     "sent",
   ]).optional(),
+  /** 工作台已生成可预览和下载的分析成果。 */
+  generated: z.literal(true).optional(),
   fileId: z.uuid().optional(),
   fileName: nonblank.optional(),
   version: z.int().positive().optional(),

@@ -1867,3 +1867,65 @@ it("隔离计算的每次取件和输出都受本轮授权、调用标识与文�
     expect((await invoke(read)).status).toBe(403);
   },
 );
+
+it("分析成果按版本归档，导出工作表可复读且依赖撤销后不可下载",
+  /** 真实生成图表和工作簿，检验下载内容与会话边界。 */
+  async (): Promise<void> => {
+    const note = { noteId: randomUUID(), title: "入库", revision: 1, markdown: "两批" };
+    const file = seedNote(note);
+    const run = await accept({ message: "做一张趋势图，导出工作表" });
+    const job = await claim();
+    await report(job, 1, started);
+    const command = { callId: randomUUID(), fileIds: [file.id], bytes: 120, digest: "b".repeat(64) };
+    /** 生成数据只由已验权的计算请求提交。 */
+    function invoke(action: object): Promise<Response> {
+      return analysis(new Request(base + "/api/internal/b1/analysis", {
+        method: "POST", headers: { Authorization: "Bearer " + token, [storeToolHeader]: job.access },
+        body: JSON.stringify({ ...command, action }),
+      }));
+    }
+    const ids: string[] = [];
+    for (const version of [1, 2]) {
+      command.callId = randomUUID();
+      expect((await invoke({ op: "start" })).status).toBe(204);
+      const artifact = { name: "入库.png", rows: [["批次", "数量"], ["=1+1", 2], ["第二次", 12 + version]] };
+      const response = await invoke({ op: "finish", result: { ok: true, output: "已完成", artifact } });
+      expect(response.status).toBe(200);
+      const data = (await response.json()).data;
+      expect(data.artifacts).toMatchObject([{ title: "入库.png", version }, { title: "入库.xlsx", version }]);
+      ids.push(data.artifacts[0].id, data.artifacts[1].id);
+    }
+    const context = { sessionId: run.sessionId };
+    expect(() => getWorkspaceItem(owner, shop, context, ids[0])).toThrow();
+    await report(job, 2, done);
+    const records = getWorkspaceAttachments(owner, shop, context, ids);
+    expect((await sharp(records[0].bytes).metadata()).format).toBe("png");
+    const book = new ExcelJS.Workbook();
+    await book.xlsx.load(new Uint8Array(records[3].bytes).buffer);
+    expect(book.worksheets[0].getCell("A2").value).toBe("=1+1");
+    expect(book.worksheets[0].getCell("B3").value).toBe(14);
+    expect(() => getWorkspaceItem(owner, shop, {}, ids[0])).toThrow();
+    seedNote({ ...note, revision: 2, markdown: "已修订" });
+    expect(() => getWorkspaceAttachments(owner, shop, context, ids)).toThrow();
+  },
+);
+
+it("升级前在途任务可先续租再读取原件，无须先打开资料空间",
+  /** 从已读笔记的在途状态模拟旧库，第一条内部请求直接检查上下文版本。 */
+  async (): Promise<void> => {
+    const file = seedNote({ noteId: randomUUID(), title: "入库", revision: 1, markdown: "首批 7 件" });
+    await accept({ message: "查看入库批次" });
+    const job = await claim();
+    await report(job, 1, started);
+    expect(await tool(job.access, "open_workspace_file", { id: file.id })).toContain("首批");
+    withShopDb(
+      /** 还原既有会话、原件和运行记录都已存在但尚未生成任何成果的旧版结构。 */
+      (db: DatabaseSync): void => { db.exec("DROP TABLE b1_analysis_sources"); },
+    );
+    const { runId, attempt, ticket } = job;
+    const renewed = await internal({ op: "renew", runId, attempt, ticket });
+    expect(renewed.status).toBe(200);
+    expect(await renewed.json()).toEqual({ state: "running" });
+    await report(job, 2, done);
+  },
+);

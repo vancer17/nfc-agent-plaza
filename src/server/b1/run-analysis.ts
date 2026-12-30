@@ -4,6 +4,7 @@ import type { AnalysisCommand } from "@/domain/b1/analysis";
 import { executionLimits } from "@/domain/b1/execution";
 import { workspaceFileLimit, workspaceMimes } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
+import { prepareExports, storeExports } from "./analysis-export";
 import { bindContextFile, digest, publish, writeChat } from "./chat-store";
 import { isGroupScope } from "./group-scope";
 import { checkContextFiles, readFileMeta } from "./run-materials";
@@ -13,9 +14,11 @@ import { authorizedRun } from "./run-snapshot";
 import { workspaceBytesIn } from "./workspace-store";
 
 /** 锁内只核验当前授权并读写业务记录。耗时计算由执行服务在独立命名空间内完成。 */
-export function runAnalysis(token: string, command: AnalysisCommand): Response {
+export async function runAnalysis(token: string, command: AnalysisCommand): Promise<Response> {
   const { action, callId, fileIds, bytes } = command;
   if (bytes > executionLimits.toolInputBytes) throw new ShopError(413, "计算程序过长，请分段核对。");
+  const products = action.op === "finish" && action.result.ok && action.result.artifact
+    ? await prepareExports(action.result.artifact) : [];
   const result = writeChat(
     /** 取件与提交均复查本轮、精确文件版本和输入摘要，禁止串用调用编号。 */
     (db: DatabaseSync): Response | ShopError => {
@@ -55,6 +58,7 @@ export function runAnalysis(token: string, command: AnalysisCommand): Response {
           "Content-Type": "application/octet-stream", "X-File-Extension": file.extension } });
       }
       const { ok, output } = action.result;
+      const artifacts = products.length ? storeExports(db, run, products) : undefined;
       // 与正文阅读同样处理，程序和临时输出不作为永久经营结果归档。需要列依据时引用已核对的文件编号。
       const receipt = saveResult(db, run, "file", "资料计算", {}, {
         files: files.map(
@@ -63,7 +67,7 @@ export function runAnalysis(token: string, command: AnalysisCommand): Response {
         ),
         result: {
           status: ok ? "ready" : "unavailable", summary: ok ? "已执行资料计算。" : "本次计算未完成，可以修正后重试。",
-          data: { output }, coverage: { files: files.length }, limitations: [], truncated: false,
+          data: { output, artifacts }, coverage: { files: files.length }, limitations: [], truncated: false,
         },
       });
       finishComputation(db, run, callId, ok ? "completed" : "failed", receipt);

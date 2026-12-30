@@ -1,6 +1,7 @@
 """B1 隔离计算入口。外层 bubblewrap 只挂载运行库和编号原件，先收紧进程权限再读取模型程序。"""
 import ctypes
 import errno
+import json
 import os
 import resource
 import sys
@@ -53,6 +54,11 @@ def inputs() -> list[str]:
     return paths
 
 
+def export_rows(rows: list[list[object]]) -> None:
+    """按独立帧输出纯数据，由受信工作台限额、校验和生成最终文件。"""
+    print("\n\x1e" + json.dumps(rows, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
+
+
 confine()
 files = inputs()
-exec(compile(sys.stdin.read(), "<analysis>", "exec"), {"files": files, "__name__": "__main__"})
+exec(compile(sys.stdin.read(), "<analysis>", "exec"), {"files": files, "export_rows": export_rows, "__name__": "__main__"})

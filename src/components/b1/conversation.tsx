@@ -17,7 +17,7 @@ import type {ShopMapPin} from "@/domain/shops";
 import type {HistoryExchange,ProgressEntry} from "@/domain/b1/history";
 import type { B1LocationInput, B1Period } from "@/domain/b1/diagnosis";
 import { InactiveComposer, ReplyComposer, bindComposer, clearComposer, type UserInput } from "./chat-composer";
-import { ReportCard } from "./report-card";
+import { AnalysisCards, ReportCard } from "./report-card";
 import { OperatingNoteCard } from "./operating-note";
 import { SupplementCard } from "./composer-extras";
 import {acceptRun,findRun,getSubmission,PendingReceipt,putSubmission,requestRunStop,submissionKey,watchRun,type Submission} from "./run-client";
@@ -609,6 +609,8 @@ export function Conversation(props:Props):ReactElement {
             {turn.clarification?<div className={styles.pending}><strong>{turn.answer}</strong>
               {turn.clarification.questions.map((q,j)=><div key={j}>{q!==turn.answer && <p>{q}</p>}{turn.clarification?.descriptions?.[j] && <p>{turn.clarification.descriptions[j]}</p>}</div>)}</div>
               : turn.answer && <Answer text={turn.answer}/>}
+            {shopId && thread.sessionId && turn.sources && !running &&
+              <AnalysisCards shopId={shopId} sessionId={thread.sessionId} sources={turn.sources}/>}
             {shopId && thread.sessionId && turn.turnId && turn.report && !running && <ReportCard key={turn.turnId}
               report={turn.report} answer={turn.answer} shopId={shopId} sessionId={thread.sessionId} turnId={turn.turnId}/>}
             {turn.report && !running && !turn.error && !turn.answer.trim() &&

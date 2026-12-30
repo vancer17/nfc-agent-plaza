@@ -17,7 +17,7 @@ export function POST(request: Request): Promise<Response> {
       requireWorker(request);
       const token = request.headers.get(storeToolHeader);
       if (!token) throw new ShopError(403, "缺少本轮工具授权。");
-      const bytes = await boundedBody(request, 64 * 1024);
+      const bytes = await boundedBody(request, 576 * 1024);
       let body: unknown;
       try { body = JSON.parse(bytes.toString("utf8")); }
       catch { throw new ShopError(400, "计算请求格式无效。"); }

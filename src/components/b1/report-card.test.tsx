@@ -2,7 +2,7 @@
 import {afterEach, expect, it, vi} from "vitest";
 import {fireEvent, render, screen, within} from "@testing-library/react";
 import {ReportPreviewContext} from "./detail-pane";
-import { ReportCard } from "./report-card";
+import { AnalysisCards, ReportCard } from "./report-card";
 import type { ChatReport } from "@/domain/b1/chat";
 import { Answer } from "./answer";
 
@@ -60,5 +60,19 @@ it("首次归档失败也能独立补件，部分成功时仅开放可用下载"
       expect(init?.method).toBe("POST");
       expect(JSON.parse(String(init?.body))).toEqual({ sessionId: "owner", turnId: "old" });
     }
+  },
+);
+
+it("生成成果显示版本、原件预览和下载，普通引用不生成交付卡",
+  /** 商户从对话中直接查看已确认的分析产物，两条链接均保留所属会话和资料版本。 */
+  (): void => {
+    const source = { name: "分析成果", id: "v2", fileId: "v2", fileName: "趋势.xlsx", summary: "已保存", version: 2 };
+    render(<AnalysisCards shopId="shop" sessionId="session" sources={[
+      { ...source, generated: true }, { ...source, id: "v1", fileId: "v1" },
+    ]}/>);
+    expect(screen.getAllByRole("link")).toHaveLength(2);
+    const endpoint = "/api/merchant/shops/shop/diagnosis/workspace?sessionId=session&id=v2&format=";
+    expect(screen.getByRole("link", { name: /预览 · 版本 2/ })).toHaveAttribute("href", endpoint + "preview");
+    expect(screen.getByRole("link", { name: "下载趋势.xlsx" })).toHaveAttribute("href", endpoint + "download");
   },
 );
