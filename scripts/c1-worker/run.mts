@@ -11,7 +11,7 @@ import { quoteJob, consumeAuthorization, proposalSchema } from "../../src/server
 import { latestMix, computationLimit, computedItems, generationReceipt, generationMessage, generatedMedia, originTask, initializeStudio, turnInput } from "../../src/server/c1/storage.ts";
 import { authorizedModels, cloudOptions } from "./bailian.mts";
 import type { StudioCapabilities } from "../../src/domain/c1/studio.ts";
-import { reconcileReceipts, supplyAsset, WaitingOnProvider } from "./receipts.mts";
+import { GenerationDenied, reconcileReceipts, supplyAsset, WaitingOnProvider } from "./receipts.mts";
 import { checkEngine, inspectOutput, runEngine, type Creation, type Runtime } from "./engine.mts";
 
 /** 部署时单独配置创作模型和私有卷，不继承 Web 的其他凭据。 */
@@ -62,22 +62,27 @@ const beijing = !runtime.environment.C1_MODEL_BASE_URL ||
 const legacy = beijing && capabilities.assistant ? ["illustration","decoration","voice","transition"] : [];
 const staging = ["C1_AUDIO_OSS_ID","C1_AUDIO_OSS_SECRET","C1_AUDIO_OSS_BUCKET"].every(key => !!process.env[key]) &&
   existsSync(join(home,".venv/lib/python3.11/site-packages/oss2"));
+let available = new Set<string>();
+/** 将本机依赖与模型权限合并。百炼明确拒绝某一型号后，下一次刷新前先撤下对应的入口。 */
+function publishCapabilities(): void {
+  Object.assign(capabilities,cloudOptions(available,staging));
+  db.prepare("UPDATE c1_capabilities SET features=? WHERE singleton=1").run(JSON.stringify(capabilities));
+}
+
 /** 权限刷新在队列外运行，离线时本地操作照常处理。 */
 async function refresh():Promise<void> {
   if (!workspace || !beijing || !runtime.environment.C1_MODEL_API_KEY) return;
   runtime.environment.C1_BAILIAN_WORKSPACE_ID = workspace;
   while (!shutdown.signal.aborted) {
     try {
-      const models = await authorizedModels(workspace,runtime.environment.C1_MODEL_API_KEY,shutdown.signal,
+      available = await authorizedModels(workspace,runtime.environment.C1_MODEL_API_KEY,shutdown.signal,
         process.env.C1_BAILIAN_DEFAULT_MODELS);
-      Object.assign(capabilities,cloudOptions(models,staging));
-      db.prepare("UPDATE c1_capabilities SET features=? WHERE singleton=1").run(JSON.stringify(capabilities));
-      console.info("[C1] 已核对专属域名模型权限",capabilities.generation?.length ?? 0);
+      publishCapabilities();
+      console.info("[C1] 已核对专属域名模型权限",capabilities.generation, "云端转写", !!capabilities.cloudSpeech);
     } catch {
       if (!shutdown.signal.aborted) {
-        delete capabilities.cloudSpeech;
-        delete capabilities.generation;
-        db.prepare("UPDATE c1_capabilities SET features=? WHERE singleton=1").run(JSON.stringify(capabilities));
+        available.clear();
+        publishCapabilities();
         console.error("[C1] 暂时无法刷新百炼业务空间权限");
       }
     }
@@ -270,6 +275,11 @@ async function execute(job: Job): Promise<void> {
       return;
     }
     console.error("[C1] 本次任务未交付", job.id, error instanceof Error ? error.name : "异常");
+    if (error instanceof GenerationDenied) {
+      if (available.delete(error.model)) publishCapabilities();
+      failJob(db,job,error.message);
+      return;
+    }
     const saved = charge && generationMessage(generationReceipt(db,job.session,charge));
     failJob(db, job, saved || (charge ? "生成未能交付，已发出的请求仍可能计费。请核对后再决定是否重新生成。"
       : timeout.aborted ? "创作等待超时，请简化要求后再试。"
