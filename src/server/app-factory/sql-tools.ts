@@ -81,7 +81,7 @@ export async function sqlTools(ctx: TrialContext) {
   let scratch: SqlVersion | undefined;
   let metadata: z.infer<typeof finish> | undefined, question: string | undefined;
   let posted = false, verified = false, mobile = false, desktop = false, failures = 0;
-  let lastIssue = "";
+  let lastIssue = "", postProblem = "";
   const submittedPages = new Set<string>(), formTargets = new Set<string>(), linked = new Set<string>();
   const visited = new Set<string>();
   let pending: Promise<ToolReply> | undefined;
@@ -110,6 +110,7 @@ export async function sqlTools(ctx: TrialContext) {
     const version = await start();
     ctx.progress(input.form ? "正在填写表单并检查保存结果" : input.mobile ? "正在检查手机布局" : "正在检查试用页面");
     const page = await trial(runtime, version.ref, input, signal, ctx.authorize);
+    if (page.posted && page.failure) postProblem = page.failure;
     checkPage(page);
     if (page.posted && page.action) {
       posted = true;
@@ -161,6 +162,7 @@ export async function sqlTools(ctx: TrialContext) {
     for (const path of params.remove ?? []) delete files[path];
     Object.assign(files, next);
     posted = verified = mobile = desktop = false;
+    postProblem = "";
     submittedPages.clear(); formTargets.clear(); linked.clear(); visited.clear();
     if (params.run === false) return reply({ files: Object.keys(files), note: "已保存到工作区。项目写好后请打开 /index.sql。" });
     return reply(await visit({ path: "/index.sql" }));
@@ -169,6 +171,7 @@ export async function sqlTools(ctx: TrialContext) {
   /** 检查是否有可操作的首页，以及最新版本的写入是否经过浏览器和数据读回。 */
   async function complete(input: z.infer<typeof finish>): Promise<ToolReply> {
     if (JSON.stringify(files) === JSON.stringify(original)) throw new Error("项目尚未发生变化，请先写入所需代码。");
+    if (postProblem) throw new Error("上一次提交发现错误，请修改源码并重新试跑。" + postProblem);
     if (!desktop) await visit({ path: "/index.sql" });
     if (!mobile) await visit({ path: "/index.sql", mobile: true });
     // 每个首页链接验证实际目标，避免空页、未生成的页面或 POST 动作误用 GET。
@@ -268,7 +271,7 @@ export async function sqlTools(ctx: TrialContext) {
         throw new RequestError(422, question ?? (lastIssue ? "应用未通过试用检查，请补充需求后继续修改。" : "这次没有生成可试用的应用，请补充需求后重试。"));
       }
       const checks = ["试用库迁移完成", "桌面和手机首页均可打开"];
-      if (linked.size) checks.push("已检查首页链接");
+      if (linked.size) checks.push("已检查 " + Math.min(12, linked.size) + " 个首页链接");
       if (posted) checks.push("已通过浏览器提交表单并读回试用记录");
       ctx.progress(current ? "正在保留原有试用记录并应用修改" : "正在创建独立的试用版本");
       const candidate = await runtime.build({ base: current, files }, signal);

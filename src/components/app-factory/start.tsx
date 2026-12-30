@@ -105,7 +105,7 @@ export function Start({ api, open, busy, setBusy }: StartProps): ReactElement {
       const app = await api.create(spec, draft.prompt, submission.current.id);
       if (mounted.current) open(app);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "未能确认创建结果，请先到我的应用查看。");
+      setError(cause instanceof Error ? cause.message : "未能确认创建结果，请先到应用管理查看。");
     } finally { setBusy(false); }
   }
 

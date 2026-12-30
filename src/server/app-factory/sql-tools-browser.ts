@@ -61,6 +61,16 @@ export async function exercise(input: BrowserInput, abort: AbortSignal): Promise
 /** 表单回执只描述浏览器实际执行结果，写入后再用独立试验库读回。 */
 export type TrialReport = Omit<BrowserOutput, "submission"> & { path: string; posted: boolean; action?: string; status: number };
 
+/** 仅检查 SQLPage 渲染后的提示标题。避免把列表、说明文字或表单选项误作操作结果。 */
+function conflictingAlerts(html: string): boolean {
+  let positive = false, negative = false;
+  for (const [, title] of html.matchAll(/<h4 class="alert-title">([^<]*)<\/h4>/g)) {
+    if (/失败|不足|不能|无法|冲突|不可|未能|未成功|已被占用/.test(title)) negative = true;
+    else if (/成功|已完成|已保存|已记录/.test(title)) positive = true;
+  }
+  return positive && negative;
+}
+
 /** 对一个表单至多提交一次。跳转最多跟随四次，重定向后的页面继续做同源路径校验。 */
 export async function trial(runtime: SqlRuntime, ref: string, op: Omit<BrowserInput, "html">,
   signal: AbortSignal, authorize: () => void): Promise<TrialReport> {
@@ -78,6 +88,9 @@ export async function trial(runtime: SqlRuntime, ref: string, op: Omit<BrowserIn
       html: result.body, path: req.path, mobile: op.mobile,
       form: submitted ? undefined : op.form, fields: submitted ? undefined : op.fields,
     }, signal);
+    if (posted && conflictingAlerts(result.body)) {
+      snapshot.failure = "同次提交出现互斥的成功和失败提示。请检查条件写入、流水和实际变化，并仅返回一个明确结果。";
+    }
     if (result.status >= 400 || snapshot.failure || !submission || submitted || !op.form) {
       if (result.status >= 400 && !snapshot.failure) snapshot.failure = "页面响应异常，请检查 SQL 或业务规则。";
       return { path: req.path, posted, action, status: result.status, ...snapshot };
