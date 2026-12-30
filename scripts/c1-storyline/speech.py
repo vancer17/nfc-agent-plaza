@@ -10,6 +10,7 @@ from typing import Any, TYPE_CHECKING
 
 from layers import layer_assets
 from revisions import delete_ranges, read_snapshot
+from visuals import apply_style
 
 if TYPE_CHECKING:
     from open_storyline.config import Settings
@@ -101,6 +102,7 @@ def edit_lines(original: Data, lines: list[Data]) -> Data:
             raise ValueError("未找到这句口播")
         row = captions[index - 1] if captions else {}
         tracks["subtitles"].append({**row, "text": line["text"], "timeline_window": {"start": start, "end": end}})
+        apply_style(tracks["subtitles"][-1], "appearance", None)
         if line.get("deleted"):
             deleted.append((start, end))
     if len(deleted) == len(lines):

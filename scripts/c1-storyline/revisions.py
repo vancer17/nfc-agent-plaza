@@ -16,6 +16,7 @@ from open_storyline.utils.register import NODE_REGISTRY
 from effects import Effect, edit_effects, retarget
 from layers import AudioEffect, Decoration, Voice, edit_layers, layer_assets
 from sound import Sound, edit_sound, trim_music
+from visuals import Appearance, Look, apply_style
 
 Data = dict[str, Any]
 # 长时间线交给通用计算按需查看，避免在每次工具回执和后续消息中展开。
@@ -26,6 +27,7 @@ class Shot(BaseModel):
     """镜头使用内部素材别名或已授权的历史镜头。时长与原片取样范围可以分别调整。"""
 
     model_config = ConfigDict(extra="forbid")
+    look: Look | None = None
     source: str = Field(description="素材别名，如 m1.mp4，或历史镜头编号，如 v2-1")
     startMs: int | None = Field(default=None, ge=0, description="原片中取样开始位置，毫秒")
     endMs: int | None = Field(default=None, gt=0, description="原片中取样结束位置，毫秒")
@@ -37,6 +39,7 @@ class Caption(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     text: str = Field(min_length=1, max_length=500)
+    appearance: Appearance | None = None
     startMs: int = Field(ge=0)
     endMs: int = Field(gt=0)
 
@@ -50,11 +53,22 @@ class CutRange(BaseModel):
 
 
 class ChangeCaption(BaseModel):
-    """仅替换指定字幕的显示文字，保留位置和动画。"""
+    """只修改指定字幕的文字或排版，保留时间和动画。"""
 
     model_config = ConfigDict(extra="forbid", strict=True)
     id: str = Field(pattern=r"^text-[1-9][0-9]{0,2}$", description="当前独立字幕编号，从 text-1 开始")
-    text: str = Field(min_length=1, max_length=500, description="新的完整一句字幕")
+    text: str | None = Field(default=None, min_length=1, max_length=500, description="仅改排版时省略文字")
+    appearance: Appearance | None = None
+    resetStyle: bool = Field(default=False, description="先清除本句局部样式")
+
+
+class ChangeShot(BaseModel):
+    """按当前镜头编号调整构图与调色。未指定的参数不变。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    id: str = Field(pattern=r"^shot-[1-9][0-9]{0,2}$")
+    look: Look | None = None
+    resetStyle: bool = Field(default=False, description="先清除该镜头局部调整，保留转场动效")
 
 
 class ReplaceShot(BaseModel):
@@ -77,7 +91,10 @@ class ReviseInput(BaseModel):
         "只列要删的成片区间。使用操作前的成片毫秒，不得重叠或删除全片。其余内容自动保留并同步前移"
     ))
     updateSubtitles: list[ChangeCaption] | None = Field(default=None, min_length=1, max_length=500, description=(
-        "仅列需要改字的字幕，使用本次修改前的 text-N。不改变其他字幕及原声"
+        "仅列需要修改的字幕，使用本次修改前的 text-N。可改字或设置位置、字号、颜色和关键词强调"
+    ))
+    updateShots: list[ChangeShot] | None = Field(default=None, min_length=1, max_length=500, description=(
+        "只列要裁切、偏移焦点、放大或调色的 shot-N。编号来自本次修改前的时间线，不影响独立字幕、标志和原声"
     ))
     replaceShots: list[ReplaceShot] | None = Field(default=None, min_length=1, max_length=500, description=(
         "等时替换指定 shot-N，使用操作前的镜头编号。保留其他镜头和图层"
@@ -135,6 +152,9 @@ def revision_shots(items: list[Shot], old: Data, files: Data) -> list[Data]:
             "timeline_window": {"start": cursor, "end": cursor + duration, "duration": duration},
             "playback_rate": (end - start) / duration,
         })
+        if prior.get("look"):
+            clips[-1]["look"] = prior["look"].copy()
+        apply_style(clips[-1], "look", shot.look)
         cursor += duration
     return clips
 
@@ -235,6 +255,8 @@ def replace_shot(old: Data, change: ReplaceShot, history: Data, files: Data) -> 
             raise ValueError("取样超出所选历史镜头的范围")
         spec = Shot(source=change.source, startMs=start, endMs=end)
     shot = revision_shots([spec], history, files)[0]
+    if old.get("look"):
+        shot["look"] = old["look"].copy()
     return {**shot, "clip_id": old["clip_id"], "timeline_window": old["timeline_window"]}
 
 
@@ -262,9 +284,19 @@ def edit_parts(tracks: Data, patch: ReviseInput, history: Data, files: Data) -> 
 
     for caption in patch.updateSubtitles or []:
         position = locate(tracks["subtitles"], caption.id)
-        if not caption.text.strip():
-            raise ValueError("字幕不可为空")
-        tracks["subtitles"][position]["text"] = caption.text
+        item = tracks["subtitles"][position]
+        if caption.text is not None:
+            if not caption.text.strip():
+                raise ValueError("字幕不可为空")
+            item["text"] = caption.text
+        elif not caption.resetStyle and not (caption.appearance and caption.appearance.model_dump(exclude_none=True)):
+            raise ValueError("请指定要修改的字幕文字或样式")
+        apply_style(item, "appearance", caption.appearance, caption.resetStyle)
+    for shot in patch.updateShots or []:
+        position = locate(tracks["video"], shot.id)
+        if not shot.resetStyle and not (shot.look and shot.look.model_dump(exclude_none=True)):
+            raise ValueError("请指定镜头构图或调色参数")
+        apply_style(tracks["video"][position], "look", shot.look, shot.resetStyle)
     for replacement in patch.replaceShots or []:
         position = locate(tracks["video"], replacement.id)
         tracks["video"][position] = replace_shot(tracks["video"][position], replacement, history, files)
@@ -279,7 +311,7 @@ class RevisionNode(BaseNode):
     meta = NodeMeta(
         name="revise_timeline", node_id="revise_timeline", node_kind="plan_timeline", priority=1,
         description=(
-            "精确修改或新建时间线。局部删段、改字、等时换镜头用 deleteRanges、updateSubtitles、replaceShots。"
+            "精确修改或新建时间线。局部删段用 deleteRanges，改字排版用 updateSubtitles，构图调色用 updateShots，等时换镜头用 replaceShots。"
             "可同时提交不相交的局部修改，不可与整轨操作混用。其余片段、图层及原速自动保留。"
             "不变的轨道必须省略，只改特效只传 effects，不要重写 video、subtitles。"
             "转场指向进入的镜头，例如第一、二镜头间叠化用 kind=dissolve、targetId=shot-2。"
@@ -298,7 +330,7 @@ class RevisionNode(BaseNode):
         """编辑原生轨道副本，旧稿与未涉及轨道保持独立。"""
         patch = ReviseInput.model_validate(inputs)
         tracks = copy.deepcopy(inputs.get("basis")) or {"video": [], "subtitles": [], "voiceover": [], "bgm": []}
-        local = bool(patch.deleteRanges or patch.updateSubtitles or patch.replaceShots)
+        local = bool(patch.deleteRanges or patch.updateSubtitles or patch.replaceShots or patch.updateShots)
         files = {Path(item["path"]).name: item for item in inputs["load_media"]["media"]}
         if local:
             edit_parts(tracks, patch, inputs["historyShots"], files)
@@ -308,10 +340,15 @@ class RevisionNode(BaseNode):
             raise ValueError("请先安排镜头")
         length = tracks["video"][-1]["timeline_window"]["end"]
         if patch.subtitles is not None:
-            tracks["subtitles"] = [
-                {"text": item.text, "timeline_window": {"start": item.startMs, "end": item.endMs}}
-                for item in patch.subtitles
-            ]
+            previous = tracks["subtitles"]
+            tracks["subtitles"] = []
+            for index, item in enumerate(patch.subtitles):
+                window = {"start": item.startMs, "end": item.endMs}
+                row = {"text": item.text, "timeline_window": window}
+                if index < len(previous) and previous[index]["timeline_window"] == window:
+                    row["appearance"] = previous[index].get("appearance", {})
+                apply_style(row, "appearance", item.appearance)
+                tracks["subtitles"].append(row)
         for item in tracks["subtitles"]:
             window = item["timeline_window"]
             if not 0 <= window["start"] < window["end"] <= length:
@@ -342,11 +379,13 @@ def timeline_index(tracks: Data) -> Data:
     """草稿和交付版本共用编号与时间投影，只给出素材别名，不暴露原始路径。"""
     clips = [{
         "id": f"shot-{index}", "source": item["source"],
+        **({"look": item["look"]} if item.get("look") else {}),
         "startMs": item["timeline_window"]["start"], "endMs": item["timeline_window"]["end"],
         "sourceStartMs": item["source_window"]["start"], "sourceEndMs": item["source_window"]["end"],
     } for index, item in enumerate(tracks.get("video", []), 1)]
     subtitles = [{
         "id": f"text-{index}", "text": item["text"],
+        **({"appearance": item["appearance"]} if item.get("appearance") else {}),
         "startMs": item["timeline_window"]["start"], "endMs": item["timeline_window"]["end"],
     } for index, item in enumerate(tracks.get("subtitles", []), 1)]
     return {"durationMs": clips[-1]["endMs"] if clips else 0, "clips": clips, "subtitles": subtitles}
@@ -408,6 +447,8 @@ class StudioStore(ArtifactStore):
         )
         self.context[f"第{version}版"] = {
             "声音设置": tracks.get("sound"),
+            "局部画面": {f"shot-{i}": s["look"] for i, s in enumerate(tracks["video"], 1) if s.get("look")},
+            "局部排版": {f"text-{i}": s["appearance"] for i, s in enumerate(tracks["subtitles"], 1) if s.get("appearance")},
             "镜头": outline, "字幕": texts, "特效": tracks.get("effects", []),
             "配音": [{
                 "assetId": item["assetId"], "startMs": item["timeline_window"]["start"],
@@ -422,6 +463,7 @@ class StudioStore(ArtifactStore):
                 "assetId": item["assetId"], "startMs": item["timeline_window"]["start"],
                 "endMs": item["timeline_window"]["end"], "position": item["position"],
                 "widthPercent": item["widthPercent"],
+                **{k: item[k] for k in ("xPercent", "yPercent", "opacityPercent") if k in item},
             } for item in tracks.get("decorations", [])],
         }
         duration = tracks["video"][-1]["timeline_window"]["end"] if outline else 0

@@ -199,6 +199,16 @@ export function revisionContext(db: DatabaseSync, job: Job): {
       reference = JSON.stringify(asset);
     }
   }
+  if (input.resumeAssetId) {
+    // 已付费的短片改画在恢复时仍需从原候选里取回本地声音。仅按同一作品的授权记录重新挂载。
+    const order = generationReceipt(db,job.session,input.resumeAssetId);
+    const source = order && JSON.parse(order.proposal).spec?.source;
+    if (typeof source === "string" && source.startsWith("g-") && !generated.some(item => item.id === source)) {
+      const original = generationReceipt(db,job.session,source);
+      if (!original?.asset || original.asset.kind !== "transition") throw new Error("原镜头已失效");
+      generated.push(original.asset);
+    }
+  }
   if (input.candidateId && !reference) throw new Error("候选素材不可用");
   if (input.reference && !reference) throw new Error("版本引用不可用");
   if (input.previewVersion && !preview) throw new Error("预览版本不可用");

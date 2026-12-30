@@ -8,10 +8,11 @@ from typing import Any, Callable, Literal
 
 import numpy as np
 from moviepy import CompositeVideoClip, ImageClip, VideoClip, vfx
-from open_storyline.nodes.core_nodes.render_video import PillowSubtitleRenderer, RenderVideoPipeline
+from open_storyline.nodes.core_nodes.render_video import RenderVideoPipeline
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 from layers import decoration_clip
+from visuals import StyledMedia, StyledTitles
 
 Data = dict[str, Any]
 
@@ -171,6 +172,8 @@ class EffectsPipeline(RenderVideoPipeline):
         self.decorations = tracks.get("decorations", [])
         self.subtitles = tracks["subtitles"]
         self.style = style
+        self.draw_titles = (any(item.get("appearance") for item in self.subtitles) or
+                            any(effect["kind"].startswith("text_") for effect in self.effects))
 
     def _build_base_video_concat(self, **kwargs: Any) -> tuple[VideoClip, list[VideoClip], float]:
         """复用原生首尾渐变和拼接，保持字幕绘制顺序与样式。"""
@@ -179,18 +182,27 @@ class EffectsPipeline(RenderVideoPipeline):
              "type": fx["kind"], "duration": fx["durationMs"]}
             for fx in self.effects if fx["kind"].startswith("fade_")
         ]
-        base, resources, fps = super()._build_base_video_concat(**kwargs)
+        media = StyledMedia(kwargs["cache"], kwargs["canvas_size"])
+        kwargs["cache"] = media
+        kwargs["video_items"] = media.bind(kwargs["video_items"])
+        try:
+            base, resources, fps = super()._build_base_video_concat(**kwargs)
+        except Exception:
+            for source in media.raw.values():
+                source.close()
+            raise
+        resources.extend(media.raw.values())
         base = motion(base, kwargs["video_items"], self.effects, fps)
         animated = {fx["targetId"]: fx for fx in self.effects if fx["kind"].startswith("text_")}
-        if not animated and not self.decorations:
+        if not self.draw_titles and not self.decorations:
             return base, resources, fps
-        renderer = PillowSubtitleRenderer(font_path=self._fontname2path["Noto"])
+        renderer = StyledTitles(font_path=self._fontname2path[self.style.get("typeface", "Noto")])
         layers = [base]
         layers.extend(decoration_clip(item, kwargs["canvas_size"]) for item in self.decorations)
-        if animated:
+        if self.draw_titles:
             for number, item in enumerate(self.subtitles, 1):
                 effect = animated.get(f"text-{number}")
-                for title in renderer.render([item], video_size=kwargs["canvas_size"], **self.style):
+                for title in renderer.titles(item, kwargs["canvas_size"], self.style):
                     layers.append(animate(title, effect, base.h) if effect else title)
         resources.extend(layers)
         return CompositeVideoClip(layers).with_duration(kwargs["final_duration_s"]), resources, fps

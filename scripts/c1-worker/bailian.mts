@@ -33,6 +33,8 @@ export function cloudOptions(allowed:Set<string>, staging:boolean): Pick<StudioC
   const generation:string[] = [];
   if (allowed.has("happyshrimp-2.0")) generation.push("music");
   if (allowed.has("qwen-audio-3.1-tts-next")) generation.push("effect");
+  if (allowed.has("qwen-image-3.5")) generation.push("rgba");
+  if (staging && allowed.has("wan2.7-videoedit")) generation.push("videoedit");
   if (staging && allowed.has("qwen-audio-3.1-captioner")) generation.push("separation");
   return {cloudSpeech:allowed.has("fun-asr-flash-2026-06-15"), generation};
 }

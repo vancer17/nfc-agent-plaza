@@ -520,7 +520,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
                 }}>{onlySelected && <Check/>}只用所选</button>}
             </div>}
             <textarea ref={composer} rows={2} value={prompt} maxLength={studioPromptLimit} disabled={sending} onKeyDown={key}
-              aria-label="向创作助手描述要求" placeholder={readOnly ? "想讨论什么？" : effect ? "可以直接说“去掉动效”或描述想改的地方" : picked ? "想怎么修改或使用这份素材？" : reference ? "想把这里改成什么样？" : version ? "想怎么改？直接告诉我" : "聊聊你的想法，或描述想要的视频"}
+              aria-label="向创作助手描述要求" placeholder={readOnly ? "想讨论什么？" : effect ? "想调整还是撤掉这里的效果？" : picked ? "想怎么修改或使用这份素材？" : reference ? "想把这里改成什么样？" : version ? "想怎么改？直接告诉我" : "聊聊你的想法，或描述想要的视频"}
               onChange={/** 保留尚未提交的想法。 */ event => setPrompt(event.target.value)}/>
             <div className={s.actions}>
               <button disabled={uploading || sending} onClick={choose} aria-label="添加本地照片或视频" title="添加本地照片或视频"><Plus/></button>
