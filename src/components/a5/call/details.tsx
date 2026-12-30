@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState, type ReactElement } from "react";
 import { ArrowRight, Check, ChevronRight, Minus, Plus, Search, X } from "lucide-react";
 import Image from "next/image";
-import { fenText, priceText } from "@/domain/a5/pricing";
+import { fenText, priceText } from "@/domain/catalog-price";
 import type { A5Item, A5Reply, A5Store } from "@/domain/a5/types";
 import type { Conversation, View } from "./conversation";
 import css from "./details.module.css";

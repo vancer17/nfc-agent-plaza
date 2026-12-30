@@ -36,18 +36,16 @@ export function managedShop(db: DatabaseSync, owner: string, shopId: string): Sh
   return JSON.parse(String(row.config));
 }
 
-/** 仅保留当前门店仍存在的项目及点位，移除的资料即使草稿尚未重存也不能公开。 */
+/** 过滤已移除的点位，避免商家修改入口后保留无效的到店指引。 */
 function attached(shop: ShopConfig, profile: A5Profile): A5Profile {
-  const ids = new Set(shop.items.map(/** 当前项目归属。 */ item => item.id));
   const points = new Set(shop.cards.map(/** 当前点位归属。 */ card => card.pointId));
   return {
     ...profile,
-    items: profile.items.filter(/** 剔除失效项目。 */ item => ids.has(item.id)),
     points: profile.points.filter(/** 剔除失效点位。 */ point => points.has(point.pointId)),
   };
 }
 
-/** 未编辑的店铺默认没有顾客可见字段，经营者需主动确认。 */
+/** 空白草稿默认沿用门店资料，顾客仍需等经营者发布后才能接通。 */
 function settings(db: DatabaseSync, shop: ShopConfig): A5Settings {
   const row = db.prepare("SELECT revision,draft,published IS NOT NULL AS released, draft IS NOT published AS changed FROM a5_profiles WHERE shop_id=?")
     .get(shop.merchant.id);
@@ -55,8 +53,8 @@ function settings(db: DatabaseSync, shop: ShopConfig): A5Settings {
     revision: Number(row?.revision ?? 0), shopVersion: shop.version,
     hasChanges: !!row?.changed, published: !!row?.released && shop.enabledApps.includes("a5"),
     profile: row ? attached(shop, profileSchema.parse(JSON.parse(String(row.draft)))) : {
-      introduction: "", guidance: "", showAddress: false, showHours: false, allowSelection: true,
-      faqs: [], items: [], points: [],
+      introduction: "", guidance: "",
+      faqs: [], points: [],
     },
   };
 }
@@ -66,19 +64,19 @@ export function readSettings(owner: string, shopId: string): A5Settings {
   return withManagerDb(/** 同一视图读取版本。 */ db => settings(db, managedShop(db, owner, shopId)));
 }
 
-/** 防止引用其他店铺的项目或点位，保障每一条报价可以唯一追溯到项目。 */
+/** 发布与预览都限制每个本店点位只能有一份说明。 */
 export function validateProfile(shop: ShopConfig, profile: A5Profile): void {
   const valid = attached(shop, profile);
-  if (new Set(valid.items.map(/** 按项目去重。 */ item => item.id)).size !== profile.items.length ||
-      new Set(valid.points.map(/** 按点位去重。 */ point => point.pointId)).size !== profile.points.length) {
-    throw new RequestError(422, "项目或点位重复、已移除或不属于当前门店，请重新核对。");
+  if (new Set(valid.points.map(/** 按点位去重。 */ point => point.pointId)).size !== profile.points.length) {
+    throw new RequestError(422, "点位重复、已移除或不属于当前门店，请重新核对。");
   }
 }
 
-/** 接待至少有一项全店可用的事实，点位补充说明不能成为唯一资料。 */
-function hasInformation(shop: ShopConfig, profile: A5Profile): boolean {
-  return !!(profile.introduction || profile.guidance || profile.faqs.length || profile.items.length ||
-    (profile.showAddress && shop.merchant.address) || (profile.showHours && shop.merchant.businessHours));
+/** 接待至少有一项全店可用的事实。工作台也用此函数判断门店本身是否已有资料。 */
+export function hasInformation(shop: ShopConfig, profile?: A5Profile): boolean {
+  const { description, address, businessHours } = shop.merchant;
+  return !!(description || address || businessHours || shop.items.length ||
+    profile?.introduction || profile?.guidance || profile?.faqs.length);
 }
 
 /** 应用开关与公开内容一次生效，商家其他资料只读，不变更门店状态。 */
@@ -127,21 +125,19 @@ export function releasedProfile(db: DatabaseSync, shop: ShopConfig): { profile: 
 export function projectStore(shop: ShopConfig, pointId: string, profile: A5Profile, preview: boolean): A5Store {
   const point = shop.cards.find(/** 当前实体或线上点位。 */ entry => entry.pointId === pointId);
   if (!point && !(preview && !pointId)) throw new RequestError(409, "入口已更新，请重新进入。");
-  const { id: shopId, name, address, businessHours } = shop.merchant;
-  const items = new Map(shop.items.map(/** 仅从当前店的项目中匹配。 */ item => [item.id, item]));
+  const { id: shopId, name, address, businessHours, description } = shop.merchant;
+  const base = preview ? `/api/merchant/shops/${shopId}/photos` : `/api/shop-photos/${shopId}`;
   return {
-    shopId, name, address: profile.showAddress ? address : "", hours: profile.showHours ? businessHours : "",
+    shopId, name, address, hours: businessHours,
     pointLabel: point?.pointLabel ?? "线上门店",
     pointDetail: profile.points.find(/** 只公开当前点位的说明。 */ info => info.pointId === pointId)?.detail ?? "",
-    introduction: profile.introduction, guidance: profile.guidance, faqs: profile.faqs,
-    allowSelection: profile.allowSelection && !!profile.items.length,
-    items: profile.items.map(/** 项目名称与照片遵循本店现有可见性，价格仅取发布版本。 */ info => {
-      const item = items.get(info.id);
-      if (!item) throw new RequestError(409, "门店项目已更新。");
+    introduction: profile.introduction || description, guidance: profile.guidance, faqs: profile.faqs,
+    allowSelection: shop.items.length > 0,
+    items: shop.items.map(/** 仅摘取门店对外资料，不读取到店评价说明与标签。 */ item => {
       const image = selectItemCover(shop.photos, item);
-      const base = preview ? `/api/merchant/shops/${shopId}/photos` : `/api/shop-photos/${shopId}`;
       return {
-        ...info, name: item.name, typeLabel: catalogItemTypeLabel(item),
+        id: item.id, name: item.name, typeLabel: catalogItemTypeLabel(item),
+        detail: item.publicDescription ?? "", price: item.price ?? { kind: "none" },
         imageUrl: image ? `${base}/${encodeURIComponent(image.id)}?size=thumb` : undefined,
       };
     }),

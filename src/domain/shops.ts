@@ -253,9 +253,14 @@ export function publicShop(shop: ShopConfig): ShopConfig {
     (photo: ShopPhoto): boolean => photo.visible,
   ) : [];
   const items = shop.items.map(
-    /** 暂停、隐藏或失效的主图引用不能通过项目字段泄露照片编号。 */
-    (item: CatalogItem): CatalogItem => item.mainPhotoId && selectItemCover(photos, item)?.id !== item.mainPhotoId
-      ? { ...item, mainPhotoId: null } : item,
+    /** 店长的介绍与报价仅通过接待投影分发，其他顾客页面仍只接收原有的项目资料。 */
+    (item: CatalogItem): CatalogItem => {
+      const visible = { ...item };
+      delete visible.publicDescription;
+      delete visible.price;
+      if (item.mainPhotoId && selectItemCover(photos, item)?.id !== item.mainPhotoId) visible.mainPhotoId = null;
+      return visible;
+    },
   );
   return { ...shop, merchant, items, photos,
     facts: isShopAppOpen(shop, "a1") ? shop.facts.filter(

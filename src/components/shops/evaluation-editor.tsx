@@ -4,6 +4,7 @@
 import { useEffect, useRef, useState, type ChangeEvent, type ReactElement } from "react";
 import { Armchair, Box, DoorOpen, Package, Plus, Search, Trash2 } from "lucide-react";
 import { CATALOG_ITEM_TYPE, type CatalogItem } from "@/domain/a1/schema";
+import { priceText } from "@/domain/catalog-price";
 import {
   CATALOG_ITEM_TYPE_OPTIONS, catalogItemTypeLabel, normalizedCatalogItemType, type CatalogItemDisplayType,
 } from "@/domain/catalog-items";
@@ -11,6 +12,7 @@ import { SHOP_CATALOG_LIMITS, selectItemCover, shopConfigSchema, shopFactSchema,
 import { createAnonymousId } from "@/lib/anonymous-id";
 import { EditorDrawer } from "@/components/merchant-shell/editor-drawer";
 import { ConfirmDialog } from "@/components/merchant-shell/confirm-dialog";
+import { CatalogPriceFields, priceDraft, readPrice } from "./catalog-price-fields";
 import { CoverFrame } from "./cover-frame";
 import { ShopPhotoEditor } from "./photo-editor";
 import { StoreVision } from "@/components/vision/store-vision";
@@ -88,6 +90,8 @@ export function StoreTagEditor(props: TagEditorProps): ReactElement {
 /** 抽屉持有项目内容及照片副本，取消和关闭丢弃全部未应用的子编辑。 */
 function ScopeDrawer({ shop, original, onChange, onDismiss, initialError, uploading, onUploadingChange }: ScopeProps): ReactElement {
   const [item, setItem] = useState(original);
+  const initialPrice = priceDraft(original?.price);
+  const [price, setPrice] = useState(initialPrice);
   const [draftPhotos, setPhotos] = useState(shop.photos);
   // 编辑全店标签期间，门店相册可能仍有完成上传的照片。
   const photos = original ? draftPhotos : shop.photos;
@@ -107,7 +111,8 @@ function ScopeDrawer({ shop, original, onChange, onDismiss, initialError, upload
     (): void => { if (missingName) nameInput.current?.focus(); },
     [missingName],
   );
-  const dirty = JSON.stringify(item) !== JSON.stringify(original) || hasStoreChanges({ ...shop, facts, photos }, shop);
+  const dirty = JSON.stringify(item) !== JSON.stringify(original) || JSON.stringify(price) !== JSON.stringify(initialPrice)
+    || hasStoreChanges({ ...shop, facts, photos }, shop);
 
   /** 写入项目局部字段，保留稳定编号和未修改的历史类型。 */
   function patch(changes: Partial<CatalogItem>): void {
@@ -138,7 +143,11 @@ function ScopeDrawer({ shop, original, onChange, onDismiss, initialError, upload
         ? { ...fact, label: fact.label.trim(), dimension: fact.dimension.trim() } : fact,
     ) };
     if (item) {
+      const quote = readPrice(price);
+      if (typeof quote === "string") { setError({ message: quote }); return; }
       const normalized = { ...item, name: item.name.trim(), description: item.description.trim() };
+      if (item.price || quote.kind !== "none") normalized.price = quote;
+      if (item.publicDescription !== undefined) normalized.publicDescription = item.publicDescription.trim();
       if (normalized.typeLabel !== undefined) normalized.typeLabel = normalized.typeLabel.trim() || undefined;
       next.items = [...shop.items];
       if (exists) next.items[itemIndex] = normalized;
@@ -189,11 +198,19 @@ function ScopeDrawer({ shop, original, onChange, onDismiss, initialError, upload
         <label className={styles.field}>类型显示名称（选填）<input maxLength={24} value={item.typeLabel ?? ""} placeholder="如房型、护理项目"
           onChange={/** 修改类型展示文案。 */ (event: ChangeEvent<HTMLInputElement>): void => patch({ typeLabel: event.target.value || undefined })} /></label>
       </div>
+      <label className={styles.field}>对外介绍（选填）
+        <textarea rows={3} maxLength={500} value={item.publicDescription ?? ""} placeholder="向顾客介绍这个项目"
+          onChange={/** 小禾只读取商家填写的对外介绍。 */ (event: ChangeEvent<HTMLTextAreaElement>): void => patch({ publicDescription: event.target.value })} />
+      </label>
+      <CatalogPriceFields draft={price} onChange={/** 更新报价时清除上次校验错误。 */ (next): void => {
+        setPrice(next);
+        setError(undefined);
+      }} />
     </section>}
     {item && <ShopPhotoEditor shopId={shop.merchant.id} itemId={item.id} photos={photos} onChange={setPhotos}
       mainPhotoId={item.mainPhotoId} onUploadingChange={onUploadingChange}
       onMainPhotoChange={/** 应用项目时一并合并主图引用和照片。 */ (mainPhotoId: string | null): void => patch({ mainPhotoId })} />}
-    {item && <label className={styles.field}>项目说明（选填）<input maxLength={600} value={item.description}
+    {item && <label className={styles.field}>到店评价项目说明（选填）<input maxLength={600} value={item.description}
       onChange={/** 更新项目说明。 */ (event: ChangeEvent<HTMLInputElement>): void => patch({ description: event.target.value })} /></label>}
     <TagFields shop={{ ...shop, facts }} itemId={itemId} invalid={error?.id}
       onChange={/** 编辑后撤销当前标签的错误提示。 */ (next: ShopFact[]): void => { setFacts(next); setError(undefined); }} />
@@ -264,12 +281,13 @@ export function EvaluationEditor({ shop, onChange, uploading, onUploadingChange,
     const normalized = normalizedCatalogItemType(entry.type);
     const Icon = ITEM_ICONS[normalized];
     const name = entry.name || "未命名项目";
+    const quote = entry.price && priceText(entry.price);
     return <tr key={entry.id}>
       <th scope="row"><div className={layout.identity}>{thumb
         ? <span className={layout.itemThumb}><CoverFrame alt="" loading="lazy" view={thumb.coverView}
             src={shopPhotoUrl(shop.merchant.id, thumb.id, true, true)} /></span>
         : <span className={layout.thumb} data-kind={normalized}><Icon size={19} /></span>}
-      <strong>{name}</strong></div></th>
+      <span><strong>{name}</strong>{quote && <small className={layout.price}>{quote}</small>}</span></div></th>
       <td><span className={layout.pill}>{catalogItemTypeLabel(entry)}</span></td>
       <td data-label="专属标签">{counts.get(entry.id) ?? 0} 个</td><td data-label="照片">{pictures.length} 张</td>
       <td><button type="button" className={layout.textButton} disabled={uploading} aria-label={"管理" + name}

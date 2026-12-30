@@ -105,6 +105,58 @@ it("项目支持自定义类型，空白或重名标签在抽屉中修正后再�
   expect(next.facts[0]).toMatchObject({ label: "服务过程专业", dimension: "", itemId: next.items[0].id });
 });
 
+/** 验证报价切换、控件显隐和人民币精度，非法输入不能污染门店项目。 */
+it("新项目默认未标价，区间价校验上下限并以整数分提交，公开介绍独立保存", (): void => {
+  const change = mount();
+  click("添加项目");
+  fill("项目名称", "场地预约");
+  fill("对外介绍（选填）", "  可使用投影设备  ");
+  fill("到店评价项目说明（选填）", "按使用体验评价");
+  expect(screen.getByLabelText("价格")).toHaveValue("none");
+  expect(screen.queryByLabelText("计价单位")).toBeNull();
+  fill("价格", "range");
+  fill("最高价（元）", "25.5");
+  click("应用到草稿");
+  expect(screen.getByRole("alert")).toHaveTextContent("请填写计价单位");
+  fill("计价单位", " 小时 ");
+  for (const bad of ["0", "-1", "1e1", "1.999", ""]) {
+    fill("最低价（元）", bad);
+    click("应用到草稿");
+    expect(screen.getByRole("alert")).toHaveTextContent("最多两位小数");
+  }
+  fill("最低价（元）", "26");
+  click("应用到草稿");
+  expect(screen.getByRole("alert")).toHaveTextContent("最高价不能低于最低价");
+  expect(change).not.toHaveBeenCalled();
+  fill("最低价（元）", "19.99");
+  click("应用到草稿");
+  expect(change.mock.calls[0][0].items[0]).toMatchObject({
+    description: "按使用体验评价", publicDescription: "可使用投影设备",
+    price: { kind: "range", fen: 1999, maxFen: 2550, unit: "小时" },
+  });
+});
+
+/** 已有报价可以撤销修改或显式清空，改为面议或免费后不保留数值。 */
+it("已有项目正确回填起价，取消不更新，切换非金额报价不会带入旧金额和单位", (): void => {
+  const change = mount({ ...original, items: [{ ...original.items[1], price: { kind: "from", fen: 101, unit: "次" } }] });
+  expect(screen.getByText("1.01 元起 / 次")).toBeVisible();
+  click("管理安静包间");
+  expect(screen.getByLabelText("金额（元）")).toHaveValue("1.01");
+  fill("价格", "fixed");
+  fill("金额（元）", "999");
+  click("取消");
+  expect(change).not.toHaveBeenCalled();
+  for (const kind of ["none", "negotiable", "free"]) {
+    click("管理安静包间");
+    expect(screen.getByLabelText("价格")).toHaveValue("from");
+    fill("价格", kind);
+    expect(screen.queryByLabelText("金额（元）")).toBeNull();
+    expect(screen.queryByLabelText("计价单位")).toBeNull();
+    click("应用到草稿");
+    expect(change.mock.lastCall?.[0].items[0].price).toEqual({ kind });
+  }
+});
+
 /** 嵌套照片应用只写入外层项目暂存。 */
 it("取消项目会撤销已应用的子照片，未修改的已有项目不触发更新", (): void => {
   const change = mount(original);

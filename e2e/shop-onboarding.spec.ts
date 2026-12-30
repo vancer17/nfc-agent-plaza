@@ -40,6 +40,42 @@ async function checkSharedAccess(request: APIRequestContext, active: ShopConfig,
   }
 }
 
+test("本店项目保存对外介绍和报价，重开抽屉后可设为暂不标价",
+  /** 通过真实编辑器验证以人民币填写，门店按整数分保存并回填，清空报价不丢失介绍。 */
+  async ({ page }): Promise<void> => {
+    const response = await page.request.post("/api/merchant/shops", {
+      data: { name: "青禾自习室·" + Date.now(), category: "other" },
+    });
+    expect(response.status()).toBe(201);
+    const shop: ShopConfig = (await response.json()).shop;
+    const path = "/api/merchant/shops/" + shop.merchant.id;
+    await page.goto("/merchant/stores/" + shop.merchant.id);
+    await page.getByRole("button", { name: "添加项目" }).click();
+    await page.getByLabel("项目名称", { exact: true }).fill("窗边座位");
+    await page.getByLabel("对外介绍（选填）").fill("配有独立台灯");
+    const price = page.getByRole("combobox", { name: "价格", exact: true });
+    await price.selectOption("fixed");
+    await page.getByLabel("金额（元）").fill("12.50");
+    await page.getByLabel("计价单位").fill("小时");
+    const apply = page.getByRole("button", { name: "应用到草稿", exact: true });
+    await apply.click();
+    await expect(page.getByRole("row", { name: /窗边座位/ })).toContainText("12.5 元 / 小时");
+    const save = page.getByRole("button", { name: "保存草稿", exact: true });
+    await save.click();
+    await expect(page.getByText("门店配置已保存。")).toBeVisible();
+    const saved: ShopConfig = (await (await page.request.get(path)).json()).shop;
+    expect(saved.items[0]).toMatchObject({ publicDescription: "配有独立台灯", price: { kind: "fixed", fen: 1250, unit: "小时" } });
+    await page.reload();
+    await page.getByRole("button", { name: "管理窗边座位" }).click();
+    await expect(page.getByLabel("金额（元）")).toHaveValue("12.5");
+    await price.selectOption("none");
+    await apply.click();
+    await save.click();
+    await expect(page.getByText("门店配置已保存。")).toBeVisible();
+    const updated: ShopConfig = (await (await page.request.get(path)).json()).shop;
+    expect(updated.items[0]).toEqual({ ...saved.items[0], price: { kind: "none" } });
+  });
+
 test("同一门店分别开通评价和出片，独立顾客确认评论并保存作品，关闭应用互不影响",
   /** 在独立设备验证共享管理、公开图片投影及顾客个人作品。 */
   async ({ page, browser, baseURL }): Promise<void> => {

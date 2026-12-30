@@ -1,0 +1,26 @@
+# 独立运行 Caddy，仅监听指定内网地址。站点证书和签发密钥保存在私有数据目录。
+[Unit]
+Description=Agent Plaza LAN HTTPS
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=plaza-lan-https
+StateDirectoryMode=0700
+Environment=XDG_DATA_HOME=/var/lib/plaza-lan-https
+Environment=XDG_CONFIG_HOME=/var/lib/plaza-lan-https
+EnvironmentFile=/etc/nfc-agent-plaza/lan-https.env
+ExecStart=/usr/local/libexec/plaza-caddy run --config /etc/nfc-agent-plaza/Caddyfile.lan --adapter caddyfile
+Restart=on-failure
+RestartSec=10s
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

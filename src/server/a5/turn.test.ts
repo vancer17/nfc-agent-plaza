@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { POST } from "@/app/api/a5/turn/route";
-import type { A5Action, A5Price, A5Reply } from "@/domain/a5/types";
+import type { CatalogPrice } from "@/domain/catalog-price";
+import type { A5Action, A5Reply } from "@/domain/a5/types";
 import { createShop, saveShop } from "@/server/shops/store";
 import { readSettings, updateSettings } from "./profile";
 import { openCall, readState } from "./session";
@@ -23,22 +24,19 @@ afterEach(/** 恢复网络并移除临时门店。 */ () => {
 });
 
 /** 一个非预设业态的多种项目和报价条件。 */
-function setup(allowSelection = true, includeItems = true) {
+function setup(includeItems = true) {
   const draft = createShop("owner", { name: "合用工作室", category: "other" });
   const id = draft.merchant.id;
-  const prices: A5Price[] = [
+  const prices: CatalogPrice[] = [
     { kind: "fixed", fen: 3900, unit: "本" }, { kind: "range", fen: 5000, maxFen: 10000, unit: "节" },
     { kind: "from", fen: 7500, unit: "小时" }, { kind: "negotiable" }, { kind: "none" }, { kind: "free" },
   ];
   const items = ["手工书", "课程", "场地", "设备", "指导", "参观"].map(/** 预览原始描述不应成为模型资料。 */ (name, i) => ({
-    id: "i" + i, merchantId: id, name, type: "custom", typeLabel: "项目", description: "内部说明",
+    id: "i" + i, merchantId: id, name, type: "custom", typeLabel: "项目", description: "内部说明", price: prices[i], publicDescription: "支持现场咨询",
   }));
-  const shop = saveShop("owner", id, { ...draft, items, status: "active" });
+  const shop = saveShop("owner", id, { ...draft, items: includeItems ? items : [], status: "active" });
   const initial = readSettings("owner", id);
-  const profile = {
-    ...initial.profile, introduction: "在前台登记。", allowSelection,
-    items: includeItems ? items.map(/** 分开发布顾客可见的说明。 */ (item, i) => ({ id: item.id, price: prices[i], detail: "" })) : [],
-  };
+  const profile = { ...initial.profile, introduction: "在前台登记。" };
   updateSettings("owner", id, { ...initial, profile, publish: true });
   const root = "https://shop.test/api/a5/turn";
   const { body, cookie } = openCall(new Request(root), { cardId: shop.cards[0].cardId });
@@ -73,7 +71,7 @@ function provider(...steps: [string, object][]) {
 }
 
 it("只公开送修指引时，模型只可答复。无项目仍能生成纯文字摘要", async () => {
-  const { send } = setup(false, false);
+  const { send } = setup(false);
   const inputs = provider(["answer", { text: "在前台登记。" }]);
   expect((await send(1, { kind: "ask", text: "在哪里登记？" })).status).toBe(200);
   const tools = JSON.parse(inputs[0]).tools;
@@ -92,6 +90,8 @@ it("选项通过模型原生工具执行，固定价乘数量，区间、起价�
   const action: A5Action = { kind: "ask", text: "前一个拿两本，其余各一个" };
   expect((await send(1, action)).status).toBe(200);
   expect(inputs).toHaveLength(2);
+  expect(inputs[0]).not.toContain("内部说明");
+  expect(inputs[0]).toContain("支持现场咨询");
   expect(inputs[1]).toContain("78 元");
   expect(state()).toMatchObject({ itemIds: ["i0", "i2"], estimate: { knownFen: 7800, pendingIds: ["i1", "i2", "i3", "i4"] } });
   expect(await (await send(1, action)).json()).toEqual(state());

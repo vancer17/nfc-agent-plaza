@@ -1,0 +1,45 @@
+# Agent 广场局域网 HTTPS 测试入口。使用独立数据目录，根证书仅由测试设备手动信任。
+{
+	admin off
+	auto_https disable_redirects
+	skip_install_trust
+	default_sni {$PLAZA_LAN_IP}
+	servers {
+		protocols h1 h2
+	}
+}
+
+(plaza_https) {
+	tls internal
+	@internal path /api/internal* /api/b1/store-tools*
+	respond @internal 404
+
+	# 覆盖所有来源信息，确保同源写入、Secure Cookie 和分享链接使用同一入口。
+	reverse_proxy 127.0.0.1:3189 {
+		header_up -Forwarded
+		header_up -X-Plaza-Local-Peer
+		header_up Host {args[0]}
+		header_up X-Forwarded-Host {args[0]}
+		header_up X-Forwarded-Proto https
+		header_up X-Forwarded-Port 443
+		header_up X-Real-IP {remote_host}
+		# 未配置可信上游，Caddy 默认以直连地址重建 X-Forwarded-For。
+
+		# 及时发送语音分片，同时保留客户端断开时的上游取消。
+		flush_interval 25ms
+	}
+}
+
+# 内网手机使用固定地址。内部执行接口继续由本机服务调用。
+https://{$PLAZA_LAN_IP} {
+	bind {$PLAZA_LAN_IP}
+	@outside not remote_ip {$PLAZA_LAN_CIDR}
+	respond @outside 403
+	import plaza_https {$PLAZA_LAN_IP}
+}
+
+# 镜像网络中的 Windows 宿主使用回环入口，与内网请求共享签发机构。
+https://localhost {
+	bind 127.0.0.1
+	import plaza_https localhost
+}

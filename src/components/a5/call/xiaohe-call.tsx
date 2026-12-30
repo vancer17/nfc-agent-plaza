@@ -10,7 +10,7 @@ import {
   ListChecks, Mic, MicOff, MessageCircle, Phone, Square, Store, Volume2, VolumeX, X,
 } from "lucide-react";
 import type { A5Entry, A5Item } from "@/domain/a5/types";
-import { fenText } from "@/domain/a5/pricing";
+import { fenText } from "@/domain/catalog-price";
 import { Conversation, type View } from "./conversation";
 import { XiaoheAvatar, type AvatarControl } from "./avatar/xiaohe-avatar";
 import { Details, type Sheet } from "./details";

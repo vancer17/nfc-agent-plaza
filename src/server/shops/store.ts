@@ -6,7 +6,7 @@ import { z } from "zod";
 import { getServerRuntimeConfig } from "@/config/runtime";
 import { transaction, withShopDb } from "./database";
 export { shopDataRoot, withShopDb } from "./database";
-import type { NfcCard } from "@/domain/a1/schema";
+import type { CatalogItem, NfcCard } from "@/domain/a1/schema";
 import {
   isShopAppOpen, publicShop, registerShopSchema, reviewTargetIssue, SHOP_CATEGORIES, shopConfigSchema,
   type CoverView, type ShopApp, type ShopConfig, type ShopPhoto,
@@ -198,8 +198,8 @@ function checkReferences(shop: ShopConfig): void {
   checkTargets(shop);
 }
 
-/** 恢复旧版客户端省略的取景与项目主图，并核验显式指定的主图属于本项目且对顾客可见。 */
-function reconcilePhotoSettings(prev: ShopConfig, next: ShopConfig): void {
+/** 恢复旧版草稿省略的取景和项目资料，并核验显式指定的主图属于本项目且对顾客可见。 */
+function reconcileCatalogSettings(prev: ShopConfig, next: ShopConfig): void {
   const views = new Map<string, CoverView>();
   for (const photo of prev.photos) if (photo.coverView) views.set(photo.id, photo.coverView);
   const photos = new Map<string, ShopPhoto>();
@@ -210,10 +210,14 @@ function reconcilePhotoSettings(prev: ShopConfig, next: ShopConfig): void {
     photos.set(photo.id, photo);
   }
 
-  const previous = new Map<string, string | null>();
-  for (const item of prev.items) if (item.mainPhotoId !== undefined) previous.set(item.id, item.mainPhotoId);
+  const previous = new Map<string, CatalogItem>();
+  for (const item of prev.items) previous.set(item.id, item);
   for (const item of next.items) {
-    const old = previous.get(item.id);
+    const before = previous.get(item.id);
+    // 旧版整店草稿尚无公开资料字段。显式提交空介绍或暂不标价时才清除原值。
+    if (item.publicDescription === undefined && before?.publicDescription !== undefined) item.publicDescription = before.publicDescription;
+    if (item.price === undefined && before?.price !== undefined) item.price = before.price;
+    const old = before?.mainPhotoId;
     const omitted = item.mainPhotoId === undefined;
     if (omitted && old !== undefined) item.mainPhotoId = old;
     if (item.mainPhotoId == null) continue;
@@ -249,7 +253,7 @@ export function saveShop(owner: string, id: string, input: unknown): ShopConfig 
     if (next.merchant.mapPin === undefined && prev.merchant.mapPin !== undefined) next.merchant.mapPin = prev.merchant.mapPin;
     reconcileReviewTargets(prev, next);
     checkReferences(next);
-    reconcilePhotoSettings(prev, next);
+    reconcileCatalogSettings(prev, next);
     validateShopPhotoFiles(db, id, next.photos);
     next.merchant.categoryLabel = prev.merchant.categoryLabel;
     for (const card of next.cards) {

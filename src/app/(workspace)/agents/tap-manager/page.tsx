@@ -6,10 +6,9 @@ import { redirect } from "next/navigation";
 import type { ReactElement } from "react";
 import { ManagerSettings } from "@/components/a5/manager/manager-settings";
 import { workspaceAppHref } from "@/components/merchant-shell/navigation-items";
-import { catalogItemTypeLabel } from "@/domain/catalog-items";
 import { requireWorkspace } from "@/server/auth/page";
 import { listOwnedShops } from "@/server/shops/store";
-import { readSettings } from "@/server/a5/profile";
+import { hasInformation, readSettings } from "@/server/a5/profile";
 
 export const metadata: Metadata = { title: "碰卡 AI 店长 · AI 超市", robots: { index: false } };
 export const dynamic = "force-dynamic";
@@ -32,12 +31,10 @@ export default async function ManagerPage({ searchParams }: {
       <Link className="b-button-primary" href="/merchant/stores">前往门店管理</Link>
     </section>
   </div>;
-  const { id, name, address, businessHours, description } = shop.merchant;
+  const { id, name, description } = shop.merchant;
   return <ManagerSettings key={id} initial={readSettings(owner, id)}
     stores={stores.map(/** 选店只需要名称和标识。 */ ({ merchant }) => ({ id: merchant.id, name: merchant.name }))}
-    shop={{ id, name, address, businessHours, description, status: shop.status,
+    shop={{ id, name, description, status: shop.status, hasInformation: hasInformation(shop),
       points: shop.cards.map(/** 提供指定点位配置与体验所需信息。 */ ({ pointLabel, pointId, cardId }) => ({ pointLabel, pointId, cardId })),
-      items: shop.items.map(/** 仅取显示名称，另填公开项目说明。 */ item =>
-        ({ id: item.id, name: item.name, typeLabel: catalogItemTypeLabel(item) })),
     }} />;
 }

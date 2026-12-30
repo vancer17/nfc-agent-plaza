@@ -9,7 +9,7 @@ import { POST as auth } from "@/app/api/auth/[action]/route";
 import { PUT } from "@/app/api/a5/stores/[shopId]/route";
 import type { A5Entry, A5Profile } from "@/domain/a5/types";
 import { resolveMerchantContext } from "@/server/merchant-context";
-import { createShop, getShop, getShopStorefrontEntry, saveShop } from "@/server/shops/store";
+import { createShop, getShop, getShopStorefrontEntry, saveShop, withShopDb } from "@/server/shops/store";
 import { readSettings, updateSettings } from "./profile";
 import { authorizeAudio, beginTurn, closeCall, confirmTurn, openCall, readState, type Turn } from "./session";
 
@@ -37,7 +37,7 @@ function publish() {
   const draft = createShop(owner, { name: "工坊", category: "other" });
   const id = draft.merchant.id;
   const shop = saveShop(owner, id, { ...draft, status: "active", enabledApps: ["a1"],
-    merchant: { ...draft.merchant, address: "未授权的地址", description: "未授权的描述" } });
+    merchant: { ...draft.merchant, address: "春风路 1 号", businessHours: "09:00–18:00", description: "门店简介" } });
   const settings = readSettings(owner, id);
   const profile: A5Profile = {
     ...settings.profile, introduction: "预约请向前台咨询。", points: [{ pointId: shop.cards[0].pointId, detail: "这里是入口" }],
@@ -58,24 +58,26 @@ function ask(callId: string, turn: number): Turn {
   return { callId, turn, action: { kind: "ask", text: "怎么预约" } };
 }
 
-it("无项目也可接待，线上与实体点位不会共享指引或泄露内部描述", () => {
+it("无项目也可接待，地址和营业时间默认沿用，线上与实体点位独立", () => {
   const { entry, id, current } = publish();
   const { store } = establish(entry);
-  expect(store).toMatchObject({ name: "工坊", pointDetail: "这里是入口", address: "", items: [], allowSelection: false });
-  expect(JSON.stringify(store)).not.toContain("未授权");
+  expect(store).toMatchObject({ name: "工坊", pointDetail: "这里是入口", address: "春风路 1 号", hours: "09:00–18:00",
+    introduction: "预约请向前台咨询。", items: [], allowSelection: false });
   expect(establish({ cardId: getShopStorefrontEntry(id)!.card.cardId }).store.pointDetail).toBe("");
   expect(current).toMatchObject({ published: true, hasChanges: false });
   expect(getShop(id)?.enabledApps).toEqual(["a1", "a5"]);
 });
 
-it("草稿与公开资料独立，旧表单、跨店项目、空资料不能发布，更新资料或停用后立即撤销会话", () => {
+it("草稿与公开资料独立，旧表单、跨店点位和重复点位不能发布，更新资料或停用后立即撤销会话", () => {
   const { entry, id, profile, current } = publish();
   const { callId, guest } = establish(entry);
   expect(() => readSettings("other", id)).toThrow();
   expect(() => updateSettings(owner, id, { ...current, publish: true, profile: {
-    ...profile, items: [{ id: "unknown", detail: "", price: { kind: "none" } }],
-  } })).toThrow(/项目/);
-  expect(() => updateSettings(owner, id, { ...current, publish: true, profile: { ...profile, introduction: "" } })).toThrow(/先提供/);
+    ...profile, points: [{ pointId: "other", detail: "不属于本店" }],
+  } })).toThrow(/点位/);
+  expect(() => updateSettings(owner, id, { ...current, publish: true, profile: {
+    ...profile, points: [...profile.points, ...profile.points],
+  } })).toThrow(/重复/);
   const draft = updateSettings(owner, id, { ...current, profile: { ...profile, introduction: "未公开" }, publish: false });
   expect(draft).toMatchObject({ published: true, hasChanges: true });
   expect(establish(entry).store.introduction).toBe(profile.introduction);
@@ -87,6 +89,75 @@ it("草稿与公开资料独立，旧表单、跨店项目、空资料不能发�
   updateSettings(owner, id, { shopVersion: next.shopVersion, revision: next.revision });
   expect(getShop(id)?.enabledApps).toEqual(["a1"]);
   expect(() => establish(entry)).toThrow();
+});
+
+it("继承门店资料和项目时不复制内容，覆盖只影响经营介绍，清空后重新跟随门店", () => {
+  const { entry, id, profile, current } = publish();
+  const old = establish(entry);
+  const shop = getShop(id)!;
+  const changed = saveShop(owner, id, {
+    ...shop, merchant: { ...shop.merchant, description: "新简介", address: "春风路 2 号" },
+    items: [{ id: "class", merchantId: id, name: "装帧课", type: "service", description: "评价专用",
+      price: { kind: "fixed", fen: 16000, unit: "节" }, publicDescription: "提供工具" }],
+  });
+  expect(() => readState(old.guest, old.callId)).toThrow(/更新/);
+  expect(() => updateSettings(owner, id, { ...current, publish: true })).toThrow(/更新/);
+  const { store } = establish(entry);
+  expect(store).toMatchObject({ introduction: profile.introduction, address: "春风路 2 号", allowSelection: true,
+    items: [{ id: "class", detail: "提供工具", price: { kind: "fixed", fen: 16000, unit: "节" } }] });
+  expect(JSON.stringify(store)).not.toContain("评价专用");
+  const saved = updateSettings(owner, id, {
+    ...readSettings(owner, id), profile: { ...profile, introduction: "" }, publish: true,
+  });
+  expect(saved.profile.introduction).toBe("");
+  expect(saved.profile).not.toHaveProperty("items");
+  expect(establish(entry).store.introduction).toBe("新简介");
+  const next = saveShop(owner, id, { ...changed, merchant: { ...changed.merchant, description: "再次修改" },
+    items: [{ ...changed.items[0], price: { kind: "free" }, publicDescription: "" }] });
+  expect(establish(entry).store).toMatchObject({
+    introduction: "再次修改", items: [{ detail: "", price: { kind: "free" } }],
+  });
+  saveShop(owner, id, { ...next, items: [] });
+  expect(establish(entry).store).toMatchObject({ items: [], allowSelection: false });
+});
+
+it("点位指引不能单独开通接待，有门店简介时无需再次填写", () => {
+  const draft = createShop(owner, { name: "新工坊", category: "other" });
+  const id = draft.merchant.id;
+  const shop = saveShop(owner, id, { ...draft, status: "active" });
+  const initial = readSettings(owner, id);
+  const profile = { ...initial.profile, points: [{ pointId: shop.cards[0].pointId, detail: "二楼" }] };
+  expect(() => updateSettings(owner, id, { ...initial, publish: true, profile })).toThrow(/先提供/);
+  saveShop(owner, id, { ...shop, merchant: { ...shop.merchant, description: "手工作坊" } });
+  updateSettings(owner, id, { ...readSettings(owner, id), publish: true });
+  expect(establish({ cardId: shop.cards[0].cardId }).store.introduction).toBe("手工作坊");
+});
+
+it("升级仅沿用旧版已发布报价，保留私有底稿，新的公开范围需要重新确认", () => {
+  const { id, entry, profile } = publish();
+  const shop = getShop(id)!;
+  saveShop(owner, id, { ...shop, items: [
+    { id: "course", merchantId: id, name: "工艺课", type: "service", description: "" },
+    { id: "kit", merchantId: id, name: "材料", type: "product", description: "" },
+  ] });
+  const previous = { ...profile, showAddress: false, showHours: true, allowSelection: true };
+  const live = { ...previous, items: [{ id: "course", detail: "含材料", price: { kind: "free" } }] };
+  const draft = { ...previous, items: [{ id: "kit", detail: "未公开", price: { kind: "negotiable" } }] };
+  withShopDb(/** 还原旧版真实发布记录。 */ db => {
+    db.prepare("UPDATE a5_profiles SET draft=?,published=? WHERE shop_id=?").run(JSON.stringify(draft), JSON.stringify(live), id);
+    db.exec("PRAGMA user_version=3");
+  });
+  const next = readSettings(owner, id);
+  expect(next).toMatchObject({ profile, published: false });
+  expect(getShop(id)?.enabledApps).toEqual(["a1"]);
+  expect(() => establish(entry)).toThrow();
+  updateSettings(owner, id, { ...next, publish: true });
+  expect(establish(entry).store.items).toMatchObject([
+    { id: "course", detail: "含材料", price: { kind: "free" } },
+    { id: "kit", detail: "", price: { kind: "none" } },
+  ]);
+  expect(withShopDb(/** 原始草稿仅留在升级备份。 */ db =>
+    db.prepare("SELECT draft FROM a5_profiles_v3 WHERE shop_id=?").get(id)?.draft)).toBe(JSON.stringify(draft));
 });
 
 it("不同设备不能读取同一张卡下的对话，已挂断或暂停门店不得继续", () => {
@@ -146,6 +217,10 @@ it("草稿预览需有效经营者身份，退出登录后立即失效。未登�
   const entry = { preview: { shopId, pointId: "", profile } };
   expect((await connect(request("", entry))).status).toBe(401);
   expect((await PUT(request(), { params: Promise.resolve({ shopId }) })).status).toBe(401);
+  const { revision, shopVersion } = readSettings(operator, shopId);
+  const invalid = { revision, shopVersion, publish: false, profile: { ...profile, items: [] } };
+  expect((await PUT(request(cookie, invalid), { params: Promise.resolve({ shopId }) })).status).toBe(422);
+  expect((await connect(request(cookie, { preview: { ...entry.preview, profile: invalid.profile } }))).status).toBe(422);
   const preview = await connect(request(cookie, entry));
   expect(preview.status).toBe(200);
   const { callId } = await preview.json();
