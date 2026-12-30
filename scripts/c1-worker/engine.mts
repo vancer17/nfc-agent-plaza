@@ -9,7 +9,7 @@ import { z } from "zod";
 import type { VariantSettings } from "../../src/domain/c1/variants.ts";
 import { generatedKind, publicationSchema, soundSchema, type StudioSound } from "../../src/domain/c1/studio.ts";
 import { proposalSchema, type Authorization } from "../../src/server/c1/charges.ts";
-import { generatedMedia, type GeneratedItem, type RenderInfo, type TurnExtras } from "../../src/server/c1/storage.ts";
+import { creationFailure, generatedMedia, type GeneratedItem, type RenderInfo, type TurnExtras } from "../../src/server/c1/storage.ts";
 
 /** 由启动入口固定的引擎目录和子进程白名单环境。 */
 export interface Runtime {
@@ -131,6 +131,7 @@ const progress = new Map<string, string>([
   ["generate_approved", "正在生成已授权的素材…"],
   ["provider_task", "正在等待云端生成结果…"],
   ["render_video", "正在渲染成片…"],
+  ["repair_edit", "正在按工具反馈修正剪辑…"],
 ]);
 
 /** 停止、超时或退出时结束整组渲染子进程。禁止把模型请求、素材或上游日志透传给浏览器。 */
@@ -156,6 +157,8 @@ export async function runEngine(runtime: Runtime, request: Creation, signal: Abo
         const node = line.trim();
         // 先保存任务号，再更新可见进度，用户此时停止也能直接查询原任务。
         if (request.generateOnly && (node === "provider_task" || node === "provider_failure")) onProviderTask?.();
+        if (/^edit_error:(plan_timeline_pro|revise_timeline|render_video)$/.test(node))
+          console.warn("[C1] 剪辑工具未完成",request.outputDir.split("/").at(-1),node.slice(11));
         const label = progress.get(node);
         if (label) report(label);
       }
@@ -216,6 +219,17 @@ async function inspectComputed(request:Creation, items:z.infer<typeof outputs>):
   }
 }
 
+/** 基于实际失败阶段说明下一步，候选交付与视频成片分别反馈。 */
+function failureReply(failure:z.infer<typeof creationFailure>, partial:boolean): string {
+  const stage = {plan_timeline_pro:"安排镜头和字幕",revise_timeline:"修改时间线",
+    render_video:"导出视频",assistant:"整理创作结果"}[failure.stage];
+  const reason = {parameters:"工具参数未通过检查",sequence:"还没有可导出的有效时间线",
+    execution:"工具执行未成功",incomplete:"未得到可交付的结果",limit:"已达到本轮执行上限",
+    unchanged:"导出的视频与原版相同"}[failure.reason];
+  return `这次在${stage}时，${reason}，没有生成新版本。` +
+    (partial ? "已保留本轮候选素材。" : "") + "可以继续当前要求，或调整后再试。";
+}
+
 /** 只接收有效的视频、真实时长与可引用的时间段。原样导出不算修改成功。 */
 export async function inspectOutput(request: Creation): Promise<{ reply: string; info?: RenderInfo; extras?: TurnExtras; proposal?: z.infer<typeof proposalSchema> }> {
   const path = join(request.outputDir, "result.json"), video = join(request.outputDir, "video.mp4");
@@ -247,6 +261,10 @@ export async function inspectOutput(request: Creation): Promise<{ reply: string;
   const {candidates,...payload} = z.object({candidates:outputs.optional()}).passthrough().parse(raw);
   const extras = candidates && {candidates};
   if (candidates) await inspectComputed(request,candidates);
+  if ("failure" in payload) {
+    const {failure} = z.object({failure:creationFailure}).strict().parse(payload);
+    return {reply:failureReply(failure,!!candidates),extras:{...extras,failure}};
+  }
   if (!request.approved) {
     const quote = estimate.safeParse(raw);
     if (quote.success) return quote.data;
@@ -303,7 +321,8 @@ export async function inspectOutput(request: Creation): Promise<{ reply: string;
   }
   if (request.baseDir && await fingerprint(video) === await fingerprint(join(request.baseDir, "video.mp4"))) {
     if (request.approved) throw new Error("已生成素材未进入成片");
-    return { extras, reply: "这次生成的成片与上一版相同，已保留原版。可以换个说法继续修改。" };
+    const failure = {stage:"render_video",reason:"unchanged"} as const;
+    return {extras:{...extras,failure},reply:failureReply(failure,!!candidates)};
   }
   const snapshot = join(request.outputDir, "snapshot.json");
   const editable = await regular(snapshot, 16 * 1024 * 1024)

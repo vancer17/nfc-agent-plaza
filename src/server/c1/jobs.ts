@@ -103,7 +103,8 @@ export function finishJob(db: DatabaseSync, job: Job, reply: string, result?: Re
   const input = turnInput(job);
   if ((result || candidates.length) && input.readOnly) throw new Error("只读请求不能新建版本或保存候选");
   // 试听和正式改稿共用验片流程。只给正式改稿分配版号，试听文件不进入可恢复的历史。
-  if (input.soundPreview) {
+  if (other.failure && result) throw new Error("失败任务不能提交成片");
+  if (input.soundPreview && !other.failure) {
     if (!input.sound || !result?.sound || candidates.length) throw new Error("未生成混音试听");
     result = undefined;
     other.mix = true;
@@ -114,8 +115,8 @@ export function finishJob(db: DatabaseSync, job: Job, reply: string, result?: Re
   try {
     const number = result ? Number(db.prepare("SELECT max(version) AS n FROM c1_turns WHERE session=?")
       .get(job.session)?.n ?? 0) + 1 : null;
-    const changed = db.prepare(`UPDATE c1_turns SET reply=?,status='completed',version=?,result=?
-      WHERE id=? AND status='running'`).run(reply, number, content ? JSON.stringify(content) : null, job.id);
+    const changed = db.prepare(`UPDATE c1_turns SET reply=?,status=?,version=?,result=?
+      WHERE id=? AND status='running'`).run(reply, other.failure ? "failed" : "completed", number, content ? JSON.stringify(content) : null, job.id);
     if (changed.changes) {
       if (candidates.length) {
         if (candidates.length + computedItems(db,job.session).length > computationLimit)
@@ -182,7 +183,7 @@ export function jobHistory(db: DatabaseSync, job: Job) {
     if (row.status !== "completed") {
       const reply = row.status === "stopped" ? "用户已停止，请勿自动恢复。" :
         "上次未交付新稿。若用户继续，沿用原目标，按当前授权核实已有素材，不重购。上次结果 · " + row.reply;
-      return {prompt:input.prompt,reply,context:{...context,status:row.status}};
+      return {prompt:input.prompt,reply,context:{...context,status:row.status,failure:turnExtras(row).failure}};
     }
     return {prompt:input.prompt, reply:row.version ? "第 " + row.version + " 版 · " + row.reply : row.reply, context};
   });

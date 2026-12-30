@@ -263,7 +263,8 @@ async function execute(job: Job): Promise<void> {
       await rm(join(folder,previousMix.id),{recursive:true,force:true}).catch(
         /** 回收失败不撤销已通过验片的试听。 */ () => console.warn("[C1] 旧试听未回收",previousMix.id));
     }
-    console.info("[C1] 任务结束", job.id, info ? "成片" : "无新版本");
+    if (extras?.failure) console.warn("[C1] 未交付新稿",job.id,extras.failure.stage,extras.failure.reason);
+    else console.info("[C1] 任务结束", job.id, info ? "成片" : "无新版本");
   } catch (error) {
     // 正常重启保留运行状态，启动时在核对落盘回执后决定是否续查。用户主动停止仍保持停止。
     if (shutdown.signal.aborted || !activeJob(db, job.id)) return;

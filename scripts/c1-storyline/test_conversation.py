@@ -42,7 +42,7 @@ class ConversationTests(unittest.TestCase):
             })
 
     def replay(self, calls: list[tuple[str, dict[str, Any]]], final: str,
-               expected: dict[int, str] | None = None) -> tuple[dict[str, Any], bool]:
+               expected: dict[int, str] | None = None, repair_at: int | None = None) -> tuple[dict[str, Any], bool]:
         """按序回放模型请求，实际运行每个节点。若产品在最后一条回复后又唤起模型，测试直接失败。"""
         questions = {"previewVersion": 3, "reference": {"id": "shot-2", "kind": "clip", "version": 3}}
         job = {
@@ -54,7 +54,7 @@ class ConversationTests(unittest.TestCase):
         async def answer(llm: ChatOpenAI, messages: list[Any], **kwargs: Any) -> ChatResult:
             """只根据真实注册的工具名发起调用。保留原生模型消息、工具结果与成片校验。"""
             nonlocal step
-            self.assertLessEqual(step, len(calls))
+            self.assertLessEqual(step, len(calls) + int(repair_at is not None))
             tools = [item["function"] for item in kwargs["tools"]]
             if step == 0:
                 self.assertFalse(any("skill" in tool["name"].lower() for tool in tools))
@@ -69,10 +69,17 @@ class ConversationTests(unittest.TestCase):
                 self.assertIsInstance(messages[-1], ToolMessage)
                 if expected and step in expected:
                     self.assertIn(expected[step], messages[-1].content)
-                if calls[step - 1][0] != "revise_timeline":
+                if step == repair_at:
+                    self.assertNotIn("本轮尚未交付视频", messages[0].content)
+                    step += 1
+                    return ChatResult(generations=[ChatGeneration(message=AIMessage(content=final))])
+                if step == (repair_at or -2) + 1:
+                    self.assertIn("本轮尚未交付视频", messages[0].content)
+                if calls[step - 1 - int(repair_at is not None and step > repair_at)][0] != "revise_timeline":
                     self.assertEqual(messages[-1].status, "success", messages[-1].content)
-            if step < len(calls):
-                node, args = calls[step]
+            index = step - int(repair_at is not None and step > repair_at)
+            if index < len(calls):
+                node, args = calls[index]
                 name = next(tool["name"] for tool in tools if tool["name"].endswith(node))
                 response = AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": f"step-{step}"}])
             else:
@@ -87,7 +94,7 @@ class ConversationTests(unittest.TestCase):
             for model in (cfg.llm, cfg.vlm):
                 model.api_key, model.model, model.base_url = "unused", "offline", "http://127.0.0.1:9"
             result, snapshot, video = asyncio.run(create(cfg, job, stage_files(job, Path.cwd())))
-            self.assertEqual(step, len(calls) + 1)
+            self.assertEqual(step, len(calls) + 1 + int(repair_at is not None))
             self.assertEqual(bool(snapshot), bool(video and video.is_file()))
             return result, bool(video)
 
@@ -145,9 +152,30 @@ print(d['revision'], d['durationMs'], d['subtitles'][0]['text'])
         result, video = self.replay([
             ("load_media", {}), ("revise_timeline", {"video": [{"source": "m1.mp4", "endMs": 500}]}),
             ("revise_timeline", {"revision": 1, "video": [{"source": "absent.mp4"}]}),
-        ], "已导出！")
+        ], "已导出！", repair_at=3)
         self.assertFalse(video)
-        self.assertIn("没能生成新视频", result["reply"])
+        self.assertEqual(result, {"failure": {"stage": "revise_timeline", "reason": "execution"}})
+
+    def test_repair_once(self) -> None:
+        """模型提前结束时继续同一次会话，先修正缺失的时间线，再正常交付。"""
+        result, video = self.replay([
+            ("load_media", {}), ("render_video", {}),
+            ("revise_timeline", {"video": [{"source": "m1.mp4", "endMs": 500}]}),
+            ("render_video", {"output_max_dimension_px": 360}),
+        ], "已导出", repair_at=2)
+        self.assertTrue(video)
+        self.assertAlmostEqual(result["durationMs"], 500, delta=80)
+
+    def test_preflight_failure(self) -> None:
+        """错误消息虽送达成功，仍应区分缺少依赖和未知参数，纠正期间禁止转为新报价。"""
+        for node, args, reason in [("plan_timeline_pro", {"unused": "private"}, "parameters"),
+                                   ("render_video", {}, "sequence")]:
+            result, video = self.replay([
+                ("load_media", {}), (node, args),
+                ("propose_media", {"kind": "voice", "prompt": "未经授权的补救"}),
+            ], "已交付", repair_at=2)
+            self.assertFalse(video)
+            self.assertEqual(result, {"failure": {"stage": node, "reason": reason}})
 
 
 if __name__ == "__main__":

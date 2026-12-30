@@ -25,6 +25,9 @@ from open_storyline.nodes.node_schema import RenderVideoInput
 from open_storyline.agent import ClientContext, build_agent
 from open_storyline.config import Settings
 from open_storyline.mcp.hooks.node_interceptors import ToolInterceptor
+from open_storyline.mcp.hooks.chat_middleware import set_mcp_log_sink, reset_mcp_log_sink
+from langgraph.errors import GraphRecursionError
+from turn_outcome import VIDEO_TOOLS, TurnEvents, InvalidEdit, MissingTimeline, failed_tool
 from open_storyline.mcp.server import create_server
 from open_storyline.nodes.core_nodes.filter_clips import FilterClipsNode
 from open_storyline.nodes.core_nodes.generate_script import GenerateScriptNode
@@ -203,7 +206,6 @@ class StudioRender(RenderVideoNode):
 NODES = (StudioMedia, StudioShots, UnderstandClipsNode, FilterClipsNode,
          GroupClipsNode, StudioScript, StudioPlan, RevisionNode, StudioRender, ProposalNode)
 # 选镜与脚本变化使先前的导出失效，但这些步骤可以单独完成文字任务。
-VIDEO_TOOLS = {node.meta.name for node in (StudioPlan, RevisionNode, StudioRender)}
 INVALIDATES_RENDER = VIDEO_TOOLS | {node.meta.name for node in (FilterClipsNode, GroupClipsNode, StudioScript)}
 
 
@@ -376,9 +378,11 @@ async def execute_tool(request: MCPToolCallRequest, handler: Any) -> Any:
     attempt = store.edit_attempt
     schema = node.input_schema
     if set(request.args) - set(schema.model_fields):
-        raise ValueError("不支持的工具参数")
+        raise InvalidEdit("不支持的工具参数")
     validate_keys(request.args)
     args = schema.model_validate(request.args).model_dump(exclude_unset=True)
+    if node is ProposalNode and store.repairing:
+        raise ValueError("本次仅纠正现有剪辑，不能追加报价")
     if node is ProposalNode and store.candidates:
         raise ValueError("请先交付本轮已制作素材，后续再单独报价")
     if node is ProposalNode:
@@ -399,16 +403,16 @@ async def execute_tool(request: MCPToolCallRequest, handler: Any) -> Any:
     if node is RevisionNode:
         revision = args.pop("revision", None)
         if revision != store.revision and not (revision is None and store.revision == 0):
-            raise ValueError("时间线修订号不匹配，本次未修改。" + draft_summary(store.draft()))
+            raise InvalidEdit("时间线修订号不匹配，本次未修改。" + draft_summary(store.draft()))
         args.update(basis=store.current_tracks(), historyShots=store.shots, layerInfo=store.layer_info)
     if node is StudioRender:
         plan = store.current_tracks()
         if not plan:
-            raise ValueError("请先调用 plan_timeline_pro 或 revise_timeline 安排本次镜头，再渲染。")
+            raise MissingTimeline("请先调用 plan_timeline_pro 或 revise_timeline 安排本次镜头，再渲染。")
         if not store.includes_approved(plan):
             raise ValueError("本轮获批素材还没有入片，请先通过 revise_timeline 将其放进对应轨道")
         if store.upstream_time() > store.plan_time():
-            raise ValueError("文案或选镜已改变，但时间线尚未更新。请重建时间线后渲染。")
+            raise MissingTimeline("文案或选镜已改变，但时间线尚未更新。请重建时间线后渲染。")
         prior_render = store.get_latest_meta(session_id=SESSION, node_id=request.name)
         previous = store.snapshot.get("style")
         if previous:
@@ -632,7 +636,7 @@ def current_render(store: StudioStore, messages: list[BaseMessage] | None = None
             or exported.created_at <= max(store.plan_time(), store.upstream_time())):
         return {}
     for msg in reversed(messages or []):
-        if isinstance(msg, ToolMessage) and msg.tool_call_id == call_id and msg.status == "error":
+        if isinstance(msg, ToolMessage) and msg.tool_call_id == call_id and failed_tool(msg):
             return {}
         if isinstance(msg, AIMessage):
             edits = [call for call in (*msg.tool_calls, *msg.invalid_tool_calls)
@@ -651,7 +655,7 @@ async def render_pending(messages: list[BaseMessage], store: StudioStore, contex
     tool = next((msg for msg in reversed(messages) if isinstance(msg, ToolMessage)), None)
     called = next((msg for msg in reversed(messages)
                    if isinstance(msg, AIMessage) and (msg.tool_calls or msg.invalid_tool_calls)), None)
-    if (not tool or tool.status != "success" or tool.tool_call_id != store.pending_render
+    if (not tool or failed_tool(tool) or tool.tool_call_id != store.pending_render
             or not called or called.invalid_tool_calls or len(called.tool_calls) != 1
             or called.tool_calls[0]["id"] != store.pending_render):
         return {}
@@ -676,35 +680,58 @@ async def create_turn(cfg: Settings, job: Data, sources: Sources,
     job = {**job, "documents": documents_for(job, store)}
     async with private_server(cfg, job, sources, store):
         agent, context = await connect(cfg, store)
-        result = await agent.ainvoke({"messages": messages_for(job, sources, store)}, context=context,
-                                     config={"recursion_limit": 46})
-        render = current_render(store, result["messages"])
-        proposal = store.standalone or latest(store, "propose_media")
-        if proposal:
-            if render or store.approved_id:
-                raise ValueError("本轮生成状态冲突")
-            return {
-                "reply": "已准备好创作方案。确认费用后才会生成这项素材并加入成片。",
-                "proposal": proposal_for(proposal, sources, job.get("selectedAssetIds")),
-            }, None, None
-        if not render:
-            # 仅补交本轮已成功写入且仍然有效的时间线。脚本、筛选和分组可直接交付文字。
-            if store.pending_render:
-                finished = await render_pending(result["messages"], store, context)
-                if finished:
-                    return delivery(finished, "", sources)
-            attempted = any(
-                node_name(call["name"]) in VIDEO_TOOLS
-                for msg in result["messages"] if isinstance(msg, AIMessage)
-                for call in (*msg.tool_calls, *msg.invalid_tool_calls)
-            )
-            if attempted or store.approved_id:
-                return {"reply": "这次没能生成新视频。可以换个说法，或指出具体想改的片段再试。"}, None, None
-        final = result["messages"][-1]
+        events = TurnEvents()
+        token = set_mcp_log_sink(events.observe)
+        messages = messages_for(job, sources, store)
+        try:
+            # 仍由原生 Agent 决定每一步。只有制作已中断时才额外给一次短的纠错机会。
+            for attempt in range(2):
+                try:
+                    result = await agent.ainvoke({"messages": messages}, context=context,
+                                                 config={"recursion_limit": 46 if not attempt else 10})
+                except GraphRecursionError:
+                    if not (store.standalone or latest(store, "propose_media")):
+                        return {"failure": {"stage": events.last, "reason": "limit"}}, None, None
+                    result = {"messages": messages}
+                messages = result["messages"]
+                render = current_render(store, messages)
+                proposal = store.standalone or latest(store, "propose_media")
+                if proposal:
+                    if render or store.approved_id:
+                        raise ValueError("本轮生成状态冲突")
+                    return {
+                        "reply": "已准备好创作方案。确认费用后才会生成这项素材并加入成片。",
+                        "proposal": proposal_for(proposal, sources, job.get("selectedAssetIds")),
+                    }, None, None
+                if render:
+                    break
+                if store.pending_render:
+                    finished = await render_pending(messages, store, context)
+                    if finished:
+                        return delivery(finished, "", sources)
+                failure = events.incomplete(messages, bool(store.approved_id or store.variant))
+                if not failure:
+                    break
+                if attempt or len(events.errors) >= 3:
+                    return {"failure": failure}, None, None
+                # 沿用原生消息、工具结果及同一工作稿。不得把未交付的自述当作下一轮指令。
+                if isinstance(messages[-1], AIMessage) and not messages[-1].tool_calls:
+                    messages = messages[:-1]
+                guidance = ("本轮尚未交付视频。上次操作 " + failure["stage"] +
+                            " 未能完成，请依据工具反馈纠正，复用已完成的步骤，检查时间线后导出。"
+                            "仅修复原要求，不得申请新的付费生成。")
+                messages = [messages[0].model_copy(update={"content": messages[0].content + "\n" + guidance}), *messages[1:]]
+                store.repairing = True
+                print("repair_edit", file=sys.__stdout__, flush=True)
+        finally:
+            reset_mcp_log_sink(token)
+        final = messages[-1]
         reply = final.content if isinstance(final, AIMessage) and isinstance(final.content, str) else ""
         reply = re.sub(r"\S*[/\\]\S*\.mp4", "", reply).strip()
         # 浏览器按 UTF-16 码元计数。极长脚本显示续写提示，避免中途静默消失或整份交付失败。
         encoded = reply.encode("utf-16-le")
         if len(encoded) > 32_000:
             reply = encoded[:31_900].decode("utf-16-le", errors="ignore") + "\n\n本轮篇幅已满，可以让我从这里继续写。"
+        if not render and not reply and not store.candidates and not job.get("readOnly"):
+            return {"failure": {"stage": "assistant", "reason": "incomplete"}}, None, None
         return delivery(render, reply, sources)

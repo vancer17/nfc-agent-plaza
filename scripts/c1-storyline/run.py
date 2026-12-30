@@ -174,7 +174,7 @@ def main() -> None:
             from studio import create
 
             result, snapshot, video = asyncio.run(create(cfg, job, sources))
-        if approved and (not snapshot or not video):
+        if approved and not result.get("failure") and (not snapshot or not video):
             raise RuntimeError("已生成的素材未能加入成片")
         if snapshot and video:
             shutil.copyfile(video, output / "video.mp4")
