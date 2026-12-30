@@ -3,6 +3,7 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { diagnosisTimeZone } from "@/domain/b1/evidence";
 import type { ReviewEvidence, ReviewPage, ReviewRecord } from "@/domain/b1/reviews";
 import { ShopError } from "@/server/shops/http";
 import { withShopDb } from "@/server/shops/store";
@@ -143,7 +144,8 @@ export async function reviewSamples(
   }
   return { evidence, summary: `${file.item.title} · ${dataset.sheet} · 匹配 ${page.total} 条，其中 ${page.written} 条有原文`,
     status: truncated ? "partial" : "ready", truncated,
-    coverage: { total: dataset.counts.total, matched: page.total, returned: page.rows.length, written: page.written, dated: page.dated },
+    coverage: { total: dataset.counts.total, matched: page.total, returned: page.rows.length, written: page.written, dated: page.dated,
+      timeZone: diagnosisTimeZone.iana, timeZoneSource: diagnosisTimeZone.source },
     data: { sheet: dataset.sheet, counts: dataset.counts, matches: page }, limitations };
 }
 

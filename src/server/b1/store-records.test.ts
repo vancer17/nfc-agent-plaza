@@ -214,7 +214,10 @@ it("经营记录 MCP 接收带时区的成对端点，拒绝指定门店、无�
   async (): Promise<void> => {
     const start = "2026-12-07T08:00+08:00", end = "2026-12-07T09:00+08:00";
     const receipt = await queryRecords({ start, end });
-    expect(JSON.parse(receipt.content[0].text)).toMatchObject({ data: { 点位访问: [{ 访问次数: 2 }] } });
+    expect(JSON.parse(receipt.content[0].text)).toMatchObject({
+      data: { 点位访问: [{ 访问次数: 2 }] },
+      coverage: { 时区: "北京时间", 时区来源: "门店未配置时区，使用默认值" },
+    });
     expect((await queryRecords({ start, end, shopId: "foreign" })).isError).toBe(true);
     expect((await queryRecords({ start })).isError).toBe(true);
     expect((await queryRecords({ start: "2026-12-07T08:00", end })).isError).toBe(true);

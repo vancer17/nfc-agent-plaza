@@ -2,6 +2,7 @@
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { diagnosisTimeZone } from "../../domain/b1/evidence";
 import { scanTraffic, trafficSnapshotWindow, type TrafficBucket, type TrafficScope } from "./traffic";
 import type { B1MeasureInput } from "../../domain/b1/diagnosis";
 
@@ -150,7 +151,7 @@ export function fillShopSnapshot(source: DatabaseSync, target: DatabaseSync, roo
     }
     const placeholders = Array<string>(columns.length).fill("?").join(",");
     const write = target.prepare(`INSERT INTO ${table} (${columns.join(",")}) VALUES (${placeholders})`);
-    for (const row of read.iterate(shopId)) {
+    for (const row of read.iterate({ $offset: diagnosisTimeZone.offset }, shopId)) {
       if ("historical_label" in row) {
         const card = String(row.card_key);
         // 已移除的卡仍按卡号聚合，优先使用最近的访问名。导出时剔除卡号与历史别名。
@@ -165,23 +166,23 @@ export function fillShopSnapshot(source: DatabaseSync, target: DatabaseSync, roo
   }
 
   aggregate("entry_activity", ["store_visits"], `
-    SELECT date(opened,'+8 hours') local_date, CAST(strftime('%H',opened,'+8 hours') AS INTEGER) local_hour,
+    SELECT date(opened,$offset) local_date, CAST(strftime('%H',opened,$offset) AS INTEGER) local_hour,
       card card_key, COUNT(*) entry_visits, point historical_label, MAX(opened) latest
       FROM store_visits WHERE shop=? GROUP BY 1,2,3 ORDER BY 1 DESC,2 DESC,3`);
   aggregate("feedback_activity", ["store_feedback", "store_visits"], `
-    SELECT date(json_extract(f.payload,'$.submitted'),'+8 hours') local_date,
+    SELECT date(json_extract(f.payload,'$.submitted'),$offset) local_date,
       CASE COALESCE(json_extract(f.payload,'$.contentKind'),
         CASE WHEN json_extract(f.payload,'$.score')<3 THEN 'original' ELSE 'assisted' END)
         WHEN 'original' THEN '顾客原文' ELSE '已确认的评价草稿' END feedback_type,
       COUNT(*) submissions FROM store_feedback f JOIN store_visits v ON f.visit=v.id AND f.shop=v.shop
       WHERE f.shop=? GROUP BY 1,2`);
   aggregate("member_activity", ["a3_members"], `
-    SELECT date(joined_at,'+8 hours') local_date, first_card card_key, first_point_label historical_label, MAX(joined_at) latest, COUNT(*) new_member_cards,
+    SELECT date(joined_at,$offset) local_date, first_card card_key, first_point_label historical_label, MAX(joined_at) latest, COUNT(*) new_member_cards,
       SUM(CASE WHEN json_extract(first_answers,'$.frequency.id')='weekly' THEN 1 ELSE 0 END) reported_weekly_cards
       FROM a3_members WHERE shop_id=? GROUP BY 1,2 ORDER BY 1 DESC,2`);
   aggregate("task_activity", ["a1_task_starts", "store_visits", "store_feedback"], `
-    SELECT date(t.started,'+8 hours') local_start_date, v.card card_key, COUNT(*) tasks_started,
-      COUNT(f.visit) tasks_submitted, date(json_extract(f.payload,'$.submitted'),'+8 hours') local_submit_date, v.point historical_label, MAX(t.started) latest
+    SELECT date(t.started,$offset) local_start_date, v.card card_key, COUNT(*) tasks_started,
+      COUNT(f.visit) tasks_submitted, date(json_extract(f.payload,'$.submitted'),$offset) local_submit_date, v.point historical_label, MAX(t.started) latest
       FROM a1_task_starts t JOIN store_visits v ON v.id=t.visit AND v.shop=t.shop
       LEFT JOIN store_feedback f ON f.visit=t.visit AND f.shop=t.shop WHERE t.shop=? GROUP BY 1,2,5`);
 

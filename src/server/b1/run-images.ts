@@ -200,7 +200,7 @@ export function recordPacket(db: DatabaseSync, run: Run, event: Extract<RunRepor
     if (event.views?.length) {
       const allowed = db.prepare(`SELECT 1 FROM b1_run_computations c JOIN b1_runs r ON r.id=c.run
         WHERE r.session=? AND r.thread=? AND r.owner=? AND r.scope=? AND (r.id=? OR r.status='done')
-        AND c.attempt=r.attempt AND c.call_id=? AND c.operation='view_image'`);
+        AND c.attempt=r.attempt AND c.call_id=? AND (c.operation='view_image' OR (r.status='done' AND c.operation='analyze_files' AND c.outcome='completed'))`);
       for (const view of event.views) {
         if (!allowed.get(run.session, run.thread, run.owner, run.scope, run.id, view.callId)) throw invalid;
         bytes += view.bytes;

@@ -2,7 +2,7 @@
 "use client";
 
 import { memo, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type MutableRefObject, type ReactElement, type ReactNode, type UIEvent } from "react";
-import { diagnosisWindows, formatDiagnosisTimestamp, formatDiagnosisWindow } from "@/domain/b1/evidence";
+import { diagnosisTimeZone, diagnosisWindows, formatDiagnosisTimestamp, formatDiagnosisWindow } from "@/domain/b1/evidence";
 import { ActionMenu } from "./materials-menu";
 import { StarterQuestions } from "./starter-questions";
 import { Answer } from "./answer";
@@ -189,7 +189,13 @@ export function Conversation(props:Props):ReactElement {
       const time = Date.parse(thread.asOf);
       if (!Number.isFinite(time)) return "";
       const range = diagnosisWindows(period, new Date(time)).current;
-      return "默认统计区间 · " + formatDiagnosisWindow(range) + " · 截止 " + formatDiagnosisTimestamp(time) + "（北京时间）";
+      const start = Date.parse(range.start);
+      const cutoff = "截止 " + formatDiagnosisTimestamp(time);
+      // 本周结束端点就是本次截止时间，上周整周及尚无累计的空区间另列截止时刻。
+      const span = period === "week" && start < time
+        ? formatDiagnosisTimestamp(start) + " 起，" + cutoff + "（不含）"
+        : formatDiagnosisWindow(range) + " · " + cutoff;
+      return "默认统计区间 · " + span + " · 默认按" + diagnosisTimeZone.label;
     }, [period, thread.asOf],
   );
   // 较旧的已完成轮次不会因为后来的请求失败而重新成为待答问题。

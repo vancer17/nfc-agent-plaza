@@ -77,6 +77,9 @@ it("分离平台和店内样本，保留冲突叙述，过滤其他店和草稿�
       duplicates:1,otherStore:2,omitted:1,draft:1,anonymousRows:2,namedStore:true});
     expect(receipt).not.toMatch(/手机号|13000000000|仅属二店|尚未发布|没有门店标记|0000180000000000002/);
     expect(receipt).not.toContain("/api/merchant");
+    expect(JSON.parse(receipt)).toMatchObject({
+      coverage: { timeZone: "Asia/Shanghai", timeZoneSource: "门店未配置时区，使用默认值" },
+    });
     const all=await page(evidence.url);
     expect(new Set(all.rows.map(
       /** 每条记录都能独立回查。 */

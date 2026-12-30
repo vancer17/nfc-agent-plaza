@@ -224,7 +224,7 @@ it("紧邻回答中的建议和自然提问可以接话，忽略反问换题不�
 );
 
 it("店主直接回复缺少的数字即可接着计算，聊天内容不成为门店填报",
-  /** 用正文提出问题，核对下一轮派发上下文及真实 MCP 计算与门店记录的边界。 */
+  /** 核对续聊上下文，原生计算活动和对话中的数字均不得写入门店记录。 */
   async (): Promise<void> => {
     const question = "昨天成交额 12000 元，平均一单多少钱？";
     const { sessionId } = await accept({ message: question });
@@ -239,11 +239,8 @@ it("店主直接回复缺少的数字即可接着计算，聊天内容不成为�
     expect(JSON.parse(second.prompt)).toMatchObject({ 问题: message });
     expect(second.prompt).not.toContain(followup);
     await report(second, 1, started);
-    const computed = await tool(second.access, "calculate_metrics", {
-      unit: "元/单", calculation: { operation: "divide", numerator: 12000, denominator: 80 },
-    });
-    expect(JSON.parse(computed)).toMatchObject({ value: 150, unit: "元/单" });
-    await report(second, 2, { kind: "done", text: "按你给的数字，平均一单 150 元。" });
+    await report(second, 2, { kind: "activity", operation: "exec_command", callId: randomUUID() });
+    await report(second, 3, { kind: "done", text: "按你给的数字，平均一单 150 元。" });
     await accept({ message: "查店里登记的订单。" });
     const other = await claim();
     await report(other, 1, started);

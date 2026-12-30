@@ -101,7 +101,8 @@ function toolViews(input: z.infer<typeof nativeRequest>["input"], options: AppSe
   const calls = new Set<string>(), views: Views = [];
   let bytes = 0;
   for (const item of input) {
-    if (item.type === "function_call" && options.workspace && item.name === "view_image") calls.add(item.call_id);
+    if (item.type === "function_call" && options.workspace &&
+        (item.name === "view_image" || (options.native?.resume && item.name === "analyze_files"))) calls.add(item.call_id);
     if (item.type !== "function_call_output" || typeof item.output === "string") continue;
     let size = 0;
     for (const block of item.output) {
@@ -353,6 +354,7 @@ function launch(binary: string, socket: string, home?: string, workspace?: AppSe
     ...(workspace ? [
       "--proc", "/proc", "--ro-bind", "/usr/bin/bwrap", "/bin/bwrap", "--ro-bind", "/bin/bash", "/bin/bash",
       "--ro-bind", "/usr/bin/python3", "/bin/python3", "--ro-bind", "/usr/share", "/usr/share",
+      "--ro-bind-try", "/etc/matplotlibrc", "/etc/matplotlibrc", "--ro-bind-try", "/usr/bin/fc-list", "/bin/fc-list",
       "--ro-bind-try", "/etc/fonts", "/etc/fonts", "--ro-bind", "/etc/alternatives", "/etc/alternatives",
       "--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache",
       "--ro-bind", workspace.input, "/input", "--bind", workspace.work, "/work",
@@ -361,7 +363,7 @@ function launch(binary: string, socket: string, home?: string, workspace?: AppSe
         (name: string): string[] => ["--ro-bind", "/usr/bin/" + name, "/bin/" + name],
       ),
     ] : ["--symlink", "/bin/codex", "/proc/self/exe", "--dir", "/work"]),
-    "--dev", "/dev", "--size", "33554432", "--tmpfs", "/tmp",
+    "--dev", "/dev", ...(workspace ? ["--size", "33554432"] : []), "--tmpfs", "/tmp",
     "--ro-bind", "/usr/lib", "/usr/lib", "--symlink", "usr/lib", "/lib",
     "--ro-bind-try", "/usr/lib64", "/usr/lib64", "--symlink", "usr/lib64", "/lib64",
     "--ro-bind", "/bin/sh", "/bin/sh", "--ro-bind", "/usr/bin/systemd-socket-activate", "/bin/listen",
@@ -374,7 +376,7 @@ function launch(binary: string, socket: string, home?: string, workspace?: AppSe
     "-c", 'approval_policy="never"', ...(workspace ? [
       // workspace-write 的默认读取范围包含原生线程存储。显式收窄为运行库、只读原件和当前尝试的工作目录。
       "-c", 'default_permissions="b1"', "-c", 'permissions.b1.network.enabled=false',
-      "-c", 'permissions.b1.filesystem={":minimal"="read","/bin"="read","/lib"="read","/lib64"="read","/usr/lib"="read","/usr/lib64"="read","/usr/share"="read","/etc/fonts"="read","/etc/alternatives"="read","/etc/ld.so.cache"="read","/input"="read","/work"="write"}',
+      "-c", 'permissions.b1.filesystem={":minimal"="read","/bin"="read","/lib"="read","/lib64"="read","/usr/lib"="read","/usr/lib64"="read","/usr/share"="read","/etc/fonts"="read","/etc/matplotlibrc"="read","/etc/alternatives"="read","/etc/ld.so.cache"="read","/input"="read","/work"="write"}',
       "-c", 'shell_environment_policy.set={HOME="/work",TMPDIR="/work",MPLCONFIGDIR="/work/.mpl",OPENBLAS_NUM_THREADS="1",OMP_NUM_THREADS="1",LANG="C.UTF-8",TZ="Asia/Shanghai"}',
     ] : ["-c", 'sandbox_mode="read-only"']),
     ...(home ? ["-c", "model_auto_compact_token_limit=45000", "-c", "features.memories=false", "-c", "features.multi_agent=false"] : []),

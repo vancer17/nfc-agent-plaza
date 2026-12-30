@@ -35,15 +35,27 @@ export interface B1Evidence {
   traffic?: TrafficEvidence;
 }
 
+/** 门店登记尚未提供时区。快照、表格及经营步骤共用这一默认口径，不从运行机器或浏览器推断。 */
+export const diagnosisTimeZone = {
+  /** 传给日期格式化器的 IANA 标识。 */
+  iana: "Asia/Shanghai",
+  /** 对经营者与模型使用的本地名称。 */
+  label: "北京时间",
+  /** 当前经营日期的固定偏移，供 SQLite 日期转换与未标时区的文件记录使用。 */
+  offset: "+08:00",
+  /** 区分默认值与经营者确认过的门店配置。 */
+  source: "门店未配置时区，使用默认值",
+} as const;
+
 /** 经营同期按北京时间的整周偏移对齐，单位为毫秒。 */
 export const diagnosisWeekMs = 7 * 86400_000;
-/** 诊断和快照采用的北京时间相对 UTC 的毫秒偏移。 */
-export const beijingOffsetMs = 8 * 3600_000;
+/** 当地纪元零点相对 UTC 纪元的反向差值，供区间端点与整日分桶共用。 */
+export const beijingOffsetMs = -Date.parse("1970-01-01T00:00:00" + diagnosisTimeZone.offset);
 
 /** 将系统已确认的时刻或 Unix 毫秒投影为工具可复用的北京时间，保留原时刻的毫秒精度。 */
 export function businessTimestamp(value: string | number): string {
   const time = typeof value === "number" ? value : Date.parse(value);
-  return new Date(time + beijingOffsetMs).toISOString().slice(0, -1) + "+08:00";
+  return new Date(time + beijingOffsetMs).toISOString().slice(0, -1) + diagnosisTimeZone.offset;
 }
 
 /** 从查询端点生成经营工具与模型上下文共用的北京时间区间，仍然含起点、不含终点。 */
@@ -68,12 +80,12 @@ export function diagnosisWindows(period: B1Period, asOf: Date): { current: B1Win
 }
 
 export const diagnosisTimeFormat = new Intl.DateTimeFormat("zh-CN", {
-  timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+  timeZone: diagnosisTimeZone.iana, year: "numeric", month: "2-digit", day: "2-digit",
   hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
 });
 
 const diagnosisDayFormat = new Intl.DateTimeFormat("zh-CN", {
-  timeZone:"Asia/Shanghai",year:"numeric",month:"long",day:"numeric",
+  timeZone:diagnosisTimeZone.iana,year:"numeric",month:"long",day:"numeric",
 });
 
 /** 将 Unix 毫秒转换为经营者可核对的北京时间，供区间标签与报告共用。 */
