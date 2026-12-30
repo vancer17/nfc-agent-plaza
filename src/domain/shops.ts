@@ -79,7 +79,7 @@ export const shopPhotoSchema = z.object({
 }).strict();
 
 /** 各项顾客服务独立开放，共用门店点位。 */
-export const shopAppSchema = z.enum(["a1", "a2", "a3"]);
+export const shopAppSchema = z.enum(["a1", "a2", "a3", "a5"]);
 export type ShopApp = z.infer<typeof shopAppSchema>;
 
 /** 应用设置和实体点位编辑共享的门店配置边界。 */
@@ -131,6 +131,8 @@ export const SHOP_APPLICATIONS = {
   a1: { id: "a1", name: "到店评价", path: "/experience", workspace: "/agents/experience-assistant" },
   a2: { id: "a2", name: "碰卡出片", path: "/video", workspace: "/agents/tap-video" },
   a3: { id: "a3", name: "碰入会", path: "/member", workspace: "/agents/tap-member" },
+  /** 仅通过商家确认的接待资料启用店长。 */
+  a5: { id: "a5", name: "碰卡 AI 店长", path: "/manager", workspace: "/agents/tap-manager" },
 } as const satisfies Record<ShopApp, { id: ShopApp; name: string; path: string; workspace: string }>;
 
 /** 门店草稿和上传前检查共用服务端保存上限。 */

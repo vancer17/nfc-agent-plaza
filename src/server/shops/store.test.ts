@@ -215,3 +215,11 @@ it("管理 API 的同一账号跨浏览器共享门店数据，范围外门店�
   expect((await updateWith("https://elsewhere.test")).status).toBe(403);
   expect((await updateWith("http://site.test")).status).toBe(200);
 });
+
+it("通用门店保存不能绕过小禾资料发布或覆盖并发修改", () => {
+  const shop = createShop("owner", { name: "独立工作室", category: "other" });
+  shop.enabledApps.push("a5");
+  expect(() => saveShop("owner", shop.merchant.id, shop)).toThrow("请在碰卡 AI 店长中");
+  shop.version++;
+  expect(() => saveShop("owner", shop.merchant.id, shop)).toThrow("资料已更新");
+});

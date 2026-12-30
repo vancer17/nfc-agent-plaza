@@ -46,7 +46,7 @@ test("搜索支持能力与已配置的门店场景", async ({ page }) => {
   const keyword = registered.merchant.name;
   await page.goto("/");
   const input = page.getByRole("textbox", { name: "搜索 Agent" });
-  await expect(page.getByRole("article")).toHaveCount(8);
+  await expect(page.getByRole("article")).toHaveCount(9);
   await expect(page.getByRole("heading", { name: "A1 到店评价" })).toBeVisible();
   await input.fill("经营诊断");
   await input.press("Enter");
@@ -69,7 +69,7 @@ test("搜索支持能力与已配置的门店场景", async ({ page }) => {
   await page.getByRole("button", { name: "清空搜索" }).click();
   await expect(page).toHaveURL("/");
   await expect(input).toHaveValue("");
-  await expect(page.getByRole("article")).toHaveCount(8);
+  await expect(page.getByRole("article")).toHaveCount(9);
   await input.fill("面馆");
   await input.press("Enter");
   await expect(page).toHaveURL((url) => url.searchParams.get("q") === "面馆");
@@ -407,7 +407,7 @@ test("草稿按当前表单预览，仅开出片时仍能浏览已发布项目",
   }
 });
 
-test("工作台两组导航覆盖十一个入口，高亮随切换、刷新和后退更新",
+test("工作台两组导航覆盖全部入口，高亮随切换、刷新和后退更新",
   /** 预置门店，验证诊断页补齐会话地址后，进入回复页仍能沿用同一经营范围。 */
   async ({ page }): Promise<void> => {
   const registered = await registerStore(page, "工作台导航");
@@ -415,7 +415,7 @@ test("工作台两组导航覆盖十一个入口，高亮随切换、刷新和�
   await page.getByRole("link", { name: "工作台", exact: true }).click();
   await expect(page).toHaveURL("/merchant");
   const nav = page.getByRole("navigation", { name: "工作台导航" });
-  const labels = ["到店评价", "碰卡出片", "碰入会", "经营诊断", "评价回复", "内容工作台", "经营总览", "门店管理", "门店监控", "顾客反馈", "数据触点"];
+  const labels = ["到店评价", "碰卡出片", "碰入会", "碰卡 AI 店长", "经营诊断", "评价回复", "内容工作台", "经营总览", "门店管理", "门店监控", "顾客反馈", "数据触点"];
   await expect(nav.getByRole("link")).toHaveCount(labels.length);
   // 待确认数量与栏目名称分开读取。
   for (const [index, label] of labels.entries()) await expect(nav.getByRole("link").nth(index)).toHaveAccessibleName(label);
@@ -430,6 +430,7 @@ test("工作台两组导航覆盖十一个入口，高亮随切换、刷新和�
     ["门店监控", "/merchant/monitor"],
     ["碰卡出片", "/agents/tap-video"],
     ["碰入会", "/agents/tap-member"],
+    ["碰卡 AI 店长", "/agents/tap-manager"],
     ["经营诊断", "/agents/operation-diagnosis"],
     ["评价回复", "/agents/review-reply"],
     ["内容工作台", "/agents/content-workspace"],
@@ -587,7 +588,7 @@ test("手机仅有一套工作台菜单，切换、收起和当前项均可用",
   await expect(menu).toBeHidden();
   await toggle.click();
   await expect(menu).toHaveCount(1);
-  await expect(menu.getByRole("link")).toHaveCount(11);
+  await expect(menu.getByRole("link")).toHaveCount(12);
   await expect(menu.locator('a[aria-current="page"]')).toHaveText("经营总览");
   await menu.getByRole("link", { name: "内容工作台" }).click();
   await expect(page).toHaveURL("/agents/content-workspace");
@@ -1232,4 +1233,74 @@ test("评价回复角标只计待审核草稿，详情采用后反馈入口与�
     await page.keyboard.press("Escape");
     await record.getByRole("link", { name: "查看回复" }).click();
     await expect(page.getByRole("region", { name: "回复记录" })).toContainText(selected);
+  });
+
+test("碰卡 AI 店长的商家预览、发布、独立顾客入口和停用",
+  /** 使用自定义业态验证真实门店授权和点位。直接选项目无需调用外部模型。 */
+  async ({ page, browser, baseURL }): Promise<void> => {
+    test.setTimeout(75_000);
+    const created = await page.request.post("/api/merchant/shops", { data: { name: "向日工坊", category: "other" } });
+    expect(created.status()).toBe(201);
+    const { shop: draft }: { shop: ShopConfig } = await created.json();
+    const id = draft.merchant.id;
+    test.info().annotations.push({ type: "createdShop", description: id });
+    const shop = await saveStore(page, { ...draft, status: "active", items: [
+      { id: "workshop", merchantId: id, name: "版画体验", type: "custom", typeLabel: "课程", description: "内部打标信息" },
+    ] });
+    let visits = 0;
+    page.on("request", /** 预览期间禁止产生真实访问。 */ request => {
+      if (request.method() === "POST" && request.url().includes("/api/shop-visits/")) visits++;
+    });
+    await page.goto("/agents/tap-manager?shop=" + id);
+    await page.getByLabel("经营内容").fill("手工版画与作品展览");
+    await page.getByRole("button", { name: "项目与价格" }).click();
+    await page.getByRole("button", { name: "编辑说明与价格 · 版画体验" }).click();
+    const drawer = page.getByRole("dialog", { name: "版画体验" });
+    await drawer.getByLabel("报价方式").selectOption("fixed");
+    await drawer.getByLabel("金额（元）").fill("39.50");
+    await drawer.getByLabel("计价单位").fill("人");
+    await drawer.getByRole("button", { name: "加入接待草稿" }).click();
+    await page.getByRole("button", { name: "点位指引" }).click();
+    await page.getByLabel("选择点位").selectOption(shop.cards[0].pointId);
+    await page.getByLabel(/专属说明/).fill("按指示牌左转");
+    await page.getByRole("button", { name: "预览接待" }).click();
+    const preview = page.getByRole("dialog", { name: "预览小禾接待" });
+    await preview.getByRole("button", { name: "打字聊" }).click();
+    await preview.getByRole("button", { name: "门店资料" }).click();
+    await expect(preview).toContainText("按指示牌左转");
+    await expect(preview).not.toContainText("内部打标信息");
+    await preview.getByRole("button", { name: "关闭面板" }).click();
+    await preview.getByRole("button", { name: "关闭预览" }).click();
+    expect(visits).toBe(0);
+    await page.getByRole("button", { name: "发布并开通" }).click();
+    await expect(page.getByText("接待中", { exact: true })).toBeVisible();
+    const guest = await browser.newContext({ baseURL, viewport: { width: 390, height: 844 } });
+    try {
+      const customer = await guest.newPage();
+      await customer.goto("/t/" + shop.cards[0].cardId);
+      await customer.getByRole("link", { name: "和小禾聊聊" }).click();
+      await expect(customer.getByRole("navigation", { name: "工作台导航" })).toHaveCount(0);
+      await customer.getByRole("button", { name: "打字聊" }).click();
+      await customer.getByRole("button", { name: "门店资料" }).click();
+      const sheet = customer.getByRole("dialog", { name: "门店资料" });
+      await expect(sheet).toContainText("按指示牌左转");
+      await sheet.getByRole("button", { name: "添加版画体验" }).click();
+      await sheet.getByRole("button", { name: "已选 1 项" }).click();
+      const choices = customer.getByRole("dialog", { name: "我的选择" });
+      await expect(choices).toContainText("预计 39.5 元");
+      // 连续点击时，面板动效和控件聚焦不能把整个顾客通话画面滚出屏幕。
+      await expect.poll(async () => (await choices.boundingBox())?.x).toBe(0);
+      await customer.goto("/s/" + id + "/manager");
+      await customer.getByRole("button", { name: "打字聊" }).click();
+      await customer.getByRole("button", { name: "门店资料" }).click();
+      await expect(sheet).toContainText("手工版画与作品展览");
+      await expect(sheet).not.toContainText("按指示牌左转");
+      await page.getByRole("button", { name: "停用接待" }).click();
+      await page.getByRole("button", { name: "确认停用" }).click();
+      await expect(page.getByText("已停用接待，草稿保留。")).toBeVisible();
+      await customer.reload();
+      await expect(customer.getByRole("heading", { name: "这项服务暂未开放" })).toBeVisible();
+    } finally {
+      await guest.close();
+    }
   });

@@ -20,6 +20,7 @@ vi.mock("@/components/customer/customer-service-frame", () => ({
 vi.mock("@/components/a1/experience-flow", () => ({ ExperienceFlow: () => null }));
 vi.mock("@/components/a2/video-studio", () => ({ VideoStudio: () => null }));
 vi.mock("@/components/a3/member-flow", () => ({ MemberFlow: () => null }));
+vi.mock("@/components/a5/call/xiaohe-call", /** 仅检查通话入口签发。 */ () => ({ XiaoheCall: () => null }));
 vi.mock("@/components/c1/project-library", () => ({ ProjectLibrary: () => null }));
 vi.mock("@/components/c1/new-project", () => ({ NewProject: () => null }));
 vi.mock("@/components/c1/project-page", () => ({ ProjectPage: () => null }));
@@ -28,18 +29,19 @@ import { CustomerServiceFrame, CustomerServiceUnavailable } from "./customer-ser
 import experience, { generateMetadata as experienceMetadata } from "@/app/s/[storeId]/experience/page";
 import video, { generateMetadata as videoMetadata } from "@/app/s/[storeId]/video/page";
 import member, { generateMetadata as memberMetadata } from "@/app/s/[storeId]/member/page";
+import manager, { generateMetadata as managerMetadata } from "@/app/s/[storeId]/manager/page";
 import studioLayout, { generateMetadata as studioMetadata } from "@/app/s/[storeId]/studio/layout";
 import studio from "@/app/s/[storeId]/studio/page";
 import newProject from "@/app/s/[storeId]/studio/new/page";
 import project from "@/app/s/[storeId]/studio/projects/[workId]/page";
 
-const pages = [experience, video, member, studioLayout, studio, newProject, project];
-const metadataFunctions = [experienceMetadata, videoMetadata, memberMetadata, studioMetadata];
+const pages = [experience, video, member, manager, studioLayout, studio, newProject, project];
+const metadataFunctions = [experienceMetadata, videoMetadata, memberMetadata, managerMetadata, studioMetadata];
 const card = { cardId:"ONLINE1", merchantId:"shop-one", pointId:"online-point", pointType:"online" as const, pointLabel:"线上入口" };
 function shop(): ShopConfig {
   return {
     merchant:{id:"shop-one",name:"门店名称",category:"restaurant",categoryLabel:"餐饮",address:"",description:"",businessHours:"",reviewTargets:[]},
-    status:"active",enabledApps:["a1","a2","a3"],a2SamplePack:null,version:1,items:[],cards:[],facts:[],photos:[],
+    status:"active",enabledApps:["a1","a2","a3","a5"],a2SamplePack:null,version:1,items:[],cards:[],facts:[],photos:[],
   };
 }
 function input() {
@@ -71,7 +73,7 @@ describe("门店服务入口的只读门禁", () => {
     mocks.read.mockReturnValue(configured);
     for (const [index,page] of pages.entries()) {
       const result = await page(input());
-      if (index < 4) expect((result as ReactElement).type).toBe(CustomerServiceUnavailable);
+      if (index < 5) expect((result as ReactElement).type).toBe(CustomerServiceUnavailable);
       else expect(result).toBeNull();
     }
     expect(mocks.issue).not.toHaveBeenCalled();
@@ -79,7 +81,7 @@ describe("门店服务入口的只读门禁", () => {
 
   it("单项服务关闭时，即使其他服务开放也不签发该服务入口", async () => {
     for (const [app, routes] of [
-      ["a1",[experience]],["a2",[video,studioLayout,studio,newProject,project]],["a3",[member]],
+      ["a1",[experience]],["a2",[video,studioLayout,studio,newProject,project]],["a3",[member]],["a5",[manager]],
     ] as const) {
       const configured = shop();
       configured.enabledApps = configured.enabledApps.filter(open => open !== app);
@@ -107,7 +109,7 @@ describe("门店服务入口的只读门禁", () => {
       const result = await page(input());
       expect(mocks.issue).toHaveBeenLastCalledWith("shop-one");
       expect(mocks.read.mock.invocationCallOrder[index]).toBeLessThan(mocks.issue.mock.invocationCallOrder[index]);
-      if (index < 4) expect((result as ReactElement).type).toBe(CustomerServiceFrame);
+      if (index < 5) expect((result as ReactElement).type).toBe(CustomerServiceFrame);
     }
     expect(mocks.issue).toHaveBeenCalledTimes(pages.length);
   });
