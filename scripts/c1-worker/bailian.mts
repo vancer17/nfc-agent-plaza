@@ -1,4 +1,5 @@
 /** 百炼北京业务空间。仅在工作进程读授权清单，不传送经营或媒体数据，不写入任何云端配置。 */
+import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import type { StudioCapabilities } from "../../src/domain/c1/studio.ts";
 
@@ -37,6 +38,35 @@ function confirmedModels(workspace:string, setting:string): Set<string> {
   return new Set(selected);
 }
 
+/** 仅读权限页允许重试。网络抖动和临时限流不立刻撤下已核实的入口，明确拒绝与回执异常立即失败。 */
+async function permissionPage(url:string,key:string,stop:AbortSignal):Promise<z.infer<typeof permissions>> {
+  for (let attempt=0; ;attempt++) {
+    stop.throwIfAborted();
+    if (attempt) await delay(attempt === 1 ? 1000 : 4000,undefined,{signal:stop});
+    const timeout = AbortSignal.timeout(12000);
+    let response: Response;
+    try {
+      response = await fetch(url,{
+        redirect:"error",signal:AbortSignal.any([stop,timeout]),
+        headers:{Authorization:"Bearer "+key,"Content-Type":"application/json"},
+      });
+      if (response.ok) return permissions.parse(await response.json());
+    } catch (error) {
+      stop.throwIfAborted();
+      if (!timeout.aborted && !(error instanceof TypeError)) throw error;
+      if (attempt >= 2) throw new PermissionQueryError(timeout.aborted ? "请求超时" : "连接失败");
+      continue;
+    }
+    await response.body?.cancel();
+    const status = response.status;
+    if (attempt >= 2 || (status < 500 && status !== 408 && status !== 429))
+      throw new PermissionQueryError("HTTP "+status);
+  }
+}
+
+/** 只携带固定分类或 HTTP 状态，便于定位权限服务故障，不记录请求地址和上游原文。 */
+export class PermissionQueryError extends Error {}
+
 /** 分页读取推理授权。默认空间只补入人工确认的确切型号，接口异常不能误作空清单。 */
 export async function authorizedModels(workspace:string, key:string, stop:AbortSignal, defaults = ""):Promise<Set<string>> {
   if (!/^[a-z0-9][a-z0-9-]{2,61}[a-z0-9]$/.test(workspace)) throw new Error("业务空间 ID 无效");
@@ -44,12 +74,8 @@ export async function authorizedModels(workspace:string, key:string, stop:AbortS
   const confirmed = confirmedModels(workspace,defaults);
   const base = "https://" + workspace + ".cn-beijing.maas.aliyuncs.com/api/v1/models/permissions";
   for (let page=1; page<=20; page++) {
-    const response = await fetch(base+"?authorization_scope=AUTHORIZED&action=INFERENCE&page_size=200&page_no="+page,{
-      redirect:"error",signal:AbortSignal.any([stop,AbortSignal.timeout(40000)]),
-      headers:{Authorization:"Bearer "+key,"Content-Type":"application/json"},
-    });
-    if (!response.ok) throw new Error("百炼权限查询失败");
-    const {output} = permissions.parse(await response.json());
+    const url = base+"?authorization_scope=AUTHORIZED&action=INFERENCE&page_size=200&page_no="+page;
+    const {output} = await permissionPage(url,key,stop);
     for (const item of output.permissions) {
       // 只在授权清单缺项时采用已核实的配置，清单中明确拒绝的型号不补入。
       confirmed.delete(item.model);

@@ -9,7 +9,7 @@ import { activeJob, authorizedShop, claimJob, failJob, finishJob, heartbeat, job
 import { variantSettings } from "../../src/server/c1/variants.ts";
 import { quoteJob, consumeAuthorization, proposalSchema } from "../../src/server/c1/charges.ts";
 import { latestMix, computationLimit, computedItems, generationReceipt, generationMessage, generatedMedia, originTask, initializeStudio, turnInput } from "../../src/server/c1/storage.ts";
-import { authorizedModels, cloudOptions } from "./bailian.mts";
+import { authorizedModels, cloudOptions, PermissionQueryError } from "./bailian.mts";
 import type { StudioCapabilities } from "../../src/domain/c1/studio.ts";
 import { GenerationDenied, reconcileReceipts, supplyAsset, WaitingOnProvider } from "./receipts.mts";
 import { checkEngine, inspectOutput, runEngine, type Creation, type Runtime } from "./engine.mts";
@@ -79,11 +79,11 @@ async function refresh():Promise<void> {
         process.env.C1_BAILIAN_DEFAULT_MODELS);
       publishCapabilities();
       console.info("[C1] 已核对专属域名模型权限",capabilities.generation, "云端转写", !!capabilities.cloudSpeech);
-    } catch {
+    } catch (error) {
       if (!shutdown.signal.aborted) {
         available.clear();
         publishCapabilities();
-        console.error("[C1] 暂时无法刷新百炼业务空间权限");
+        console.error("[C1] 暂时无法刷新百炼业务空间权限",error instanceof PermissionQueryError ? error.message : "配置或回执异常");
       }
     }
     await delay(300000,undefined,{signal:shutdown.signal}).catch(() => {});

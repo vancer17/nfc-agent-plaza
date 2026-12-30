@@ -66,3 +66,25 @@ it("只对接单拒绝提示开通或授权问题，不泄漏原文，不误判�
   for (const stage of ["download","query"]) expect(submissionDenial(model,{...trace,stage})).toBeUndefined();
   expect(submissionDenial(model,{...trace,status:500})).toBeUndefined();
 });
+
+it.each(["网络中断","服务暂不可用"])("权限刷新遇到%s时只重查同一页", async cause => {
+  const request = vi.fn();
+  if (cause === "网络中断") request.mockRejectedValueOnce(new TypeError("fetch failed"));
+  else request.mockResolvedValueOnce(new Response("",{status:503}));
+  request.mockResolvedValueOnce(list());
+  vi.stubGlobal("fetch",request);
+  expect(await authorizedModels("llm-example","test",signal,defaults)).toEqual(new Set(["happyshrimp-2.0"]));
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(request.mock.calls[1][0]).toBe(request.mock.calls[0][0]);
+});
+
+it("停止工作进程时不继续刷新权限", async () => {
+  const controller = new AbortController();
+  const request = vi.fn(/** 收到临时限流后停止，不继续排队。 */ async () => {
+    controller.abort();
+    return new Response("",{status:429});
+  });
+  vi.stubGlobal("fetch",request);
+  await expect(authorizedModels("llm-example","test",controller.signal,defaults)).rejects.toThrow();
+  expect(request).toHaveBeenCalledTimes(1);
+});
