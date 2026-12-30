@@ -92,19 +92,21 @@ export function nativeTarget(db: DatabaseSync, run: Run): Job["native"] {
   if (prior.processorId !== input.processorId || prior.evidenceScope !== input.evidenceScope ||
       (input.evidenceScope === "selectedFiles" && JSON.stringify(prior.files) !== JSON.stringify(input.files))) return fresh;
 
-  const versions = new Map<string, WorkspaceItem>();
+  const versions: { item: WorkspaceItem; content: boolean }[] = [];
   try {
-    for (const row of db.prepare(`SELECT json_extract(value,'$.id') file,json_extract(value,'$.version') version
+    for (const row of db.prepare(`SELECT json_extract(value,'$.id') file,json_extract(value,'$.version') version,
+      json_extract(value,'$.content') content
       FROM json_each(?)`).iterate(last.files)) {
       const item = readFileMeta(db, run, String(row.file));
       if (item.version !== row.version) return fresh;
-      versions.set(item.id, item);
+      // 旧线程没有区分目录与正文，不能根据本次提示、当前文件列表或模型自报缩小其来源。
+      versions.push({ item, content: row.content !== 0 });
     }
   } catch (error) {
     if (error instanceof ShopError) return fresh;
     throw error;
   }
-  for (const file of versions.values()) bindContextFile(db, run, file.id, file.version);
+  for (const { item, content } of versions) bindContextFile(db, run, item.id, item.version, content ? "content" : "catalog");
   return { key, temporary: temporary || undefined, resume: { threadId: last.thread, key: String(last.storage) } };
 }
 

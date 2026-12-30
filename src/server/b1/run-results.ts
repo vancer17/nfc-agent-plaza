@@ -91,11 +91,14 @@ export function citeSources(db: DatabaseSync, run: Run, ids: readonly string[]):
 }
 
 /** 将目录查询转换为有限的模型回执，逐项复核实际可见版本，排除预览链接和内部来源。 */
-export function searchResult(db: DatabaseSync, run: Run, ids: readonly string[]): string {
+export function searchResult(db: DatabaseSync, run: Run, ids: readonly string[], query: string): string {
   const sourceRefs = [], items = [];
+  const titleMatch = db.prepare("SELECT 1 WHERE instr(lower(?),lower(?))>0");
   for (const id of ids.slice(0, 10)) {
     const { title, version, kind, mime, size } = readFileMeta(db, run, id);
-    bindContextFile(db, run, id, version);
+    // 笔记也可按正文或语义命中。标题不足以解释命中时，检索本身已透露与内容有关的信息。
+    const fromContent = kind === "note" && !titleMatch.get(title, query);
+    bindContextFile(db, run, id, version, fromContent ? "content" : "catalog");
     sourceRefs.push({ fileId: id, version });
     items.push({ id, title, version, kind, mime, size });
     const prior = readSource(db, run, id);
@@ -127,7 +130,8 @@ export function saveResult(
   for (const ref of files) {
     verifyFile(db, run, ref);
     const item = readFileMeta(db, run, ref.fileId);
-    bindContextFile(db, run, item.id, item.version);
+    // 即使未达到“可引用正文”的标准，页签名、行数及解析缺口也取自原件。
+    bindContextFile(db, run, item.id, item.version, "content");
     fileName = item.title;
     if (read) db.prepare("INSERT OR IGNORE INTO b1_workspace_turn_refs(sessionId,turnId,item) VALUES(?,?,?)")
       .run(run.session, run.turn_id, item.id);

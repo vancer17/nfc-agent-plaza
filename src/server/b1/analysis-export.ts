@@ -82,10 +82,11 @@ export function storeExports(db: DatabaseSync, run: Run, products: Product[]): {
     const version = Number(last?.n ?? 0) + 1;
     const id = insertWorkspaceItem(db, run.owner, run.scope, { title, mime, bytes, version,
       sessionId: run.session, turnId: run.turn_id, origin: "b1-analysis/" + randomUUID(), kind: "result", scope: "session" });
+    // 固化交付时已提供的内容及其来源闭包。仅在目录出现的标题仍受上下文授权约束。
     db.prepare(`INSERT INTO b1_analysis_sources(item,source,version)
-      SELECT ?,file,version FROM b1_run_context_files WHERE run=?
+      SELECT ?,file,version FROM b1_run_context_files WHERE run=? AND content=1
       UNION SELECT ?,s.source,s.version FROM b1_analysis_sources s
-        JOIN b1_run_context_files c ON c.file=s.item WHERE c.run=?`).run(id, run.id, id, run.id);
+        JOIN b1_run_context_files c ON c.file=s.item WHERE c.run=? AND c.content=1`).run(id, run.id, id, run.id);
     publish(db, run, { type: "source", source: { id, fileId: id, fileName: title, version,
       generated: true, name: "分析成果", summary: "已保存至本会话的资料空间。" } });
     records.push({ id, title, version });

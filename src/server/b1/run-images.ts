@@ -9,7 +9,7 @@ import { workspaceAttachmentLimit } from "@/domain/b1/workspace";
 import { withShopDb } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
 import { contextSchema, previewStatus } from "./chat-input";
-import { digest, readSource, publish, readRun, writeChat, type Run } from "./chat-store";
+import { bindContextFile, digest, readSource, publish, readRun, writeChat, type Run } from "./chat-store";
 import { currentScope } from "./group-scope";
 import { imageMimeFromBytes, staticPng } from "./image-mime";
 import { pendingModel, reserveTransfer } from "./run-resources";
@@ -221,6 +221,7 @@ export function recordPacket(db: DatabaseSync, run: Run, event: Extract<RunRepor
     if (event.sequence === 1) for (const image of sent) {
       db.prepare("INSERT OR IGNORE INTO b1_workspace_turn_refs(sessionId,turnId,item) VALUES(?,?,?)")
         .run(run.session, run.turn_id, image.id);
+      bindContextFile(db, run, image.id, image.version, "content");
       projectImage(db, run, image, "sent");
     }
   }

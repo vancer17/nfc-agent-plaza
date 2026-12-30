@@ -127,7 +127,7 @@ async function compute(token: string, run: Run, tool: RunTool, signal: AbortSign
   if (kind === "search") {
     const ids = await searchMaterials(run, tool.input, signal);
     /** 只发布当前仍能访问的文件。 */
-    return (db: DatabaseSync, current: Run): string => searchResult(db, current, ids);
+    return (db: DatabaseSync, current: Run): string => searchResult(db, current, ids, tool.input.query);
   }
   if (kind === "store") {
     await prepareSnapshot(run, signal);

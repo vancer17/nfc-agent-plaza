@@ -63,7 +63,7 @@ export async function runAnalysis(
         if (!extension || item.mime.startsWith("image/") || item.size > workspaceFileLimit) {
           throw new ShopError(415, "该文件请使用资料阅读工具或本轮图片输入。");
         }
-        if (action.op === "start") bindContextFile(db, run, id, item.version);
+        if (action.op === "start") bindContextFile(db, run, id, item.version, "content");
         files.push({ fileId: id, version: item.version, extension });
       }
       if (action.op === "start") {
