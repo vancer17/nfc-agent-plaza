@@ -17,6 +17,17 @@ ai:
   # A1 图文生成与资料识别共用的视觉模型。
   b1Vision:
     model: qwen3-vl-plus
+  # 碰卡 AI 店长使用百炼。依次限制每次生成、每通对话、每店并发与每日轮数。
+  a5:
+    model: qwen-plus
+    timeoutMs: 25000
+    maxSteps: 5
+    maxTurns: 24
+    maxMinutes: 12
+    maxConcurrent: 4
+    dailyTurns: 500
+    # 关闭时只提供文字与直接操作。
+    voiceEnabled: true
   # B2 评价回复。
   b2:
     model: qwen-plus
