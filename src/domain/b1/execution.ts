@@ -1,5 +1,6 @@
 /** B1 执行进程和工作台之间的私有协议。只把本轮所需的提示和短期凭证交给执行进程。 */
 import { z } from "zod";
+import { copyLine, starterQuestionsSchema } from "./chat-copy.ts";
 
 /** 单轮工具的独立凭证头，不接受执行票据。 */
 export const storeToolHeader = "X-B1-Store-Access";
@@ -119,12 +120,48 @@ export const reportSchema = z.discriminatedUnion("kind", [
 /** 内部进度和终态回执，不能由浏览器指定。 */
 export type RunReport = z.infer<typeof reportSchema>;
 
+/** 一次展示任务最多发送一个请求。工作台与执行槽按相同上限保护当日传输量。 */
+export const copyLimits = {
+  /** 已编码的请求体。 */
+  requestBytes: 32 * 1024,
+  /** 解码后的响应体。 */
+  responseBytes: 64 * 1024,
+  /** 限制短文案的生成长度。 */
+  maxOutputTokens: 512,
+} as const;
+
+/** 会话展示文案使用相同接收方，不分发业务工具或文件授权。 */
+export const copyJobSchema = z.strictObject({
+  id: z.uuid(), processorId: jobSchema.shape.processorId,
+  kind: z.enum([
+    /** 首次成功问答的主题。 */
+    "title",
+    /** 空会话下可直接提交的问题。 */
+    "starters",
+  ]),
+  input: z.string().min(1).max(4096),
+});
+/** 当前展示任务的最小执行载荷。 */
+export type CopyJob = z.infer<typeof copyJobSchema>;
+
+/** 模型输出和工作台接收共用同一份可显示的文案契约。 */
+export const copyResultSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("title"), title: copyLine.min(2).max(20) }),
+  z.strictObject({ kind: z.literal("starters"), questions: starterQuestionsSchema }),
+]);
+/** 工作台按实际领取的种类保存，失败时只使用本地备选内容。 */
+export type CopyResult = z.infer<typeof copyResultSchema>;
+
 /** 领取不接受门店参数。续租和回执始终绑定同一票据、运行与尝试代次。 */
 export const executionRequest = z.discriminatedUnion("op", [
   /** 空闲执行槽领取一个可用任务。 */
   z.strictObject({ op: z.literal("claim") }),
   /** 由工作台领取并提交一项已获明确授权的自动整理任务。 */
   z.strictObject({ op: z.literal("capture") }),
+  /** 独立槽按已配置的主模型接收方领取展示任务。 */
+  z.strictObject({ op: z.literal("claimCopy"), processorId: jobSchema.shape.processorId }),
+  /** 不携带商户、门店和会话编号，按已领取的任务核对归属。 */
+  z.strictObject({ op: z.literal("finishCopy"), id: z.uuid(), processorId: jobSchema.shape.processorId, result: copyResultSchema.nullable() }),
   /** 独立于工具通道的单版本原生图片读取。 */
   lease.extend({ op: z.literal("image"), image: imageRefSchema }),
   /** 由工作台决定是否继续运行。 */

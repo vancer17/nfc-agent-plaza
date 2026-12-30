@@ -49,7 +49,7 @@ it.skipIf(!binary).each([
     const requests: string[] = [], reports: string[] = [], failures: unknown[] = [], tasks: Promise<void>[] = [];
     let started: string | undefined, retried = false, access = "", ticket = "", runId = "", shop = "", calls = 0;
     const dispatched = Promise.withResolvers<void>(), disconnected = Promise.withResolvers<void>();
-    const available = Promise.withResolvers<void>();
+    const available = Promise.withResolvers<void>(), titled = Promise.withResolvers<void>();
     let attempt: number | undefined;
     const interactive = scenario === "已撤追问" || scenario === "原生反问";
     const answer = "本期填报营业额为 1736 元，暂无法确认退款口径。";
@@ -75,6 +75,18 @@ it.skipIf(!binary).each([
         if (headers.get("authorization") !== "Bearer " + apiKey || headers.has(storeToolHeader) ||
             body.includes(token) || (access && body.includes(access)) || (ticket && body.includes(ticket))) {
           throw new Error("模型凭证或上下文隔离失败");
+        }
+        // 诊断结束后，文案槽可独立取走首问。此请求不计入原生回合，也不能携带它的工具或图像。
+        const packet = JSON.parse(body);
+        if (packet.stream === false) {
+          expect(packet.tools).toBeUndefined();
+          expect(packet.store).toBe(false);
+          expect(body).not.toMatch(/data:image|input_image|run_[0-9a-f]{64}/);
+          response.end(JSON.stringify({ status: "completed", output: [{
+            type: "message", role: "assistant", status: "completed",
+            content: [{ type: "output_text", text: JSON.stringify({ kind: "title", title: "营业额核对" }) }],
+          }] }));
+          return;
         }
         requests.push(body);
         if (scenario === "工具请求过大") {
@@ -189,6 +201,7 @@ it.skipIf(!binary).each([
           stopChatRun(owner, shop, runId);
         }
         reply = await execute(request);
+        if (command.op === "finishCopy" && reply.ok) titled.resolve();
         if (command.op === "report") {
           ticket = command.ticket;
           reports.push(command.event.kind);
@@ -308,6 +321,10 @@ it.skipIf(!binary).each([
           worker.kill("SIGTERM");
         }
         events = await runEvents(owner, shop, runId, 0, AbortSignal.timeout(paced ? 200000 : 12000)).text();
+        if (mounted) {
+          expect(await Promise.race([titled.promise, delay(5000, "超时", { ref: false })])).not.toBe("超时");
+          expect(historyDetail(owner, shop, run.sessionId).title).toBe("营业额核对");
+        }
         if (interactive) {
           expect(await Promise.race([available.promise, delay(4000, "超时", { ref: false })])).not.toBe("超时");
         } else if (scenario === "主动停止" || scenario === "租约失效" || scenario === "服务退出") {

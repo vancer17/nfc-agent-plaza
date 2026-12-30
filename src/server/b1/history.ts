@@ -12,6 +12,7 @@ import { currentScope, isGroupScope } from "./group-scope";
 import { refreshProposals } from "./note-proposals";
 import { projectReport } from "./run-report";
 import { purgeWorkspaceSession } from "./workspace-purge";
+import { copyWindowMs } from "./history-store";
 
 /** HTTP 管理动作和仓储参数使用同一组允许值。 */
 export const historyAction = z.enum([
@@ -32,9 +33,11 @@ type Entry = {
   id: string; kind: HistoryItem["kind"]; title: string; file_name: string | null;
   period: B1Period; as_of: string; updated_at: string; status: HistoryStatus;
   expires_at: string | null; pinned_at: string | null; archived_at: string | null;
+  title_ms: number | null;
 };
 
-const management = "g.pinned_at,g.archived_at";
+const management = `g.pinned_at,g.archived_at,
+  CASE WHEN g.title_state IN ('copy_pending','copy_running') THEN g.requested_ms END AS title_ms`;
 const sessions = `SELECT s.id,'diagnosis' AS kind,coalesce(g.display_title,s.title) AS title,NULL AS file_name,
   s.period,s.as_of,s.updated_at,s.status,json_extract(s.pending,'$.expiresAt') AS expires_at,${management}
   FROM b1_sessions s LEFT JOIN b1_session_management g ON g.session=s.id
@@ -51,6 +54,7 @@ function item(row: Entry): HistoryItem {
   return {
     id: row.id, kind: row.kind, title: row.title, period: row.period, asOf: row.as_of, updatedAt: row.updated_at,
     status: expired ? "expired" : row.status === "waiting" ? "interrupted" : row.status,
+    ...(row.kind === "diagnosis" && row.title_ms && row.title_ms + copyWindowMs > Date.now() ? { titlePending: true } : {}),
     ...(row.file_name ? { fileName: row.file_name } : {}),
     ...(row.pinned_at ? { pinnedAt: row.pinned_at } : {}),
     ...(row.archived_at ? { archivedAt: row.archived_at } : {}),
@@ -69,6 +73,20 @@ function readOwned(db: DatabaseSync, owner: string, scope: string, id: string): 
     ?? (isGroupScope(scope) ? undefined : db.prepare(workbooks + " AND w.id=?").get(owner, scope, id));
   if (!row) throw new ShopError(404, "找不到本店的经营会话。");
   return row as Entry;
+}
+
+/** 只查询当前门店仍待更新的指定目录项，包含已归档诊断，不回传正文或读取工作簿。 */
+export function titleUpdates(owner: string, scope: string, ids: string[]): HistoryItem[] {
+  return withShopDb(
+    /** 同一范围内只返回仍存在且可见的会话，删除和失效不会恢复旧标题。 */
+    (db: DatabaseSync): HistoryItem[] => {
+      chatSchema(db);
+      checkScope(db, owner, scope);
+      const rows = db.prepare(sessions + " AND s.id IN (SELECT value FROM json_each(?))")
+        .all(owner, scope, JSON.stringify(ids)) as Entry[];
+      return rows.map(item);
+    },
+  );
 }
 
 /** 读取当前范围的已归档或活跃目录，置顶优先，时间相同时以标识稳定排序。 */
@@ -141,7 +159,7 @@ export function manageHistory(
         case "rename":
           if (!title?.trim() || title.trim().length > 72 || /[\r\n]/u.test(title))
             throw new ShopError(422, "会话名称需为 1 至 72 字的单行文字。");
-          db.prepare("UPDATE b1_session_management SET display_title=?,title_state='manual' WHERE session=?")
+          db.prepare("UPDATE b1_session_management SET display_title=?,title_state='manual',requested_ms=NULL WHERE session=?")
             .run(title.trim(), id);
           break;
         case "pin":

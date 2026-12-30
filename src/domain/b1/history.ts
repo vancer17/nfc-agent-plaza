@@ -7,6 +7,9 @@ import type { ChatEvent, ChatReport, ChatSource, Clarification, EvidenceScope, F
 
 export type { FieldEvidence } from "./chat";
 
+/** 单次刷新最多检查的会话数，避免 URL 和目录响应随历史记录总量增长。 */
+export const titleBatchLimit = 40;
+
 /** 会话的笔记整理状态。未提供自动整理能力时省略开关，任务状态单独控制刷新。 */
 export interface NoteCaptureState {
   captureStatus: "running" | "idle";
@@ -22,6 +25,8 @@ export interface HistoryItem {
   id: string;
   kind: "diagnosis" | "workbook";
   title: string;
+  /** 首轮已成功，标题正在生成。未提供时无需为标题刷新。 */
+  titlePending?: boolean;
   fileName?: string;
   period: B1Period;
   asOf: string;
@@ -58,4 +63,10 @@ export interface HistoryDetail extends HistoryItem {
   turns: HistoryExchange[];
   workbook?: {fileName: string; question: string; report: WorkbookReport};
   notice?: string;
+}
+
+/** 首轮未完成、没有生成标题或模型不可用时，用首问的简短片段定位会话。 */
+export function historyTitle(question: string): string {
+  const line = Array.from(question.trim().split(/\r?\n/)[0] || "经营诊断");
+  return line.length > 20 ? line.slice(0,19).join("") + "…" : line.join("");
 }

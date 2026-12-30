@@ -7,7 +7,7 @@ import { executionLimits } from "@/domain/b1/execution";
 import type { HistoryExchange } from "@/domain/b1/history";
 import { withShopDb } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
-import { historySchema, transaction } from "./history-store";
+import { historySchema, requestTitle, transaction } from "./history-store";
 import { lifetimeEnd, resourceSchema } from "./run-resources";
 import { currentScope } from "./group-scope";
 
@@ -251,6 +251,7 @@ export function finish(db: DatabaseSync, run: Run, outcome: Outcome): void {
   // 无法从正文剥离一次性材料或地图明细。失败、中断和不可续轮次同样替换上一轮，避免跳回更早的回答。
   db.prepare("DELETE FROM b1_session_context WHERE session=?").run(run.session);
   if (outcome.status === "done") {
+    requestTitle(db, run.session, run.id, now.getTime());
     db.prepare(`INSERT INTO b1_session_context(session,run,files)
       SELECT session,id,(SELECT json_group_array(json_object('id',file,'version',version))
         FROM b1_run_context_files WHERE run=r.id)

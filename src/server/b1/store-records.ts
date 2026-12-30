@@ -51,7 +51,7 @@ export function* measureIntervals(
 }
 
 /** 将查询端点向内收拢到北京时间整小时或零点，排除两端不完整的汇总。 */
-function completeBounds(window: B1Window, hours: 1 | 24): Pick<B1Window, "start" | "end"> | null {
+export function completeBounds(window: B1Window, hours: 1 | 24): Pick<B1Window, "start" | "end"> | null {
   const step = hours * 3600_000;
   const start = Math.ceil((Date.parse(window.start) + beijingOffsetMs) / step) * step - beijingOffsetMs;
   const end = Math.floor((Date.parse(window.end) + beijingOffsetMs) / step) * step - beijingOffsetMs;

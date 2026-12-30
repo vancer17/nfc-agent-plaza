@@ -1,6 +1,7 @@
 /** 经营会话历史 HTTP 入口。每次从登录身份和业务范围重新授权，管理和删除要求同源。 */
 import { z } from "zod";
-import { deleteHistory as removeSession, historyAction, historyDetail, listHistory, manageHistory } from "./history";
+import { titleBatchLimit } from "@/domain/b1/history";
+import { deleteHistory as removeSession, historyAction, historyDetail, listHistory, manageHistory, titleUpdates } from "./history";
 import { readShopJson, sameShopOrigin, shopEndpoint, ShopError } from "@/server/shops/http";
 import { chatContext } from "./group-scope";
 
@@ -16,6 +17,12 @@ export function getHistory(request: Request, shopId?: string): Promise<Response>
       const { owner, scope } = chatContext(request, shopId);
       const params = new URL(request.url).searchParams;
       const id = params.get("sessionId");
+      const titles = params.get("titles");
+      if (titles !== null) {
+        const ids = z.array(z.uuid()).min(1).max(titleBatchLimit).safeParse(titles.split(","));
+        if (!ids.success || id !== null || params.getAll("titles").length !== 1) throw new ShopError(422, "请核对要刷新的会话。");
+        return Response.json({ sessions: titleUpdates(owner, scope, ids.data) });
+      }
       return Response.json(id === null ? { sessions: listHistory(owner, scope, params.get("archived") === "true") }
         : { session: historyDetail(owner, scope, id) });
     },

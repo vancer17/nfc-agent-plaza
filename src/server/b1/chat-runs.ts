@@ -6,7 +6,7 @@ import { z } from "zod";
 import { getServerRuntimeConfig } from "@/config/runtime";
 import { clarificationSchema, type ChatEvent, type ClientRun } from "@/domain/b1/chat";
 import { executionLimits } from "@/domain/b1/execution";
-import type { HistoryExchange } from "@/domain/b1/history";
+import { historyTitle, type HistoryExchange } from "@/domain/b1/history";
 import { withShopDb } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
 import { refreshProposals } from "./note-proposals";
@@ -18,7 +18,6 @@ import {
   append, bindContextFile, chatSchema, clientView, digest, expireRun, finish, publish, readRun, writeChat, type Run,
 } from "./chat-store";
 import { currentScope, type chatContext } from "./group-scope";
-import { historyTitle } from "./history-store";
 import { validAsOf, validPeriod } from "./validation";
 import { bindRunFiles, bindWorkspaceDraftIn, workspaceImageIn } from "./workspace-store";
 

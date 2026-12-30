@@ -29,8 +29,9 @@ COPY --from=dependencies --chmod=0444 /app/LICENSE /app/NOTICE /opt/codex/
 COPY scripts/b1-worker/run.mts scripts/b1-worker/probe.mts ./scripts/b1-worker/
 COPY scripts/deploy/secrets.mts ./scripts/deploy/
 COPY src/config/runtime.ts ./src/config/
-COPY src/domain/b1/execution.ts ./src/domain/b1/
-COPY src/server/b1/executor.ts src/server/b1/app-server.ts src/server/b1/app-server-protocol.ts ./src/server/b1/
+COPY src/domain/b1/execution.ts src/domain/b1/chat-copy.ts ./src/domain/b1/
+COPY src/server/request.ts ./src/server/
+COPY src/server/b1/executor.ts src/server/b1/app-server.ts src/server/b1/app-server-protocol.ts src/server/b1/chat-copy-worker.ts ./src/server/b1/
 COPY src/test/b1-responses.ts ./src/test/
 ENV TZ=Asia/Shanghai NODE_ENV=production B1_CODEX_BINARY=/opt/codex/codex
 USER 1000:1000
