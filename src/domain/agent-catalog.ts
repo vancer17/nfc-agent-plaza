@@ -106,6 +106,8 @@ export const AGENT_ICON_KEY = {
   BATCH_VIDEO: "batch_video",
   /** 工作台。 */
   WORKSPACE: "workspace",
+  /** 门店应用搭建。 */
+  FACTORY: "factory",
 } as const;
 
 /** Agent Manifest 的运行时 Schema。 */
@@ -315,6 +317,24 @@ export const AGENT_CATALOG: AgentManifest[] = z
       ctaLabel: "打开应用",
     },
   ]);
+
+/** 门店应用固定从登录工作台进入，首页与导航共用同一地址。 */
+export const factoryPath = "/agents/app-factory";
+
+const factoryManifest = AgentManifestSchema.parse({
+  id: "app-factory", slug: "app-factory", name: "AI 应用工厂",
+  summary: "拍张单据，生成能登记、查进度的门店应用",
+  description: "用收衣单、寄养表格或预约需求搭建试用应用，对话修改字段并检查洗护工单。",
+  category: AGENT_CATEGORY.CONTENT, status: AGENT_STATUS.AVAILABLE, version: "v0.1",
+  dataAnchors: [AGENT_DATA_ANCHOR.CONTENT_ASSET], capabilities: ["拍照生成", "表格建档", "对话修改"],
+  policyNotes: ["仅限本店经营者启用洗护工单。"], iconKey: AGENT_ICON_KEY.FACTORY,
+  entryHref: factoryPath, ctaLabel: "开始搭建",
+});
+
+/** 按部署是否提供工厂工作区生成可用目录，不影响未接入该服务的站点。 */
+export function agentCatalog(factory = false): AgentManifest[] {
+  return factory ? [...AGENT_CATALOG, factoryManifest] : AGENT_CATALOG;
+}
 
 /** 将 Agent 元数据转换为可搜索文本。 */
 function getAgentSearchText(agent: AgentManifest): string {

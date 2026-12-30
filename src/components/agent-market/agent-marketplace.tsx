@@ -6,7 +6,7 @@
 import { useSearchParams } from "next/navigation";
 import { Search } from "lucide-react";
 import { useState, type FormEvent } from "react";
-import { AGENT_CATALOG, AGENT_STATUS, matchesAgentQuery } from "@/domain/agent-catalog";
+import { agentCatalog, AGENT_STATUS, matchesAgentQuery } from "@/domain/agent-catalog";
 import { AgentCard } from "./agent-card";
 import { HeroScene } from "./hero-scene";
 
@@ -22,15 +22,18 @@ export interface AgentMarketplaceProps {
   initialFilters: AgentMarketplaceFilters;
   scenarioTerms: Record<string, string[]>;
   guest: boolean;
+  /** 已接入独立工厂服务的经营者站点。 */
+  factory?: boolean;
 }
 
 /** 可用 Agent 优先，状态相同时保持目录顺序。 */
-const catalog = [...AGENT_CATALOG].sort(
-  (left, right) =>
-    Number(right.status === AGENT_STATUS.AVAILABLE) -
-    Number(left.status === AGENT_STATUS.AVAILABLE),
-);
-const availableCount = catalog.filter((agent) => agent.status === AGENT_STATUS.AVAILABLE).length;
+function orderedCatalog(factory: boolean) {
+  return [...agentCatalog(factory)].sort(
+    /** 仅按可用性排序，同组内沿用目录顺序。 */
+    (left, right): number => Number(right.status === AGENT_STATUS.AVAILABLE) -
+      Number(left.status === AGENT_STATUS.AVAILABLE),
+  );
+}
 
 /** 同步当前地址的搜索条件，保留其他参数与浏览历史的位置。 */
 function replaceQuery(value: string): void {
@@ -43,7 +46,9 @@ function replaceQuery(value: string): void {
 }
 
 /** 展示广场 Hero、搜索结果及 Agent 的可用状态。 */
-export function AgentMarketplace({ initialFilters, scenarioTerms, guest }: AgentMarketplaceProps) {
+export function AgentMarketplace({ initialFilters, scenarioTerms, guest, factory = false }: AgentMarketplaceProps) {
+  const catalog = orderedCatalog(factory);
+  const availableCount = catalog.filter(/** 按实际可用入口计数。 */ agent => agent.status === AGENT_STATUS.AVAILABLE).length;
   const params = useSearchParams();
   const urlQuery = params ? (params.get("q") ?? "") : initialFilters.query;
   const [query, setQuery] = useState(urlQuery);
