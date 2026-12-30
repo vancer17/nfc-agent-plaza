@@ -9,7 +9,7 @@ import {
 import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type ReactElement } from "react";
 import { uploadStudioFiles } from "@/components/a2/studio-media";
 import type { A2Asset } from "@/domain/a2/model";
-import { studioAssetLimit, studioPromptLimit, type StudioAction, type StudioGenerated, type StudioReference, type StudioState } from "@/domain/c1/studio";
+import { studioAssetLimit, studioPromptLimit, type StudioAction, type StudioGenerated, type StudioTurn, type StudioReference, type StudioState } from "@/domain/c1/studio";
 import { workspace } from "./navigation";
 import { useStudioResource } from "./use-studio-resource";
 import { useStudioSession } from "./use-studio-session";
@@ -187,6 +187,19 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
     if (await submit({action, requestId: gate.requestId, quoteId: gate.quote.id})) {
       setError("");
       if (action === "approve") setPreview(null);
+    }
+  }
+
+  /** 复用原授权的素材和已选范围。新稿使用当前基础版，原版的局部引用不能移植到另一版。 */
+  async function resume(turn: StudioTurn): Promise<void> {
+    if (!turn.recovery || !session || locked || different) return;
+    const accepted = await submit({action:"create",prompt:turn.prompt,baseVersion:session.baseVersion,
+      previewVersion:turn.onlySelected ? undefined : session.baseVersion ?? undefined,
+      reference:turn.reference?.version === session.baseVersion ? turn.reference : undefined,
+      assetIds:turn.assetIds,onlySelected:turn.onlySelected,resumeAssetId:turn.recovery.id});
+    if (accepted) {
+      setWatch(/** 等待期间手动切换版本时保留选择。 */ current => current === watch ? undefined : current);
+      setPreview(null);
     }
   }
 
@@ -375,6 +388,16 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
               <div className={s.answer} data-failed={turn.status === "failed"}>
                 {!gate && pending?.requestId === turn.requestId ? <LoaderCircle className={s.spin}/> : <Sparkles/>}
                 <StudioReply turn={turn} versions={session.versions} view={view}/>
+                {turn.recovery && <div className={s.recovery}>
+                  {turn.recovery.asset && <>
+                    <a href={turn.recovery.asset.url} target="_blank" rel="noopener noreferrer">预览已保存的{turn.recovery.asset.name}</a>
+                    <a href={turn.recovery.asset.url} download={turn.recovery.asset.name}>下载素材</a>
+                  </>}
+                  <button disabled={locked || different || !ready}
+                    onClick={/** 查询已有任务或复用已有文件，不重新付费生成。 */ () => void resume(turn)}>
+                    {turn.recovery.asset ? "复用素材重新剪辑" : "查询原任务并继续"}</button>
+                  <small>{different ? "先选择要继续剪辑的版本。" : "沿用原要求，不重新付费生成素材。"}</small>
+                </div>}
                 {turn.publication && turn.previewVersion && <button onClick={/** 从生成建议返回当时的版本。 */ () => {
                   if (turn.previewVersion) prepare(turn.previewVersion);
                 }}>查看第 {turn.previewVersion} 版发布建议</button>}

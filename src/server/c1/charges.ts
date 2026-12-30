@@ -76,5 +76,6 @@ export function releaseQuotes(db: DatabaseSync, session: string): void {
   const turns = "SELECT id FROM c1_turns WHERE session=?";
   db.prepare(`INSERT INTO c1_past_cost(owner,cost,authorized) SELECT owner,cost,authorized
     FROM c1_charges WHERE state='used' AND authorized>=? AND turn IN (${turns})`).run(Date.now() - 86_400_000, session);
+  db.prepare(`DELETE FROM c1_generations WHERE charge IN (SELECT id FROM c1_charges WHERE turn IN (${turns}))`).run(session);
   db.prepare(`DELETE FROM c1_charges WHERE turn IN (${turns})`).run(session);
 }

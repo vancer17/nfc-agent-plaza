@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 import re
+import sys
 from typing import Any, Literal
 import wave
 
@@ -19,6 +20,7 @@ from open_storyline.nodes.core_nodes.base_node import BaseNode, NodeMeta
 from open_storyline.nodes.core_nodes.generate_ai_transition import GenerateAITransitionNode, encode_image_to_data_url
 from open_storyline.nodes.node_state import NodeState
 from open_storyline.utils.register import NODE_REGISTRY
+from run import save_json
 
 Data = dict[str, Any]
 API = "https://dashscope.aliyuncs.com/api/v1"
@@ -192,8 +194,29 @@ def generation_payload(request: MediaRequest, assets: list[Data], cfg: Settings)
                            "negative_prompt": "实拍照片，真实店面，真实商品，品牌，营销承诺，人物肖像"}}
 
 
-async def request_once(client: httpx.AsyncClient, key: str, body: Data) -> str:
-    """仅发一次计费 POST。异步视频提交后只读取同一任务的状态。"""
+def checked_task_id(task: object) -> str:
+    """只有合法的供应商任务编号能进入恢复记录和固定查询路径。"""
+    if not isinstance(task, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", task):
+        raise ValueError("生成任务标识异常")
+    return task
+
+
+async def video_result(client: httpx.AsyncClient, key: str, task: str, output: Data | None = None) -> str:
+    """恢复时立即核对原任务，轮询和下载失败都不会重新发起生成。"""
+    while output is None or output["task_status"] in {"PENDING", "RUNNING"}:
+        if output is not None:
+            await asyncio.sleep(5)
+        poll = await client.get(f"{API}/tasks/{task}", headers={"Authorization": f"Bearer {key}"})
+        output = poll.raise_for_status().json()["output"]
+        if output.get("task_id", task) != task:
+            raise ValueError("生成任务标识不匹配")
+    if output["task_status"] != "SUCCEEDED":
+        raise ValueError("过渡镜头生成失败")
+    return output["video_url"]
+
+
+async def request_once(client: httpx.AsyncClient, key: str, body: Data, directory: Path) -> str:
+    """仅发一次计费 POST。先持久化视频任务编号，通知父进程后才开始查询。"""
     video = body["model"] == VIDEO
     endpoint = "image2video/video-synthesis" if video else "multimodal-generation/generation"
     auth = {"Authorization": f"Bearer {key}"}
@@ -204,16 +227,10 @@ async def request_once(client: httpx.AsyncClient, key: str, body: Data) -> str:
         return output["audio"]["url"]
     if body["model"] == IMAGE:
         return output["choices"][0]["message"]["content"][0]["image"]
-    task = output["task_id"]
-    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", task):
-        raise ValueError("生成任务标识异常")
-    while output["task_status"] in {"PENDING", "RUNNING"}:
-        await asyncio.sleep(5)
-        poll = await client.get(f"{API}/tasks/{task}", headers=auth)
-        output = poll.raise_for_status().json()["output"]
-    if output["task_status"] != "SUCCEEDED":
-        raise ValueError("过渡镜头生成失败")
-    return output["video_url"]
+    task = checked_task_id(output["task_id"])
+    save_json(directory / "provider.json", {"taskId": task})
+    print("provider_task", file=sys.__stdout__, flush=True)
+    return await video_result(client, key, task, output)
 
 
 async def download(client: httpx.AsyncClient, url: str, dest: Path) -> None:
@@ -279,14 +296,23 @@ async def generate_approved(job: Data, key: str, output: Path, cfg: Settings) ->
         raise ValueError("生成配置无效")
     kind = request.kind
     ext, mime = {"voice": ("wav", "audio/wav"), "transition": ("mp4", "video/mp4")}.get(kind, ("png", "image/png"))
-    body = generation_payload(request, assets, cfg)
+    task = job.get("providerTaskId")
+    if task is not None:
+        if kind != "transition":
+            raise ValueError("仅过渡镜头可恢复供应商视频任务")
+        task = checked_task_id(task)
+    else:
+        body = generation_payload(request, assets, cfg)
     directory = output / "generated"
     directory.mkdir(mode=0o700, exist_ok=False)
     path = directory / f"{asset_id}.{ext}"
     temp = directory / ".download"
     try:
         async with asyncio.timeout(300), httpx.AsyncClient(timeout=120, trust_env=False, follow_redirects=False) as client:
-            url = await request_once(client, key, body)
+            if task is not None:
+                url = await video_result(client, key, task)
+            else:
+                url = await request_once(client, key, body, output)
             await download(client, url, temp)
         meta = inspect_result(temp, kind)
         temp.replace(path)

@@ -103,9 +103,9 @@ def main() -> None:
             subprocess.run([tool, "-version"], check=True, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=10)
     with workspace() as cfg:
-        from studio import check, create
-
         if sys.argv[1] == "--check":
+            from studio import check
+
             asyncio.run(check(cfg))
             return
 
@@ -125,13 +125,21 @@ def main() -> None:
         output.mkdir(mode=0o700, parents=True, exist_ok=True)
         if any((output / name).exists() for name in ["result.json", "video.mp4", "snapshot.json"]):
             raise FileExistsError("禁止写入已有版本")
-        generated = None
-        if job.get("approved"):
-            # 生成只允许在模型工具以外用服务端批准的固定规格执行一次。
+        if job.get("generateOnly") is True:
+            # 生成任务只交付原始素材。后续编排失败不能影响已交给父进程的文件。
             from generation import generate_approved
 
+            if not job.get("approved") or job.get("readOnly") or job.get("speech") or job.get("sound") or job.get("publish"):
+                raise ValueError("生成任务缺少有效授权或混入其他操作")
             print("generate_approved", file=sys.__stdout__, flush=True)
             generated = asyncio.run(generate_approved(job, key, output, cfg))
+            save_json(output / "result.json", {"generated": [generated]})
+            return
+        # 编排阶段只能引用已归档的素材，绝不消费生成授权或向供应商补发请求。
+        approved = job.get("approved")
+        if approved and not any(item["id"] == approved["assetId"] and item["kind"] == approved["kind"]
+                                for item in job.get("generated") or []):
+            raise ValueError("未提供已生成的授权素材")
         sources = stage_files(job, Path.cwd())
         if job.get("speech"):
             from speech import speech_request
@@ -140,11 +148,11 @@ def main() -> None:
             from sound import sound_request
             result, snapshot, video = asyncio.run(sound_request(cfg, job, sources))
         else:
+            from studio import create
+
             result, snapshot, video = asyncio.run(create(cfg, job, sources))
-        if generated:
-            if not snapshot or not video:
-                raise RuntimeError("已生成的素材未能加入成片")
-            result["generated"] = [generated]
+        if approved and (not snapshot or not video):
+            raise RuntimeError("已生成的素材未能加入成片")
         if snapshot and video:
             shutil.copyfile(video, output / "video.mp4")
             save_json(output / "snapshot.json", snapshot)

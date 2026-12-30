@@ -6,7 +6,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { activeJob, authorizedShop, claimJob, failJob, finishJob, heartbeat, jobHistory,
   timedLines, jobMaterials, originalBrief, shopContext, recoverInterrupted, reportJob, revisionContext, type Job } from "../../src/server/c1/jobs.ts";
 import { quoteJob, consumeAuthorization } from "../../src/server/c1/charges.ts";
-import { generatedMedia, originTask, initializeStudio, turnInput } from "../../src/server/c1/storage.ts";
+import { generationReceipt, generatedMedia, originTask, initializeStudio, turnInput } from "../../src/server/c1/storage.ts";
+import { reconcileReceipts, supplyAsset } from "./receipts.mts";
 import { checkEngine, inspectOutput, runEngine, type Creation, type Runtime } from "./engine.mts";
 
 /** 部署时单独配置创作模型和私有卷，不继承 Web 的其他凭据。 */
@@ -43,6 +44,7 @@ const db = new DatabaseSync(join(root, "library.sqlite"));
 db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;");
 shops.exec("PRAGMA busy_timeout=5000");
 initializeStudio(db);
+await reconcileReceipts(db,folder);
 recoverInterrupted(db);
 const shutdown = new AbortController();
 for (const signal of ["SIGINT","SIGTERM"]) process.once(signal, /** 正常重启也要回收渲染进程。 */ () => shutdown.abort());
@@ -120,7 +122,7 @@ async function execute(job: Job): Promise<void> {
   const controller = new AbortController();
   const timeout = AbortSignal.timeout(600_000);
   const signal = AbortSignal.any([controller.signal, timeout, shutdown.signal]);
-  let retained = false, charged = false;
+  let retained = false, charge: string | undefined;
   let revision: number | undefined;
   /** 在创作期间复查授权，停止操作不必等待模型结束。 */
   function check(): void {
@@ -140,8 +142,14 @@ async function execute(job: Job): Promise<void> {
     if (!turnInput(job).onlySelected) input.shop = shop;
     check();
     signal.throwIfAborted();
-    input.approved = consumeAuthorization(db, job);
-    charged = !!input.approved;
+    const order = turnInput(job).resumeAssetId ?? consumeAuthorization(db, job);
+    if (order) {
+      charge = typeof order === "string" ? order : order.assetId;
+      await supplyAsset(db,folder,runtime,job.session,input,order,signal,
+        /** 生成进度与剪辑进度分别展示，不向前端传递供应商编号。 */ message => reportJob(db,job,message));
+      check();
+      signal.throwIfAborted();
+    }
     console.info("[C1] 开始创作", job.id, input.assets.length);
     await runEngine(runtime, input, signal, /** 仅传递预设的原生节点说明。 */ message => {
       reportJob(db, job, message);
@@ -162,7 +170,10 @@ async function execute(job: Job): Promise<void> {
   } catch (error) {
     if (!activeJob(db, job.id)) return;
     console.error("[C1] 本次任务未交付", job.id, error instanceof Error ? error.name : "异常");
-    failJob(db, job, charged ? "生成未能交付，已发出的请求仍可能计费。请核对后再决定是否重新生成。"
+    const saved = charge && generationReceipt(db,job.session,charge);
+    failJob(db, job, saved && saved.asset ? "素材已保存，成片未完成。可直接使用这份素材重试剪辑。"
+      : saved && saved.providerTask ? "已记录原视频任务，可以继续查询，无需重新生成。"
+      : charge ? "生成未能交付，已发出的请求仍可能计费。请核对后再决定是否重新生成。"
       : timeout.aborted ? "创作等待超时，请简化要求后再试。"
       : controller.signal.aborted ? "门店状态发生变化，请重新打开工作台。"
       : "本次未能完成请求，已有作品未改变。请稍后重试。");

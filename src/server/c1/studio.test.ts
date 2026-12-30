@@ -1,5 +1,8 @@
 // @vitest-environment node
 /** 在独立 SQLite 库中验证经营授权、队列幂等与受控媒体接口。 */
+import { DatabaseSync } from "node:sqlite";
+import { reconcileReceipts, supplyAsset } from "../../../scripts/c1-worker/receipts.mts";
+import type { Creation } from "../../../scripts/c1-worker/engine.mts";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,7 +20,7 @@ import { insertPhotoFile } from "@/server/shops/photo-files";
 import { createShop, getShopByCard, saveShop, withShopDb } from "@/server/shops/store";
 import { consumeAuthorization, quoteJob } from "./charges";
 import { authorizedShop, claimJob, finishJob, heartbeat, jobMaterials, recoverInterrupted, revisionContext } from "./jobs";
-import { initializeStudio, type RenderInfo } from "./storage";
+import { generationReceipt, initializeStudio, type RenderInfo } from "./storage";
 
 let root: string, card: string, cookie: string;
 const origin = "http://127.0.0.1";
@@ -439,4 +442,80 @@ it("只有用户确认的音乐能用于本作品，试听、续改和删除逐�
   expect(deleted.status).toBe(204);
   expect(existsSync(join(root,"c1","music",id))).toBe(false);
   expect((await listen(new Request(origin+track.url,{headers:{cookie}}))).status).toBe(404);
+});
+
+it("独立素材先于成片保存，中断后重建回执并跨轮复用，删除作品同时清理", /** 模拟已落盘但尚未写入 SQLite 时断电。 */ async () => {
+  const {id} = await quoteVoice(40);
+  const job = withLibrary(claimJob)!;
+  const paid = withLibrary(/** 消费一次真实授权记录。 */ db => consumeAuthorization(db,job))!;
+  const charge = paid.assetId.slice(2);
+  const dir = join(root,"c1","receipts",id,charge);
+  const item = {id:paid.assetId,name:"测试配音.wav",kind:paid.kind,durationMs:1000};
+  mkdirSync(join(dir,"generated"),{recursive:true});
+  writeFileSync(join(dir,"generated",item.id+".wav"),"test-audio");
+  writeFileSync(join(dir,"result.json"),JSON.stringify({generated:[item]}));
+  const db = new DatabaseSync(join(root,"library.sqlite"));
+  try {
+    db.prepare("INSERT INTO c1_generations(charge) VALUES (?)").run(charge);
+    await reconcileReceipts(db,join(root,"c1"));
+    recoverInterrupted(db);
+    expect(generationReceipt(db,id,item.id)?.asset).toEqual(item);
+    const recovery = (await read(send(undefined,id))).session!.turns[0].recovery!;
+    expect(recovery.asset).toMatchObject(item);
+    const url = origin+recovery.asset!.url;
+    expect((await media(new Request(url))).status).toBe(401);
+    expect(await (await media(new Request(url,{headers:{cookie}}))).text()).toBe("test-audio");
+    const other = (await read(send(prompt()))).session!.id;
+    const unrelated = claimJob(db)!;
+    finishJob(db,unrelated,"讨论");
+    expect((await media(new Request(url.replace(id,other),{headers:{cookie}}))).status).toBe(404);
+    const retry = {...prompt(),resumeAssetId:item.id};
+    expect((await send(retry,other)).status).toBe(404);
+    expect((await send({...retry,readOnly:true},id)).status).toBe(422);
+    await read(send(retry,id));
+    const next = claimJob(db)!;
+    expect(consumeAuthorization(db,next)).toBeUndefined();
+    const input: Creation = {outputDir:join(root,"c1",next.id),prompt:"续剪",assets:[],selectedAssetIds:[],history:[]};
+    // 复用测试没有可用模型或 Python 路径，调用供应商会直接失败。
+    await supplyAsset(db,join(root,"c1"),{home:"",scripts:"",environment:{NODE_ENV:"test"}},id,input,item.id,
+      AbortSignal.timeout(2000), /** 只验证产物，不收集进度文案。 */ () => {});
+    expect(input.generated).toMatchObject([item]);
+    expect(input.approved?.assetId).toEqual(item.id);
+    finishJob(db,next,"原素材剪辑完成",{...output,generated:[item]});
+    const saved = (await read(send(undefined,id))).session!.versions[0].generated![0];
+    expect(await (await media(new Request(origin+saved.url,{headers:{cookie}}))).text()).toBe("test-audio");
+    expect(db.prepare("SELECT count(*) AS n FROM c1_charges").get()?.n).toBe(1);
+    const removed = await DELETE(new Request(origin+"/api/c1/studio?cardId="+card+"&sessionId="+id,{method:"DELETE",headers:{cookie}}));
+    expect(removed.status).toBe(204);
+    expect(existsSync(dir)).toBe(false);
+    expect(db.prepare("SELECT count(*) AS n FROM c1_generations").get()?.n).toBe(0);
+    expect((await media(new Request(url,{headers:{cookie}}))).status).toBe(404);
+  } finally { db.close(); }
+});
+
+it("供应商编号只在服务端恢复，未知状态不重提也不向前端返回票据", /** 不模拟付费网络调用。 */ async () => {
+  const id = (await read(send(prompt()))).session!.id;
+  const first = withLibrary(claimJob)!;
+  withLibrary(/** 自动额度内登记测试任务。 */ db => quoteJob(db,first,{
+    kind:"transition",costFen:1,currency:"CNY",description:"测试衔接",spec:{},
+  },1));
+  const job = withLibrary(claimJob)!;
+  const paid = withLibrary(/** 这次授权只能使用一次。 */ db => consumeAuthorization(db,job))!;
+  const dir = join(root,"c1","receipts",id,paid.assetId.slice(2));
+  mkdirSync(dir,{recursive:true});
+  const db = new DatabaseSync(join(root,"library.sqlite"));
+  try {
+    db.prepare("INSERT INTO c1_generations(charge) VALUES(?)").run(paid.assetId.slice(2));
+    recoverInterrupted(db);
+    const retry = {...prompt(),resumeAssetId:paid.assetId};
+    expect((await send(retry,id)).status).toBe(404);
+    writeFileSync(join(dir,"provider.json"),JSON.stringify({taskId:"ticket-secret"}));
+    await reconcileReceipts(db,join(root,"c1"));
+    const state = await read(send(undefined,id));
+    expect(JSON.stringify(state)).not.toContain("ticket-secret");
+    expect(state.session!.turns[0].recovery).toEqual({id:paid.assetId});
+    expect(generationReceipt(db,id,paid.assetId)?.providerTask).toBe("ticket-secret");
+    expect(claimJob(db)).toBeNull();
+    expect((await send(retry,id)).status).toBe(200);
+  } finally { db.close(); }
 });

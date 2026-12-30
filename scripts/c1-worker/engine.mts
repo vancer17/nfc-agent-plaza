@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { z } from "zod";
 import { generatedKind, publicationSchema, soundSchema, type StudioSound } from "../../src/domain/c1/studio.ts";
 import { proposalSchema, type Authorization } from "../../src/server/c1/charges.ts";
-import { generatedMedia, type GeneratedItem, type RenderInfo, type TurnExtras } from "../../src/server/c1/storage.ts";
+import { type GeneratedItem, type RenderInfo, type TurnExtras } from "../../src/server/c1/storage.ts";
 
 /** 由启动入口固定的引擎目录和子进程白名单环境。 */
 export interface Runtime {
@@ -32,6 +32,8 @@ export interface Creation {
   assets: { id: string; name: string; path: string; logo?: boolean; brief?: {intent: string; plan: string} }[];
   generated?: (GeneratedItem & { path: string })[];
   approved?: Authorization;
+  generateOnly?: boolean;
+  providerTaskId?: string;
   history: { prompt: string; reply: string }[];
   baseDir?: string;
   baseVersion?: number;
@@ -41,7 +43,7 @@ export interface Creation {
 
 /** 细化可引用片段，拒绝引擎返回任意文件路径作为客户端结果。 */
 const interval = z.object({ id: z.string().min(1).max(180), startMs: z.number().int().nonnegative(), endMs: z.number().int().positive() });
-const generatedFile = z.object({
+export const generatedFile = z.object({
   id: z.string().regex(/^g-[0-9a-f-]{36}$/), kind: generatedKind, name: z.string().min(1).max(240),
   width: z.number().int().positive().optional(), height: z.number().int().positive().optional(),
   durationMs: z.number().int().positive().optional(),
@@ -49,7 +51,7 @@ const generatedFile = z.object({
 const track = z.object({
   hasForeground: z.boolean().optional(), sound: soundSchema.optional(),
   logoId: z.string().regex(/^photo_[a-f0-9-]{36}$/).optional(),
-  generated: z.array(generatedFile).max(1).optional(),
+  generated: z.never().optional(),
   reply: z.string().max(16000),
   width: z.number().int().positive(), height: z.number().int().positive(),
   durationMs: z.number().int().positive(),
@@ -112,6 +114,7 @@ const progress = new Map<string, string>([
   ["revise_timeline", "正在修改时间线…"],
   ["propose_media", "正在核算生成费用…"],
   ["generate_approved", "正在生成已授权的素材…"],
+  ["provider_task", "正在等待原视频任务完成…"],
   ["render_video", "正在渲染成片…"],
 ]);
 
@@ -156,7 +159,7 @@ async function fingerprint(file: string): Promise<string> {
 }
 
 /** 读取成片前拒绝链接和过大的结果。 */
-async function regular(path: string, max: number): Promise<void> {
+export async function regular(path: string, max: number): Promise<void> {
   const info = await lstat(path);
   if (!info.isFile() || !info.size || info.size > max) throw new Error("成片文件不符合要求");
 }
@@ -199,20 +202,14 @@ export async function inspectOutput(request: Creation): Promise<{ reply: string;
   if (data.sound?.musicId && !request.music?.some(/** 仅接受本次提供的授权音轨。 */ item => item.id === data.sound?.musicId)) throw new Error("配乐未获授权");
   if (data.logoId && !request.assets.some(/** 标志只能来自本轮授权原件。 */ a => a.logo && a.id === data.logoId))
     throw new Error("门店标志不在授权范围");
-  const added = data.generated?.[0];
-  if (added || request.approved) {
-    if (!added || added.id !== request.approved?.assetId || added.kind !== request.approved.kind)
-      throw new Error("生成素材不符合本次授权");
-    const dir = join(request.outputDir, "generated");
-    if (!(await lstat(dir)).isDirectory()) throw new Error("生成目录无效");
-    await regular(join(dir, added.id + generatedMedia(added.kind).suffix), 100 * 1024 * 1024);
-  }
+  if (request.approved && !request.generated?.some(/** 摘要只能来自已归档且挂载到本轮的授权文件。 */ item =>
+    item.id === request.approved?.assetId && item.kind === request.approved.kind)) throw new Error("未绑定本轮生成素材");
   // 不把服务端的绝对路径交给浏览器，也不复制历史文件。
   const previous = (request.generated ?? []).map(/** 历史元数据再次过白名单。 */ item => {
     const { id, kind, name, width, height, durationMs } = item;
     return { id, kind, name, width, height, durationMs };
   });
-  data.generated = added ? [...previous, added] : previous;
+  const info = { ...data, generated: previous };
   await regular(video, 256 * 1024 * 1024);
   const media = await promisify(execFile)("ffprobe", ["-v", "error", "-protocol_whitelist", "file",
     "-f", "mov", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration",
@@ -230,15 +227,15 @@ export async function inspectOutput(request: Creation): Promise<{ reply: string;
     }
   }
   for (const clip of data.clips) {
-    if (added?.id !== clip.assetId && !request.assets.some(/** 引用必须来自本次提交的授权输入。 */ asset => asset.id === clip.assetId))
+    if (!request.assets.some(/** 引用必须来自本次提交的授权输入。 */ asset => asset.id === clip.assetId))
       throw new Error("未知素材");
   }
   if (request.baseDir && await fingerprint(video) === await fingerprint(join(request.baseDir, "video.mp4"))) {
-    if (added) throw new Error("已生成素材未进入成片");
+    if (request.approved) throw new Error("已生成素材未进入成片");
     return { reply: "这次生成的成片与上一版相同，已保留原版。可以换个说法继续修改。" };
   }
   const snapshot = join(request.outputDir, "snapshot.json");
   const editable = await regular(snapshot, 16 * 1024 * 1024)
     .then(/** 已有快照，可以继续创作。 */ () => true, /** 缺快照的历史成片仍允许导出。 */ () => false);
-  return { reply: reply || "短片已经生成，请查看预览。", info: { ...data, editable } };
+  return { reply: reply || "短片已经生成，请查看预览。", info: { ...info, editable } };
 }

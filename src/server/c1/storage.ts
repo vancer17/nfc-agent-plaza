@@ -47,6 +47,9 @@ export function initializeStudio(db: DatabaseSync): void {
       id TEXT PRIMARY KEY, turn TEXT UNIQUE NOT NULL REFERENCES c1_turns(id), owner TEXT NOT NULL,
       proposal TEXT NOT NULL, cost INTEGER NOT NULL CHECK(cost>0),
       state TEXT NOT NULL CHECK(state IN ('waiting','declined','approved','used')), authorized INTEGER);
+    CREATE TABLE IF NOT EXISTS c1_generations (
+      charge TEXT PRIMARY KEY REFERENCES c1_charges(id) ON DELETE CASCADE,
+      providerTask TEXT, asset TEXT);
     CREATE INDEX IF NOT EXISTS c1_cost ON c1_charges(owner,authorized);
     CREATE TABLE IF NOT EXISTS c1_past_cost (owner TEXT NOT NULL, cost INTEGER NOT NULL, authorized INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS c1_music (
@@ -88,8 +91,23 @@ export function generatedMedia(kind: GeneratedItem["kind"]): { suffix:string; ty
   return {suffix:".png", type:"image/png"};
 }
 
-/** 仅返回本作品内曾经确认且已经实际交付的生成素材目录编号。 */
+/** 已消费的授权只在原作品内可查，交付素材和供应商任务号独立于成片版本。 */
+export function generationReceipt(db: DatabaseSync, session: string, id: string) {
+  if (!/^g-[0-9a-f-]{36}$/.test(id)) return;
+  const row = db.prepare(`SELECT t.id,t.input,t.request,q.proposal,r.providerTask,r.asset FROM c1_generations r
+    JOIN c1_charges q ON q.id=r.charge JOIN c1_turns t ON t.id=q.turn AND t.owner=q.owner
+    WHERE t.session=? AND q.id=? AND q.state='used'`).get(session,id.slice(2));
+  if (!row) return;
+  const asset = row.asset ? JSON.parse(String(row.asset)) as GeneratedItem : undefined;
+  if (asset && asset.id !== id) throw new Error("生成回执与授权不匹配");
+  return { asset, providerTask: row.providerTask ? String(row.providerTask) : undefined,
+    request: String(row.request), original: JSON.parse(String(row.input)) as CreateTurn, proposal: String(row.proposal) };
+}
+
+/** 独立生成目录与视频任务目录分开回收，兼容历史版本随稿存放的生成素材。 */
 export function originTask(db: DatabaseSync, session: string, asset: string): string | undefined {
+  const receipt = generationReceipt(db,session,asset);
+  if (receipt) return receipt.asset ? "receipts/" + session + "/" + asset.slice(2) : undefined;
   const row = db.prepare(`SELECT t.id FROM c1_turns t JOIN c1_charges q ON t.id=q.turn
     WHERE t.session=? AND t.version IS NOT NULL AND q.state='used' AND q.id=?`).get(session,asset.slice(2));
   return row && String(row.id);
