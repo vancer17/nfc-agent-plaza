@@ -38,6 +38,7 @@
     "leaflet-control-geocoder": "42.0.0",
     "lucide-react": "^1.88.0",
     "next": "16.5.0",
+    "parse5": "8.1.1",
     "pdfjs-dist": "6.5.438",
     "playwright-core": "1.65.2",
     "react": "19.3.1",
