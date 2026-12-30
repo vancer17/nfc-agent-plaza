@@ -41,7 +41,7 @@ class ConversationTests(unittest.TestCase):
                 "load_media", "compute_python", "revise_timeline", "propose_media", "render_video",
             })
 
-    def replay(self, calls: list[tuple[str, dict[str, Any]]], final: str,
+    def replay(self, calls: list[tuple[str, dict[str, Any]]], final: str | list[Any],
                expected: dict[int, str] | None = None, repair_at: int | None = None) -> tuple[dict[str, Any], bool]:
         """按序回放模型请求，实际运行每个节点。若产品在最后一条回复后又唤起模型，测试直接失败。"""
         questions = {"previewVersion": 3, "reference": {"id": "shot-2", "kind": "clip", "version": 3}}
@@ -116,8 +116,10 @@ class ConversationTests(unittest.TestCase):
             ("understand_clips", {"mode": "default"}), ("filter_clips", {"mode": "default"}),
             ("group_clips", {"mode": "default"}), ("generate_script", {"mode": "default"}),
             ("plan_timeline_pro", {"use_beats": False}), ("render_video", {"output_max_dimension_px": 360}),
-        ], "完成。")
+        ], [{"type": "reasoning", "text": "内部思考"}, {"type": "text", "text": "先给一个全景。"},
+            {"type": "text", "text": "再切到细节。 /tmp/private/output.mp4"}])
         self.assertTrue(video)
+        self.assertEqual(result["creativeNote"], "先给一个全景。\n再切到细节。")
         self.assertEqual([item["sourceStartMs"] for item in result["clips"]], [0, 4000, 8000])
         self.assertEqual({item["assetId"] for item in result["clips"]}, {"sample"})
 
@@ -126,6 +128,7 @@ class ConversationTests(unittest.TestCase):
         result, video = self.replay([
             ("load_media", {}), ("revise_timeline", {"video": [{"source": "m1.mp4", "endMs": 500}]}),
         ], "剪辑已安排。")
+        self.assertEqual(result["creativeNote"], "剪辑已安排。")
         self.assertTrue(video)
         self.assertAlmostEqual(result["durationMs"], 500, delta=80)
 

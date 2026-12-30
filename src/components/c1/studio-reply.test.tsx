@@ -27,6 +27,23 @@ it("第一次成片没有预览版也能定位", /** 新稿以交付的版本为
     .toEqual([[1,1025],[1,6500]]);
 });
 
+it("说明中的时间可定位，成片信息单独显示，回看点评不重复说明", /** 换版和重新渲染都按原来的交付轮次显示。 */ () => {
+  const turn: StudioTurn = {
+    requestId:"film",createdAt:"2026-12-03",prompt:"缩短开场并说说原因",reply:"1 个镜头 · 无独立配乐",
+    status:"completed",assetIds:[],version:3,baseVersion:2,previewVersion:2,
+  };
+  const films = versions.map(/** 只有第三版来自含创作说明的剪辑任务。 */ item =>
+    item.version === 3 ? {...item,creativeNote:"新稿 [00:02] 开始介绍商品。"} : item);
+  const view = vi.fn<(version: number, ms: number) => void>();
+  const page = render(<StudioReply turn={turn} versions={films} view={view}/>);
+  expect(screen.getByText("AI 创作说明")).toBeVisible();
+  expect(screen.getByText("成片信息").parentElement).toHaveTextContent("00:04 · 1 个镜头 · 无独立配乐");
+  fireEvent.click(screen.getByRole("button",{name:"定位第 3 版 00:02"}));
+  expect(view).toHaveBeenCalledWith(3,2000);
+  page.rerender(<StudioReply turn={{...turn,version:null,previewVersion:3,reply:"开头可以再短些。"}} versions={films} view={view}/>);
+  expect(page.container.textContent).toBe("开头可以再短些。");
+});
+
 it("点评只默认当前预览，不借用基础版或之后生成的版本", /** 只读点评可以指明已存在的其他版本。 */ () => {
   expect(jumps("[00:06]。第 1 版 [2s]。第 4 版 [00:02]。新稿 [00:01]", {version:null,baseVersion:1,readOnly:true}))
     .toEqual([[2,6000],[1,2000]]);

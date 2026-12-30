@@ -123,6 +123,8 @@ export interface StudioEffect { kind: string; targetId: string; durationMs: numb
 /** 按升序展示的真实成片版本。 */
 export interface StudioVersion {
   version: number; parentVersion: number | null; createdAt: string;
+  /** 对话剪辑的创作思路和后续建议。实际入轨情况以交付回执为准。 */
+  creativeNote?: string;
   url: string; downloadUrl: string; durationMs: number; width: number; height: number;
   logoId?: string; transcript?: StudioSubtitle[]; sound?: StudioSound; hasForeground?: boolean;
   clips: StudioClip[]; subtitles: StudioSubtitle[]; editable: boolean; effects?: StudioEffect[]; generated?: StudioGenerated[];

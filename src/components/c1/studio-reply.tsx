@@ -1,6 +1,7 @@
 /** 创作助手的文字回复。只在本轮可见的成片上绑定时间点，切换播放器不会改变历史回复的含义。 */
 import type { ReactElement, ReactNode } from "react";
 import type { StudioTurn, StudioVersion } from "@/domain/c1/studio";
+import { clock } from "./studio-view";
 import s from "./creative-studio.module.css";
 
 /** 同一分句内按标注选版，连续区间沿用起点的版本。冲突或没有对应稿件时不猜测。 */
@@ -24,10 +25,10 @@ export function StudioReply({turn, versions, view}: {
   versions: StudioVersion[];
   view: (version: number, atMs: number) => void;
 }): ReactNode {
-  const {reply} = turn;
-  if (!reply) return turn.status === "queued" ? "等待开始…" : turn.status === "running" ? "正在创作…" : "";
+  const {reply: receipt} = turn;
+  if (!receipt) return turn.status === "queued" ? "等待开始…" : turn.status === "running" ? "正在创作…" : "";
   const current = turn.version ?? turn.previewVersion;
-  if (!current || turn.status !== "completed") return reply;
+  if (!current || turn.status !== "completed") return receipt;
   const available = new Map<number, StudioVersion>();
   for (const item of versions) {
     // 只用所选素材时不关联旧稿；未来新增的同号版本也不能补全当时不存在的引用。
@@ -36,7 +37,11 @@ export function StudioReply({turn, versions, view}: {
       available.set(item.version, item);
     }
   }
-  if (!available.has(current)) return reply;
+  const film = available.get(current);
+  if (!film) return receipt;
+  // 只在交付该版本的当轮展示创作说明。后续点评即使在看同一版，也有自己的回答。
+  const note = turn.version === null ? undefined : film.creativeNote;
+  const reply = note || receipt;
   const parts: (string | ReactElement)[] = [];
   const times = /(?<![\d\[]|\d:)\[?(\d{1,3}):([0-5]\d(?:\.\d{1,3})?)\]?(?![\d\]]|[:.]\d)|\[(\d{1,3}(?:\.\d{1,3})?) *(?:s|秒)\]/gi;
   let offset = 0, start = 0;
@@ -62,5 +67,11 @@ export function StudioReply({turn, versions, view}: {
     }
     start += clause.length;
   }
-  return [...parts, reply.slice(offset)];
+  parts.push(reply.slice(offset));
+  if (!note) return parts;
+  return <>
+    <strong>AI 创作说明</strong>
+    <div className={s.creativeNote}>{parts}</div>
+    <div className={s.filmInfo}><strong>成片信息</strong> {clock(film.durationMs)} · {receipt}</div>
+  </>;
 }
