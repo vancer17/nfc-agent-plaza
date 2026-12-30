@@ -1,7 +1,7 @@
 import type { ShopApp } from "@/domain/shops";
 
 // 商家体验使用独立的站内路径，刷新或新标签页不会丢失入口，公开链接仍由分享接口生成。
-const services = { a1: "review", a2: "video", a3: "member" } as const satisfies Record<ShopApp, string>;
+const services = { a1: "review", a2: "video", a3: "member", a5: "manager" } as const satisfies Record<ShopApp, string>;
 
 export function merchantExperienceHref(shopId: string, cardId?: string, app?: ShopApp) {
   const home = "/merchant/stores/" + encodeURIComponent(shopId) + "/experience";

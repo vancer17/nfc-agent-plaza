@@ -11,15 +11,16 @@ import {
 } from "./agent-catalog";
 
 describe("Agent 目录" /** 验证 Agent 广场依赖的权威元数据。 */, () => {
-  it("A1、A2、A3、B1、B2 和 C1 提供独立运行入口" /** 验证规划中能力不会拥有可用状态。 */, () => {
+  it("A1、A2、A3、A5、B1、B2 和 C1 提供独立运行入口" /** 验证规划中能力不会拥有可用状态。 */, () => {
     const available = AGENT_CATALOG.filter(
       /** 筛选当前可直接运行的 Agent。 */
       (agent) => agent.status === AGENT_STATUS.AVAILABLE,
     );
-    expect(available.map((agent) => agent.id)).toEqual(["a1", "a2", "a3", "b1", "b2", "c1"]);
-    expect(available[5]?.entryHref).toBe("/agents/content-workspace");
-    expect(available[4]?.entryHref).toBe("/agents/review-reply");
-    expect(available[3]?.entryHref).toBe("/agents/operation-diagnosis");
+    expect(available.map((agent) => agent.id)).toEqual(["a1", "a2", "a3", "a5", "b1", "b2", "c1"]);
+    expect(available[6]?.entryHref).toBe("/agents/content-workspace");
+    expect(available[5]?.entryHref).toBe("/agents/review-reply");
+    expect(available[4]?.entryHref).toBe("/agents/operation-diagnosis");
+    expect(available[3]?.entryHref).toBe("/agents/tap-manager");
     expect(available[2]?.entryHref).toBe("/agents/tap-member");
     expect(available[1]?.entryHref).toBe("/agents/tap-video");
     expect(available[0]?.id).toBe("a1");

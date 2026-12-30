@@ -5,7 +5,9 @@
 "use client";
 
 import { useEffect, useImperativeHandle, useRef, useState, type ReactElement, type Ref } from "react";
-import { Clapperboard, CreditCard, MapPin, MessageSquareText, Plus, Undo2 } from "lucide-react";
+import Link from "next/link";
+import { workspaceAppHref } from "@/components/merchant-shell/navigation-items";
+import { Clapperboard, CreditCard, Headset, MapPin, MessageSquareText, Plus, Undo2 } from "lucide-react";
 import { ConfirmDialog } from "@/components/merchant-shell/confirm-dialog";
 import { EditorDrawer } from "@/components/merchant-shell/editor-drawer";
 import { DEFAULT_MEMBER_PREFERENCE } from "@/domain/a3/member";
@@ -196,14 +198,14 @@ export function EntryEditor({ shop, saved, onChange, onEditTags, uploading, onUp
       {APPLICATIONS.map(/** 各应用配置独立于开放状态，支持先配置再开通。 */ app => {
         const checked = shop.enabledApps.includes(app.id);
         const state = appState(saved, app.id, checked);
-        const Icon = app.id === "a1" ? MessageSquareText : app.id === "a2" ? Clapperboard : CreditCard;
+        const Icon = app.id === "a1" ? MessageSquareText : app.id === "a2" ? Clapperboard : app.id === "a5" ? Headset : CreditCard;
         return <div className={layout.row} key={app.id}>
           <div className={layout.identity}>
             <span className={layout.glyph}><Icon size={17} aria-hidden="true" /></span>
-            <label className={layout.toggle}>
+            {app.id === "a5" ? <strong>{app.name}</strong> : <label className={layout.toggle}>
               <input type="checkbox" checked={checked} aria-label={app.name}
                 onChange={/** 更新当前草稿开关。 */ event => selectApp(app.id, event.target.checked)} />{app.name}
-            </label>
+            </label>}
             <small className={layout.state} data-state={state}>{state}</small>
           </div>
           <div className={layout.actions}>
@@ -214,6 +216,9 @@ export function EntryEditor({ shop, saved, onChange, onEditTags, uploading, onUp
             </>}
             {app.id === "a2" && <button type="button" className={styles.textAction} aria-haspopup="dialog" disabled={uploading}
               onClick={/** 编辑授权时沿用整店草稿里的项目和门店相册。 */ (): void => setEditing({ kind: "materials" })}>出片素材</button>}
+            {app.id === "a5" && <Link className={styles.textAction} href={workspaceAppHref("a5", saved.merchant.id)}>
+              {checked ? "管理接待" : "配置并开通"}
+            </Link>}
             {app.id === "a3" && <button type="button" className={styles.textAction} aria-haspopup="dialog"
               onClick={/** 进入入会偏好设置。 */ () => setEditing({ kind: "preference", validate: false })}>偏好问题</button>}
           </div>
