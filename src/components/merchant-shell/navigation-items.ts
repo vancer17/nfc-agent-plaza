@@ -1,6 +1,6 @@
 /** 工作台两个分组的栏目与业务地址。体验入口来自首页的 Agent 目录。 */
 import { Cctv, Gauge, MessageSquareText, Nfc, Store, type LucideIcon } from "lucide-react";
-import { AGENT_CATALOG, AGENT_STATUS } from "@/domain/agent-catalog";
+import { agentCatalog, AGENT_STATUS } from "@/domain/agent-catalog";
 import { SHOP_APPLICATIONS, type ShopApp } from "@/domain/shops";
 import { AGENT_ICONS } from "@/components/agent-market/agent-icons";
 
@@ -37,13 +37,13 @@ interface WorkspaceItem {
 }
 
 /** 桌面侧栏与移动抽屉共用的分组及顺序。 */
-export const WORKSPACE_GROUPS: ReadonlyArray<{
+export const workspaceGroups = (factory = false): ReadonlyArray<{
   label: string;
   items: readonly WorkspaceItem[];
-}> = [
+}> => [
   {
     label: "Agent 应用",
-    items: AGENT_CATALOG.flatMap((agent): WorkspaceItem[] => {
+    items: agentCatalog(factory).flatMap(/** 只展示已接入的应用。 */ (agent): WorkspaceItem[] => {
       if (agent.status !== AGENT_STATUS.AVAILABLE || !agent.entryHref) return [];
       return [{
         label: agent.name.replace(/^[A-Z]\d+\s+/, ""),

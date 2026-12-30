@@ -27,6 +27,8 @@ COPY --from=dependencies /app/package.json ./
 COPY --from=dependencies --chmod=0555 /app/codex /opt/codex/codex
 COPY --from=dependencies --chmod=0444 /app/LICENSE /app/NOTICE /opt/codex/
 COPY scripts/b1-worker/run.mts scripts/b1-worker/probe.mts ./scripts/b1-worker/
+# 工厂单独运行此入口，仅共享私有 Unix 套接字，沿用同一套原生依赖与隔离策略。
+COPY deploy/app-factory/sandbox.mts ./deploy/app-factory/
 COPY scripts/deploy/secrets.mts ./scripts/deploy/
 COPY src/config/runtime.ts ./src/config/
 COPY src/domain/b1/execution.ts ./src/domain/b1/
