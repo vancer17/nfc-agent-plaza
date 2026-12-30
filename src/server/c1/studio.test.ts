@@ -2,6 +2,7 @@
 /** 在独立 SQLite 库中验证经营授权、队列幂等与受控媒体接口。 */
 import { DatabaseSync } from "node:sqlite";
 import { collectReceipt, reconcileReceipts, supplyAsset } from "../../../scripts/c1-worker/receipts.mts";
+import { bindProgress, preserveProgress } from "../../../scripts/c1-worker/checkpoints.mts";
 import { inspectOutput, type Creation } from "../../../scripts/c1-worker/engine.mts";
 import sharp from "sharp";
 import { randomUUID } from "node:crypto";
@@ -917,6 +918,47 @@ it("显式保存的风格只属于同店，跨作品复用时重新选择 Logo�
   expect((await read(send(undefined,id))).session?.versions).toHaveLength(1);
 });
 
+it("下一轮继续只读回同店同作品紧邻失败的进度，改选、换版、改授权或替换原件均失效",
+  /** 真实提交两次请求，模拟进程退出后的回执清理和重新挂载。 */ async () => {
+    const id = (await read(send(prompt()))).session!.id;
+    const db = new DatabaseSync(join(root,"library.sqlite"));
+    try {
+      const first = claimJob(db)!;
+      const dir = join(root,first.id), path = join(root,"original.mp4");
+      mkdirSync(dir);
+      writeFileSync(path,"first");
+      /** 每次组装一份全新的内部请求，避免带入旧的挂载路径。 */
+      function make(turn:string):Creation {
+        return {outputDir:join(root,turn),prompt:"继续",history:[],selectedAssetIds:[],
+          assets:[{id:"usr_first",name:"外景",path}]};
+      }
+      const input = make(first.id);
+      await bindProgress(db,root,first,input,1);
+      expect(input.checkpointKey).toHaveLength(64);
+      const file = join(dir,"checkpoint.json");
+      writeFileSync(file,JSON.stringify({checkpointKey:input.checkpointKey,nodes:{load_media:{}}}));
+      writeFileSync(join(dir,"request.json"),"private");
+      expect(await preserveProgress(input,false)).toBe(true);
+      expect(existsSync(join(dir,"request.json"))).toBe(false);
+      finishJob(db,first,"未交付",undefined,{failure:{stage:"plan_timeline_pro",reason:"execution"}});
+      await read(send({...prompt(),prompt:"继续",assetIds:[]},id));
+      const next = claimJob(db)!;
+      /** 只传入本轮已验证的文件与授权信息。 */
+      async function resume(overrides:Partial<Creation>={},revision=1) {
+        const current = {...make(next.id),...overrides};
+        await bindProgress(db,root,next,current,revision);
+        return current.resumeCheckpoint;
+      }
+      expect(await resume()).toBe(file);
+      expect(await resume({},2)).toBeUndefined();
+      expect(await resume({baseDir:"changed"})).toBeUndefined();
+      expect(await resume({assets:[{id:"usr_other",name:"其他",path}]})).toBeUndefined();
+      expect(await resume({readOnly:true})).toBeUndefined();
+      writeFileSync(path,"modified file");
+      expect(await resume()).toBeUndefined();
+    } finally { db.close(); }
+  });
+
 it("同一创作诉求中，纯文字、剪辑失败和保留部分候选的结果分别入库并影响后续上下文",
   /** 模拟 Python 结果文件，实际执行交付检查、SQLite 写入和下一轮读取。 */ async () => {
     const id = (await read(send({...prompt(),readOnly:true}))).session!.id;
@@ -949,4 +991,95 @@ it("同一创作诉求中，纯文字、剪辑失败和保留部分候选的结�
         expect(withLibrary(db => jobHistory(db,job)).at(-1)?.context).toMatchObject({status:"failed",failure});
       }
     }
+  });
+
+it("撤回店照同步封闭计算与云端多级派生、试听及旧版导出，独立文生和原授权记录保留",
+  /** 模拟真实授权、回执、采用与恢复，所有图片和视频仅使用临时文件。 */ async () => {
+    const store = getShopByCard(card)!;
+    const photo = {id:"photo_"+randomUUID(),uploadedAt:new Date().toISOString(),visible:false,cover:false,
+      category:"other",itemId:null,caption:"授权参考图",takenOn:"",a2Enabled:true,a2Role:"logo"};
+    withShopDb(/** 登记本店可用参考图。 */ db => insertPhotoFile(db,store.merchant.id,photo.id,400,photo.uploadedAt));
+    const saved = saveShop("owner",store.merchant.id,{...store,photos:[photo]});
+    const id = (await read(send({...prompt(),assetIds:["usr_first",photo.id]}))).session!.id;
+    const first = withLibrary(claimJob)!;
+    const local = {id:"c-"+randomUUID(),name:"计算插图",kind:"illustration" as const,width:80,height:80};
+    const dir = join(root,"c1",first.id,"generated");
+    mkdirSync(dir,{recursive:true});
+    writeFileSync(join(dir,local.id+".png"),"local");
+    withLibrary(/** 计算候选绑定所有可见原件。 */ db => finishJob(db,first,"插图",undefined,{candidates:[local]}));
+
+    /** 已审批的异步回执只保存媒体和实际输入标识，不依赖模型或网络。 */
+    async function generate(kind:"illustration"|"transition", spec:Record<string,string>, failed=false) {
+      await read(send({...prompt(),assetIds:[]},id));
+      const request = withLibrary(claimJob)!;
+      withLibrary(/** 使用真实报价确认路径。 */ db => quoteJob(db,request,{
+        kind,description:"取回候选",costFen:20,currency:"CNY",spec:{...spec,previewOnly:true},
+      },0));
+      const quote = (await read(send(undefined,id))).session!.turns.at(-1)!.quote!;
+      await read(send({action:"approve",requestId:request.request,quoteId:quote.id},id));
+      const job = withLibrary(claimJob)!;
+      const ticket = withLibrary(/** 一次性领取。 */ db => consumeAuthorization(db,job))!;
+      const item = {...local,id:ticket.assetId,name:"云端候选",kind};
+      const folder = join(root,"c1","receipts",id,ticket.assetId.slice(2));
+      mkdirSync(join(folder,"generated"),{recursive:true});
+      writeFileSync(join(folder,"generated",item.id+(kind==="transition"?".mp4":".png")),"cloud");
+      writeFileSync(join(folder,"result.json"),JSON.stringify({generated:[item]}));
+      const db = new DatabaseSync(join(root,"library.sqlite"));
+      try {
+        db.prepare("INSERT INTO c1_generations(charge) VALUES(?)").run(ticket.assetId.slice(2));
+        await collectReceipt(db,join(root,"c1"),id,ticket.assetId);
+        if (failed) failJob(db,job,"未完成");
+        else finishJob(db,job,"候选");
+      } finally { db.close(); }
+      return item;
+    }
+    const direct = await generate("illustration",{source:photo.id});
+    const clean = await generate("illustration",{});
+    const mixed = await generate("transition",{before:clean.id,after:direct.id});
+    const fromComputed = await generate("illustration",{source:local.id});
+    const recovery = await generate("transition",{before:mixed.id,after:clean.id},true);
+    const standalone = await generate("illustration",{},true);
+    await read(send({...prompt(),candidateId:mixed.id},id));
+    const edit = withLibrary(claimJob)!;
+    mkdirSync(join(root,"c1",edit.id));
+    writeFileSync(join(root,"c1",edit.id,"video.mp4"),"video");
+    withLibrary(/** 只有实际使用的云端素材纳入本版。 */ db => finishJob(db,edit,"成片",{...output,generated:[mixed]}));
+    await read(send({...prompt(),assetIds:[],baseVersion:1,previewVersion:1,soundPreview:true,
+      sound:{denoise:true,normalize:false,duck:false,volume:0}},id));
+    const mix = withLibrary(claimJob)!;
+    mkdirSync(join(root,"c1",mix.id));
+    writeFileSync(join(root,"c1",mix.id,"video.mp4"),"mix");
+    withLibrary(/** 试听不创建新版本。 */ db => finishJob(db,mix,"试听",{...output,sound:{denoise:true,normalize:false,duck:false,volume:0}}));
+    const before = (await read(send(undefined,id))).session!;
+    const candidates = before.turns.flatMap(/** 所有成功交付的独立候选。 */ turn => turn.candidates ?? []);
+    const keep = candidates.find(/** 与同轮已选原片无关。 */ item => item.id === clean.id)!;
+    const blocked = candidates.filter(/** 三条引用关系分别覆盖单张改画与两段过渡。 */ item => item.id !== clean.id);
+    expect(blocked.map(/** 对照真实生成标识。 */ item => item.id)).toEqual([local.id,direct.id,mixed.id,fromComputed.id]);
+    const v = before.versions[0];
+    const links = [...blocked.map(/** 复用撤权前已取得的地址。 */ item => item.url),before.mix!.url,
+      before.turns.find(/** 独立失败回执。 */ t => t.recovery)!.recovery!.asset!.url,
+      v.url,v.downloadUrl,v.url+"&format=srt",v.generated![0].url];
+    /** 通过媒体路由验证已有地址，避免只验证前端投影。 */
+    async function getStatus(url:string): Promise<number> {
+      const response = await media(new Request(origin+url,{headers:{cookie}}));
+      await response.arrayBuffer();
+      return response.status;
+    }
+    for (const url of links) expect(await getStatus(url)).toBe(200);
+    const revoked = saveShop("owner",store.merchant.id,{...saved,photos:[{...photo,a2Enabled:false}]});
+    for (const url of links) expect(await getStatus(url)).toBe(404);
+    expect(await getStatus(keep.url)).toBe(200);
+    const after = (await read(send(undefined,id))).session!;
+    expect(after.versions).toEqual([]);
+    expect(after.mix).toBeUndefined();
+    expect(after.turns.flatMap(/** 只有纯文生素材仍可查看。 */ turn => turn.candidates ?? [])).toEqual([keep]);
+    expect(after.turns.flatMap(/** 仅独立文生仍可取回。 */ turn => turn.recovery?.id ?? [])).toEqual([standalone.id]);
+    expect((await send({action:"adopt",version:1},id)).status).toBe(404);
+    expect((await send({...prompt(),assetIds:[],baseVersion:1,resumeAssetId:recovery.id},id)).status).toBe(404);
+    expect((await send({...prompt(),assetIds:[],baseVersion:1,candidateId:mixed.id},id)).status).toBe(404);
+    await read(send({...prompt(),assetIds:[],baseVersion:1,previewVersion:1,resumeAssetId:standalone.id},id));
+    const restored = withLibrary(claimJob)!;
+    expect(withLibrary(/** 复用独立素材时也不能再次收费。 */ db => consumeAuthorization(db,restored))).toBeUndefined();
+    saveShop("owner",store.merchant.id,{...revoked,photos:[photo]});
+    expect(await getStatus(v.url)).toBe(200);
   });

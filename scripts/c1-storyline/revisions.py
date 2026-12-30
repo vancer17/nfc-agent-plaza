@@ -11,8 +11,9 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 from open_storyline.nodes.core_nodes.base_node import BaseNode, NodeMeta
 from open_storyline.nodes.node_state import NodeState
-from open_storyline.storage.agent_memory import ArtifactMeta, ArtifactStore
+from open_storyline.storage.agent_memory import ArtifactMeta
 from open_storyline.utils.register import NODE_REGISTRY
+from checkpoint import ProgressStore
 from effects import Effect, edit_effects, retarget
 from layers import AudioEffect, Decoration, Voice, edit_layers, layer_assets
 from sound import Sound, edit_sound, trim_music
@@ -391,7 +392,7 @@ def timeline_index(tracks: Data) -> Data:
     return {"durationMs": clips[-1]["endMs"] if clips else 0, "clips": clips, "subtitles": subtitles}
 
 
-class StudioStore(ArtifactStore):
+class StudioStore(ProgressStore):
     """用原生 ArtifactStore 收集本轮工具产物。历史版本只提供受限的可编辑轨道。"""
 
     def __init__(self, folder: Path, session: str, job: Data, sources: Data) -> None:
@@ -431,6 +432,7 @@ class StudioStore(ArtifactStore):
             except (KeyError, ValueError, FileNotFoundError):
                 # 不再有权读取的旧稿不参与引用，不能影响仍有权限的基础稿。
                 continue
+        self.enable_progress(job, self.aliases)
 
     def add_version(self, version: int, snapshot: Data) -> None:
         """只暴露轻量镜头索引和文字轨，模型无需知道其他版本所在的物理地址。"""
@@ -510,7 +512,7 @@ class StudioStore(ArtifactStore):
         """文案或选镜变化后，时间线和成片都必须基于最新输入重新生成。"""
         changes = (self.get_latest_meta(session_id=self.session_id, node_id=name)
                    for name in ("generate_script", "group_clips"))
-        return max((meta.created_at for meta in changes if meta), default=0.0)
+        return max((meta.created_at for meta in changes if meta), default=self.replan_after)
 
     def plans(self) -> list[ArtifactMeta]:
         """同一时刻只取两类时间线中各自最新的产物。"""
