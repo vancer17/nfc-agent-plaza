@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from typing import Any
+from typing import Any, AsyncIterator
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -23,6 +23,7 @@ from run import main, save_json, stage_files, workspace
 
 Data = dict[str, Any]
 BUCKET = "dashscope-result-bj.oss-cn-beijing.aliyuncs.com"
+MUSIC_BUCKET = "dashscope-a717.oss-accelerate.aliyuncs.com"
 
 
 def run_stage(output: Path, job: Data) -> None:
@@ -60,6 +61,67 @@ def sample_image() -> bytes:
     data = BytesIO()
     image.save(data, "PNG")
     return data.getvalue()
+
+
+class DownloadTests(unittest.IsolatedAsyncioTestCase):
+    """验证所有生成模型共用的结果下载边界，不连接网络。"""
+
+    async def test_reject_untrusted_urls(self) -> None:
+        """精确匹配桶和主机，拒绝混入凭证、端口、控制字符或伪装域名的回执。"""
+        def reject(request: httpx.Request) -> httpx.Response:
+            """不可信的地址连首次请求也不允许发出。"""
+            self.fail("已向未授权地址发出请求")
+
+        with workspace():
+            from generation import download
+            async with httpx.AsyncClient(transport=httpx.MockTransport(reject)) as client:
+                for url in [
+                    f"ftp://{MUSIC_BUCKET}/a", f"//{MUSIC_BUCKET}/a", "https://127.0.0.1/a",
+                    "https://dashscope-a718.oss-accelerate.aliyuncs.com/a",
+                    "https://dashscope-result-fake.oss-cn-beijing.aliyuncs.com/a",
+                    f"https://{MUSIC_BUCKET}.invalid/a", f"https://{BUCKET}@example.invalid/a",
+                    f"https://user:pass@{MUSIC_BUCKET}/a", f"https://@{BUCKET}/a",
+                    f"https://{MUSIC_BUCKET}:443/a", f"http://{BUCKET}:80/a", f"https://{BUCKET}:8888/a",
+                    f"https://{MUSIC_BUCKET}/a#fragment", f"https://{BUCKET}\\@evil.invalid/a",
+                    f"https://{BUCKET}/a\r\nHost: invalid", f"https://{BUCKET}/a%0D%0AHost:invalid",
+                ]:
+                    with self.subTest(url=url), self.assertRaises(ValueError):
+                        await download(client, url, Path("asset"))
+
+    async def test_failed_download(self) -> None:
+        """跳转、下载中断及超限均不留下部分文件，错误不含签名。"""
+        url = f"https://{MUSIC_BUCKET}/file?Signature=private"
+
+        async def chunks() -> AsyncIterator[bytes]:
+            """首块在限制内，下一块触发流式上限。"""
+            yield b"abc"
+            yield b"de"
+
+        with workspace(), patch("generation.MAX_DOWNLOAD_BYTES", 4):
+            from generation import download
+            for failure in ("redirect", "timeout", "partial", "oversize", "chunked"):
+                calls = []
+
+                def serve(request: httpx.Request) -> httpx.Response:
+                    """返回异常回执，即使客户端默认跟随重定向也不得访问第二个地址。"""
+                    calls.append(request)
+                    if failure == "redirect":
+                        return httpx.Response(302, headers={"Location": "https://example.invalid/file"})
+                    if failure == "timeout":
+                        raise httpx.ReadTimeout(url)
+                    if failure == "partial":
+                        return httpx.Response(200, headers={"Content-Length": "4"}, content=b"abc")
+                    if failure == "oversize":
+                        return httpx.Response(200, headers={"Content-Length": "5"}, content=b"abcd")
+                    return httpx.Response(200, content=chunks())
+
+                path = Path("asset")
+                async with httpx.AsyncClient(transport=httpx.MockTransport(serve), follow_redirects=True) as client:
+                    with self.subTest(failure=failure), self.assertRaises(ValueError) as error:
+                        await download(client, url, path)
+                    self.assertNotIn("private", str(error.exception))
+                    self.assertEqual(len(calls), 1)
+                    self.assertFalse(path.exists())
 
 
 class GenerationTests(unittest.TestCase):
