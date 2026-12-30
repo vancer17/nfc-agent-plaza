@@ -7,6 +7,7 @@ import { ArrowLeft, ArrowUp, GitBranch, LoaderCircle, MessagesSquare, PanelsTopL
 import { useUnsavedGuard } from "@/components/merchant-shell/use-unsaved-guard";
 import { factoryPromptLimit, suggestions, type FactoryApp, type FactoryOperation } from "@/domain/app-factory/model";
 import { submitPrompt, type FactoryClient } from "./input";
+import { refreshAppLinks } from "./navigation";
 import { Records } from "./records";
 import { Release, type ReleasePage } from "./release";
 import s from "./workspace.module.css";
@@ -59,7 +60,7 @@ export function Studio({initial, live, api, open, library}: StudioProps): ReactE
         setApp(next);
         if (next.task) return;
         if ((action === "check" || action === "repair") && next.check) setPanel("checks");
-        else if (action === "publish" && next.active && !next.changed) setPanel("success");
+        else if (action === "publish" && next.active && !next.changed) { setPanel("success"); refreshAppLinks(); }
         else {
           setPanel(null);
           setSide("preview");
@@ -91,6 +92,7 @@ export function Studio({initial, live, api, open, library}: StudioProps): ReactE
       setApp(next);
       setPanel(null);
       setOffline(false);
+      if (action === "pause" || action === "rollback") refreshAppLinks();
       if (action === "pause") setPanel("paused");
       if (action === "rollback") setPanel("restored");
       if (action === "undo") setSide("preview");
@@ -135,7 +137,7 @@ export function Studio({initial, live, api, open, library}: StudioProps): ReactE
   return <>
     <header className={s.toolbar}>
       <div className={s.row}>
-        <button type="button" className={s.icon} aria-label={panel ? "返回工作区" : "返回我的应用"} disabled={locked}
+        <button type="button" className={s.icon} aria-label={panel ? "返回工作区" : "返回应用管理"} disabled={locked}
           onClick={panel ? back : exit}><ArrowLeft size={17} /></button>
         <strong className={s.title}>{spec?.title ?? "正式应用"}</strong>
         {!live && <span className={s.stamp + " " + s.neutral}>{app.active && app.changed ? "更新草稿" : "草稿"}</span>}
@@ -159,9 +161,9 @@ export function Studio({initial, live, api, open, library}: StudioProps): ReactE
           <h2>{jobs[task.action]}{task.error ? "未完成" : offline ? " · 等待重连" : "中"}</h2></div>
         <p role="status">{task.stage}</p>
         {task.error ? <p className={s.alert} role="alert">{task.error}</p>
-          : <p className={s.tip}>可以离开此页，稍后从「我的应用」查看进度。</p>}
+          : <p className={s.tip}>可以离开此页，稍后从「应用管理」查看进度。</p>}
         <div className={s.actions}>
-          <button className={s.out} type="button" disabled={locked} onClick={exit}>我的应用</button>
+          <button className={s.out} type="button" disabled={locked} onClick={exit}>应用管理</button>
           {(!task.error || task.action !== "create") && <button className={s.out} type="button" disabled={locked}
             onClick={/** 停止后以服务端返回的草稿状态为准。 */ (): void => { void run("stop"); }}>
             <Square size={14} />{task.error ? "返回草稿" : "停止"}</button>}
@@ -172,8 +174,8 @@ export function Studio({initial, live, api, open, library}: StudioProps): ReactE
       </div></section>
     </div> : panel && <Release app={app} page={panel} select={setPanel} back={back} library={exit}
       openLive={switchMode} run={run} busy={locked} check={check} />}
-    {!spec ? <div className={s.inner}><p role="alert" className={s.tip}>正式入口尚未启用或已停用。请在我的应用查看当前版本。</p>
-      <div className={s.actions}><button className={s.primary} onClick={exit}>我的应用</button></div></div>
+    {!spec ? <div className={s.inner}><p role="alert" className={s.tip}>正式入口尚未启用或已停用。请在应用管理查看当前版本。</p>
+      <div className={s.actions}><button className={s.primary} onClick={exit}>应用管理</button></div></div>
       : <>
         {!live && visible && <div className={s.compact}><div className={s.toggle}>
           <button type="button" aria-pressed={side === "chat"}
@@ -184,7 +186,7 @@ export function Studio({initial, live, api, open, library}: StudioProps): ReactE
         <div className={live ? s.scroll : s.studio} hidden={!visible} data-side={side}>
           {!live && <aside className={s.chat} aria-label="搭建对话">
             <div className={s.spread}><h3>搭建对话</h3>
-              <button className={s.link} type="button" disabled={blocked} onClick={exit}>我的应用</button></div>
+              <button className={s.link} type="button" disabled={blocked} onClick={exit}>应用管理</button></div>
             <div className={s.messages} ref={messages}>
               {app.history.map(/** 只展示服务端已记账的需求和回执。 */ (line, index): ReactElement =>
                 line.role === "user" ? <div className={s.bubble} key={index}>{line.text}</div>

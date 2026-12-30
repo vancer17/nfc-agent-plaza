@@ -5,7 +5,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { FactoryWorkspace } from "@/components/app-factory/workspace";
 import { MerchantPageHeader } from "@/components/merchant-dashboard/page-header";
-import { factoryConfigured } from "@/config/factory-baserow";
+import { factoryVisible } from "@/config/factory-sql";
 import { factoryPath } from "@/domain/agent-catalog";
 import { resolveShopScope } from "@/domain/shop-scope";
 import { requireWorkspace } from "@/server/auth/page";
@@ -21,14 +21,14 @@ export default async function FactoryPage({ searchParams }: {
   const query = await searchParams;
   const request = await headers();
   const { owner } = requireWorkspace(request, factoryPath, query);
-  if (!factoryConfigured()) notFound();
+  if (!factoryVisible()) notFound();
   const shops = listOwnedShops(owner).map(/** 排除门店私有配置及顾客资料。 */ ({ merchant }) =>
     ({ id: merchant.id, name: merchant.name }));
   const scope = resolveShopScope(query, shops, request);
   if (scope.type === "invalid") notFound();
   if (scope.type === "none") return <div className="b-workspace-page">
     <MerchantPageHeader title="AI 应用工厂" />
-    <p>登记第一家门店后，就能用单据和表格搭建应用。</p>
+    <p>登记第一家门店后，就能描述需求或添加附件来搭建应用。</p>
     <Link className="b-button-primary" href="/merchant/stores">前往门店管理</Link>
   </div>;
   const selected = scope.type === "single" ? shops.find(/** 已在归属清单核验。 */ shop => shop.id === scope.shopId) : null;
