@@ -120,7 +120,8 @@ const progress = new Map<string, string>([
 ]);
 
 /** 停止、超时或退出时结束整组渲染子进程。禁止把模型请求、素材或上游日志透传给浏览器。 */
-export async function runEngine(runtime: Runtime, request: Creation, signal: AbortSignal, report: (message: string) => void): Promise<void> {
+export async function runEngine(runtime: Runtime, request: Creation, signal: AbortSignal,
+  report: (message: string) => void, onProviderTask?: () => void): Promise<void> {
   await writeFile(join(request.outputDir, "request.json"), JSON.stringify(request), { mode: 0o600 });
   const args = await isolate(runtime, request);
   signal.throwIfAborted();
@@ -133,7 +134,10 @@ export async function runEngine(runtime: Runtime, request: Creation, signal: Abo
       const lines = (pending + chunk).split("\n");
       pending = (lines.pop() ?? "").slice(0, 128);
       for (const line of lines) {
-        const label = progress.get(line.trim());
+        const node = line.trim();
+        // 先保存任务号，再更新可见进度，用户此时停止也能直接查询原任务。
+        if (node === "provider_task" && request.generateOnly) onProviderTask?.();
+        const label = progress.get(node);
         if (label) report(label);
       }
     });

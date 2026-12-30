@@ -190,9 +190,9 @@ class GenerationTests(unittest.TestCase):
             folder = Path.cwd()
             first, recovered = folder / "first", folder / "recovered"
             video = sample_video()
-            source = {"id": "a", "name": "a", "path": str(folder / "sample.mp4")}
-            approved = {**quote(MediaRequest(kind="transition", prompt="柔和过渡", before="a", after="a")),
-                        "assetId": "g-" + str(uuid4())}
+            source = {"id": "a", "name": "上一版生成的镜头.mp4", "path": str(folder / "sample.mp4")}
+            request = MediaRequest(kind="transition", prompt="柔和过渡", before="a", after="a")
+            approved = {**quote(request, {"a": source["name"]}), "assetId": "g-" + str(uuid4())}
             job = {"generateOnly": True, "approved": approved, "assets": [source]}
             calls: list[str] = []
             notices = StringIO()
@@ -219,9 +219,11 @@ class GenerationTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     run_stage(first, job)
                 self.assertFalse((first / "result.json").exists())
-                with patch("generation.generation_payload") as payload:
-                    run_stage(recovered, {**job, "providerTaskId": "paid-1"})
+                # 用户切回了无原片的旧稿。查询原任务不依赖素材名、原文件或最新价格。
+                with patch("generation.generation_payload") as payload, patch("generation.quote") as price:
+                    run_stage(recovered, {**job, "assets": [], "providerTaskId": "paid-1"})
                     payload.assert_not_called()
+                    price.assert_not_called()
                 create.assert_not_called()
             self.assertEqual(calls, ["POST", "GET", "GET", "GET"])
             receipt = json.loads((recovered / "result.json").read_text())
@@ -253,10 +255,11 @@ class GenerationTests(unittest.TestCase):
             from generation import MediaRequest, quote
 
             with patch("generation.request_once") as post, patch("generation.video_result") as poll:
-                for i, (kind, task) in enumerate([("transition", "../abc"), ("transition", ""), ("voice", "valid-id")]):
+                invalid = [("transition", "../abc"), ("transition", ""), ("transition", None), ("voice", "valid-id")]
+                for i, (kind, task) in enumerate(invalid):
                     request = MediaRequest(kind=kind, prompt="文案", before="a", after="a")
                     approved = {**quote(request), "assetId": "g-" + str(uuid4())}
-                    with self.assertRaises(ValueError):
+                    with self.assertRaisesRegex(ValueError, "生成任务标识异常|仅过渡镜头"):
                         run_stage(Path.cwd() / str(i), {"generateOnly": True, "providerTaskId": task,
                                                         "assets": [], "approved": approved})
                 with self.assertRaises(ValueError):

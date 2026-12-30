@@ -146,8 +146,9 @@ function update(db: DatabaseSync, scope: Scope, action: StudioAction, sources: S
     return session.id;
   }
   if (action.baseVersion !== session.base) throw new RequestError(409, "创作基础版已在其他页面更改，请刷新后再发。");
+  const receipt = action.resumeAssetId && generationReceipt(db,session.id,action.resumeAssetId);
   if (action.resumeAssetId) {
-    const entry = generationReceipt(db,session.id,action.resumeAssetId);
+    const entry = receipt;
     if (!entry || (!entry.asset && !entry.providerTask)) throw new RequestError(404,"本作品没有可恢复的素材。");
     if (action.speech || action.sound || action.publish || action.readOnly ||
       !!action.onlySelected !== !!entry.original.onlySelected ||
@@ -195,8 +196,13 @@ function update(db: DatabaseSync, scope: Scope, action: StudioAction, sources: S
       throw new RequestError(422, "找不到所选片段。");
   }
   requireCapacity(db, scope.owner);
-  if (Number(db.prepare("SELECT count(*) AS n FROM c1_turns WHERE session=?").get(session.id)?.n) >= 200)
-    throw new RequestError(409, "当前作品记录较多，请新建创作。");
+  if (Number(db.prepare("SELECT count(*) AS n FROM c1_turns WHERE session=?").get(session.id)?.n) >= 200) {
+    // 达到普通创作上限后也能取回未交付的原任务。只允许原要求，成功后不能借同一回执继续新创作。
+    if (!receipt || (receipt.status !== "failed" && receipt.status !== "stopped") || receipt.original.prompt !== action.prompt ||
+      db.prepare("SELECT 1 FROM c1_turns WHERE session=? AND input->>'$.resumeAssetId'=? AND status='completed'")
+        .get(session.id,action.resumeAssetId!))
+      throw new RequestError(409, "当前作品记录较多，请新建创作。");
+  }
   selectMaterials(db, scope, action, sources);
   db.prepare("INSERT INTO c1_turns(id,session,owner,request,input,created,status) VALUES(?,?,?,?,?,?,'queued')")
     .run(randomUUID(), session.id, scope.owner, action.requestId, JSON.stringify(action), now);
@@ -231,7 +237,9 @@ function details(db: DatabaseSync, scope: Scope): StudioSession {
         recovery = {id, asset: entry.asset && {...entry.asset,url}};
       }
     }
-    turns.push({ recovery, publication:extras.publication, speech:input.speech?.action, publish:input.publish, requestId: row.request, prompt: input.prompt, reply: row.reply, createdAt: row.created,
+    const reply = recovery ? (recovery.asset ? "素材已保存，成片未完成。可直接使用这份素材重试剪辑。"
+      : "已记录原视频任务，可以继续查询，无需重新生成。") : row.reply;
+    turns.push({ recovery, publication:extras.publication, speech:input.speech?.action, publish:input.publish, requestId: row.request, prompt: input.prompt, reply, createdAt: row.created,
       status: quote ? "confirming" : row.status, quote, version: row.version, baseVersion: input.baseVersion,
       onlySelected: input.onlySelected, transcriptVersion:input.transcriptVersion, reference: input.reference, assetIds: input.assetIds, previewVersion: input.previewVersion, readOnly: input.readOnly });
     const result = renderInfo(row);
