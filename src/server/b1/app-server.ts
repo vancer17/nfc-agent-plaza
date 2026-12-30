@@ -64,7 +64,7 @@ const continuation = z.discriminatedUnion("type", [
   }),
   z.strictObject({
     type: z.literal("function_call_output"), id: z.string().optional(), call_id: z.string().min(1),
-    output: z.union([z.string(), z.array(text)]),
+    output: z.union([z.string(), z.array(z.union([text, image]))]),
   }),
   z.strictObject({
     type: z.literal("reasoning"), id: z.string().optional(), encrypted_content: z.string().nullish(),
@@ -90,6 +90,36 @@ const nativeRequest = requestSchema.extend({
   tools: z.array(z.object({ type: z.string(), name: z.string().optional() })),
 });
 
+type Views = NonNullable<Extract<RunReport, { kind: "sending" }>["views"]>;
+
+/** 只允许受信沙箱工具的图像回执，按真实编码字节数登记。授权和原件版本由 Web 在出站前再次验证。 */
+function toolViews(input: z.infer<typeof nativeRequest>["input"], options: AppServerTurn): { views?: Views; bytes: number } {
+  const calls = new Set<string>(), views: Views = [];
+  let bytes = 0;
+  for (const item of input) {
+    if (item.type === "function_call" && item.name === "analyze_files") calls.add(item.call_id);
+    if (item.type !== "function_call_output" || typeof item.output === "string") continue;
+    let size = 0;
+    for (const block of item.output) {
+      if (block.type !== "input_image") continue;
+      if (!calls.has(item.call_id) || !/^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(block.image_url)) {
+        throw new ImageInputError();
+      }
+      size += Buffer.byteLength(block.image_url);
+    }
+    if (size) {
+      views.push({ callId: item.call_id, bytes: size });
+      calls.delete(item.call_id);
+      bytes += size;
+    }
+  }
+  if (views.length && !options.tools.some(
+    /** 禁止不具备通用计算权限的其他应用、跨店范围或已停用的调用携带图像。 */
+    (tool: AppServerTurn["tools"][number]): boolean => tool.name === "analyze_files",
+  )) throw new ImageInputError();
+  return { views: views.length ? views : undefined, bytes };
+}
+
 /** 仅将本轮许可且已注册的业务工具暴露给模型。原生压缩没有工具，沿用空目录。 */
 function nativeBody(raw: unknown, options: AppServerTurn): ReturnType<typeof providerBody> {
   const packet = nativeRequest.safeParse(raw);
@@ -105,14 +135,15 @@ function nativeBody(raw: unknown, options: AppServerTurn): ReturnType<typeof pro
   }
   const body = JSON.stringify({ ...packet.data, tools, max_output_tokens: executionLimits.maxOutputTokens });
   const bodyBytes = Buffer.byteLength(body);
-  if (bodyBytes > executionLimits.requestBytes) throw new ProviderError("payload_too_large");
-  return { body, bodyBytes, imageBytes: 0, completed: new Map<string, string>() };
+  const { views, bytes } = toolViews(packet.data.input, options);
+  if (bytes > executionLimits.imageBytes || bodyBytes - bytes > executionLimits.requestBytes) throw new ProviderError("payload_too_large");
+  return { body, bodyBytes, imageBytes: bytes, views, completed: new Map<string, string>() };
 }
 
 /** 逐包核对受信的图文清单及续答工具，剔除本地元数据后按实际序列化结果计量。 */
 export function providerBody(
   raw: unknown, options: AppServerTurn, previous?: ReadonlyMap<string, string>,
-): { body: string; imageBytes: number; bodyBytes: number; completed: ReadonlyMap<string, string> } {
+): { body: string; imageBytes: number; bodyBytes: number; views?: Views; completed: ReadonlyMap<string, string> } {
   if (options.native) return nativeBody(raw, options);
   const parsed = requestSchema.safeParse(raw);
   const expected = options.images ?? [];
@@ -146,6 +177,8 @@ export function providerBody(
     }
     imageBytes += Buffer.byteLength(block.image_url);
   }
+  const { views, bytes } = toolViews(history, options);
+  imageBytes += bytes;
   const pending = new Map<string, { name: string; arguments: string }>(), completed = new Map<string, string>();
   for (const entry of history) {
     if (entry.type === "function_call") {
@@ -176,7 +209,7 @@ export function providerBody(
   const bodyBytes = Buffer.byteLength(body);
   if (imageBytes > executionLimits.imageBytes) throw new ImageInputError();
   if (bodyBytes - imageBytes > executionLimits.requestBytes) throw new ProviderError("payload_too_large");
-  return { body, bodyBytes, imageBytes, completed };
+  return { body, bodyBytes, imageBytes, views, completed };
 }
 
 /** 按启动前核准的最大包长限制沙箱入站读取量，无图时沿用文本上限。 */
@@ -329,6 +362,10 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
   let budget = executionLimits.requestBytes;
   for (const url of options.images ?? []) budget += Buffer.byteLength(url);
   if (budget > executionLimits.requestBytes + executionLimits.imageBytes) throw new ImageInputError();
+  if (options.tools.some(
+    /** 本地计算可返回额外图块，正文和全部图像仍在逐包解析后分别计量。 */
+    (tool: AppServerTurn["tools"][number]): boolean => tool.name === "analyze_files",
+  )) budget = executionLimits.requestBytes + executionLimits.imageBytes;
   // 地址与可执行路径由 getB1WorkerConfig 验证，不使用沙箱请求指定的主机和端口。
   const target = options.baseUrl + "/responses";
   const binary = await realpath(options.binary);
@@ -345,7 +382,7 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
   /** 只转发到执行进程指定的 Responses 地址，禁止沿用沙箱请求头、跨站重定向或后台重试。 */
   async function forward(request: IncomingMessage, response: ServerResponse, sequence: number): Promise<void> {
     const raw = await readPacket(request, budget);
-    const { body, bodyBytes, imageBytes, completed } = providerBody(raw, options, previous);
+    const { body, bodyBytes, imageBytes, views, completed } = providerBody(raw, options, previous);
     await ready.promise;
     signal.throwIfAborted();
     if (response.destroyed) return;
@@ -354,7 +391,7 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
       /** 沙箱主动断开时立即取消尚未结束的上游调用。 */
       (): void => disconnected.abort(),
     );
-    await options.beforeSend({ sequence, bodyBytes, imageBytes });
+    await options.beforeSend({ sequence, bodyBytes, imageBytes, views });
     // 持久线程可能一次生成完整计算程序，仍在 120 秒进度保护前收回。临时调用沿用原有时限。
     const timeout = AbortSignal.timeout(options.native ? 105000 : executionLimits.upstreamMs);
     const upstreamSignal = AbortSignal.any([disconnected.signal, signal, timeout]);

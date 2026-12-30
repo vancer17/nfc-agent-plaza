@@ -24,7 +24,7 @@ const factors = [
 /** 自定义关键词必须来自本轮明确的公开查询，不能任意拼接文件正文、数字或 URL。 */
 export const publicSearchSchema = z.strictObject({
   topic: z.string().trim().min(2).max(28).describe("公开主题。主动排查可选" + factors.join("、")
-    + "。其他行业、政策、活动或产品等公开关键词必须逐字摘自店主本条明确要求查询的原话。"),
+    + "。其他公开主题只接受店主本轮明确指定的完整联网检索词，如“请联网搜索「3C产品补贴政策」”中的“3C产品补贴政策”。不能截取姓名或私有数据。"),
   city: z.string().trim().min(2).max(30).optional().describe("可选行政区划名称，如杭州市。仅用于地方性问题。"),
   district: z.string().trim().min(2).max(30).optional().describe("可选区县，只能使用标准区县名，不传详细地址。"),
   date: z.iso.date().optional().describe("需要核实的北京时间日期，格式 YYYY-MM-DD。"),
@@ -41,7 +41,7 @@ export type PublicTool =
   | { kind: "public_search"; input: z.infer<typeof publicSearchSchema> }
   | { kind: "public_page"; input: z.infer<typeof publicPageSchema> };
 
-/** 供工作台展示的检索条目，实际序号与供应商引用保持一致。 */
+/** 过滤后的公开来源统一编号，界面、模型及原文核查使用同一份清单。 */
 type Links = NonNullable<ChatSource["publicLinks"]>;
 
 /** 缺少平台配置时不注册工具，也不能从旧线程继续调用。 */
@@ -54,14 +54,11 @@ export function publicSearchEnabled(): boolean {
 export function publicQuery(input: z.infer<typeof publicSearchSchema>, message: string): string {
   const { topic, date, city = "", district = "" } = input;
   if (!factors.includes(topic)) {
-    const explicit = /搜|查|联网|上网|网上|公开资料|找[一下找]|了解|调研|核实|核对/u;
-    const privateTerm = /会员|客户|顾客|姓名|电话|手机号|住址|密码|密钥|订单|流水|收入|营收|金额|账号|身份证|门牌|楼栋|本店|我店|联系人|token|secret|password/iu;
-    const permitted = message.split(/[，。；？！,;?!\n]/u).some(
-      /** 搜索意图与关键词必须在同一分句，单独摘取姓名或金额也不能绕过检查。 */
-      (clause: string): boolean => clause.includes(topic) && explicit.test(clause) && !privateTerm.test(clause),
-    );
-    if (!permitted || message.trim() === topic || !/^[\p{Script=Han}a-zA-Z ]+$/u.test(topic)) {
-      throw new ShopError(422, "请仅检索通用公开因素或店主本条明确要求查找的公开关键词，勿转发私有信息。");
+    // 仅认完整的显式联网请求。不能从普通店内查询、否定句、资料或长句中截取任意子串。
+    const explicit = /^(?:请|麻烦)?(?:帮我)?(?:在网上|上网|联网|网上|公开)(?:搜索|检索|查询|查找|搜|查)(?:一下|下|一搜|一查)?[ ：:]*[「“"]?([\p{Script=Han}a-zA-Z0-9 ]{2,28})[」”"]?[。？！?!]?$/u;
+    const privateTerm = /会员|客户|顾客|姓名|电话|手机号|住址|密码|密钥|订单|流水|收入|营收|金额|账号|身份证|门牌|楼栋|本店|我店|联系人|消费记录|名单|地址|明细|验证码|token|secret|password|\d{3}|[a-z\d]{16}/iu;
+    if (explicit.exec(message.trim())?.[1].trim() !== topic || privateTerm.test(topic)) {
+      throw new ShopError(422, "仅可检索通用公开因素或店主明确指定的完整联网关键词。请勿转发私有信息。");
     }
   }
   const area = resolveMapArea({ province: "", city, district });
@@ -73,21 +70,20 @@ export function publicQuery(input: z.infer<typeof publicSearchSchema>, message: 
 const responseSchema = z.object({
   output: z.object({
     search_info: z.object({ search_results: z.array(z.object({
-      index: z.int().positive(), title: z.string(), url: z.string(),
+      title: z.string(), url: z.string(),
     })) }),
-    choices: z.array(z.object({ message: z.object({ content: z.string() }) })),
   }),
 });
 
 /** 只发送服务端生成的公开检索词。禁止密钥随重定向外发，并限制本轮外部响应总量。 */
-async function search(query: string, parent: AbortSignal): Promise<{ links: Links; unverifiedSummary: string }> {
+async function search(query: string, parent: AbortSignal): Promise<{ links: Links }> {
   const url = "https://dashscope.aliyuncs.com/api/v1/services/aigc/text-generation/generation";
   const body = JSON.stringify({
     model: "qwen-plus",
-    input: { messages: [{ role: "user", content: "搜索 " + query + "。优先主管部门、主办方或官方原文，简述日期、区域和事实，附来源序号，不推测。" }] },
+    input: { messages: [{ role: "user", content: "搜索 " + query + "。优先主管部门、主办方或官方原文。" }] },
     parameters: {
-      result_format: "message", enable_search: true, enable_thinking: false, max_tokens: 500,
-      search_options: { forced_search: true, enable_source: true, enable_citation: true },
+      result_format: "message", enable_search: true, enable_thinking: false, max_tokens: 100,
+      search_options: { forced_search: true, enable_source: true },
     },
   });
   const limit = 128 * 1024;
@@ -104,16 +100,17 @@ async function search(query: string, parent: AbortSignal): Promise<{ links: Link
   const { output } = responseSchema.parse(JSON.parse(bytes.toString("utf8")));
   const links: Links = [];
   const used = new Set<string>();
-  for (const { index, title, url: raw } of output.search_info.search_results) {
+  for (const { title, url: raw } of output.search_info.search_results) {
     // 百炼的部分来源标记为 HTTP。只尝试同一域名的默认 HTTPS 服务，不降级。
     const link = pageUrl(raw.replace(/^http:\/\//iu, "https://"));
     if (!link || !title.trim() || used.has(link.href)) continue;
-    links.push({ index, url: link.href, title: title.trim().slice(0, 120) });
+    links.push({ index: links.length + 1, url: link.href, title: title.trim().slice(0, 120) });
     used.add(link.href);
     if (links.length === 8) break;
   }
   if (!links.length) throw new Error("没有可回查来源");
-  return { links, unverifiedSummary: output.choices[0]?.message.content.slice(0, 1400) ?? "" };
+  // 供应商生成的摘要可能引用已过滤或截断的来源，只交付可回查的结构化清单。
+  return { links };
 }
 
 /** 即使用户或外部正文提供了形似回执的编号，也不能跨轮次、跨工具指定网页。 */
@@ -130,7 +127,7 @@ function lookupLink(run: Run, input: z.infer<typeof publicPageSchema>): Links[nu
   );
 }
 
-/** 搜索失败不终止店内分析。网页或外部生成摘要只能作为不可信资料，不能发起搜索、授权或修改操作。 */
+/** 搜索失败不终止店内分析。网页或检索标题只能作为不可信资料，不能发起搜索、授权或修改操作。 */
 export async function runPublicTool(run: Run, tool: PublicTool, signal: AbortSignal): Promise<Material & { publicLinks: Links }> {
   const context = contextSchema.parse(JSON.parse(run.input));
   if (!publicSearchEnabled() || context.evidenceScope !== "store") throw new ShopError(403, "本轮未开放公开资料检索。");
@@ -141,7 +138,7 @@ export async function runPublicTool(run: Run, tool: PublicTool, signal: AbortSig
     if (tool.kind === "public_search") {
       const query = publicQuery(tool.input, context.message);
       const data = await search(query, signal);
-      limitations.push("搜索摘要未经原文核实。重要信息请回查来源，标明适用日期和不确定性。");
+      limitations.push("检索清单仅供选取来源，不能直接引用。请用 read_public_page 读取原文并引用该页的 resultId。访问日期不代表事件日期。");
       return { files: [], publicLinks: data.links, result: {
         data, summary: query + " · " + accessDay + " 检索到 " + data.links.length + " 条来源",
         coverage: { accessedAt, query }, status: "partial", limitations, truncated: false,

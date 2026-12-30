@@ -28,6 +28,7 @@ import {
 } from "@/domain/b1/execution";
 import { createShop, withShopDb } from "@/server/shops/store";
 import * as shopHttp from "@/server/shops/http";
+import * as conversion from "./document-conversion";
 import { shareWorkspaceItem, getWorkspaceAttachments, getWorkspaceItem, insertWorkspaceNote, workspaceSchema, saveWorkspaceUpload } from "./workspace-store";
 import { deleteHistory, historyDetail } from "./history";
 import { seedLegacyWaiting } from "./legacy-waiting.fixture";
@@ -519,6 +520,15 @@ it("跨店只读经营查询固定本轮快照，门店增减后目录、调用�
     expect(job.instructions).not.toContain(question.message);
     expect(JSON.parse(job.prompt)).toMatchObject({ 问题: question.message, 已跳过: false, 统计截止: "2026-05-20T12:00:00.000+08:00" });
     await report(job, 1, started);
+    /** 跨店可以复算授权数字，不因此取得原件、转换或归档权限。 */
+    function compute(fileIds: string[]): Promise<Response> {
+      return analysis(new Request(base + "/api/internal/b1/analysis", {
+        method: "POST", headers: { Authorization: "Bearer " + token, [storeToolHeader]: job.access },
+        body: JSON.stringify({ callId: randomUUID(), fileIds, bytes: 15, digest: "b".repeat(64), action: { op: "start" } }),
+      }));
+    }
+    expect((await compute([])).status).toBe(204);
+    expect((await compute([randomUUID()])).status).toBe(403);
     const records = await tool(job.access, "get_business_records");
     for (const value of ["一店样本", "二店样本", "321", "234"]) expect(records).toContain(value);
     expect(records).not.toMatch(/外部店铺|912345/);
@@ -1856,15 +1866,71 @@ it("隔离计算的每次取件和输出都受本轮授权、调用标识与文�
     expect((await invoke(start)).status).toBe(204);
     expect((await invoke(start)).status).toBe(409);
     expect((await invoke(read, { fileIds: [randomUUID()] })).status).toBe(409);
+    expect((await invoke({ ...read, asPdf: true })).status).toBe(415);
     expect(await (await invoke(read)).text()).toBe(note.markdown);
     const finish = { op: "finish", result: { ok: true, output: "18" } };
     expect((await invoke(finish)).status).toBe(200);
     expect((await invoke(finish)).status).toBe(409);
+    const sending = { kind: "sending", images: [], imageBytes: 100, sequence: 1, bodyBytes: 200 } as const;
+    await report(job, 2, { ...sending, images: [], views: [{ callId: randomUUID(), bytes: 100 }] }, 409);
+    await report(job, 2, { ...sending, images: [], views: [{ callId: command.callId, bytes: 100 }] });
     command.callId = randomUUID();
     expect((await invoke(start)).status).toBe(204);
     seedNote({ ...note, revision: 2, markdown: "新版" });
     expect((await invoke(finish)).status).toBe(403);
     expect((await invoke(read)).status).toBe(403);
+  },
+);
+
+it("按需生成的 PDF 只交给仍持有原件权限的计算，转换中止后不交付迟到的副本",
+  /** 仅替换耗时的转换器。真实上传和授权请求验证序号、原件不变及转换期间可以停止会话。 */
+  async (): Promise<void> => {
+    const draftId = randomUUID();
+    const workbook = new ExcelJS.Workbook();
+    workbook.addWorksheet("零售库存").addRows([["编号", "库存"], ["001", 12]]);
+    const source = Buffer.from(await workbook.xlsx.writeBuffer());
+    const item = await saveWorkspaceUpload(owner, shop, { draftId },
+      new File([new Uint8Array(source)], "库存.xlsx"), "session", randomUUID());
+    const run = await accept({ message: "核对库存报表的版面", draftId, workspaceFileIds: [item.id] });
+    const job = await claim();
+    await report(job, 1, started);
+    const command = { callId: randomUUID(), fileIds: [item.id], bytes: 120, digest: "c".repeat(64) };
+    /** 只使用内部凭证和本轮单次计算编号，文件索引以绑定顺序为准。 */
+    function invoke(action: object): Promise<Response> {
+      return analysis(new Request(base + "/api/internal/b1/analysis", {
+        method: "POST", headers: { Authorization: "Bearer " + token, [storeToolHeader]: job.access },
+        body: JSON.stringify({ ...command, action }),
+      }));
+    }
+    const convert = vi.spyOn(conversion, "convertDocument");
+    const read = { op: "read", index: 0 }, render = { ...read, asPdf: true };
+    expect((await invoke(render)).status).toBe(409);
+    expect((await invoke({ op: "start" })).status).toBe(204);
+    expect((await invoke({ ...render, index: 1 })).status).toBe(403);
+    expect((await invoke({ ...render, path: "/tmp/file" })).status).toBe(422);
+    expect(convert).not.toHaveBeenCalled();
+    const copy = Buffer.from("%PDF-1.7\n示例");
+    convert.mockResolvedValueOnce(copy);
+    const rendered = await invoke(render);
+    expect(convert).toHaveBeenCalledWith({ asPdf: ".xlsx" }, source, expect.any(AbortSignal));
+    expect(rendered.headers.get("X-File-Extension")).toBe(".pdf");
+    expect(rendered.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(Buffer.from(await rendered.arrayBuffer()).equals(copy)).toBe(true);
+    const original = await invoke(read);
+    expect(original.headers.get("X-File-Extension")).toBe(".xlsx");
+    expect(Buffer.from(await original.arrayBuffer()).equals(source)).toBe(true);
+    const startedConversion = Promise.withResolvers<void>(), finished = Promise.withResolvers<Buffer>();
+    convert.mockImplementationOnce(
+      /** 等待真实停止请求完成后再允许转换返回。 */
+      (): Promise<Buffer> => { startedConversion.resolve(); return finished.promise; },
+    );
+    const delayed = invoke(render);
+    await startedConversion.promise;
+    expect((await DELETE(req("/", "DELETE"), params(run.runId))).status).toBe(200);
+    finished.resolve(copy);
+    expect((await delayed).status).toBe(403);
+    expect((await invoke(render)).status).toBe(403);
+    expect(convert).toHaveBeenCalledTimes(2);
   },
 );
 

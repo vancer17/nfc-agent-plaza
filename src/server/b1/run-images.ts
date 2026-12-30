@@ -196,6 +196,16 @@ export function recordPacket(db: DatabaseSync, run: Run, event: Extract<RunRepor
   if (event.kind === "sending") {
     const last = db.prepare("SELECT sequence,received FROM b1_run_packets WHERE run=? AND attempt=? ORDER BY sequence DESC LIMIT 1")
       .get(run.id, run.attempt);
+    // 续聊和压缩可带回当前原生线程的历史图块。只有本次或同一线程已成功提交的计算可供核对。
+    if (event.views?.length) {
+      const allowed = db.prepare(`SELECT 1 FROM b1_run_computations c JOIN b1_runs r ON r.id=c.run
+        WHERE r.session=? AND r.thread=? AND r.owner=? AND r.scope=? AND (r.id=? OR r.status='done')
+        AND c.attempt=r.attempt AND c.call_id=? AND c.operation='analyze_files' AND c.outcome='completed'`);
+      for (const view of event.views) {
+        if (!allowed.get(run.session, run.thread, run.owner, run.scope, run.id, view.callId)) throw invalid;
+        bytes += view.bytes;
+      }
+    }
     const overhead = event.bodyBytes - bytes;
     if (event.sequence !== Number(last?.sequence ?? 0) + 1 || (last && !last.received) || sent.length !== event.images.length ||
         bytes !== event.imageBytes || overhead <= 0 || overhead > executionLimits.requestBytes) throw invalid;

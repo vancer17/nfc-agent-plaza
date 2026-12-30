@@ -9,6 +9,8 @@ import { diagnosisWindows } from "@/domain/b1/evidence";
 import { workspaceFileLimit, workspaceKinds, isWorkspaceTable, type WorkspaceItem } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
 import { shopDataRoot, withShopDb } from "@/server/shops/store";
+import { activeMethods } from "./analysis-methods";
+import { publicSearchEnabled } from "./run-web";
 import { contextSchema } from "./chat-input";
 import { bindContextFile, finish, type Run } from "./chat-store";
 import { parseDatasets, queryDataset, type DatasetKind, type DatasetResult } from "./dataset";
@@ -66,16 +68,20 @@ export function nativeTarget(db: DatabaseSync, run: Run): Job["native"] {
   const input = contextSchema.parse(JSON.parse(run.input));
   if (input.replyTo || input.images || input.location || input.captureText) return;
   const key = randomUUID();
-  db.prepare("INSERT OR REPLACE INTO b1_native_states(run,storage) VALUES(?,?)").run(run.id, key);
+  // 持久线程只能沿用注册时的工具目录。部署时改变可用能力，应从新线程开始。
+  const methods = [];
+  if (!isGroupScope(run.scope)) for (const method of activeMethods()) methods.push(method.name);
+  const catalog = JSON.stringify([input.evidenceScope === "store" && !isGroupScope(run.scope) && publicSearchEnabled(), methods]);
+  db.prepare("INSERT OR REPLACE INTO b1_native_states(run,storage,catalog) VALUES(?,?,?)").run(run.id, key, catalog);
   // 派发前失租重领时，丢弃上次领取引入的依赖，保留本次明确选择的原件。
   if (run.attempt) db.prepare(`DELETE FROM b1_run_context_files WHERE run=? AND file NOT IN
     (SELECT value FROM json_each(?,'$.files'))`).run(run.id, run.input);
   const last = db.prepare(`SELECT r.thread,r.input,c.files,n.storage
     FROM b1_runs r JOIN b1_session_context c ON c.session=r.session AND c.run=r.id
-    JOIN b1_native_states n ON n.run=r.id
+    JOIN b1_native_states n ON n.run=r.id AND n.catalog=?
     WHERE r.owner=? AND r.scope=? AND r.session=? AND r.status='done'
       AND r.seq=(SELECT max(seq) FROM b1_runs WHERE session=? AND id<>?)`)
-    .get(run.owner, run.scope, run.session, run.session, run.id);
+    .get(catalog, run.owner, run.scope, run.session, run.session, run.id);
   if (!last || typeof last.thread !== "string") return { key };
   const prior = contextSchema.parse(JSON.parse(String(last.input)));
   if (prior.processorId !== input.processorId || prior.evidenceScope !== input.evidenceScope ||

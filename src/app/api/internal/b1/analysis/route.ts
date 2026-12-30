@@ -21,7 +21,7 @@ export function POST(request: Request): Promise<Response> {
       let body: unknown;
       try { body = JSON.parse(bytes.toString("utf8")); }
       catch { throw new ShopError(400, "计算请求格式无效。"); }
-      return runAnalysis(token, analysisCommand.parse(body));
+      return runAnalysis(token, analysisCommand.parse(body), request.signal);
     },
   );
 }

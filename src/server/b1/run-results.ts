@@ -62,11 +62,12 @@ export function checkReceipt(
 export function citeSources(db: DatabaseSync, run: Run, ids: readonly string[]): string {
   const confirmed = new Set<string>();
   const invalid = new ShopError(403, "只能引用本轮已经读取的资料或可用的计算结果。");
-  const result = db.prepare("SELECT receipt FROM b1_run_results WHERE run=? AND id=?");
+  const result = db.prepare("SELECT operation,receipt FROM b1_run_results WHERE run=? AND id=?");
   const read = db.prepare("SELECT 1 FROM b1_workspace_turn_refs WHERE sessionId=? AND turnId=? AND item=?");
   for (const id of new Set(ids)) {
     const row = result.get(run.id, id);
     if (row) {
+      if (row.operation === "public_search") throw new ShopError(422, "检索清单仅供查找来源，请引用本轮已读取网页的 resultId。");
       const checked = checkReceipt(db, run, String(row.receipt));
       if (checked.resultId !== id || checked.status === "unavailable") throw invalid;
       for (const file of checked.ids) confirmed.add(file);
@@ -147,7 +148,7 @@ export function saveResult(
   const text = JSON.stringify({ ...result, sourceRefs, resultId });
   if (resultId) {
     // 商业地点的评分、人均与营业时间只允许当轮查阅。持久化结果与历史共用同一份受限投影。
-    // 网页和搜索摘要仅作核实线索，业务存档保留访问日期和来源，不把外部正文写入报表。
+    // 网页和检索清单仅作核实线索，业务存档保留访问日期和来源，不把外部正文写入报表。
     const archived = material.publicLinks
       ? JSON.stringify({ ...result, data: { links: material.publicLinks }, sourceRefs, resultId })
       : evidence?.kind === "map" && evidence.details

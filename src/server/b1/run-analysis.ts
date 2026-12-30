@@ -5,7 +5,8 @@ import { executionLimits } from "@/domain/b1/execution";
 import { workspaceFileLimit, workspaceMimes } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
 import { prepareExports, storeExports } from "./analysis-export";
-import { bindContextFile, digest, publish, writeChat } from "./chat-store";
+import { bindContextFile, digest, publish, writeChat, type Run } from "./chat-store";
+import { convertDocument } from "./document-conversion";
 import { isGroupScope } from "./group-scope";
 import { checkContextFiles, readFileMeta } from "./run-materials";
 import { finishComputation, reserveComputation } from "./run-resources";
@@ -13,23 +14,44 @@ import { saveResult } from "./run-results";
 import { authorizedRun } from "./run-snapshot";
 import { workspaceBytesIn } from "./workspace-store";
 
-/** 锁内只核验当前授权并读写业务记录。耗时计算由执行服务在独立命名空间内完成。 */
-export async function runAnalysis(token: string, command: AnalysisCommand): Promise<Response> {
+/** 已验权的临时输入。转换后只返回只读副本，不登记为新版本。 */
+interface RenderSource { data: Buffer; extension: string }
+
+/** 内部下载只使用系统分配的扩展名，禁止代理缓存任何商户原件或派生副本。 */
+function download(data: Buffer, extension: string): Response {
+  return new Response(new Uint8Array(data), { headers: { "Cache-Control": "no-store",
+    "Content-Type": "application/octet-stream", "X-File-Extension": extension } });
+}
+
+/** 锁内只核验当前授权并读写业务记录。原件转换在事务结束后运行，交付前复查授权和调用状态。 */
+export async function runAnalysis(
+  token: string, command: AnalysisCommand, signal: AbortSignal = AbortSignal.timeout(15000),
+): Promise<Response> {
+  signal.throwIfAborted();
   const { action, callId, fileIds, bytes } = command;
   if (bytes > executionLimits.toolInputBytes) throw new ShopError(413, "计算程序过长，请分段核对。");
   const products = action.op === "finish" && action.result.ok && action.result.artifact
     ? await prepareExports(action.result.artifact) : [];
+  /** 取件、转换后交付和提交共用授权校验。撤权导致的终态必须随事务提交。 */
+  function current(db: DatabaseSync): { run: Run; hash: string } | ShopError {
+    const run = authorizedRun(db, token);
+    if (isGroupScope(run.scope) && (fileIds.length || action.op === "read" || products.length)) {
+      throw new ShopError(403, "跨店只允许核算已取得的数据。");
+    }
+    if (!checkContextFiles(db, run)) return new ShopError(403, "资料授权已失效。");
+    const hash = digest(JSON.stringify(["analyze_files", run.attempt, fileIds, command.digest, bytes]));
+    const pending = db.prepare("SELECT digest,result FROM b1_run_tools WHERE run=? AND call_id=?").get(run.id, callId);
+    if (action.op === "start" ? pending : pending?.digest !== hash || pending.result !== null) {
+      throw new ShopError(409, "本次计算标识无效或已使用。");
+    }
+    return { run, hash };
+  }
   const result = writeChat(
-    /** 取件与提交均复查本轮、精确文件版本和输入摘要，禁止串用调用编号。 */
-    (db: DatabaseSync): Response | ShopError => {
-      const run = authorizedRun(db, token);
-      if (isGroupScope(run.scope)) throw new ShopError(403, "本次计算只支持单店会话。");
-      if (!checkContextFiles(db, run)) return new ShopError(403, "资料授权已失效。");
-      const hash = digest(JSON.stringify(["analyze_files", run.attempt, fileIds, command.digest, bytes]));
-      const pending = db.prepare("SELECT digest,result FROM b1_run_tools WHERE run=? AND call_id=?").get(run.id, callId);
-      if (action.op === "start" ? pending : pending?.digest !== hash || pending.result !== null) {
-        throw new ShopError(409, "本次计算标识无效或已使用。");
-      }
+    /** 核对输入顺序和确切版本，按需只取出一份原件。 */
+    (db: DatabaseSync): Response | ShopError | RenderSource => {
+      const state = current(db);
+      if (state instanceof ShopError) return state;
+      const { run, hash } = state;
       const files = [];
       for (const id of fileIds) {
         const item = readFileMeta(db, run, id);
@@ -54,8 +76,7 @@ export async function runAnalysis(token: string, command: AnalysisCommand): Prom
         const file = files[action.index];
         if (!file) throw new ShopError(403, "文件不属于本次计算。");
         const data = workspaceBytesIn(db, run.owner, run.scope, { sessionId: run.session }, file.fileId);
-        return new Response(new Uint8Array(data), { headers: { "Cache-Control": "no-store",
-          "Content-Type": "application/octet-stream", "X-File-Extension": file.extension } });
+        return action.asPdf ? { data, extension: file.extension } : download(data, file.extension);
       }
       const { ok, output } = action.result;
       const artifacts = products.length ? storeExports(db, run, products) : undefined;
@@ -76,5 +97,10 @@ export async function runAnalysis(token: string, command: AnalysisCommand): Prom
     },
   );
   if (result instanceof ShopError) throw result;
-  return result;
+  if (result instanceof Response) return result;
+  const pdf = await convertDocument({ asPdf: result.extension }, result.data, signal);
+  signal.throwIfAborted();
+  const checked = writeChat(current);
+  if (checked instanceof ShopError) throw checked;
+  return download(pdf, ".pdf");
 }

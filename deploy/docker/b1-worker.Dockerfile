@@ -20,13 +20,16 @@ FROM node:24-bookworm-slim AS runtime
 RUN apt-get update \
     && apt-get install --no-install-recommends -y bubblewrap ca-certificates curl systemd tini tzdata \
     && apt-get install --no-install-recommends -y libseccomp2 python3-pandas python3-openpyxl python3-xlrd python3-docx \
-        python3-xlsxwriter python3-typing-extensions python3-pypdf2 python3-pil \
+        python3-xlsxwriter python3-typing-extensions python3-pypdf2 python3-pil fonts-wqy-zenhei \
     && rm -rf /var/lib/apt/lists/* \
     && test -x /usr/bin/systemd-socket-activate && test -x /usr/lib/systemd/systemd-socket-proxyd
 # bookworm 未提供 python-pptx 二进制包。只解开已固定摘要的纯 Python wheel，不执行安装脚本。
 ADD --checksum=sha256:d8f7bee1bd568a9b6e9dd9ee595c07bcd5421a559d8eb625235c981c80654141 https://files.pythonhosted.org/packages/39/d1/7f5efd277441dadded29413973b444b8e71d0e2af9433dc9ac3769608265/python_pptx-1.0.1-py3-none-any.whl /tmp/pptx.whl
-RUN python3 -m zipfile -e /tmp/pptx.whl /usr/lib/python3/dist-packages && rm /tmp/pptx.whl \
-    && python3 -c 'import pandas,openpyxl,xlrd,docx,pptx,PyPDF2,PIL,sqlite3'
+# 对应 Worker 的 Linux x86_64 架构，PDFium 在独立计算进程内按需渲染指定页。
+ADD --checksum=sha256:d0267f03985910f8e43e7b59047a8e89a26c64d842c7f30e3328f560edcb2f98 https://files.pythonhosted.org/packages/b9/53/cd274fdf1992f05bfd748f9b59748857367bb7782f4105ad18d867464b0d/pypdfium2-5.16.1-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl /tmp/pdf.whl
+RUN python3 -m zipfile -e /tmp/pdf.whl /usr/lib/python3/dist-packages && rm /tmp/pdf.whl \
+    && python3 -m zipfile -e /tmp/pptx.whl /usr/lib/python3/dist-packages && rm /tmp/pptx.whl \
+    && python3 -c 'import pandas,openpyxl,xlrd,docx,pptx,PyPDF2,PIL,sqlite3,pypdfium2'
 WORKDIR /app
 COPY scripts/b1-worker/analysis.py ./scripts/b1-worker/
 COPY src/domain/b1/analysis.ts src/domain/b1/workspace.ts ./src/domain/b1/

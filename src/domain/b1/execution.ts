@@ -87,6 +87,8 @@ export const reportSchema = z.discriminatedUnion("kind", [
     kind: z.literal("sending"), sequence: z.int().positive(), bodyBytes: z.int().positive(),
     imageBytes: z.int().nonnegative().max(executionLimits.imageBytes),
     images: z.array(imageRefSchema.extend({ digest: imageDigestSchema })),
+    /** 沙箱派生画面按已完成的计算调用核验，不混入经营者授权的照片清单。 */
+    views: z.array(z.strictObject({ callId: z.string().min(1).max(200), bytes: z.int().positive() })).max(128).optional(),
   }),
   /** 上游已返回成功的事件流响应头，不代表已经理解图像。 */
   z.strictObject({ kind: z.literal("received"), sequence: z.int().positive() }),

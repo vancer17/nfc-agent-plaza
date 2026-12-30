@@ -1,4 +1,6 @@
 """B1 隔离计算入口。外层 bubblewrap 只挂载运行库和编号原件，先收紧进程权限再读取模型程序。"""
+import base64
+import io
 import ctypes
 import errno
 import json
@@ -59,6 +61,53 @@ def export_rows(rows: list[list[object]]) -> None:
     print("\n\x1e" + json.dumps(rows, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
 
 
+view_count = 0
+
+
+def view_image(image: object) -> None:
+    """把本地图片或 PIL 画布转成限尺寸的原始像素，供当前模型查看。"""
+    global view_count
+    from PIL import Image, ImageOps
+    if view_count >= 2:
+        raise ValueError("一次最多查看两张图，请分次核对。")
+    if isinstance(image, (str, os.PathLike)):
+        with Image.open(image) as opened:
+            view_image(ImageOps.exif_transpose(opened))
+        return
+    if not isinstance(image, Image.Image):
+        raise TypeError("请传入 PIL.Image 对象或沙箱本地文件路径。")
+    picture = image.copy()
+    picture.thumbnail((1536, 1536), Image.Resampling.LANCZOS)
+    if "A" in picture.getbands() or "transparency" in picture.info:
+        rgba = picture.convert("RGBA")
+        picture = Image.new("RGB", rgba.size, "white")
+        picture.paste(rgba, mask=rgba.getchannel("A"))
+    raw = picture.convert("RGB").tobytes()
+    print(f"\n\x1d{picture.width},{picture.height}:" + base64.b64encode(raw).decode("ascii"))
+    view_count += 1
+
+
+def encode_pixels(width: int, height: int) -> None:
+    """新沙箱不执行模型程序，仅读原始像素。重新编码不携带文件元数据，含网址前缀不超过 1 MiB。"""
+    from PIL import Image
+    if not 0 < width <= 1536 or not 0 < height <= 1536:
+        raise ValueError("尺寸无效")
+    image = Image.frombytes("RGB", (width, height), sys.stdin.buffer.read(width * height * 3))
+    for quality in (90, 76, 60, 45):
+        with io.BytesIO() as output:
+            image.save(output, format="JPEG", quality=quality)
+            if output.tell() <= 780000:
+                print(base64.b64encode(output.getvalue()).decode("ascii"))
+                return
+        if quality == 60:
+            image.thumbnail((1024, 1024))
+    raise ValueError("图片超过单图限制")
+
+
 confine()
-files = inputs()
-exec(compile(sys.stdin.read(), "<analysis>", "exec"), {"files": files, "export_rows": export_rows, "__name__": "__main__"})
+if len(sys.argv) == 3:
+    encode_pixels(int(sys.argv[1]), int(sys.argv[2]))
+else:
+    exec(compile(sys.stdin.read(), "<analysis>", "exec"), {
+        "files": inputs(), "export_rows": export_rows, "view_image": view_image, "__name__": "__main__",
+    })

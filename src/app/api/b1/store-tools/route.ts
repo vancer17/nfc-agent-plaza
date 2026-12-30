@@ -129,7 +129,7 @@ export async function POST(request: Request): Promise<Response> {
   }
   if (scope.store && publicSearchEnabled()) {
     server.registerTool("search_public_web", {
-      description: "店主要求查公开资料或需核对外部影响时搜索。纯店内计算不联网。不要发送附件、姓名、私有数字或具体门址。返回摘要和来源，核对日期，区分相关和因果。失败时继续交付店内可证实部分。",
+      description: "店主要求查公开资料或需核对外部影响时搜索。纯店内计算不联网。不要发送附件、姓名、私有数字或具体门址。返回来源清单，引用前先用 read_public_page 核对原文和日期，区分相关和因果。失败时继续交付店内可证实部分。",
       inputSchema: publicSearchSchema, annotations: { readOnlyHint: true, openWorldHint: true },
     },
     /** 公开检索仅接收最少的独立条件。 */

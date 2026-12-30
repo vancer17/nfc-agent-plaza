@@ -3,21 +3,32 @@ import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { workspaceFileLimit } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
+import { validateWorkspaceFormat } from "./workspace-format";
 
-/** 旧版 Office 返回受限的现代格式副本，扫描页返回有限 OCR JSON。 */
+/** 旧版 Office 可转现代格式，扫描页只返回 OCR 文字。需要核对版面时可将 Office 原件渲染成只读 PDF。 */
 export async function convertDocument(
-  format: "xls" | "doc" | "ppt" | "pdf", bytes: Buffer, signal: AbortSignal, pages: number[] = [],
+  format: "xls" | "doc" | "ppt" | "pdf" | { asPdf: string }, bytes: Buffer, signal: AbortSignal, pages: number[] = [],
 ): Promise<Buffer> {
   signal.throwIfAborted();
+  if (!bytes.length || bytes.length > workspaceFileLimit) throw new ShopError(413, "原件为空或超过资料容量限制。");
+  const render = typeof format === "object";
+  if (render) {
+    if (!/^\.(docx?|pptx?|xlsx?)$/.test(format.asPdf)) throw new ShopError(415, "仅支持将 Office 原件转换为 PDF。");
+    // 兼容早期已上传的原件时也先检查类型、加密状态和解压预算。
+    validateWorkspaceFormat(format.asPdf, bytes);
+  }
+  const extension = render ? format.asPdf.slice(1) : format;
+  const args = render ? ["pdf"] : pages.slice(0, 4).map(String);
   const cwd = await mkdtemp(join(tmpdir(), "b1-office-"));
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(12000)]);
   try {
-    const source = join(cwd, "source." + format);
+    const source = join(cwd, "source." + extension);
     await writeFile(source, bytes, { signal: deadline, mode: 0o600 });
     deadline.throwIfAborted();
     const script = join(process.cwd(), "scripts/b1-worker/convert-document.py");
-    const child = spawn("/usr/bin/python3", ["-I", script, format, ...pages.slice(0, 4).map(String)], {
+    const child = spawn("/usr/bin/python3", ["-I", script, extension, ...args], {
       cwd, detached: true, stdio: ["ignore", "pipe", "ignore"],
       env: { NODE_ENV: "production", HOME: cwd, TMPDIR: cwd, PATH: "/usr/bin:/bin", LANG: "C.UTF-8", OMP_THREAD_LIMIT: "1" },
     });
@@ -50,7 +61,12 @@ export async function convertDocument(
         },
       );
       deadline.throwIfAborted();
-      return format === "pdf" ? Buffer.concat(output) : await readFile(source + "x", { signal: deadline });
+      if (format === "pdf") return Buffer.concat(output);
+      const result = await readFile(render ? join(cwd, "source.pdf") : source + "x", { signal: deadline });
+      if (result.length > workspaceFileLimit || (render && result.toString("ascii", 0, 5) !== "%PDF-")) {
+        throw new Error("转换副本超限或格式不符");
+      }
+      return result;
     } finally {
       deadline.removeEventListener("abort", stop);
       stop();

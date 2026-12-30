@@ -50,13 +50,24 @@ def restrict() -> None:
         resource.setrlimit(limit, (value, value))
 
 
-def convert(extension: str) -> None:
-    """检查 OLE 数据流，关闭宏和链接更新，只输出受限 OOXML 副本。"""
-    path = Path("source." + extension)
+def convert(extension: str, as_pdf: bool = False) -> None:
+    """同一隔离策略处理旧版格式转换和只读 PDF 渲染。原件不更新链接、不执行宏。"""
     streams = {"xls": ("Workbook", "Book"), "doc": ("WordDocument",), "ppt": ("PowerPoint Document",)}
-    with olefile.OleFileIO(path) as file:
-        if file.exists("EncryptedPackage") or not any(file.exists(name) for name in streams[extension]):
-            raise ValueError("文件类型不符或已加密")
+    if extension not in streams and not (as_pdf and extension in ("docx", "xlsx", "pptx")):
+        raise ValueError("文件类型不符")
+    path = Path("source." + extension)
+    if extension in streams:
+        with olefile.OleFileIO(path) as file:
+            if file.exists("EncryptedPackage") or not any(file.exists(name) for name in streams[extension]):
+                raise ValueError("文件类型不符或已加密")
+    target = extension + "x"
+    if as_pdf:
+        # 文稿保留隐藏页以对齐原件页码。导出件只落在本次任务目录，不交付可编辑内容。
+        filters = {"doc": "writer", "xls": "calc", "ppt": "impress"}
+        module = filters[extension[:3]]
+        target = "pdf:" + module + "_pdf_Export"
+        if module == "impress":
+            target += ':{"ExportHiddenSlides":{"type":"boolean","value":"true"}}'
     profile = Path.cwd() / "profile"
     (profile / "user").mkdir(parents=True)
     (profile / "user/registrymodifications.xcu").write_text(
@@ -68,9 +79,9 @@ def convert(extension: str) -> None:
         '<prop oor:name="Link" oor:op="fuse"><value>2</value></prop></item></oor:items>')
     os.environ.update(SAL_MAX_CONCURRENCY="1", MALLOC_ARENA_MAX="2")
     subprocess.run(["/usr/bin/soffice", "-env:UserInstallation=" + profile.as_uri(), "--headless",
-                    "--norestore", "--nodefault", "--nofirststartwizard", "--convert-to", extension + "x",
+                    "--norestore", "--nodefault", "--nofirststartwizard", "--convert-to", target,
                     "--outdir", ".", str(path)], check=True, timeout=10, stdout=subprocess.DEVNULL)
-    result = Path("source." + extension + "x")
+    result = Path("source.pdf" if as_pdf else "source." + target)
     if not result.is_file() or result.is_symlink() or not 0 < result.stat().st_size <= 16 * 1024 * 1024:
         raise ValueError("未生成可读副本")
 
@@ -99,4 +110,4 @@ if __name__ == "__main__":
     if sys.argv[1] == "pdf":
         recognize(sys.argv[2:])
     else:
-        convert(sys.argv[1])
+        convert(sys.argv[1], sys.argv[2:] == ["pdf"])
