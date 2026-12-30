@@ -494,8 +494,13 @@ services:
       TZ: ${PLAZA_TZ:-Asia/Shanghai}
       B1_EXECUTION_URL: http://127.0.0.1:3189
       B1_WORKER_CONFIG_FILE: /etc/plaza/b1-worker.json
+      B1_THREAD_DIR: /var/lib/plaza/b1-threads
       PLAZA_SECRET_ENV_FILE: /run/secrets/b1-worker.env
     volumes:
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/shop-data/b1-threads
+        target: /var/lib/plaza/b1-threads
+        bind: { create_host_path: false }
       - type: bind
         source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/generated/b1-worker.env
         target: /run/secrets/b1-worker.env

@@ -405,7 +405,7 @@ function workerToken(): string | undefined {
 
 /** 独立执行入口只读取专属配置与凭据，挂载配置和本地开发环境互斥。 */
 export function getB1WorkerConfig(): {
-  origin: string; token: string; binary: string; processorId: string; concurrency: number; model: string; baseUrl: string; apiKey: string;
+  origin: string; token: string; threadDir: string; binary: string; processorId: string; concurrency: number; model: string; baseUrl: string; apiKey: string;
 } {
   const web = new URL(z.string().refine(validExecutionUrl).parse(env("B1_EXECUTION_URL")));
   const path = env("B1_WORKER_CONFIG_FILE");
@@ -416,6 +416,7 @@ export function getB1WorkerConfig(): {
   if (web.pathname !== "/") throw new Error("B1_EXECUTION_URL 应为工作台内部源站");
   return {
     origin: web.origin, token: z.string().parse(workerToken()),
+    threadDir: absolutePath(env("B1_THREAD_DIR"), join(absolutePath(env("SHOP_DATA_DIR"), ".shop-data"), "b1-threads")),
     binary: z.string().refine(isAbsolute).parse(env("B1_CODEX_BINARY")),
     ...settings, processorId: processor(settings).id, baseUrl: settings.baseUrl.replace(/\/+$/, ""),
     apiKey: z.string().min(1).parse(env("B1_RESPONSES_API_KEY")),

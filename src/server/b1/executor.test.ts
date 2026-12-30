@@ -266,7 +266,7 @@ it.skipIf(!binary).each([
       const processorId = diagnosisCapabilities().processor?.id;
       if (pictured) {
         for (const background of broken ? ["red"] : ["red", "blue"]) {
-          const bytes = (broken || (partial && background === "red")) ? Buffer.from("损坏的合成图片")
+          const bytes = (broken || (partial && background === "red")) ? Buffer.from("89504e470d0a1a0a", "hex")
             : await sharp({ create: { width: 80, height: 60, channels: 3, background } }).png().toBuffer();
           const image = await saveWorkspaceUpload(owner, shop, { draftId },
             new File([new Uint8Array(bytes)], String(workspaceFileIds.length + 1) + ".png"), "session", randomUUID());
@@ -277,7 +277,7 @@ it.skipIf(!binary).each([
         const sheet = await saveWorkspaceUpload(owner, shop, { draftId },
           new File(["日期,金额,联系备注\n2025-01-08,89654,模拟私人字段甲"], "销售.csv"), "session", randomUUID());
         const image = await saveWorkspaceUpload(owner, shop, { draftId },
-          new File(["未授权图像内容"], "门店.png"), "session", randomUUID());
+          new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]), "未授权图像内容"], "门店.png"), "session", randomUUID());
         orders = sheet.id;
         workspaceFileIds.push(sheet.id, image.id);
       }
@@ -305,7 +305,7 @@ it.skipIf(!binary).each([
         timeout: paced ? 210000 : 20000, killSignal: "SIGKILL",
         env: {
           NODE_ENV: "test", TMPDIR: scratch, HOME: scratch, PATH: "/usr/bin:/bin",
-          B1_EXECUTION_URL: origin, B1_CODEX_BINARY: binary,
+          B1_EXECUTION_URL: origin, B1_CODEX_BINARY: binary, B1_THREAD_DIR: join(dir, "b1-threads"),
           ...(mounted ? { PLAZA_SECRET_ENV_FILE: secrets, B1_WORKER_CONFIG_FILE: settings } : {
             B1_WORKER_TOKEN: token, B1_WORKER_CONCURRENCY: "1", B1_RESPONSES_URL: origin + "/v1",
             B1_RESPONSES_MODEL: "qwen3.5-plus", B1_RESPONSES_API_KEY: apiKey,
@@ -470,7 +470,7 @@ it.skipIf(!binary).each([
         expect(calls).toBe(1);
         expect(JSON.parse(requests[1]).input.at(-1)).toMatchObject({
           type: "function_call_output", call_id: "ask",
-          output: scenario === "原生反问" ? "unsupported call: request_user_input" : "unsupported call: ask_clarification",
+          output: scenario === "原生反问" ? "request_user_input is unavailable in Default mode" : "unsupported call: ask_clarification",
         });
         expect(requests[2]).toContain("1736");
         expect(stored?.status).toBe("done");

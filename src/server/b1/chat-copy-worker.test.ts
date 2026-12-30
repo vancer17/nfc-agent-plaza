@@ -86,7 +86,7 @@ it("诊断和整理槽均忙时仍可生成标题和推荐，失败不重发或�
       const address = server.address();
       if (!address || typeof address === "string") throw new Error("没有可用的本地端口");
       const origin = "http://127.0.0.1:" + address.port;
-      await runWorker({ origin, token, processorId, apiKey, baseUrl: origin + "/v1", model: "test-model", binary: "", concurrency: 1 },
+      await runWorker({ origin, token, processorId, apiKey, baseUrl: origin + "/v1", model: "test-model", binary: "", threadDir: "", concurrency: 1 },
         AbortSignal.any([end.signal, AbortSignal.timeout(4000)]));
       expect(failures).toEqual([]);
       expect(waiting).toEqual(new Set(["claim", "capture"]));

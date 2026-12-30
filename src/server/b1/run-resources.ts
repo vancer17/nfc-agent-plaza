@@ -146,6 +146,10 @@ export function settleModel(db: DatabaseSync, run: Run, event: Extract<RunReport
   if (!db.prepare("SELECT received FROM b1_run_packets WHERE run=? AND attempt=? AND sequence=?")
     .get(run.id, run.attempt, event.sequence)?.received) throw new ShopError(409, "该模型请求尚未确认接收。");
   settleTransfer(db, run, { operation: "model", sequence: event.sequence }, executionLimits.responseBytes, event);
+  db.prepare(`UPDATE b1_runs SET (input_tokens,output_tokens)=(
+    SELECT sum(input_tokens),sum(output_tokens) FROM b1_run_transfers
+    WHERE run=? AND attempt=? AND operation='model' AND settled_ms IS NOT NULL)
+    WHERE id=? AND EXISTS(SELECT 1 FROM b1_native_states WHERE run=?)`).run(run.id, run.attempt, run.id, run.id);
 }
 
 /** 未知结果保留在账上，不以新请求或终答覆盖未完成的计量。 */

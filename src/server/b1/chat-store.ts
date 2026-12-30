@@ -48,6 +48,9 @@ export function chatSchema(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS b1_session_context(
       session TEXT PRIMARY KEY REFERENCES b1_sessions(id) ON DELETE CASCADE,
       run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, files TEXT NOT NULL);
+    -- 只有活动尝试或会话最后一次可续运行可持有原生状态。旧运行没有目录键。
+    CREATE TABLE IF NOT EXISTS b1_native_states(
+      run TEXT PRIMARY KEY REFERENCES b1_runs(id) ON DELETE CASCADE, storage TEXT UNIQUE NOT NULL);
     CREATE TABLE IF NOT EXISTS b1_run_receipts(
       run TEXT NOT NULL REFERENCES b1_runs(id) ON DELETE CASCADE, attempt INTEGER NOT NULL, event_key INTEGER NOT NULL,
       digest TEXT NOT NULL, PRIMARY KEY(run,attempt,event_key));

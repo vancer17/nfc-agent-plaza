@@ -671,3 +671,61 @@ it.skipIf(!binary).each([
   },
   15000,
 );
+
+it.skipIf(!binary)("持久线程跨进程恢复历史和工具，拒绝原生命令并隔离其他会话",
+  /** 真实沙箱连续重启，合成上游核对出站目录及历史。最后故意返回未授权工具。 */
+  async (): Promise<void> => {
+    if (!binary) throw new Error("未指定固定版本执行程序");
+    const root = await mkdtemp(join(tmpdir(), "b1-native-"));
+    const packets: string[] = [], ids: string[] = [];
+    const server = createServer(
+      /** 只在第一轮触发业务工具，第二轮检查原生历史是否跨进程保留。 */
+      async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
+        let body = "";
+        request.setEncoding("utf8");
+        for await (const chunk of request) body += chunk;
+        packets.push(body);
+        // 第三包回报超过原生阈值的用量，下一轮先触发无工具的压缩请求。
+        const denied = packets.length === 7;
+        respond(response, packets.length === 1 || denied, denied ? "exec_command" : "get_records", {},
+          packets.length === 4 ? "压缩后的约定725" : "本期预约17笔。", "c", "complete", undefined, packets.length === 3 ? 46900 : 10);
+      },
+    );
+    try {
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("本机合成服务未启动");
+      const options: AppServerOptions = {
+        ...turnOptions(new AbortController(), []), binary, apiKey: "test-token", baseUrl: "http://127.0.0.1:" + address.port + "/v1",
+        /** 按轮保留实际线程号。 */
+        async started(id: string): Promise<void> { ids.push(id); },
+        /** 合成服务只记录出站顺序。 */
+        async beforeSend(): Promise<void> { expect(ids.length).toBeGreaterThan(0); },
+        /** 合成请求无需持久化。 */
+        async received(): Promise<void> { expect(packets.length).toBeGreaterThan(0); },
+        /** 仅确认提供方终帧。 */
+        async settled(): Promise<void> { expect(packets.length).toBeGreaterThan(0); },
+      };
+      const key = crypto.randomUUID();
+      await runAppServer({ ...options, prompt: "仅本会话可见的约定725", native: { root, key } });
+      const second = crypto.randomUUID();
+      await runAppServer({ ...options, native: { root, key: second, resume: { key, threadId: ids[0] } } });
+      expect(ids[1]).toBe(ids[0]);
+      expect(packets[2]).toContain("仅本会话可见的约定725");
+      expect(packets[2]).toContain("预约17笔");
+      expect(JSON.parse(packets[2]).tools).toEqual([expect.objectContaining({ name: "get_records" })]);
+      await runAppServer({ ...options, native: { root, key: crypto.randomUUID(), resume: { key: second, threadId: ids[1] } } });
+      expect(ids[2]).toBe(ids[0]);
+      expect(JSON.parse(packets[3]).tools).toEqual([]);
+      expect(packets[4]).toContain("压缩后的约定725");
+      await runAppServer({ ...options, native: { root, key: crypto.randomUUID() } });
+      expect(ids[3]).not.toBe(ids[1]);
+      expect(packets[5]).not.toMatch(/约定725|预约17笔/);
+      await expect(runAppServer({ ...options, native: { root, key: crypto.randomUUID() } }))
+        .rejects.toMatchObject({ reason: "context_changed" });
+    } finally {
+      await server[Symbol.asyncDispose]();
+      await rm(root, { force: true, recursive: true });
+    }
+  }, 30000,
+);
