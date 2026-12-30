@@ -11,7 +11,8 @@ temp=$(mktemp -d "$target.tmp.XXXXXXXX")
 trap 'rm -rf -- "$temp"' EXIT
 mkdir -p "$temp"/{scripts/c1-worker,scripts/c1-storyline,src/server/c1,src/domain/c1,node_modules}
 cp "$(command -v node)" "$temp/node"
-cp scripts/c1-worker/{*.mts,plaza-c1.service} "$temp/scripts/c1-worker/"
+git ls-files -z -- 'scripts/c1-worker/*.mts' 'scripts/c1-worker/plaza-c1.service' ':!scripts/c1-worker/verify-conversation.mts' |
+  xargs -0 cp -t "$temp/scripts/c1-worker/"
 git ls-files -z -- 'scripts/c1-storyline/*.py' ':!scripts/c1-storyline/test_*.py' |
   xargs -0 cp -t "$temp/scripts/c1-storyline/"
 cp src/domain/c1/{studio,variants}.ts "$temp/src/domain/c1/"

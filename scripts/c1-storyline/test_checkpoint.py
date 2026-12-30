@@ -22,6 +22,13 @@ KEY = "a" * 64
 class CheckpointTests(unittest.TestCase):
     """工作区间只传入授权素材和一份受控 JSON，不共用上轮 MCP 服务、目录或工具回执。"""
 
+    def test_reselect_without_checkpoint(self) -> None:
+        """仅选素材等任务也要清除被废弃的分组、脚本和原时间线，但不写入跨轮进度。"""
+        with tempfile.TemporaryDirectory() as directory:
+            job = {"outputDir": directory, "assets": [{"id": "a", "name": "样片", "path": str(SAMPLE)}]}
+            asyncio.run(self.turn(job))
+            self.assertFalse((Path(directory) / "checkpoint.json").exists())
+
     def test_resume_planning(self) -> None:
         """时间线失败后换临时目录继续，原文案入片且不再次调用画面模型。"""
         with tempfile.TemporaryDirectory() as directory:
@@ -72,6 +79,19 @@ class CheckpointTests(unittest.TestCase):
                         await invoke("generate_script", user_request="保留原文", custom_script={
                             "title": "午后", "group_scripts": [{"group_id": "group_0001", "raw_text": "窗边慢时光"}],
                         })
+                    if "checkpointKey" not in job:
+                        from studio import analysis_for
+
+                        await invoke("plan_timeline_pro", use_beats=False)
+                        self.assertTrue(store.current_tracks())
+                        self.assertTrue(analysis_for(store)["script"])
+                        await invoke("filter_clips", mode="default")
+                        self.assertFalse(analysis_for(store)["groups"])
+                        self.assertFalse(analysis_for(store)["script"])
+                        self.assertFalse(store.current_tracks())
+                        with self.assertRaisesRegex(ValueError, "时间线尚未更新"):
+                            await invoke("render_video")
+                        return
                     with patch.object(StudioPlan, "process", side_effect=ValueError("private")):
                         await invoke("plan_timeline_pro", use_beats=False)
                     self.assertFalse(store.current_tracks())

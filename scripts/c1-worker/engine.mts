@@ -153,7 +153,7 @@ const diagnosticSchema = z.object({
     "GraphRecursionError","TimeoutError","ReadTimeout","ConnectError","ConnectionError","APIConnectionError","APITimeoutError",
     "BadRequestError","AuthenticationError","RateLimitError","InternalServerError","APIStatusError","PermissionDeniedError",
     "ValueError","TypeError","SyntaxError","KeyError","RuntimeError","ExceptionGroup","FileNotFoundError","CalledProcessError",
-    "OSError","MemoryError","AbortError","JSONDecodeError","EngineError"]).catch("EngineError"),
+    "OSError","MemoryError","AttributeError","ToolException","AbortError","JSONDecodeError","EngineError"]).catch("EngineError"),
   attempt:z.number().int().min(1).max(100),
   field:z.string().max(100).regex(/^[a-zA-Z0-9_.]*$/).optional(),
   reason:z.string().max(64).regex(/^[a-z0-9_]*$/).optional(),

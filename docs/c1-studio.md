@@ -93,7 +93,7 @@ mkdir -p "$root"
 mkdir "$root/$revision" && cp -a "$bundle/worker/." "$root/$revision/"
 ```
 
-离线安装要求新的运行目录。更新工作进程时如 Python 依赖和上游版本均未变，可复用现有环境，保留本地口播识别和历史依赖。若需重装，使用单独的绝对路径并在系统服务中同步调整 `C1_STORYLINE_HOME`。不要移动已经安装的虚拟环境。离线安装不包含可选语音模型或离线大语言模型。
+离线安装要求新的运行目录。更新工作进程时如 Python 依赖、上游版本及适配补丁均未变，可复用现有环境，保留本地口播识别和历史依赖。若需重装，使用单独的绝对路径并在系统服务中同步调整 `C1_STORYLINE_HOME`。不要移动已经安装的虚拟环境。离线安装不包含可选语音模型或离线大语言模型。
 
 ### 开发机联网安装与测试
 
@@ -110,6 +110,18 @@ root=/var/lib/nfc-agent-plaza/c1-engine
 revision=$(git rev-parse HEAD)
 bash scripts/c1-worker/prepare.sh "$root/$revision"
 ```
+
+### 真实模型对话验收
+
+仅在取得当前测试片、分镜和相关对话的授权后，在仓库外私有目录运行。先配置本机限额代理，按实际发出的每次文本、视觉请求和内部重试合并计数。将 `C1_MODEL_BASE_URL` 设为 `http://127.0.0.1:端口/v1`，`C1_MODEL_API_KEY` 使用临时代理令牌。模型服务的正式密钥仅留在代理侧。验收程序不读取线上队列、门店库或付费素材授权，也不随工作进程发布。
+
+```sh
+node scripts/c1-worker/verify-conversation.mts --help
+node scripts/c1-worker/verify-conversation.mts --confirm --mode choice \
+  --video "$sample" --brief "$brief" --out "$private_dir/choice"
+```
+
+`choice` 让模型提供两个创意再选择第二个。`named` 要求其中一个方向命名为「辣引子」，再按名称选择。`resume` 使用指定的单素材失败进度和历史副本，发送“继续”。程序检查是否生成可播放的新稿、续剪是否命中恢复事件。人工对照第二轮的 `report.json` 和视频核实原片覆盖区间、总长、主体及声音。模型自述、镜头数量和脚本退出状态都不能单独证明创意正确。验收后清理私有副本和临时令牌。
 
 ### 安装服务与回滚
 
