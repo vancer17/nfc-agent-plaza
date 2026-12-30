@@ -8,7 +8,7 @@ import { autoDraftApplies, autoDraftScope } from "./preferences";
 import { transaction, withShopDb } from "@/server/shops/database";
 import {
   B2_RUN_LEASE_MS, activeB2Run, ensureB2Tables, findB2Task, findOrCreateB2Task, matchesB2Batch,
-  recordB2Failure, saveTask, stopRun, storedTask, touch,
+  recordB2Failure, saveTask, type GenerationContext, stopRun, storedTask, touch,
 } from "./repository";
 
 /** 多实例共享上限，单店至多一条同时执行。每次领取包含一次起草与独立审校。 */
@@ -43,7 +43,7 @@ export interface B2Claim {
 function eligible(db: DatabaseSync, owner: string, task: B2Task): boolean {
   if (task.mode !== "feedback" || task.draft || task.request || task.decision || task.manuallyRepliedAt) return false;
   if (!matchesB2Batch(db, task)) return false;
-  if (task.automation?.batchId) return task.review.sourceKind !== "rehearsal" && !b2TaskRisk(task);
+  if (task.automation?.batchId) return task.review.sourceKind !== "rehearsal" && task.handlingStatus !== "in_progress" && !b2TaskRisk(task);
   return task.review.sourceKind === "internal_feedback" && !task.draftVersion &&
     autoDraftApplies(autoDraftScope(db, owner, task.shopId), task.review);
 }
@@ -99,7 +99,9 @@ export function claimB2Draft(): B2Claim | null {
 }
 
 /** 只对尚持有当前自动租约的临时错误退避重试，不覆盖已停止、已审核或已编辑的内容。 */
-export function releaseB2Draft(claim: B2Claim, message: string, transient: boolean): void {
+export function releaseB2Draft(
+  claim: B2Claim, message: string, transient: boolean, verifyWarning?: GenerationContext["verifyStore"],
+): void {
   withShopDb(/** 短连接重新核对当前租约。 */ (db: DatabaseSync): void => transaction(db, /** 失败、退避和次数共用一次持久化。 */ (): void => {
     const task = activeB2Run(db, claim.owner, claim.task.id, claim.runId, claim.task);
     if (!task?.automation) return;
@@ -107,7 +109,7 @@ export function releaseB2Draft(claim: B2Claim, message: string, transient: boole
     if (transient && attempts < maxAttempts) {
       task.run = null;
       task.automation.nextAt = Date.now() + 5000 * 2 ** (attempts - 1);
-    } else recordB2Failure(task, message);
+    } else recordB2Failure(task, message, Boolean(verifyWarning?.(db)));
     touch(task);
     saveTask(db, claim.owner, task);
   }));

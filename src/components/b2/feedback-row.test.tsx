@@ -1,5 +1,5 @@
-/** B2 行内操作以当前完整正文为准，批量选择、处理决定和实际回复相互独立。 */
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+/** 评价行只展示原评及状态。批量模式额外核对当前版本，复制和采用仅从详情发起。 */
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { EMPTY_B2_FACTS, type B2Task } from "@/domain/b2/schema";
 import { FeedbackRow } from "./feedback-row";
@@ -20,149 +20,83 @@ const adopted: B2Task = {
 
 /** 每次创建独立回调，避免上一次操作的调用记录影响断言。 */
 function props() {
-  return { review: task.review, index: 0, history: false, batchMode: false, selected: false, disabled: false,
-    onDecision: vi.fn(), onToggle: vi.fn(), onOpen: vi.fn(), onDraft: vi.fn(), onCopied: vi.fn() };
+  return { review: task.review, index: 0, current: false, batchMode: false, selected: false, disabled: false,
+    onToggle: vi.fn(), onOpen: vi.fn() };
 }
-function click(name: string): void {
-  fireEvent.click(screen.getByRole("button", { name }));
-}
-afterEach(() => {
-  cleanup();
-  vi.unstubAllGlobals();
-  Reflect.deleteProperty(navigator, "clipboard");
-});
+afterEach(cleanup);
 
-it("普通稿默认无复选框，采用和跳过都不打断列表，只有编辑进入详情", () => {
+/** 列表不再重复提供正文编辑器的操作。 */
+it("整行打开评价，不复制、不采用，批量模式才显示完整稿", (): void => {
   const row = props();
   const view = render(<FeedbackRow {...row} task={task} />);
-  expect(screen.getByRole("article").textContent).toContain(task.draft);
   expect(screen.queryByRole("checkbox")).toBeNull();
-  click("采用");
-  click("无需回复");
-  expect(row.onDecision.mock.calls).toEqual([["adopt"], ["skip"]]);
-  expect(row.onOpen).not.toHaveBeenCalled();
-  click("编辑");
-  expect(row.onOpen).toHaveBeenCalledTimes(1);
-  view.rerender(<FeedbackRow {...row} task={task} batchMode />);
-  expect(screen.queryByRole("button")).toBeNull();
-  fireEvent.click(screen.getByLabelText("选择第 1 条反馈"));
-  expect(row.onToggle).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole("button")).toHaveTextContent(task.review.text);
+  expect(screen.getByRole("button")).not.toHaveTextContent("谢谢您");
+  fireEvent.click(screen.getByRole("button"));
+  expect(row.onOpen).toHaveBeenCalledOnce();
+  expect(row.onToggle).not.toHaveBeenCalled();
+  view.rerender(<FeedbackRow {...row} task={task} batchMode current />);
+  expect(screen.getByRole("button", { pressed: true })).toHaveTextContent("谢谢您提的建议。 抱歉让您久等了。");
+  fireEvent.click(screen.getByRole("checkbox"));
+  expect(row.onToggle).toHaveBeenCalledOnce();
+  expect(row.onOpen).toHaveBeenCalledOnce();
 });
 
-it("缺审校记录的旧稿可行内处理，批量模式禁选并说明原因",
-  /** 同一稿件从行内切入批量时，即使残留旧勾选也不会显示为可操作项。 */
-  (): void => {
-    const row = props();
-    const legacy = { ...task, reviewedDraft: undefined };
-    const view = render(<FeedbackRow {...row} task={legacy} />);
-    expect(screen.getByText("当前稿未审校，请逐条处理")).toBeVisible();
-    expect(screen.queryByText("去核实")).toBeNull();
-    click("采用");
-    click("无需回复");
-    click("编辑");
-    expect(row.onDecision.mock.calls).toEqual([["adopt"], ["skip"]]);
-    expect(row.onOpen).toHaveBeenCalledTimes(1);
-    expect(row.onDraft).not.toHaveBeenCalled();
-    view.rerender(<FeedbackRow {...row} task={legacy} batchMode selected />);
-    const checkbox = screen.getByRole("checkbox");
-    expect(checkbox).toBeDisabled();
-    expect(checkbox).not.toBeChecked();
-    expect(checkbox).toHaveAccessibleDescription("当前稿未审校，请逐条处理");
-    // 旧写入者保留了原有审校字段，只要任务版本或正文版本已变，就不能恢复批量权限。
-    for (const stale of [{ ...task, revision: 6 }, { ...task, draftVersion: 3 }]) {
-      view.rerender(<FeedbackRow {...row} task={stale} batchMode />);
-      expect(screen.getByRole("checkbox")).toBeDisabled();
-    }
-  },
-);
-
-it("没有任务时可以手写或请求起草，改写失败则保留旧稿并逐条核对", () => {
-  const row = props();
-  const view = render(<FeedbackRow {...row} />);
-  click("手写回复");
-  expect(row.onOpen).toHaveBeenCalledTimes(1);
-  expect(row.onDraft).not.toHaveBeenCalled();
-  click("起草回复");
-  view.rerender(<FeedbackRow {...row} task={{ ...task, draft: "", draftVersion: 0, reviewedDraft: null, runError: "失败" }} />);
-  click("重新起草");
-  expect(row.onDraft).toHaveBeenCalledTimes(2);
-  const failed = { ...task, runError: "失败" };
-  view.rerender(<FeedbackRow {...row} task={failed} />);
-  expect(screen.getByRole("article").textContent).toContain(task.draft);
-  expect(screen.queryByRole("button", { name: "采用" })).toBeNull();
-  click("查看并重试");
-  view.rerender(<FeedbackRow {...row} task={failed} batchMode />);
+/** 缺少审校或服务端稿件版本已改变，均需重新逐条核对。 */
+it("旧稿和过期版本都不能沿用勾选", (): void => {
+  const row = { ...props(), batchMode: true, selected: true };
+  const view = render(<FeedbackRow {...row} task={{ ...task, reviewedDraft: undefined }} />);
   expect(screen.getByRole("checkbox")).toBeDisabled();
-  expect(screen.getByRole("checkbox")).toHaveAccessibleDescription("改写失败，请单独重试");
+  expect(screen.getByRole("checkbox")).not.toBeChecked();
+  expect(screen.getByRole("checkbox")).toHaveAccessibleDescription("逐条处理");
+  view.rerender(<FeedbackRow {...row} task={{ ...task, revision: 6 }} />);
+  expect(screen.getByRole("checkbox")).toBeDisabled();
 });
 
-it("无稿和已起草的敏感评价都要求先核实，批量模式解释禁用原因", () => {
-  const row = props();
-  const review = { ...task.review, text: "我被扣了两次款。" };
-  const view = render(<FeedbackRow {...row} review={review} />);
-  click("去核实");
-  view.rerender(<FeedbackRow {...row} review={review} task={{ ...task, review }} />);
-  expect(screen.getAllByRole("button")).toHaveLength(1);
-  click("去核实");
-  expect(row.onOpen).toHaveBeenCalledTimes(2);
-  expect(row.onDecision).not.toHaveBeenCalled();
-  view.rerender(<FeedbackRow {...row} review={review} task={{ ...task, review }} batchMode />);
+/** 无稿和已起草的敏感评价都不能批量处理，已采用后核实提示仍保留。 */
+it("五星款项投诉在起草前后和采用后均可识别，处理完后显示已解决", (): void => {
+  const review = { ...task.review, text: "扫码后扣了两次款。" };
+  const row = { ...props(), review, batchMode: true };
+  const view = render(<FeedbackRow {...row} />);
   expect(screen.getByRole("checkbox")).toBeDisabled();
   expect(screen.getByRole("checkbox")).toHaveAccessibleDescription("需核实款项");
+  expect(screen.getByRole("img", { name: "5 星" })).toBeVisible();
+  view.rerender(<FeedbackRow {...row} task={{ ...task, review }} />);
+  expect(screen.getByRole("checkbox")).toBeDisabled();
+  view.rerender(<FeedbackRow {...row} batchMode={false} task={{ ...adopted, review }} />);
+  expect(screen.getByText("已采用")).toBeVisible();
+  expect(screen.getByText("需核实款项")).toBeVisible();
+  view.rerender(<FeedbackRow {...row} batchMode={false} task={{ ...adopted, review, handlingStatus: "resolved" }} />);
+  expect(screen.getByText("已解决")).toBeVisible();
+  expect(screen.queryByText("需核实款项")).toBeNull();
 });
 
-it("原评与回复之间的字不能拼成风险词",
-  /** 评价以“吃”结尾，回复以“出”开头，普通稿仍允许批量勾选。 */
-  (): void => {
-    const review = { ...task.review, text: "很好吃" };
-    const reply = { ...task, review, draft: "出餐速度我们还会继续改进。" };
-    render(<FeedbackRow {...props()} review={review} task={reply} batchMode />);
-    expect(screen.getByRole("checkbox")).toBeEnabled();
-  },
-);
-
-it("历史采用行复制快照并仅登记对应草稿版本，已人工回复行不能移回待处理", async () => {
-  const row = props();
-  const writeText = vi.fn().mockResolvedValue(undefined);
-  vi.stubGlobal("isSecureContext", true);
-  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
-  const copied = { ...adopted, copiedAt: time, copiedDraftVersion: 2 };
-  const api = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ task: copied }));
-  vi.stubGlobal("fetch", api);
-  const view = render(<FeedbackRow {...row} task={adopted} history />);
-  click("复制回复");
-  await waitFor(() => expect(row.onCopied).toHaveBeenCalledWith(copied));
-  expect(writeText).toHaveBeenCalledWith(task.draft);
-  expect(JSON.parse(String(api.mock.calls[0][1]?.body))).toEqual({ action: "copied", revision: 5, draftVersion: 2 });
-  expect(row.onDecision).not.toHaveBeenCalled();
-  click("移回待处理");
-  expect(row.onDecision).toHaveBeenCalledWith("reopen");
-  view.rerender(<FeedbackRow {...row} history task={{ ...adopted, repliedDraft: "已回复内容", manuallyRepliedAt: time }} />);
-  expect(screen.getByText("已回复内容")).toBeVisible();
-  expect(screen.queryByRole("button", { name: "移回待处理" })).toBeNull();
-  click("查看详情");
-  expect(row.onOpen).toHaveBeenCalledTimes(1);
+/** 原评与回复是两个独立字段，不能跨边界拼接。 */
+it("原评与回复之间的字不能拼成风险词", (): void => {
+  const review = { ...task.review, text: "猜猜我能退" };
+  render(<FeedbackRow {...props()} batchMode review={review} task={{ ...task, review, draft: "款式很多，谢谢到店。" }} />);
+  expect(screen.getByRole("checkbox")).toBeEnabled();
 });
 
-it("已人工回复但快照丢失时，历史行不会改用采用稿或后来的编辑稿",
-  /** 保留回复状态和详情入口，不能提供无依据的正文或复制操作。 */
-  (): void => {
-    const record = { ...adopted, manuallyRepliedAt: time, repliedDraftVersion: 1, repliedDraft: "", draft: "之后另写的稿。" };
-    render(<FeedbackRow {...props()} task={record} history />);
-    expect(screen.getByText("已人工回复")).toBeVisible();
-    expect(screen.getByRole("article")).not.toHaveTextContent(record.draft);
-    expect(screen.getByRole("article")).not.toHaveTextContent("谢谢您提的建议");
-    expect(screen.queryByRole("button", { name: "复制回复" })).toBeNull();
-  });
-
-it("剪贴板不可用时可手动复制，不登记复制成功", async () => {
+/** 历史列表不暴露任何猜测出的实发正文，也不提供行内复制。 */
+it("区分采用与已回复记录，保留单一历史详情入口", (): void => {
   const row = props();
-  const api = vi.fn();
-  vi.stubGlobal("fetch", api);
-  vi.stubGlobal("isSecureContext", false);
-  render(<FeedbackRow {...row} task={adopted} history />);
-  click("复制回复");
-  expect(await screen.findByText("请选中回复正文手动复制。")).toBeVisible();
-  expect(api).not.toHaveBeenCalled();
-  expect(row.onCopied).not.toHaveBeenCalled();
+  const view = render(<FeedbackRow {...row} task={adopted} />);
+  expect(screen.getByRole("button")).toHaveTextContent("已采用");
+  view.rerender(<FeedbackRow {...row} task={{ ...adopted, manuallyRepliedAt: time }} />);
+  expect(screen.getByRole("button")).toHaveTextContent("已回复");
+  expect(screen.getByRole("button")).not.toHaveTextContent("谢谢您");
+  expect(screen.queryByRole("button", { name: /复制|移回/u })).toBeNull();
+});
+
+/** 仅日期、精确时间和回退导入时间不可混淆。 */
+it("导入记录在列表里不补午夜，缺时间标注导入", (): void => {
+  const row = props();
+  const view = render(<FeedbackRow {...row} review={{ ...task.review, submitted: "2026-11-18", importedAt: time }} />);
+  expect(screen.getByText("2026-11-18（仅有日期）")).toBeVisible();
+  expect(screen.queryByText(/00:00/u)).toBeNull();
+  view.rerender(<FeedbackRow {...row} review={{ ...task.review, submitted: null, importedAt: time }} />);
+  expect(screen.getByText(/15:30 导入/u)).toBeVisible();
+  view.rerender(<FeedbackRow {...row} />);
+  expect(screen.getByText(/15:30$/u)).toBeVisible();
 });

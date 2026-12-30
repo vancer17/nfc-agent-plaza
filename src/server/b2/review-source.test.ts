@@ -10,8 +10,10 @@ import { readActivity, recordVisit } from "@/server/shops/activity";
 import { createShop, saveShop, withShopDb } from "@/server/shops/store";
 import { B2_PAGE_SIZE, type B2ImportRow } from "@/domain/b2/schema";
 import { reviewPlatformLinks, reviewPlatformWebUrl } from "@/lib/review-platforms";
+import { applyB2Batch } from "./batch";
+import { b2DeliverySchema } from "./delivery";
 import {
-  beginB2Run, createB2Task, getB2GenerationContext, getB2Task, getB2Workspace, importB2Reviews,
+  B2_RUN_LEASE_MS, beginB2Run, createB2Task, failB2Run, finishB2Run, getB2GenerationContext, getB2Task, getB2Workspace, importB2Reviews,
   patchB2Task, reviewB2Tasks, saveB2Preferences,
 } from "./repository";
 import { claimB2Draft } from "./queue";
@@ -89,7 +91,7 @@ it("多选星级与无评分在分页前合并，门店、时间、待处理和�
   const filters = { scores: "1,5,none", days: "1" } as const;
   const first = getB2Workspace(owner, shopId, 1, "pending", filters);
   const last = getB2Workspace(owner, shopId, 2, "pending", filters);
-  expect(first).toMatchObject({ total: B2_PAGE_SIZE + 2, pendingCount: B2_PAGE_SIZE + 2, historyCount: 1 });
+  expect(first).toMatchObject({ total: B2_PAGE_SIZE + 2, pendingCount: B2_PAGE_SIZE * 2 + 3, historyCount: 1 });
   expect(first.feedbacks).toHaveLength(B2_PAGE_SIZE);
   expect(last.feedbacks).toHaveLength(2);
   const rows = [...first.feedbacks, ...last.feedbacks];
@@ -102,7 +104,7 @@ it("多选星级与无评分在分页前合并，门店、时间、待处理和�
   expect(getB2Workspace(owner, shopId, 1, "pending", { scores: "1,2,3,4,5,none" })).toEqual(getB2Workspace(owner, shopId));
   for (const tab of ["pending", "history"] as const) {
     expect(getB2Workspace(owner, shopId, 2, tab, { scores: "empty" }))
-      .toMatchObject({ page: 1, total: 0, pendingCount: 0, historyCount: 0, feedbacks: [], tasks: [] });
+      .toMatchObject({ page: 1, total: 0, pendingCount: B2_PAGE_SIZE * 2 + 3, historyCount: 1, feedbacks: [], tasks: [] });
   }
 });
 
@@ -197,7 +199,7 @@ it("从未设置偏好的旧店和缺少范围的旧偏好继续只自动起草 
   expect(getB2Workspace(owner, shopId, 1, "pending", { scope: "auto" })).toMatchObject({ total: 0, effectiveScores: [1, 2] });
 });
 
-it("默认范围按当前星级筛选，偏好外待审核数与角标采用同一就绪规则，时间、门店和历史独立", () => {
+it("主动跟随偏好含高星投诉，偏好外待审核数与角标采用同一就绪规则，时间、门店和历史独立", () => {
   const shop = store(), shopId = shop.merchant.id;
   const query = (scope: "auto" | "outside", days?: "1") => getB2Workspace(owner, shopId, 1, "pending", { scope, days });
   const record = (score: number, text: string) => {
@@ -219,13 +221,13 @@ it("默认范围按当前星级筛选，偏好外待审核数与角标采用同�
   ready(importB2Reviews(owner, shopId, [{ platform: "douyin", score: null, submitted: old, text: "无评分。" }]).feedbackId!);
   const other = store().merchant.id;
   ready(importB2Reviews(owner, other, [platform]).feedbackId!, other);
-  expect(query("auto")).toMatchObject({ effectiveScores: [1, 2, 3], total: 3, pendingCount: 3, outsideReadyCount: 2 });
-  expect(query("outside")).toMatchObject({ total: 2, feedbacks: [{ id: high.review.id }, { score: null }] });
-  expect(query("auto", "1").outsideReadyCount).toBe(1);
-  expect(query("outside", "1")).toMatchObject({ total: 1, feedbacks: [{ id: high.review.id }] });
+  expect(query("auto")).toMatchObject({ effectiveScores: [1, 2, 3], total: 5, pendingCount: 7, followCount: 1, outsideReadyCount: 1 });
+  expect(query("outside")).toMatchObject({ total: 1, feedbacks: [{ score: null }] });
+  expect(query("auto", "1").outsideReadyCount).toBe(0);
+  expect(query("outside", "1")).toMatchObject({ total: 0, feedbacks: [] });
   expect(countReadyReplies(owner, { shop: shopId }, new Headers())).toBe(2);
   saveB2Preferences(owner, { shopId, version: 0, examples: [], voice: "", autoScores: [5, 1, 3] });
-  expect(query("auto")).toMatchObject({ effectiveScores: [1, 3, 5], pendingCount: 4, outsideReadyCount: 1 });
+  expect(query("auto")).toMatchObject({ effectiveScores: [1, 3, 5], total: 4, pendingCount: 7, outsideReadyCount: 1 });
   expect(query("auto").feedbacks.map(r => r.score).sort()).toEqual([1, 3, 5, 5]);
   expect(getB2Workspace(owner, shopId).total).toBe(7);
   reviewB2Tasks(owner, { shopId, scope: "single", action: "adopt",
@@ -234,11 +236,92 @@ it("默认范围按当前星级筛选，偏好外待审核数与角标采用同�
   expect(query("auto")).toMatchObject({ total: 5, historyCount: 1, outsideReadyCount: 1 });
   saveB2Preferences(owner, { shopId, version: 2, examples: [], voice: "", autoScores: [], autoComplaints: true });
   const tasksOnly = query("auto");
-  expect(tasksOnly).toMatchObject({ effectiveScores: [], total: 5, outsideReadyCount: 0 });
+  expect(tasksOnly).toMatchObject({ effectiveScores: [], total: 1, outsideReadyCount: 1 });
   expect(tasksOnly.feedbacks.every(row => tasksOnly.tasks.some(task => task.review.id === row.id))).toBe(true);
   expect(getB2Workspace(owner, shopId, 1, "history", { scope: "outside" }))
     .toMatchObject({ total: 1, feedbacks: [{ id: high.review.id }] });
   saveB2Preferences(owner, { shopId, version: 3, examples: [], voice: "", autoDraft: false });
   expect(query("auto")).toMatchObject({ effectiveScores: null, total: 6, historyCount: 1, outsideReadyCount: 0 });
   expect(query("outside").feedbacks).toHaveLength(0);
+});
+
+it("需跟进跨历史与待处理按原评去重，保留五星投诉失败并独立于筛选与其他门店", /** 对照真实任务状态变化。 */ (): void => {
+  const shop = store(), shopId = shop.merchant.id;
+  recordVisit(shop.cards[0].cardId, randomUUID(), { score: 1, text: "排队久。", itemId: null, tagIds: [] });
+  /** 在当前门店建立独立原评与空白任务，不调用模型。 */
+  function imported(id: string, text: string) {
+    const { feedbackId } = importB2Reviews(owner, shopId, [{ ...platform, platformReviewId: id, text }]);
+    return createB2Task(owner, { shopId, mode: "feedback", feedbackId });
+  }
+  const complaint = imported("complaint", "排队太久，建议改善。");
+  const running = beginB2Run(owner, complaint.id, { action: "draft", revision: complaint.revision });
+  expect(getB2Workspace(owner, shopId, 1, "pending", { status: "busy" })).toMatchObject({ total: 2, followCount: 0 });
+  expect(getB2Workspace(owner, shopId, 1, "pending", { status: "running" })).toMatchObject({ total: 1 });
+  const failed = failB2Run(owner, running.id, running.run!.id, "稍后重试。");
+  const risk = imported("risk", "五星好评，但是被重复扣款。");
+  importB2Reviews(owner, store().merchant.id, [{ ...platform, text: risk.review.text }]);
+  let noted = patchB2Task(owner, risk.id, { action: "set_handling", handlingStatus: "in_progress",
+    revision: risk.revision, handlingNote: "正在核对账单。" });
+  [noted] = reviewB2Tasks(owner, { shopId, scope: "single", action: "skip",
+    items: [{ id: noted.id, revision: noted.revision, draftVersion: noted.draftVersion }] });
+  expect(getB2Workspace(owner, shopId, 1, "follow", { status: "failed", scores: "5" }))
+    .toMatchObject({ total: 1, pendingCount: 2, historyCount: 1, followCount: 2, feedbacks: [{ id: complaint.review.id }] });
+  expect(getB2Workspace(owner, shopId, 1, "follow", { status: "skipped" }))
+    .toMatchObject({ total: 1, followCount: 2, feedbacks: [{ id: noted.review.id }] });
+  const retry = beginB2Run(owner, failed.id, { action: "retry", revision: failed.revision, requestId: failed.request!.id });
+  expect(getB2Workspace(owner, shopId, 1, "follow", { status: "busy" })).toMatchObject({ total: 1, followCount: 2 });
+  finishB2Run(owner, failed.id, retry.run!.id,
+    b2DeliverySchema.parse({ canDeliver: true, draft: "谢谢您的建议。", needsHuman: false }));
+  expect(getB2Workspace(owner, shopId, 1, "follow")).toMatchObject({ total: 1, followCount: 1, feedbacks: [{ id: risk.review.id }] });
+  noted = patchB2Task(owner, noted.id, { action: "set_handling", handlingStatus: "resolved",
+    revision: noted.revision, handlingNote: "已核对。" });
+  expect(getB2Workspace(owner, shopId, 1, "follow")).toMatchObject({ total: 0, historyCount: 1 });
+  patchB2Task(owner, noted.id, { action: "set_handling", handlingStatus: "pending", revision: noted.revision, handlingNote: "" });
+  expect(getB2Workspace(owner, shopId, 1, "history")).toMatchObject({ total: 1, followCount: 1 });
+});
+
+it("旧版失败投诉重试后即使取消、手改、跳过也保留跟进，登记解决后可重开", /** 清除运行错误不应清除投诉。 */ (): void => {
+  const shopId = store().merchant.id;
+  const { feedbackId } = importB2Reviews(owner, shopId, [{ ...platform, text: "等太久，建议改进。" }]);
+  const original = createB2Task(owner, { shopId, mode: "feedback", feedbackId });
+  const { id } = original;
+  const running = beginB2Run(owner, id, { action: "draft", revision: original.revision });
+  const failed = failB2Run(owner, id, running.run!.id, "服务中断");
+  withShopDb(/** 模拟尚未单独保存投诉跟进标志的历史任务。 */ (db: DatabaseSync): void => {
+    db.prepare("UPDATE b2_reply_tasks SET payload=json_remove(payload,'$.failedComplaint') WHERE id=?").run(id);
+  });
+  expect(getB2Workspace(owner, shopId, 1, "follow").total).toBe(1);
+  const retry = beginB2Run(owner, id, { action: "retry", revision: failed.revision, requestId: failed.request!.id });
+  const cancelled = patchB2Task(owner, id, { action: "cancel_run", revision: retry.revision });
+  expect(cancelled).toMatchObject({ runError: null, analysis: null });
+  expect(getB2Workspace(owner, shopId, 1, "follow")).toMatchObject({ total: 1, followCount: 1 });
+  const edited = patchB2Task(owner, id, { action: "save_draft", revision: cancelled.revision, draft: "谢谢您的建议。" });
+  const [skipped] = reviewB2Tasks(owner, { shopId, scope: "single", action: "skip",
+    items: [{ id, revision: edited.revision, draftVersion: edited.draftVersion }] });
+  expect(getB2Workspace(owner, shopId, 1, "follow", { status: "skipped" })).toMatchObject({ total: 1, followCount: 1 });
+  const resolved = patchB2Task(owner, id, { action: "set_handling", revision: skipped.revision,
+    handlingStatus: "resolved", handlingNote: "已核对排队记录。" });
+  expect(getB2Workspace(owner, shopId, 1, "follow").total).toBe(0);
+  patchB2Task(owner, id, { action: "set_handling", revision: resolved.revision, handlingStatus: "pending", handlingNote: "" });
+  expect(getB2Workspace(owner, shopId, 1, "follow")).toMatchObject({ total: 1, historyCount: 1 });
+});
+
+it("投诉失租后批量重试保留跟进，迟到的核实要求不写入，交付后才退出", /** 批次接管和手动重试遵循相同的跟进条件。 */ (): void => {
+  vi.useFakeTimers();
+  const shopId = store().merchant.id;
+  const { feedbackId } = importB2Reviews(owner, shopId, [{ ...platform, text: "等太久，建议改进。" }]);
+  const original = createB2Task(owner, { shopId, mode: "feedback", feedbackId });
+  const { id } = original;
+  const running = beginB2Run(owner, id, { action: "draft", revision: original.revision });
+  vi.advanceTimersByTime(B2_RUN_LEASE_MS + 1);
+  const failed = failB2Run(owner, id, running.run!.id, "迟到的失败", /** 已经失租，不应使用核实标记。 */ () => []);
+  expect(failed.analysis).toBeNull();
+  applyB2Batch(owner, { shopId, action: "draft",
+    items: [{ feedbackId, task: { id, revision: failed.revision, draftVersion: failed.draftVersion } }] });
+  expect(getB2Workspace(owner, shopId, 1, "follow", { status: "queued" })).toMatchObject({ total: 1, followCount: 1 });
+  const claim = claimB2Draft()!;
+  expect(claim.task.analysis).toBeNull();
+  expect(getB2Workspace(owner, shopId, 1, "follow", { status: "running" })).toMatchObject({ total: 1, followCount: 1 });
+  finishB2Run(owner, id, claim.runId, b2DeliverySchema.parse({ canDeliver: true, draft: "谢谢您的建议。", needsHuman: false }));
+  expect(getB2Workspace(owner, shopId, 1, "follow")).toMatchObject({ total: 0, followCount: 0 });
 });

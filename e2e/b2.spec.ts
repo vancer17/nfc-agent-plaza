@@ -47,17 +47,17 @@ async function workspace(request: APIRequestContext, shopId: string): Promise<B2
   return response.json();
 }
 
-/** 将列表筛选与批量选择、偏好抽屉中的同名星级区分开。 */
-function scoreFilter(page: Page) {
-  const group = page.getByRole("group", { name: "评价星级", exact: true });
-  return {
-    group,
-    option: (name: string) => group.getByRole("checkbox", { name, exact: true }),
-    checked: group.getByRole("checkbox", { checked: true }),
-    all: page.getByRole("button", { name: "全部", exact: true }),
-    clear: page.getByRole("button", { name: "清空", exact: true }),
-    restore: page.getByRole("button", { name: "恢复偏好", exact: true }),
-  };
+/** 区分详情按钮、图标和批量操作，按实际可访问名称定位。 */
+function button(page: Page, name: string): Locator {
+  return page.getByRole("button", { name, exact: true });
+}
+
+/** 浮层的修改先暂存，应用后才更新本店列表。 */
+async function filterRatings(page: Page, labels: string[]): Promise<void> {
+  await button(page, "筛选").click();
+  const stars = page.getByRole("group", { name: "评价星级" });
+  for (const name of labels) await stars.getByRole("button", { name, exact: true }).click();
+  await button(page, "应用筛选").click();
 }
 
 async function createTask(request: APIRequestContext, shopId: string, feedbackId: string): Promise<B2Task> {
@@ -126,8 +126,16 @@ async function savedReply(request: APIRequestContext): Promise<B2Task> {
 async function expectNavigation(page: Page) {
   const toggle = page.getByRole("button", { name: "打开工作台导航" });
   if (await toggle.isVisible()) await toggle.click();
-  await expect(page.getByRole("navigation", { name: "工作台导航" }).getByRole("link", { name: "评价回复", exact: true })).toBeVisible();
+  const nav = page.getByRole("navigation", { name: "工作台导航" });
+  await expect(nav.getByRole("link")).toHaveCount(11);
+  await expect(nav.getByRole("link", { name: "评价回复", exact: true })).toBeVisible();
   if (await toggle.isVisible()) await page.keyboard.press("Escape");
+}
+
+/** 窄屏回到列表，桌面始终保留列表。 */
+async function showQueue(page: Page): Promise<void> {
+  if (page.viewportSize()!.width <= 825) await page.getByRole("button", { name: "列表", exact: true }).click();
+  await expect(page.getByRole("region", { name: "评价处理列表" })).toBeVisible();
 }
 
 test("清除浏览器凭据后须重新登录，恢复已有门店、回复草稿和工作台导航", async ({ page, context, merchant }) => {
@@ -146,7 +154,7 @@ test("清除浏览器凭据后须重新登录，恢复已有门店、回复草�
   await expect(page).toHaveURL(path);
   await expect(page.getByRole("textbox", { name: "回复草稿", exact: true })).toHaveValue(draft);
   expect((await workspace(page.request, shop.merchant.id)).currentShop?.id).toBe(shop.merchant.id);
-  await page.getByRole("button", { name: "关闭反馈详情" }).click();
+  await showQueue(page);
   await expect(page.getByRole("heading", { name: /评价回复/, level: 1 })).toBeVisible();
   await expectNavigation(page);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()!.width);
@@ -163,7 +171,7 @@ test("真实反馈一次起草即可复制，人工编辑复制当前正文并�
   await page.getByRole("link", { name: "起草回复", exact: true }).first().click();
   await expect(page).toHaveURL(/\/agents\/review-reply/);
   const editor = page.getByRole("textbox", { name: "回复草稿", exact: true });
-  const copy = page.getByRole("button", { name: "复制回复", exact: true });
+  const copy = page.getByRole("button", { name: "仅复制回复", exact: true });
   await expect(editor).toHaveValue(/\S/, { timeout: 15_000 });
   const generated = await editor.inputValue();
   expect(requests).toMatchObject([{ action: "draft" }]);
@@ -194,15 +202,15 @@ test("真实反馈一次起草即可复制，人工编辑复制当前正文并�
   await expect(editor).toHaveValue(autosaved);
   await expect(copy).toBeEnabled();
   expect(requests).toHaveLength(1);
-  await page.getByRole("button", { name: "关闭反馈详情" }).click();
+  await showQueue(page);
   await page.getByRole("button", { name: "门店回复偏好", exact: true }).click();
   await expect(page.getByRole("checkbox", { name: "自动起草回复" })).not.toBeChecked();
   await page.getByRole("textbox", { name: "回复语气", exact: true }).fill("自然、简洁，像店主本人说话。");
   await page.getByRole("button", { name: "保存回复偏好", exact: true }).click();
-  await page.getByRole("article").getByRole("button", { name: "编辑", exact: true }).click();
+  await page.getByRole("article").getByRole("button").click();
   await expect(copy).toBeEnabled();
   await expect(editor).toHaveValue(autosaved);
-  await page.getByRole("button", { name: "关闭反馈详情" }).click();
+  await showQueue(page);
   await expect(page.getByRole("heading", { name: /评价回复/, level: 1 })).toBeVisible();
   await expectNavigation(page);
   expect(await page.evaluate(/** 读取文档宽度以检查横向溢出。 */ (): number => document.documentElement.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()!.width);
@@ -260,14 +268,12 @@ test("双标签页冲突时可复制、重开并合并，二次冲突须再次�
   await expect(mine).toHaveValue(local);
   await expect(server).toContainText(remote);
   await expect(save).toBeEnabled();
-  for (const name of ["简短一些", "采用此条", "登记已人工回复"]) {
-    await expect(page.getByRole("button", { name, exact: true })).toBeDisabled();
-  }
+  await expect(page.getByRole("button", { name: /^(简短一些|采用此条|采用并复制|我已回复)$/ }).and(page.locator(":enabled"))).toHaveCount(0);
   await page.screenshot({ path: info.outputPath("reply-conflict.png"), scale: "css" });
   await page.getByRole("button", { name: "复制我的编辑" }).click();
   await expectClipboard(page, local);
-  await page.getByRole("button", { name: "关闭反馈详情" }).click();
-  await page.getByRole("article").getByRole("button", { name: "编辑", exact: true }).click();
+  await showQueue(page);
+  await page.getByRole("article").getByRole("button").click();
   await expect(mine).toHaveValue(local);
   await page.reload();
   await expect(mine).toHaveValue(local);
@@ -336,50 +342,43 @@ test("不打开工作台即可自动起草，列表可选、撤销并批量审�
   await page.goto("/agents/review-reply?shop=" + shopId);
   const rows = page.getByRole("article", { name: /条反馈/ });
   const risk = rows.filter({ hasText: "重复扣款" });
-  const selectAll = page.getByRole("checkbox", { name: "全选本页可批量处理的反馈" });
   await expect(rows).toHaveCount(4);
-  await expect(page.getByText("场景预演")).toHaveCount(0);
-  await expect(page.getByRole("textbox", { name: "回复草稿" })).toHaveCount(0);
-  await expect(risk).toContainText("需核实款项");
-  await expect(risk.getByRole("button", { name: "去核实" })).toBeVisible();
-  await expect(risk.getByRole("button", { name: /采用|无需回复/ })).toHaveCount(0);
+  await expect(risk).toContainText("核实");
   await expect(rows.getByRole("checkbox")).toHaveCount(0);
-  await page.getByRole("button", { name: "批量处理", exact: true }).click();
+  await button(page, "批量处理").click();
   await expect(risk.getByRole("checkbox")).toBeDisabled();
-  await expect(page.getByRole("button", { name: /采用|批量起草/ })).toHaveCount(0);
   await rows.filter({ hasText: "桌上没有纸巾" }).getByRole("checkbox").check();
-  await expect(page.getByRole("button", { name: /采用所选.*1/ })).toBeEnabled();
-  await page.getByRole("button", { name: "无需回复 (1)", exact: true }).click();
+  await button(page, "无需回复 (1)").click();
   await expect(rows).toHaveCount(3);
-  await page.getByRole("button", { name: "撤销", exact: true }).click();
+  await button(page, "撤销").click();
   await expect(rows).toHaveCount(4);
-  await selectAll.check();
-  await page.getByRole("button", { name: "采用所选 (3)" }).click();
+  for (const item of ["桌上没有纸巾", "餐里还有辣油", "等了半小时"]) {
+    await rows.filter({ hasText: item }).getByRole("checkbox").check();
+  }
+  await button(page, "采用所选 (3)").click();
   await expect(rows).toHaveCount(1);
-  await expect(risk).toBeVisible();
-  await page.getByRole("button", { name: "历史记录" }).click();
+  await button(page, "历史记录").click();
   await expect(rows).toHaveCount(3);
   await expect(rows.getByRole("checkbox")).toHaveCount(0);
-  await expect(rows.getByText("已采用", { exact: true })).toHaveCount(3);
-  await rows.first().getByRole("button", { name: "移回待处理" }).click();
-  await expect(rows).toHaveCount(2);
-  await page.getByRole("button", { name: "待处理", exact: true }).click();
-  await expect(page.getByRole("button", { name: "待处理 2" })).toBeVisible();
-  await risk.getByRole("button", { name: "去核实" }).click();
-  const editor = page.getByRole("textbox", { name: "回复草稿", exact: true });
-  await editor.fill("收到您的反馈，扣款情况还需核对。");
-  await page.getByRole("button", { name: "采用此条" }).click();
+  await button(page, "需跟进").click();
   await expect(rows).toHaveCount(1);
-  await page.getByRole("button", { name: "历史记录" }).click();
-  await expect(risk).toContainText("扣款情况还需核对");
-  const history = await page.request.get("/api/b2/workspace?shop=" + shopId + "&tab=history");
-  const data: B2Workspace = await history.json();
-  expect(data.tasks).toHaveLength(3);
-  for (const task of data.tasks) {
-    expect(task.decision?.draft).toBe(task.draft);
-    expect(task.manuallyRepliedAt).toBeNull();
-    expect(task.handlingStatus).toBe("pending");
-  }
+  await risk.getByRole("button").click();
+  await button(page, "更多").click();
+  await button(page, "只采用").click();
+  const verify = page.getByRole("dialog", { name: "请核对这条评价" });
+  await verify.getByRole("button", { name: "确认采用" }).click();
+  await expect.poll(async () => (await workspace(page.request, shopId)).historyCount).toBe(4);
+  expect((await workspace(page.request, shopId)).followCount).toBe(1);
+  await page.goto("/agents/review-reply?shop=" + shopId);
+  await button(page, "需跟进").click();
+  await risk.getByRole("button").click();
+  await button(page, "更多").click();
+  await button(page, "添加备注").click();
+  await page.getByRole("textbox", { name: "跟进备注" }).fill("已核对当日订单并回复顾客。");
+  await page.getByRole("checkbox", { name: "这件事已处理好" }).check();
+  await button(page, "保存").click();
+  await expect.poll(async () => (await workspace(page.request, shopId)).followCount).toBe(0);
+  expect((await workspace(page.request, shopId)).historyCount).toBe(4);
 });
 
 test("改写失败保留旧稿与原话，刷新后按请求重试且不重复追加原话",
@@ -399,7 +398,7 @@ test("改写失败保留旧稿与原话，刷新后按请求重试且不重复�
   await expect(input).toHaveValue("");
   await expect(editor).toHaveValue(draft);
   await expect(editor).toBeEditable();
-  await expect(page.getByRole("button", { name: "复制回复", exact: true })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "仅复制回复", exact: true })).toBeEnabled();
   const failed = await currentTask(page.request, task.id);
   expect(failed.runError).toBeTruthy();
   expect(failed.request).toMatchObject({ action: "revise", id: expect.any(String) });
@@ -418,10 +417,9 @@ test("改写失败保留旧稿与原话，刷新后按请求重试且不重复�
   const users = retried.messages.filter(/** 按角色核实重试未额外写入按钮文案。 */ (entry: B2Message): boolean => entry.role === "user");
   expect(users).toMatchObject([{ source: "merchant", content: message }]);
   await expect(editor).toHaveValue(draft);
-  await page.getByRole("button", { name: "关闭反馈详情" }).click();
+  await showQueue(page);
   const row = page.getByRole("article", { name: "第 1 条反馈" });
-  await expect(row).toContainText(draft);
-  await expect(row.getByRole("button", { name: "查看并重试" })).toBeVisible();
+  await expect(row).toContainText("改写失败");
   await expect(row.getByRole("button", { name: "采用", exact: true })).toHaveCount(0);
 });
 
@@ -501,8 +499,8 @@ test("上一条反馈迟到的改写结果不会覆盖当前已切换的任务",
   await page.getByRole("button", { name: "换个说法", exact: true }).click();
   await requestStarted;
   try {
-    await page.getByRole("button", { name: "关闭反馈详情" }).click();
-    await page.getByRole("article").filter({ hasText: secondFeedback.text }).getByRole("button", { name: "编辑", exact: true }).click();
+    await showQueue(page);
+    await page.getByRole("article").filter({ hasText: secondFeedback.text }).getByRole("button").click();
     await expect(page.getByRole("textbox", { name: "回复草稿", exact: true })).toHaveValue(secondDraft);
   } finally { release(); }
   await requestFinished;
@@ -522,7 +520,7 @@ test("长列表刷新保留可见评价，翻页清空勾选，末页移出后�
     await reviewedReply(page.request, task);
   }
   await page.goto("/agents/review-reply?shop=" + shopId);
-  const all = page.getByRole("checkbox", { name: "全选本页可批量处理的反馈" });
+
   const rows = page.getByRole("article", { name: /条反馈/ });
   await expect(rows).toHaveCount(20);
   const anchor = rows.filter({ hasText: "第 10 份反馈" });
@@ -541,337 +539,170 @@ test("长列表刷新保留可见评价，翻页清空勾选，末页移出后�
   await expect(page.getByRole("button", { name: /采用所选.*1/ })).toBeInViewport({ ratio: 1 });
   await page.getByRole("button", { name: "下一页" }).click();
   await expect(rows).toHaveCount(2);
-  await expect(all).not.toBeChecked();
-  await all.check();
+  await expect(rows.getByRole("checkbox", { checked: true })).toHaveCount(0);
+  for (const item of await rows.getByRole("checkbox").all()) await item.check();
   await page.getByRole("button", { name: "采用所选 (2)" }).click();
   await expect(rows).toHaveCount(20);
-  await expect(all).not.toBeChecked();
+  await expect(rows.getByRole("checkbox", { checked: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "下一页" })).toHaveCount(0);
   await page.getByRole("button", { name: "撤销", exact: true }).click();
   await expect(page.getByRole("button", { name: "下一页" })).toBeEnabled();
 });
 
-test("关闭自动起草时默认全选，收窄星级清空批量勾选，五星评价可单独登记实际回复", async ({ page }) => {
-  const shop = await createShop(page.request);
-  for (const score of [1, 2, 3, 4, 5]) await addFeedback(page.request, shop, score, "本次体验记录 " + score);
-  await page.goto("/agents/review-reply?shop=" + shop.merchant.id);
-  const reviews = page.getByRole("article", { name: /条反馈/ });
-  const scores = scoreFilter(page);
-  await expect(reviews).toHaveCount(5);
-  await expect(scores.checked).toHaveCount(6);
-  await expect(scores.restore).toHaveCount(0);
-  await expect(page.getByRole("combobox", { name: "评价星级" })).toHaveCount(0);
-  await expect(page.getByLabel("评价来源")).toHaveCount(0);
-  await expect(page.getByLabel("回复状态")).toHaveCount(0);
-  await expect(page.getByLabel("需重点关注")).toHaveCount(0);
-  await expect(reviews.getByRole("checkbox")).toHaveCount(0);
-  await page.getByRole("button", { name: "批量处理", exact: true }).click();
-  await expect(reviews.getByRole("checkbox")).toHaveCount(5);
-  await page.getByRole("checkbox", { name: "全选本页可批量处理的反馈" }).check();
-  await expect(page.getByRole("button", { name: "批量起草 (5)" })).toBeEnabled();
-  for (const label of ["1 星", "2 星", "3 星", "4 星", "无评分"]) await scores.option(label).click();
-  await expect(scores.checked).toHaveCount(1);
-  await expect(scores.option("5 星")).toBeChecked();
-  await expect(reviews).toHaveCount(1);
-  await expect(reviews.getByRole("checkbox")).not.toBeChecked();
-  await expect(reviews).toContainText("本次体验记录 5");
-  await page.getByRole("button", { name: "退出批量", exact: true }).click();
-  const batch = page.waitForResponse(response => response.url().endsWith("/api/b2/batch") && response.request().method() === "POST");
-  await reviews.getByRole("button", { name: "起草回复", exact: true }).click();
-  expect((await batch).request().postDataJSON().items).toHaveLength(1);
-  await expect(reviews.getByText("拟回复")).toBeVisible({ timeout: 18_000 });
-  await expect(page.getByRole("dialog")).toHaveCount(0);
-  const saved = await workspace(page.request, shop.merchant.id);
-  expect(saved.tasks).toHaveLength(1);
-  expect(saved.tasks[0].draftVersion).toBe(1);
-  await reviews.getByRole("button", { name: "编辑", exact: true }).click();
-  await expect(page.getByRole("textbox", { name: "回复草稿", exact: true })).toHaveValue(saved.tasks[0].draft);
-  await expect(page.getByRole("button", { name: /复制并查看|评价管理/ })).toHaveCount(0);
-  await page.getByRole("button", { name: "登记已人工回复" }).click();
-  await expect(page.getByText("已登记人工回复。")).toBeVisible();
-  await page.getByRole("button", { name: "关闭反馈详情" }).click();
-  await page.getByRole("button", { name: "历史记录" }).click();
-  await expect(scores.checked).toHaveCount(6);
-  await expect(scores.restore).toHaveCount(0);
-  await expect(reviews).toHaveCount(1);
-  await expect(reviews).toContainText("已人工回复");
-  await scores.option("5 星").click();
-  await expect(reviews).toHaveCount(0);
-  await expect(scores.restore).toHaveCount(0);
-  await page.getByRole("button", { name: "待处理", exact: true }).click();
-  await expect(scores.checked).toHaveCount(1);
-  await expect(scores.option("5 星")).toBeChecked();
-  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()!.width);
-});
-
-test("默认跟随非连续星级偏好，范围外草稿可达，手动多选保留至恢复偏好或切店", async ({ page }, info) => {
-  const shop = await createShop(page.request);
-  const other = await createShop(page.request, true);
-  const id = shop.merchant.id;
-  const path = "/agents/review-reply?shop=" + id;
-  const outside = await addFeedback(page.request, shop, 5, "服务很好，希望提前告知等候时长。");
-  const task = await createTask(page.request, id, outside.feedbackId);
-  await patchTask(page.request, task, { action: "save_draft", draft: "谢谢您的提醒，等候时长确实需要说清楚。" });
-  await addFeedback(page.request, shop, 1, "预约排队时间太长。");
-  await addFeedback(page.request, shop, 2, "没找到停车场。");
-  await addFeedback(page.request, shop, 3, "等位区没有饮用水。");
-  await addFeedback(page.request, other, 4, "本次体验挺好。");
-  await page.goto(path);
-  const rows = page.getByRole("article", { name: /条反馈/ });
-  const scores = scoreFilter(page);
-  const more = page.getByRole("button", { name: /其他星级.*待审核/ });
-  const prefs = page.getByRole("button", { name: "门店回复偏好" });
-  const dialog = page.getByRole("dialog", { name: "门店回复偏好" });
-  await expect(rows).toHaveCount(4);
-  await prefs.click();
-  await dialog.getByLabel("自动起草回复").check();
-  const autoScores = dialog.getByRole("group", { name: "自动起草星级" });
-  await expect(autoScores.getByRole("checkbox")).toHaveCount(5);
-  await expect(autoScores.getByRole("checkbox", { name: "无评分" })).toHaveCount(0);
-  await dialog.getByLabel("2 星").uncheck();
-  await dialog.getByRole("button", { name: "保存回复偏好" }).click();
-  await expect(rows).toHaveCount(2);
-  await expect(scores.checked).toHaveCount(2);
-  await expect(scores.option("1 星")).toBeChecked();
-  await expect(scores.option("3 星")).toBeChecked();
-  await expect(scores.restore).toHaveCount(0);
-  await expect(rows.filter({ hasText: "预约排队时间太长" })).toBeVisible();
-  await expect(rows.filter({ hasText: "没有饮用水" })).toBeVisible();
-  await expect(more).toContainText("1");
-  await page.screenshot({ path: info.outputPath("preference-scope.png") });
-  await more.click();
-  await expect(scores.group).toHaveCount(0);
-  await expect(rows).toHaveCount(1);
-  await expect(rows).toContainText(outside.text);
-  await page.getByRole("button", { name: "返回列表" }).click();
-  await expect(scores.checked).toHaveCount(2);
-  await expect(rows).toHaveCount(2);
-  await page.goto(path + "&task=" + task.id);
-  await expect(page.getByRole("dialog", { name: "反馈详情" })).toContainText(outside.text);
-  await page.getByRole("button", { name: "关闭反馈详情" }).click();
-  await scores.option("3 星").click();
-  await scores.option("5 星").click();
-  await expect(rows).toHaveCount(2);
-  await expect(rows.filter({ hasText: outside.text })).toBeVisible();
-  await expect(rows.filter({ hasText: "预约排队时间太长" })).toBeVisible();
-  await expect(scores.restore).toBeVisible();
-  await prefs.click();
-  await expect(autoScores.getByRole("checkbox", { name: "3 星" })).toBeChecked();
-  await expect(autoScores.getByRole("checkbox", { name: "5 星" })).not.toBeChecked();
-  await dialog.getByLabel("1 星").uncheck();
-  await dialog.getByRole("button", { name: "保存回复偏好" }).click();
-  await expect(dialog).toHaveCount(0);
-  await page.getByRole("button", { name: "刷新评价列表" }).click();
-  await expect(scores.checked).toHaveCount(2);
-  await expect(scores.option("1 星")).toBeChecked();
-  await expect(scores.option("5 星")).toBeChecked();
-  await expect(rows.filter({ hasText: outside.text })).toBeVisible();
-  await scores.restore.click();
-  await expect(rows).toHaveCount(1);
-  await expect(rows).toContainText("没有饮用水");
-  await expect(scores.option("3 星")).toBeChecked();
-  await expect(scores.restore).toHaveCount(0);
-  expect((await workspace(page.request, id)).tasks).toHaveLength(1);
-  await scores.all.click();
-  await expect(rows).toHaveCount(4);
-  await expect(scores.checked).toHaveCount(6);
-  await page.getByLabel("回复门店").selectOption(other.merchant.id);
-  await expect(page).toHaveURL(new RegExp("shop=" + other.merchant.id));
-  await expect(scores.checked).toHaveCount(3);
-  await expect(scores.restore).toHaveCount(0);
-  await expect(rows).toHaveCount(0);
-  await scores.all.click();
-  await expect(rows).toContainText("本次体验挺好");
-});
-
-test("列表按优先级排列，行内审核检测旧版本，撤销和历史复制保留实际回复状态",
-  /** 逐条处理未审校的手写稿和无稿原评，核对冲突、撤销与历史快照。 */
-  async ({ page, context }: { page: Page; context: BrowserContext }, info: TestInfo): Promise<void> => {
-  const shop = await createShop(page.request);
-  const id = shop.merchant.id;
-  const feedback = await addFeedback(page.request, shop, 5, "体验很舒适。");
-  const created = await createTask(page.request, id, feedback.feedbackId);
-  const first = await patchTask(page.request, created, { action: "save_draft", draft: "谢谢您的认可。" });
-  await addFeedback(page.request, shop, 1, "能否核对这次的重复扣款？");
-  const pending = await addFeedback(page.request, shop, 2, "建议门口加个指示牌。");
-  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
-  await page.goto("/agents/review-reply?shop=" + id);
-  const rows = page.getByRole("article", { name: /条反馈/ });
-  const row = rows.filter({ hasText: feedback.text });
-  const adopt = row.getByRole("button", { name: "采用", exact: true });
-  const undo = page.getByRole("button", { name: "撤销", exact: true });
-  await expect(rows.first()).toContainText("需核实款项");
-  await expect(rows.nth(1)).toContainText(first.draft);
-  await expect(rows.last()).toContainText(pending.text);
-  await expect(rows.getByRole("button", { name: /更多操作|查看回复/ })).toHaveCount(0);
-  await expect(rows.getByRole("checkbox")).toHaveCount(0);
-  await expect(row).toContainText("当前稿未审校");
-  await page.screenshot({ path: info.outputPath("inline-review.png"), fullPage: true, scale: "css" });
-  await page.getByRole("button", { name: "批量处理", exact: true }).click();
-  await expect(row.getByRole("checkbox")).toBeDisabled();
-  await rows.last().getByRole("checkbox").check();
-  await expect(page.getByRole("button", { name: "批量起草 (1)" })).toBeEnabled();
-  await expect(page.getByRole("button", { name: /采用所选|无需回复/ })).toHaveCount(0);
-  await page.screenshot({ path: info.outputPath("draft-only.png"), fullPage: true, scale: "css" });
-  await page.getByRole("button", { name: "退出批量" }).click();
-  const edited = await patchTask(page.request, first, { action: "save_draft", draft: "谢谢您的认可，欢迎再来。" });
-  const conflict = page.waitForResponse(/** 观察行内审核响应。 */ (response: Response): boolean => response.url().endsWith("/api/b2/review"));
-  await adopt.click();
-  expect((await conflict).status()).toBe(409);
-  await expect(row).toContainText(edited.draft);
-  expect((await currentTask(page.request, first.id)).decision).toBeNull();
-  await adopt.click();
-  await expect(row).toHaveCount(0);
-  await expect(page.getByRole("dialog")).toHaveCount(0);
-  expect((await currentTask(page.request, first.id)).decision?.draft).toBe(edited.draft);
-  await undo.click();
-  await expect(row).toContainText(edited.draft);
-  await rows.filter({ hasText: pending.text }).getByRole("button", { name: "无需回复" }).click();
-  await expect(rows).toHaveCount(2);
-  await undo.click();
-  await expect(rows).toHaveCount(3);
-  await adopt.click();
-  await expect(row).toHaveCount(0);
-  await page.getByRole("button", { name: "历史记录" }).click();
-  await row.getByRole("button", { name: "复制回复" }).click();
-  await expectClipboard(page, edited.draft);
-  await expect.poll(/** 确认历史复制已登记。 */ async (): Promise<string | null> => (await currentTask(page.request, first.id)).copiedAt).toBeTruthy();
-  const record = await currentTask(page.request, first.id);
-  expect(record.manuallyRepliedAt).toBeNull();
-  expect(record.decision?.draft).toBe(edited.draft);
-  await row.getByRole("button", { name: "查看详情" }).click();
-  await expect(page.getByRole("dialog", { name: "反馈详情" })).toContainText(feedback.text);
-});
-
-test("手写回复不触发模型，关闭抽屉后列表直接采用手写稿", async ({ page }) => {
-  const shop = await createShop(page.request);
-  const id = shop.merchant.id;
-  await addFeedback(page.request, shop, 4, "前台很热情。");
-  const drafts: string[] = [];
-  page.on("request", request => {
-    if (request.method() === "POST" && /\/api\/b2\/(batch|tasks\/[^/]+\/messages)$/.test(request.url())) drafts.push(request.url());
+test("全星级可见，收窄筛选清空勾选，无稿可补记实发，原文不会变成稿件",
+  /** 登记时从真实原评进入，不需要生成或预先采用。 */
+  async ({ page }): Promise<void> => {
+    const shop = await createShop(page.request);
+    for (let score = 1; score <= 5; score++) await addFeedback(page.request, shop, score, "今天的茶 " + score);
+    const requests = replyRequests(page);
+    await page.goto("/agents/review-reply?shop=" + shop.merchant.id);
+    const rows = page.locator("article[data-feedback-id]");
+    await expect(rows).toHaveCount(5);
+    await button(page, "批量处理").click();
+    await page.getByRole("checkbox", { name: "全选待起草" }).check();
+    await expect(button(page, "批量起草 (5)")).toBeEnabled();
+    await filterRatings(page, ["5 星"]);
+    await expect(rows).toHaveCount(1);
+    await expect(rows.getByRole("checkbox", { checked: true })).toHaveCount(0);
+    await button(page, "退出批量").click();
+    await rows.getByRole("button").click();
+    await button(page, "更多").click();
+    await button(page, "我已回复").click();
+    const actual = "感谢您喜欢今天的茶。";
+    await page.getByRole("textbox", { name: "发出的回复" }).fill(actual);
+    await button(page, "保存").click();
+    await expect.poll(async () => (await workspace(page.request, shop.merchant.id)).historyCount).toBe(1);
+    await page.goto("/agents/review-reply?shop=" + shop.merchant.id);
+    await button(page, "历史记录").click();
+    await expect(rows).toHaveCount(1);
+    await rows.getByRole("button").click();
+    await expect(page.getByRole("region", { name: "回复内容" })).toContainText(actual);
+    await expect(button(page, "移回待处理")).toHaveCount(0);
+    expect(requests).toEqual([]);
+    const history = await page.request.get("/api/b2/workspace?tab=history&shop=" + shop.merchant.id);
+    expect((await history.json()).tasks).toMatchObject([{ draft: "", repliedDraft: actual, repliedDraftVersion: null }]);
   });
-  await page.goto("/agents/review-reply?shop=" + id);
-  const row = page.getByRole("article", { name: /条反馈/ });
-  await row.getByRole("button", { name: "手写回复" }).click();
-  const editor = page.getByRole("textbox", { name: "回复草稿", exact: true });
-  await expect(editor).toHaveValue("");
-  const text = "谢谢您的肯定，我们会把这句表扬带给前台同事。";
-  await editor.fill(text);
-  await page.getByRole("button", { name: "关闭反馈详情" }).click();
-  await expect(row).toContainText(text);
-  await row.getByRole("button", { name: "采用", exact: true }).click();
-  await expect(row).toHaveCount(0);
-  await page.getByRole("button", { name: "历史记录" }).click();
-  await expect(row).toContainText(text);
-  expect(drafts).toEqual([]);
-});
 
-test("星级和无评分可与时间组合筛选，批量起草保留原稿，跳过可撤销",
-  /** 混选不同资格的反馈，检查每个动作只提交对应集合。 */
-  async ({ page }: { page: Page }, info: TestInfo): Promise<void> => {
-  const shop = await createShop(page.request);
-  const shopId = shop.merchant.id;
-  const { feedbackId } = await addFeedback(page.request, shop, 3, "今天上菜等了四十分钟。");
-  const task = await createTask(page.request, shopId, feedbackId);
-  const reviewed = await reviewedReply(page.request, task);
-  await addFeedback(page.request, shop, 5, "排队等了很久，店员很耐心。");
-  await addFeedback(page.request, shop, 5, "整体满意，发现好像重复扣款。");
-  const imported = await page.request.post("/api/b2/import?shop=" + shopId, { data: {
-    action: "add", row: { platform: "xiaohongshu", score: null, text: "窗边光线很好，就是等位有点久。",
-      submitted: new Date(Date.now() - 2 * 86_400_000).toISOString() },
-  } });
-  expect(imported.status()).toBe(201);
-  await page.goto("/agents/review-reply?shop=" + shopId);
-  const rows = page.getByRole("article", { name: /条反馈/ });
-  const selectAll = page.getByRole("checkbox", { name: "全选本页可批量处理的反馈" });
-  /** 在工具栏精确定位动作及其实际数量。 */
-  const button = (name: string): Locator => page.getByRole("button", { name, exact: true });
-  const note = rows.filter({ hasText: "窗边光线" });
-  const five = rows.filter({ hasText: "店员很耐心" });
-  const three = rows.filter({ hasText: "上菜等了四十分钟" });
-  const scores = scoreFilter(page);
-  const time = page.getByLabel("评价时间");
-  await expect(rows).toHaveCount(4);
-  await scores.clear.click();
-  await expect(scores.checked).toHaveCount(0);
-  await expect(rows).toHaveCount(0);
-  await expect(page.getByText("请选择星级或无评分")).toBeVisible();
-  await scores.option("无评分").click();
-  await scores.option("3 星").click();
-  await expect(rows).toHaveCount(2);
-  await expect(note).toBeVisible();
-  await expect(three).toBeVisible();
-  await time.selectOption("1");
-  await expect(rows).toHaveCount(1);
-  await expect(three).toBeVisible();
-  await expect(scores.option("无评分")).toBeChecked();
-  await page.screenshot({ path: info.outputPath("score-and-time.png") });
-  await scores.restore.click();
-  await expect(rows).toHaveCount(3);
-  await expect(time).toHaveValue("1");
-  await expect(scores.checked).toHaveCount(6);
-  await time.selectOption("");
-  await expect(rows).toHaveCount(4);
-  await button("批量处理").click();
-  await expect(rows.filter({ hasText: "重复扣款" }).getByRole("checkbox")).toBeDisabled();
-  await selectAll.check();
-  await expect(button("批量起草 (2)")).toBeEnabled();
-  await expect(button("采用所选 (1)")).toBeEnabled();
-  await expect(button("无需回复 (1)")).toBeEnabled();
-  await page.screenshot({ path: info.outputPath("batch-selection.png"), fullPage: true, scale: "css" });
-  await button("无需回复 (1)").click();
-  await expect(three).toHaveCount(0);
-  await expect(five.getByRole("checkbox")).toBeChecked();
-  await expect(note.getByRole("checkbox")).toBeChecked();
-  await button("撤销").click();
-  await expect(three.getByRole("checkbox")).not.toBeChecked();
-  await selectAll.check();
-  await button("批量起草 (2)").click();
-  await expect(page.getByText("已生成 2 条草稿", { exact: true })).toBeVisible({ timeout: 20_000 });
-  await expect(three).toContainText(reviewed.draft);
-  await expect(three.getByRole("checkbox")).toBeChecked();
-  for (const row of [five, note]) {
-    await expect(row.getByRole("checkbox")).not.toBeChecked();
-    await expect(row).toContainText("拟回复");
-  }
-  await expect(button("采用所选 (1)")).toBeEnabled();
-  const saved = await workspace(page.request, shopId);
-  expect(saved.tasks).toHaveLength(3);
-  for (const entry of saved.tasks) {
-    expect(entry.decision).toBeNull();
-    expect(entry.manuallyRepliedAt).toBeNull();
-  }
-  await page.screenshot({ path: info.outputPath("batch-results.png"), fullPage: true, scale: "css" });
-  // 第二个页面修改已选正文。旧页面整批失败后只保留另一条仍有效的勾选。
-  await five.getByRole("checkbox").check();
-  const peer = await page.context().newPage();
-  await peer.goto("/agents/review-reply?shop=" + shopId + "&task=" + reviewed.id);
-  const editor = peer.getByRole("textbox", { name: "回复草稿", exact: true });
-  const edited = "上菜让您等了四十分钟，实在抱歉。";
-  await expect(editor).toHaveValue(reviewed.draft);
-  await Promise.all([expectDraftSave(peer, reviewed.id, edited), editor.fill(edited)]);
-  await peer.close();
-  const conflict = page.waitForResponse(/** 旧勾选不能覆盖手写稿。 */ (response: Response): boolean =>
-    response.url().endsWith("/api/b2/review"));
-  await button("采用所选 (2)").click();
-  expect((await conflict).status()).toBe(409);
-  await expect(three).toContainText(edited);
-  await expect(three.getByRole("checkbox")).toBeDisabled();
-  await expect(three.getByRole("checkbox")).not.toBeChecked();
-  await expect(five.getByRole("checkbox")).toBeChecked();
-  await expect(button("采用所选 (1)")).toBeEnabled();
-  await page.evaluate(/** 长页截图前把固定导航恢复到页首。 */ (): void => window.scrollTo({ top: 0, behavior: "instant" }));
-  await page.screenshot({ path: info.outputPath("batch-conflict.png"), fullPage: true, scale: "css" });
-  await button("门店回复偏好").click();
-  const dialog = page.getByRole("dialog", { name: "门店回复偏好" });
-  await dialog.getByRole("checkbox", { name: "自动起草回复" }).check();
-  await dialog.getByRole("button", { name: "全部星级" }).click();
-  for (const stars of [1, 2, 3, 4, 5]) await expect(dialog.getByLabel(stars + " 星")).toBeChecked();
-  await dialog.getByRole("button", { name: "保存回复偏好" }).click();
-  await expect(dialog).toHaveCount(0);
-  expect((await workspace(page.request, shopId)).preferences.autoScores).toEqual([1, 2, 3, 4, 5]);
-});
+test("手动跟随非连续星级偏好时保留五星投诉，切换门店重置条件",
+  /** 默认全星与起草范围独立，筛选变化不会触发模型调用。 */
+  async ({ page }): Promise<void> => {
+    const shop = await createShop(page.request);
+    const other = await createShop(page.request);
+    const id = shop.merchant.id;
+    await addFeedback(page.request, shop, 5, "服务很好。");
+    await addFeedback(page.request, shop, 5, "好像重复扣款了。");
+    await addFeedback(page.request, shop, 1, "预约排队时间太长。");
+    await addFeedback(page.request, shop, 2, "没找到停车场。");
+    await addFeedback(page.request, shop, 3, "等位区没有饮用水。");
+    await addFeedback(page.request, other, 4, "本次体验挺好。");
+    const saved = await page.request.put("/api/b2/preferences", { data: {
+      shopId: id, version: 1, voice: "", examples: [], autoDraft: true, autoScores: [1, 3], autoComplaints: true,
+    } });
+    expect(saved.status()).toBe(200);
+    await page.goto("/agents/review-reply?shop=" + id);
+    const rows = page.locator("article[data-feedback-id]");
+    await expect(rows).toHaveCount(5);
+    await button(page, "筛选").click();
+    await page.getByRole("checkbox", { name: "跟随门店自动起草偏好" }).check();
+    await button(page, "应用筛选").click();
+    await expect(rows).toHaveCount(3);
+    await expect(rows.filter({ hasText: "重复扣款" })).toHaveCount(1);
+    await page.getByRole("combobox", { name: "回复门店" }).selectOption(other.merchant.id);
+    await expect(rows).toHaveCount(1);
+    await expect(rows).toContainText("本次体验挺好");
+    await expect(button(page, "筛选")).toBeVisible();
+    expect((await workspace(page.request, id)).tasks).toHaveLength(0);
+  });
+
+test("手改后采用并复制所见稿，进入下一条，撤销后恢复原稿且不动剪贴板",
+  /** 验证剪贴板、手稿、采用快照和真实列表位置。 */
+  async ({ page, context }, info): Promise<void> => {
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    const shop = await createShop(page.request);
+    const requests = replyRequests(page);
+    const id = shop.merchant.id;
+    for (const text of ["咖啡很好喝。", "喜欢这里的音乐。", "窗边光线好。"]) await addFeedback(page.request, shop, 5, text);
+    const current = await workspace(page.request, id);
+    const first = await createTask(page.request, id, current.feedbacks[0].id);
+    const next = current.feedbacks[1];
+    await page.goto("/agents/review-reply?shop=" + id + "&task=" + first.id);
+    const editor = page.getByRole("textbox", { name: "回复草稿" });
+    const draft = "谢谢你喜欢这里，下次见！";
+    await editor.fill(draft);
+    await page.screenshot({ path: info.outputPath("editor.png"), scale: "css" });
+    await button(page, "采用并复制").click();
+    await expectClipboard(page, draft);
+    await expect(page.getByRole("region", { name: "顾客反馈原文" })).toContainText(next.text);
+    const adopted = await currentTask(page.request, first.id);
+    expect(adopted).toMatchObject({ draft, decision: { kind: "adopt", draft }, manuallyRepliedAt: null });
+    await page.evaluate(/** 已复制其他内容后，撤销不能覆盖。 */ (): Promise<void> => navigator.clipboard.writeText("另一次复制"));
+    await button(page, "撤销").click();
+    await expect(editor).toHaveValue(draft);
+    await expectClipboard(page, "另一次复制");
+    expect((await currentTask(page.request, first.id)).decision).toBeNull();
+    await button(page, "无需回复").click();
+    await expect(page.getByRole("region", { name: "顾客反馈原文" })).toContainText(next.text);
+    await expectClipboard(page, "另一次复制");
+    expect(requests).toHaveLength(0);
+  });
+
+test("拒绝剪贴板授权只提供手动复制，不提交采用或切换评价",
+  /** 明确模拟浏览器拒绝写入，核对没有登记复制事件。 */
+  async ({ page }): Promise<void> => {
+    const task = await savedReply(page.request);
+    await page.addInitScript(/** 在应用载入前替换浏览器能力。 */ (): void => {
+      document.execCommand = /** 浏览器同时禁止选区复制回退。 */ (): boolean => false;
+      Object.defineProperty(navigator, "clipboard", { value: {
+        /** 模拟系统权限拒绝。 */
+        async writeText(): Promise<void> { throw new DOMException("拒绝", "NotAllowedError"); },
+      } });
+    });
+    await page.goto("/agents/review-reply?shop=" + task.shopId + "&task=" + task.id);
+    await button(page, "采用并复制").click();
+    await expect(page.getByRole("textbox", { name: "待复制的正文" })).toHaveValue(task.draft);
+    expect(await currentTask(page.request, task.id)).toMatchObject({ draft: task.draft, decision: null, copiedAt: null });
+  });
+
+test("星级、无评分和时间组合筛选，混选按动作计数，新稿不继承勾选",
+  /** 对比普通就绪稿、无稿与需单独核实的五星评价。 */
+  async ({ page }): Promise<void> => {
+    const shop = await createShop(page.request);
+    const shopId = shop.merchant.id;
+    const { feedbackId } = await addFeedback(page.request, shop, 3, "今天上菜等了四十分钟。");
+    const reviewed = await reviewedReply(page.request, await createTask(page.request, shopId, feedbackId));
+    await addFeedback(page.request, shop, 5, "排队等了很久，店员很耐心。");
+    await addFeedback(page.request, shop, 5, "整体满意，发现好像重复扣款。");
+    const imported = await page.request.post("/api/b2/import?shop=" + shopId, { data: {
+      action: "add", row: { platform: "xiaohongshu", score: null, text: "窗边光线很好，就是等位有点久。",
+        submitted: new Date(Date.now() - 2 * 86_400_000).toISOString() },
+    } });
+    expect(imported.status()).toBe(201);
+    await page.goto("/agents/review-reply?shop=" + shopId);
+    const rows = page.locator("article[data-feedback-id]");
+    await expect(rows).toHaveCount(4);
+    await filterRatings(page, ["5 星", "无评分"]);
+    await expect(rows).toHaveCount(3);
+    await button(page, "已筛选").click();
+    await page.getByLabel("评价时间").selectOption("1");
+    await button(page, "应用筛选").click();
+    await expect(rows).toHaveCount(2);
+    await button(page, "已筛选").click();
+    await button(page, "重置").click();
+    await button(page, "应用筛选").click();
+    await expect(rows).toHaveCount(4);
+    await button(page, "批量处理").click();
+    await page.getByRole("checkbox", { name: "全选待起草" }).check();
+    const three = rows.filter({ hasText: "上菜等了四十分钟" }).getByRole("checkbox");
+    await expect(three).not.toBeChecked();
+    await expect(rows.filter({ hasText: "重复扣款" }).getByRole("checkbox")).toBeDisabled();
+    await three.check();
+    await expect(button(page, "采用所选 (1)")).toBeEnabled();
+    await button(page, "批量起草 (2)").click();
+    await expect.poll(async () => (await workspace(page.request, shopId)).tasks.filter(task => task.draft).length,
+      { timeout: 20000 }).toBe(3);
+    await expect(rows.filter({ hasText: "窗边光线" }).getByRole("checkbox")).not.toBeChecked();
+    expect((await currentTask(page.request, reviewed.id)).draft).toBe(reviewed.draft);
+  });
 
 test("整页批量起草可刷新恢复和取消，排队中的评价不能重复勾选", async ({ page, isMobile }, info) => {
   if (isMobile) await page.setViewportSize({ width: 320, height: 680 });
@@ -883,7 +714,7 @@ test("整页批量起草可刷新恢复和取消，排队中的评价不能重�
   }
   await page.goto("/agents/review-reply?shop=" + shopId);
   const rows = page.getByRole("article", { name: /条反馈/ });
-  const selectAll = page.getByRole("checkbox", { name: "全选本页可批量处理的反馈" });
+  const selectAll = page.getByRole("checkbox", { name: "全选待起草" });
   const cancel = page.getByRole("button", { name: "取消起草" });
   await expect(rows).toHaveCount(20);
   await page.getByRole("button", { name: "批量处理", exact: true }).click();
@@ -910,7 +741,7 @@ test("整页批量起草可刷新恢复和取消，排队中的评价不能重�
   expect(saved.tasks.every(task => !task.run && !task.automation && !task.decision)).toBe(true);
 });
 
-test("导入平台原评后起草并复制到原评入口，表格去重且不触发自动回复",
+test("导入平台原评后查看原评不动剪贴板，表格去重且不触发自动回复",
   /** 观察平台评价生成请求与保存结果，确认只有手动选中的原评会起草一次。 */
   async ({ page, context }: { page: Page; context: BrowserContext }, info: TestInfo): Promise<void> => {
   const shop = await createShop(page.request, true);
@@ -918,11 +749,13 @@ test("导入平台原评后起草并复制到原评入口，表格去重且不�
   const original = "https://www.dianping.com/review/123456789";
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.addInitScript(/** 记录原评链接，阻止离开隔离站点。 */ (): void => {
-    /** 禁止测试实际离开本地页面或对外发送内容。 */
-    window.open = (url?: string | URL): null => {
-      document.documentElement.dataset.testDestination = String(url);
-      return null;
-    };
+    document.addEventListener("click", /** 不触达平台，只记录用户点开的原评。 */ (event: MouseEvent): void => {
+      const link = event.target instanceof Element && event.target.closest<HTMLAnchorElement>("a[target=_blank]");
+      if (!link) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      document.documentElement.dataset.testDestination = link.href;
+    }, true);
   });
   await page.goto("/agents/review-reply?shop=" + shop.merchant.id);
   const add = page.getByRole("button", { name: "添加评价", exact: true });
@@ -938,14 +771,19 @@ test("导入平台原评后起草并复制到原评入口，表格去重且不�
   const editor = page.getByRole("textbox", { name: "回复草稿" });
   await expect(editor).toHaveValue(/\S/, { timeout: 15_000 });
   const draft = await editor.inputValue();
-  await expect(page.getByRole("button", { name: "评价管理（暂未开放）" })).toBeDisabled();
-  await page.getByRole("button", { name: "复制并查看原评价" }).click();
-  await expectClipboard(page, draft);
+  await page.evaluate(/** 预置其他剪贴板内容。 */ (): Promise<void> => navigator.clipboard.writeText("保留已有内容"));
+  const origin = page.getByRole("link", { name: "查看原评价" });
+  await expect(origin).toHaveAttribute("href", original);
+  await origin.click();
   await expect(page.locator("html")).toHaveAttribute("data-test-destination", original);
+  await expectClipboard(page, "保留已有内容");
+  expect((await workspace(page.request, shop.merchant.id)).tasks[0]?.copiedAt).toBeNull();
+  await page.getByRole("button", { name: "仅复制回复" }).click();
+  await expectClipboard(page, draft);
   await expect.poll(/** 核对原评的复制记录已写入。 */ async (): Promise<string | null | undefined> =>
     (await workspace(page.request, shop.merchant.id)).tasks[0]?.copiedAt).toBeTruthy();
   await page.screenshot({ path: info.outputPath("reply-link.png"), scale: "css" });
-  await page.getByRole("button", { name: "关闭反馈详情" }).click();
+  await showQueue(page);
 
   await add.click();
   await page.getByRole("button", { name: "表格导入" }).click();
@@ -954,14 +792,16 @@ test("导入平台原评后起草并复制到原评入口，表格去重且不�
     buffer: Buffer.from("平台,评价内容,评分,评价编号\r\n大众点评," + review + ",5,123456789\r\n小红书,希望环境能更安静一些,,56789\r\n"),
   });
   await page.getByRole("button", { name: "预览表格" }).click();
-  await expect(page.getByLabel("导入预览")).toContainText("待核对 2 条");
+  await expect(page.getByLabel("导入预览")).toContainText("待确认 2 条，已排除 0 条");
   await page.getByRole("button", { name: "确认导入" }).click();
   await expect(page.getByText("已添加 1 条评价，跳过 1 条重复记录")).toBeVisible();
   await page.getByRole("button", { name: "查看刚导入的评价" }).click();
   await expect(page.getByRole("article").filter({ hasText: "希望环境能更安静一些" })).toContainText("小红书");
   await expect(page.getByRole("article", { name: /条反馈/ })).toHaveCount(1);
   await page.getByRole("button", { name: "返回列表" }).click();
-  await scoreFilter(page).option("无评分").click();
+  await page.getByRole("button", { name: "筛选", exact: true }).click();
+  await page.getByRole("button", { name: "无评分", exact: true }).click();
+  await page.getByRole("button", { name: "应用筛选" }).click();
   await expect(page.getByRole("article", { name: /条反馈/ })).toHaveCount(1);
   await expect(page.getByRole("article", { name: /条反馈/ })).toContainText("希望环境能更安静一些");
   expect(requests).toMatchObject([{ action: "draft" }]);
@@ -972,3 +812,101 @@ test("导入平台原评后起草并复制到原评入口，表格去重且不�
   expect(await page.evaluate(/** 检查原评列表未超出视口。 */ (): number => document.documentElement.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()!.width);
   await page.screenshot({ path: info.outputPath("platform-list.png"), scale: "css" });
 });
+
+test("默认可见所有星级，按钮旁筛选临时选择，应用、重置和换页签都不启动写作",
+  /** 通过实际定位和真实查询验证浮层，不用图片快照代替交互。 */
+  async ({ page }: { page: Page }, info: TestInfo): Promise<void> => {
+    const shop = await createShop(page.request);
+    await addFeedback(page.request, shop, 5, "很好喝，不过这杯咖啡好像扣了两次款。");
+    await addFeedback(page.request, shop, 2, "等了四十分钟，还没上菜。");
+    await addFeedback(page.request, shop, 4, "坐在窗边看街景，挺舒服的。");
+    const requests = replyRequests(page);
+    await page.goto("/agents/review-reply?shop=" + shop.merchant.id);
+    const rows = page.locator("article[data-feedback-id]");
+    await expect(rows).toHaveCount(3);
+    await expectNavigation(page);
+    const trigger = page.getByRole("button", { name: /^(已)?筛选$/ });
+    const panel = page.getByRole("dialog", { name: "筛选评价" });
+    const star = panel.getByRole("group", { name: "评价星级" }).getByRole("button", { name: /5/ });
+    await trigger.click();
+    await expect(panel).toBeInViewport({ ratio: 1 });
+    const button = (await trigger.boundingBox())!;
+    const pop = (await panel.boundingBox())!;
+    expect(Math.min(Math.abs(pop.y - button.y - button.height), Math.abs(button.y - pop.y - pop.height))).toBeLessThan(18);
+    await star.click();
+    await expect(rows).toHaveCount(3);
+    await page.screenshot({ path: info.outputPath("filter.png"), scale: "css" });
+    await page.keyboard.press("Escape");
+    await expect(panel).toBeHidden();
+    await trigger.click();
+    await expect(star).toHaveAttribute("aria-pressed", "false");
+    await star.click();
+    const apply = panel.getByRole("button", { name: "应用筛选" });
+    await apply.click();
+    await expect(rows).toHaveCount(1);
+    await expect(rows).toContainText("两次款");
+    await trigger.click();
+    await panel.getByRole("button", { name: "重置" }).click();
+    await apply.click();
+    await expect(rows).toHaveCount(3);
+    await page.getByRole("button", { name: "需跟进", exact: true }).click();
+    await expect(rows).toHaveCount(1);
+    await expect(rows).toContainText("两次款");
+    expect(requests).toEqual([]);
+    expect((await workspace(page.request, shop.merchant.id)).tasks).toEqual([]);
+  },
+);
+
+test("加载计数和切换评价时页签、列表与翻页按钮不闪动",
+  /** 在响应返回前主动取样，避免最终页面正确却漏掉中间帧的闪灰和跳位。 */
+  async ({ page, isMobile }): Promise<void> => {
+    const shop = await createShop(page.request);
+    await addFeedback(page.request, shop, 5, "窗前的座位很舒服。");
+    await addFeedback(page.request, shop, 4, "燕麦拿铁很好喝。");
+    if (isMobile) {
+      for (let n = 1; n <= 6; n++) await addFeedback(page.request, shop, 5, "来过第 " + n + " 次。");
+    }
+    const firstLoad = Promise.withResolvers<void>();
+    await page.route("**/api/b2/workspace?*", async route => {
+      await firstLoad.promise;
+      await route.continue();
+    }, { times: 1 });
+    await page.goto("/agents/review-reply?shop=" + shop.merchant.id);
+    const follow = button(page, "需跟进");
+    await expect(follow).toBeDisabled();
+    const tabBefore = await follow.boundingBox();
+    firstLoad.resolve();
+    await expect(follow).toBeEnabled();
+    expect(await follow.boundingBox()).toEqual(tabBefore);
+
+    const reviews = page.locator("article[data-feedback-id] button");
+    const target = isMobile ? reviews.last() : reviews.first();
+    if (isMobile) await target.evaluate(/** 末尾最容易被详情变高的布局截断。 */ (el: Element): void =>
+      el.scrollIntoView({ block: "end", behavior: "instant" }));
+    const rowBefore = await target.boundingBox();
+    const next = button(page, "下一条");
+    const arrowBefore = isMobile ? null : await next.boundingBox();
+    const opening = Promise.withResolvers<void>();
+    await page.route("**/api/b2/tasks", async route => {
+      await opening.promise;
+      await route.continue();
+    }, { times: 1 });
+    await target.click();
+    try {
+      await expect(target).toBeDisabled();
+      await expect(target).toHaveCSS("opacity", "1");
+      await expect(follow).toHaveCSS("opacity", "1");
+      expect(await target.boundingBox()).toEqual(rowBefore);
+      if (!isMobile) await expect(next).toHaveCSS("opacity", "1");
+    } finally {
+      opening.resolve();
+    }
+    await expect(button(page, "更多")).toBeVisible();
+    if (isMobile) {
+      await button(page, "列表").click();
+      await expect(target).toBeVisible();
+      expect(await target.boundingBox()).toEqual(rowBefore);
+    } else {
+      expect(await next.boundingBox()).toEqual(arrowBefore);
+    }
+  });

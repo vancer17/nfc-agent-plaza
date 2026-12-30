@@ -47,7 +47,7 @@ const FAILURES = {
 /** 提供安全的业务错误，原始模型异常不得返回浏览器或写入任务正文。 */
 export class B2GenerationError extends RequestError {
   /** 将受控原因映射为可展示的状态和说明。 */
-  constructor(readonly code: keyof typeof FAILURES) {
+  constructor(readonly code: keyof typeof FAILURES, readonly needsHuman = false) {
     super(FAILURES[code].status, FAILURES[code].message);
   }
 }
@@ -330,7 +330,7 @@ export async function generateB2Reply(
     controller.signal.throwIfAborted();
     const review = b2ReviewSubmissionSchema.safeParse(submission(reviewed.steps.at(-1), "submitReviewedDraft"));
     if (!review.success) throw new B2GenerationError("invalid_reply");
-    if (!review.data.canDeliver) throw new B2GenerationError("review_rejected");
+    if (!review.data.canDeliver) throw new B2GenerationError("review_rejected", review.data.needsHuman);
     return b2DeliverySchema.parse(review.data);
   } catch (error) {
     throw generationFailure(controller.signal.reason ?? error);

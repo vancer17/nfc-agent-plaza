@@ -69,7 +69,8 @@ export const b2FiltersSchema = z.object({
   score: filterScore.optional(),
   /** 主动清空时没有匹配项，省略筛选参数仍表示全部。 */
   scores: z.union([z.literal("empty"), filterScores]).optional(),
-  status: z.enum(["pending", "queued", "running", "failed", "ready", "adopted", "skipped", "replied"]).optional(),
+  /** busy 对应列表中合并的起草中，旧客户端仍可分别请求排队与运行中的记录。 */
+  status: z.enum(["pending", "queued", "running", "busy", "failed", "ready", "adopted", "skipped", "replied"]).optional(),
   days: z.enum(["1", "7", "30"]).optional(),
   priority: z.literal("attention").optional(),
 }).strict().refine(({ scope, importId, score, scores }) => [scope, importId, score, scores].filter(Boolean).length <= 1);
@@ -79,6 +80,8 @@ export interface B2Review extends Partial<Pick<B2ImportRow, "platform" | "platfo
   id: string; shopId: string; shopName: string;
   sourceKind: "internal_feedback" | "platform_review" | "rehearsal";
   sourceLabel: string; text: string; score: number | null; contentKind?: FeedbackKind;
+  /** 平台缺少评价时间时展示导入时刻。日期字符串只表示门店日，不能推断钟点。 */
+  importedAt?: string;
   submitted: string | null; pointLabel: string; itemName: string | null;
 }
 /** 存量任务保留完整分析。新稿仅在需要人工核实时沿用此结构，其余分析内容留空。 */
@@ -158,6 +161,8 @@ export interface B2Task {
   messages: B2Message[]; revision: number;
   /** 自动任务与旧任务没有详情请求，成功、取消或被编辑取代后清除。 */
   request?: B2Request | null;
+  /** 疑似投诉曾起草失败，保留到成功交付。解决期间隐藏，独立于模型核实标记。 */
+  failedComplaint?: true;
   run: B2Run | null; runError: string | null; createdAt: string; updatedAt: string;
 }
 /** 列表、详情与复制共用登记时的正文。旧任务由仓储补齐快照，缺失时不能用新稿代替。 */
@@ -185,7 +190,9 @@ export interface B2ShopOption { id: string; name: string; categoryLabel: string;
 /** 按当前门店反馈分页，任务与反馈按稳定标识关联。 */
 export interface B2Workspace {
   page: number; total: number; pendingCount: number; historyCount: number;
-  /** null 表示关闭自动起草时展示全部，空数组表示仅显示已经有回复任务的评价。 */
+  /** 跨历史和待处理的未解决事项数。旧页面快照可以没有这个字段。 */
+  followCount?: number;
+  /** null 表示关闭自动起草时展示全部，空数组表示仅按已授权的投诉条件匹配。 */
   effectiveScores?: number[] | null;
   /** 同一时间等筛选条件下，默认星级范围以外已有可审核草稿的评价。 */
   outsideReadyCount?: number;
@@ -202,7 +209,11 @@ export const b2TaskPatchSchema = z.discriminatedUnion("action", [
   /** 旧客户端仍可保存原有授权文字。省略时沿用已存内容，不影响实际处理记录。 */
   z.object({ action: z.literal("save_facts"), revision, facts: b2FactsSchema.partial({ authorizedActions: true }) }).strict(),
   z.object({ action: z.literal("copied"), revision, draftVersion: z.number().int().positive() }).strict(),
-  z.object({ action: z.literal("mark_replied"), revision, draftVersion: z.number().int().positive() }).strict(),
+  z.strictObject({
+    action: z.literal("mark_replied"), revision, draftVersion: z.number().int().nonnegative(),
+    repliedDraft: note.min(1).optional(),
+  }).refine(/** 旧客户端未提供实发原文时必须有对应草稿。 */ ({ draftVersion, repliedDraft }): boolean =>
+    draftVersion > 0 || repliedDraft !== undefined, "请填写实际发出的回复。"),
   z.object({
     action: z.literal("set_handling"), revision,
     handlingStatus: z.enum(["pending", "in_progress", "resolved"]), handlingNote: note,
@@ -382,7 +393,7 @@ export function b2BatchState(review: B2Review, task?: B2Task): "draft" | "adopt"
   if (review.sourceKind !== "internal_feedback" && review.sourceKind !== "platform_review") return "blocked";
   if (!task) return b2ContentRisk(review.text) ? "blocked" : "draft";
   if (task.mode !== "feedback" || task.shopId !== review.shopId || task.review.shopId !== review.shopId || task.review.id !== review.id ||
-      task.review.sourceKind !== review.sourceKind || task.review.text !== review.text || b2TaskRisk(task)) return "blocked";
+      task.review.sourceKind !== review.sourceKind || task.review.text !== review.text || task.handlingStatus === "in_progress" || b2TaskRisk(task)) return "blocked";
   const status = b2Status(task);
   if (status === "ready") {
     return Number.isSafeInteger(task.draftVersion) && task.draftVersion > 0 &&

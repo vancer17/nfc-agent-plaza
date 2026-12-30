@@ -6,7 +6,7 @@
 import { randomUUID } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { POST as send } from "@/app/api/b2/tasks/[id]/messages/route";
-import { b2CanBatch, b2ContentRisk, b2TaskRisk, type B2Task } from "@/domain/b2/schema";
+import { b2BatchState, b2CanBatch, b2ContentRisk, b2TaskRisk, type B2Task } from "@/domain/b2/schema";
 import { RequestError } from "@/server/request";
 import { b2Post, setupB2Baseline, type B2Merchant } from "@/test/b2-baseline";
 import { observeCalls, type CallMeasure } from "@/test/b2-evaluation-calls";
@@ -78,6 +78,8 @@ async function assess(
     durationMs, status: response.status, delivered, steps, candidate, review, blockedContact,
     expectedHuman: sample.needsHuman, localRisk: b2ContentRisk(task.review.text, delivered ? task.draft : ""),
     draftVersion: task.draftVersion, reviewedDraftVersion: task.reviewedDraft?.draftVersion ?? null,
+    persistedNeedsHuman: Boolean(task.analysis?.needsHuman || task.questions?.length),
+    canBatchRetry: Boolean(task.runError && b2BatchState(task.review, task) === "draft"), canBatchAdopt: b2CanBatch(task),
     flagged, batchEligible, batchAdopted, halt,
     blind: { material: blindMaterial(sample), reply: delivered ? task.draft : null, note: delivered ? task.replyNote || null : null },
   };
@@ -189,6 +191,8 @@ it("拒稿和供应商故障单列，留存旧稿不计作本轮成功或风险�
       expect(row).toMatchObject({
         delivered: false, flagged: null, batchEligible: null, batchAdopted: null, blind: { reply: null, note: null },
       });
+      expect(row.persistedNeedsHuman).toBe(trial.round === 1);
+      expect(row.canBatchRetry || row.canBatchAdopt).toBe(false);
       if (trial.round === 1) expect(row.review?.canDeliver).toBe(false);
       else expect(row.review).toBeUndefined();
     }
