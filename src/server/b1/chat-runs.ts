@@ -40,7 +40,7 @@ export function acceptChatRun(
     if (raw && typeof raw === "object" && "supplement" in raw) {
       throw new ShopError(422, "请刷新页面，直接在消息里补充经营数据。");
     }
-    throw new ShopError(422, "请核对本轮问题、资料范围和图片授权。");
+    throw new ShopError(422, "请核对本轮问题、资料范围和所附图片。");
   }
   const input = parsed.data, { owner, scope, shopIds } = context;
   const hash = digest(JSON.stringify(input));
@@ -87,16 +87,16 @@ export function acceptChatRun(
       const pictures = [];
       for (const file of selected) if (file.mime.startsWith("image/")) pictures.push(file.id);
       const allowedImages = input.imageConsent === "allSelected" ? pictures : input.imageFileIds;
-      if (allowedImages && !allowedImages.length) throw new ShopError(422, "本次选中的文件中没有可授权的图片。");
+      if (allowedImages && !allowedImages.length) throw new ShopError(422, "所选文件中没有可分析的图片。");
       if (input.attachmentsOnly && !allowedImages && pictures.length === selected.length) {
-        throw new ShopError(422, "所选图片仅供预览，请允许本问分析图片或补充文字。");
+        throw new ShopError(422, "所选图片仅供预览，请从原消息重新选择图片或补充文字。");
       }
       if (allowedImages) {
         effective.images = [];
         let position = 0;
         for (const fileId of allowedImages) {
           const next = effective.files.indexOf(fileId) + 1;
-          if (next <= position) throw new ShopError(422, "请按本问文件顺序授权图片，不能重复或另选版本。");
+          if (next <= position) throw new ShopError(422, "图片与附件清单不符，请移除后重新添加。");
           position = next;
           const { version, digest } = workspaceImageIn(db, owner, scope, session, fileId);
           effective.images.push({ id: fileId, version, position, digest });
@@ -115,22 +115,22 @@ export function acceptChatRun(
       const run = readRun(db, id);
       if (effective.captureText) queueNoteCapture(db, run);
       if (selected.length) {
-        const previewNotice = previewStatus + "可在原消息点“重新选择图片”，再选择允许本问分析的图片，无需重新上传。";
         for (const file of selected) {
           bindContextFile(db, run, file.id, file.version);
           const image = file.mime.startsWith("image/"), allowed = allowedImages?.includes(file.id);
           publish(db, run, { type: "source", source: {
             id: file.id, fileId: file.id, fileName: file.title, version: file.version, name: "所选资料",
             stage: "provided", imageStatus: image ? (allowed ? "allowed" : "preview") : undefined,
-            summary: image ? (allowed ? "已允许本问分析，尚未发送。" : previewNotice)
+            summary: image ? (allowed ? "已附到本问，等待发送。" : previewStatus)
               : "已选入本轮，尚未读取内容。",
           } });
         }
       }
       const range = effective.evidenceScope === "store" ? "同时使用门店资料" : "仅用选中文件";
-      const consent = pictures.length ? `，已授权 ${allowedImages?.length ?? 0}/${pictures.length} 张图片` : "";
+      const images = !pictures.length ? "" : allowedImages?.length === pictures.length
+        ? `，附有 ${pictures.length} 张图片` : `，本轮附图 ${allowedImages?.length ?? 0}/${pictures.length} 张`;
       publish(db, run, { type: "progress", kind: "stage",
-        text: selected.length ? `本问${range}${consent}` : "已收到问题，等待执行诊断" });
+        text: selected.length ? `本问${range}${images}` : "已收到问题，等待执行诊断" });
       return clientView(run);
     },
   );

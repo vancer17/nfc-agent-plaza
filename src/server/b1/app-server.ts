@@ -47,11 +47,16 @@ const image = z.strictObject({ type: z.literal("input_image"), image_url: z.stri
 const message = z.strictObject({ type: z.literal("message"), id: z.string().optional(),
   role: z.literal("developer"), content: z.tuple([text]) });
 const question = message.extend({ role: z.literal("user"), content: z.tuple([text], image) });
+// Codex 0.180.0 会保留助手正文里的空标注和概率列表。先严格核对，再只转发正文并按实际内容计量。
+const outputText = z.object({ type: z.literal("output_text"), text: z.string() });
+const assistantText = z.strictObject({
+  ...outputText.shape, annotations: z.tuple([]).optional(), logprobs: z.tuple([]).optional(),
+}).pipe(outputText);
 const continuation = z.discriminatedUnion("type", [
   message.extend({
     role: z.literal("assistant"), status: z.literal("completed").optional(),
     phase: z.enum(["commentary", "final_answer"]).nullish(),
-    content: z.array(z.strictObject({ type: z.literal("output_text"), text: z.string() })),
+    content: z.array(assistantText),
   }),
   z.strictObject({
     type: z.literal("function_call"), id: z.string().optional(), call_id: z.string().min(1),

@@ -62,7 +62,12 @@ function SourceList({ sources, shopId, sessionId }: TurnSourcesProps): ReactElem
           </dt>
           {metadata && <dd className={styles.sourceMeta}>{metadata}</dd>}
           {source.metric && <dd>统计口径 · {source.metric}</dd>}
-          <dd className={styles.sourceSummary} data-image={source.imageStatus}>{source.summary}</dd>
+          {/* 历史预览的摘要可能指向已移除的勾选区，按实际投递状态展示当前可用操作。 */}
+          <dd className={styles.sourceSummary} data-image={source.imageStatus}>
+            {source.imageStatus === "preview" && source.stage === "provided"
+              ? "这张图片仅供预览，未随本问发送。可在原消息点“重新选择图片”，无需重新上传。"
+              : source.summary}
+          </dd>
           {!!source.details?.length && <dd>
             <ul className={styles.sourceDetails} aria-label="核算明细">{source.details.map(
               /** 逐项保留工具返回的原始计数、分母、单位与分组变化。 */

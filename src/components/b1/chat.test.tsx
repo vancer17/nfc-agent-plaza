@@ -800,7 +800,7 @@ it("追问移除原件后只提交独立目标，受理前被拒仍可重试，�
 );
 
 it("跳过只续用已获准的内容，处理方沿用可见配置",
-  /** 跳过不附带新选文件、图片许可和填写过的答复。 */
+  /** 跳过不附带新选文件、图片和填写过的答复。 */
   async (): Promise<void> => {
     const open = vi.fn<(request: SpaceRequest) => void>();
     const processor = { id: "c".repeat(64), label: "模型服务乙" };
@@ -817,7 +817,7 @@ it("跳过只续用已获准的内容，处理方沿用可见配置",
       /** 保留尚未提交的新增附件，随后直接跳过本次追问。 */
       (): void => open.mock.calls[0][0].onChoose?.([{ id: "draft-photo", title: "门店.jpg", mime: "image/jpeg" }]),
     );
-    fireEvent.click(screen.getByRole("checkbox", { name: /门店.jpg/ }));
+    expect(screen.getByRole("button", { name: "预览 门店.jpg" })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "本次跳过" }));
     await screen.findByText("已按原问题回答。");
     const body = String(fetchMock.mock.calls[1][1]?.body);
@@ -826,62 +826,63 @@ it("跳过只续用已获准的内容，处理方沿用可见配置",
   },
 );
 
-it("拒绝外发后可从原问题重新选图，逐张授权不随本店范围自动开启，停止时撤回",
-  /** 以相同的文件版本发起两个独立运行，查看原件与重选都不能代替授权。 */
+it("本店追问附上三张图片即可一并发送，重选后仅提交保留的图片，停止时撤回",
+  /** 验证资料空间、编辑框、原消息和受理接口看到的是同一组图片。 */
   async (): Promise<void> => {
     const open = vi.fn<(request: SpaceRequest) => void>();
     const processor = { id: "a".repeat(64), label: "图文模型甲" };
-    const first = crypto.randomUUID(), second = crypto.randomUUID();
+    const first = crypto.randomUUID(), second = crypto.randomUUID(), third = crypto.randomUUID();
     photos.set(first, "门头.jpg");
     photos.set(second, "过道.jpg");
+    photos.set(third, "柜台.jpg");
+    histories.set("pictures", {
+      id: "pictures", title: "评价任务进度", period: "week", asOf: props.asOf, updatedAt: props.asOf,
+      status: "done", kind: "diagnosis", turns: [
+        { question: "本周的评价提交情况？", answer: "已核对评价任务。", progress: [], turnId: "prior", evidenceScope: "store" },
+      ],
+    });
+    window.history.replaceState({}, "", "?sessionId=pictures");
     fetchMock.mockResolvedValueOnce(response({ type: "session", sessionId: "pictures" },
-      { type: "done", text: "本次只使用了文字。" }));
+      { type: "done", text: "已查看三张现场照。" }));
     const stream = liveStream("pictures");
     fetchMock.mockResolvedValueOnce(Response.json({ ok: true }));
     render(<SpaceContext.Provider value={{ open, register: vi.fn() }}>
       <DiagnosisChat {...props} processor={processor}/>
     </SpaceContext.Provider>);
-    await screen.findByRole("button", { name: "添加资料" });
+    await screen.findByText("已核对评价任务。");
     chooseFiles();
     act(
       /** 实际提交与浏览器所示的选入顺序保持一致。 */
       (): void => open.mock.calls[0][0].onChoose?.([
         { id: first, title: "门头.jpg", mime: "image/jpeg", version: 1 },
         { id: second, title: "过道.jpg", mime: "image/jpeg", version: 1 },
+        { id: third, title: "柜台.jpg", mime: "image/jpeg", version: 1 },
       ]),
     );
-    for (const checkbox of screen.getAllByRole("checkbox")) expect(checkbox).not.toBeChecked();
-    expect(screen.getByRole("button", { name: "发送经营问题" })).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "允许本问分析全部 2 张图片" }));
-    expect(screen.getByText(/将发送 2 张图片/)).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "移除 过道.jpg" }));
-    expect(screen.getByRole("checkbox", { name: /门头.jpg/ })).not.toBeChecked();
-    chooseFiles();
-    act(
-      /** 把同一版本重新加入清单，移除之前的许可也不能恢复。 */
-      (): void => open.mock.calls[1][0].onChoose?.([
-        ...(open.mock.calls[1][0].selected ?? []),
-        { id: second, title: "过道.jpg", mime: "image/jpeg", version: 1 },
-      ]),
-    );
-    expect(screen.getByRole("checkbox", { name: /过道.jpg/ })).not.toBeChecked();
-    fireEvent.click(screen.getByRole("checkbox", { name: /过道.jpg/ }));
-    fireEvent.click(screen.getByRole("button", { name: "不发送图片继续" }));
-    fireEvent.change(screen.getByRole("textbox"), { target: { value: "只看这条文字" } });
+    expect(screen.queryByRole("checkbox")).toBeNull();
+    expect(screen.queryByRole("button", { name: /允许本问分析|不发送图片继续/ })).toBeNull();
+    expect(screen.getByText(/图文模型甲/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "发送经营问题" })).toBeEnabled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    const message = "店里有哪些可以改善的地方？";
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: message } });
     fireEvent.click(screen.getByRole("button", { name: "发送经营问题" }));
-    await screen.findByText("本次只使用了文字。");
+    await screen.findByText("已查看三张现场照。");
     const sent = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
-    expect(sent).toMatchObject({ evidenceScope: "store", workspaceFileIds: [first, second] });
-    expect(sent).not.toHaveProperty("imageFileIds");
+    expect(sent).toMatchObject({
+      sessionId: "pictures", message, processorId: processor.id, evidenceScope: "store",
+      workspaceFileIds: [first, second, third], imageFileIds: [first, second, third],
+    });
+    expect(screen.queryByRole("group", { name: "本轮所选资料" })).toBeNull();
     fireEvent.click(await screen.findByRole("button", { name: "重新选择图片" }));
-    expect(screen.queryByRole("radio")).toBeNull();
+    expect(fetchMock).toHaveBeenCalledOnce();
     expect(screen.getByRole("textbox")).toHaveValue("");
-    for (const checkbox of screen.getAllByRole("checkbox")) expect(checkbox).not.toBeChecked();
-    fireEvent.click(screen.getByRole("checkbox", { name: /过道.jpg/ }));
+    fireEvent.click(screen.getByRole("button", { name: "移除 过道.jpg" }));
     fireEvent.click(screen.getByRole("button", { name: "发送经营问题" }));
-    expect(await screen.findByText(/停止诊断会撤回本问图片授权/)).toBeVisible();
+    expect(await screen.findByText(/停止后不再发送图片/)).toBeVisible();
     expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({
-      imageFileIds: [second], workspaceFileIds: [first, second], evidenceScope: "store", processorId: processor.id,
+      attachmentsOnly: true, imageFileIds: [first, third], workspaceFileIds: [first, third],
+      evidenceScope: "store", processorId: processor.id,
     });
     fireEvent.click(screen.getByRole("button", { name: "停止诊断" }));
     expect(fetchMock.mock.calls[2][1]?.method).toBe("DELETE");
@@ -893,7 +894,40 @@ it("拒绝外发后可从原问题重新选图，逐张授权不随本店范围�
       },
     );
     expect(await screen.findByText("已手动停止")).toBeVisible();
-    expect(screen.queryByRole("checkbox")).toBeNull();
+    expect(screen.queryByRole("group", { name: "本轮所选资料" })).toBeNull();
+  },
+);
+
+it.each([false, true])("旧追问只预览自动继承的图片，主动重选后才附上画面，重选为 %s",
+  /** 保留旧版待答问题所需的文件编号，已发送过的图片不会因续答文字而再次交给模型。 */
+  async (reselect: boolean): Promise<void> => {
+    const file = crypto.randomUUID();
+    photos.set(file, "门头.jpg");
+    histories.set("legacy", {
+      id: "legacy", title: "旧问询", period: "week", asOf: props.asOf, updatedAt: props.asOf,
+      status: "waiting", kind: "diagnosis", turns: [{
+        question: "看看门口", answer: "还需要确认入口位置。", progress: [], turnId: "prior", evidenceScope: "store",
+        workspaceFileIds: [file], clarification: clarification("entrance", ["入口在哪边？"]),
+      }],
+    });
+    window.history.replaceState({}, "", "?sessionId=legacy");
+    fetchMock.mockResolvedValueOnce(response({ type: "session", sessionId: "legacy" }, { type: "done", text: "已核对入口。" }));
+    render(<DiagnosisChat {...props}/>);
+    const draft = within(await screen.findByRole("group", { name: "本轮所选资料" }));
+    expect(draft.getByText(/仅预览/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "提交补充信息" })).toBeDisabled();
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "东侧" } });
+    if (reselect) {
+      fireEvent.click(screen.getByRole("button", { name: "重新选择图片" }));
+      expect(draft.queryByText(/仅预览/)).toBeNull();
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "提交补充信息" }));
+    await screen.findByText("已核对入口。");
+    const sent = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    expect(sent).toMatchObject({ message: "东侧", workspaceFileIds: [file], clarificationId: "entrance" });
+    if (reselect) expect(sent.imageFileIds).toEqual([file]);
+    else expect(sent).not.toHaveProperty("imageFileIds");
   },
 );
 
@@ -925,7 +959,7 @@ it("已送达的图片与明确引用独立，完整正文和归档报告刷新�
       fireEvent.click(summary);
       expect(card.getByText("本周已核对营业额。")).toBeVisible();
       await openSources(3);
-      expect(screen.getByText(first.summary)).toBeVisible();
+      expect(screen.getByText(/这张图片仅供预览，未随本问发送/)).toBeVisible();
       expect(screen.getByText(second.summary)).toBeVisible();
       expect(screen.getByText(unknown.summary)).toBeVisible();
       expect(screen.getAllByText("已引用")).toHaveLength(1);

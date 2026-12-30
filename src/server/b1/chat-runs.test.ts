@@ -1351,7 +1351,7 @@ it.each([undefined, "store", "selectedFiles"])("图片在 %s 范围内仅供预�
     expect(await tool(job.access, "cite_sources", { ids: [file.id] })).toContain("只能引用");
     await report(job, 2, done);
     const turn = historyDetail(owner, shop, run.sessionId).turns[0];
-    expect(turn.progress).toContainEqual({ kind: "stage", text: expect.stringContaining("0/1 张图片") });
+    expect(turn.progress).toContainEqual({ kind: "stage", text: expect.stringContaining("本轮附图 0/1 张") });
     expect(turn.sources).toMatchObject([
       { fileId: file.id, stage: "provided", imageStatus: "preview", summary: expect.stringContaining("仅供预览") },
     ]);
@@ -1444,7 +1444,7 @@ it.each([undefined, "selectedFiles"])("本问全部图片只覆盖所选清单�
     }
     const { progress, sources } = historyDetail(owner, shop, sessionId).turns[0];
     const scope = evidenceScope === "selectedFiles" ? "仅用选中文件" : "同时使用门店资料";
-    expect(progress).toContainEqual({ kind: "stage", text: expect.stringContaining(scope + "，已授权 2/2 张图片") });
+    expect(progress).toContainEqual({ kind: "stage", text: expect.stringContaining(scope + "，附有 2 张图片") });
     expect(sources).toMatchObject([
       { fileId: blue, imageStatus: "allowed" }, { fileId: sheet.id }, { fileId: red, imageStatus: "allowed" },
     ]);

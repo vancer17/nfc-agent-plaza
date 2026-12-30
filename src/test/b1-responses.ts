@@ -23,7 +23,9 @@ export function respond(
   const item = { type: "message", id: "m" + id, role: "assistant", phase };
   send("response.output_item.added", { output_index: 0, item: { ...item, status: "in_progress", content: [] } });
   send("response.output_text.delta", { item_id: item.id, output_index: 0, content_index: 0, delta: text });
-  output.push({ ...item, status: "completed", content: [{ type: "output_text", text }] });
+  // 无阶段正文重放实际模型的空标注和概率列表，原生进程会把这两项带入工具续答。
+  const content = { type: "output_text", text, ...(phase === undefined ? { annotations: [], logprobs: [] } : {}) };
+  output.push({ ...item, status: "completed", content: [content] });
   send("response.output_item.done", { output_index: 0, item: output[0] });
   if (first) {
     const tool = { type: "function_call", id: "f-" + callId, name: toolName, call_id: callId, arguments: JSON.stringify(args) };
