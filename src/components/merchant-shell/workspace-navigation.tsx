@@ -6,21 +6,21 @@ import { usePathname, useSearchParams } from "next/navigation";
 import { Menu, X } from "lucide-react";
 import { Suspense, useEffect, useRef, useState, type ReactElement } from "react";
 import { readSource, workspace as studio, workspaceLocation } from "@/components/c1/navigation";
-import { A1_EXPERIENCE_HREF } from "@/domain/agent-catalog";
+import { A1_EXPERIENCE_HREF, factoryPath } from "@/domain/agent-catalog";
 import { SHOP_APPLICATIONS } from "@/domain/shops";
-import { MERCHANT_ROUTES, WORKSPACE_GROUPS, workspaceAppHref, workspaceOverviewHref } from "./navigation-items";
+import { MERCHANT_ROUTES, workspaceGroups, workspaceAppHref, workspaceOverviewHref } from "./navigation-items";
 import { scopeCookie } from "@/domain/shop-scope";
 
 const aggregateRoutes = new Set<string>([
   MERCHANT_ROUTES.OVERVIEW, MERCHANT_ROUTES.MONITOR, MERCHANT_ROUTES.REVIEWS, MERCHANT_ROUTES.TOUCHPOINTS,
-  "/agents/operation-diagnosis",
+  "/agents/operation-diagnosis", factoryPath,
 ]);
 const replyPath = "/agents/review-reply";
 const scopedRoutes = new Set<string>([
   ...aggregateRoutes, replyPath,
   ...Object.values(SHOP_APPLICATIONS).map(app => app.workspace),
 ]);
-type NavigationProps = { onSelect?: () => void; overviewOnly?: boolean };
+type NavigationProps = { factory?: boolean; onSelect?: () => void; overviewOnly?: boolean };
 type LinksProps = NavigationProps & { pathname: string; shop?: string; all?: boolean };
 
 function isStudio(pathname: string) {
@@ -100,7 +100,7 @@ function PendingReplies({ query, drawer }: { query: string; drawer: boolean }): 
 }
 
 /** 导航高亮依据业务地址，门店范围仅用于有对应筛选器的页面。 */
-function NavigationLinks({ pathname, shop: candidate, all, onSelect, overviewOnly }: LinksProps): ReactElement {
+function NavigationLinks({ pathname, shop: candidate, all, onSelect, overviewOnly, factory }: LinksProps): ReactElement {
   const shop = candidate && /^[a-zA-Z0-9_-]{1,90}$/.test(candidate) ? candidate : undefined;
   // 经营页未指定筛选时，服务端与页面共用上次记住的门店。无范围栏目展示经营者总数。
   const countQuery = shop ? "?shop=" + encodeURIComponent(shop) : all || !aggregateRoutes.has(pathname) ? "?scope=all" : "";
@@ -123,7 +123,7 @@ function NavigationLinks({ pathname, shop: candidate, all, onSelect, overviewOnl
   }
   return (
     <nav aria-label="工作台导航" className="b-workspace-nav">
-      {WORKSPACE_GROUPS.map(/** 保留应用和经营管理两组导航。 */ (group) => (
+      {workspaceGroups(factory).map(/** 保留应用和经营管理两组导航。 */ (group) => (
         <section key={group.label} aria-label={group.label}>
           <p className="b-nav-group-label">{group.label}</p>
           <ul>
@@ -150,7 +150,7 @@ function NavigationLinks({ pathname, shop: candidate, all, onSelect, overviewOnl
 }
 
 /** 小屏幕以单一抽屉提供全部栏目；切换到桌面宽度时释放模态焦点。 */
-export function WorkspaceDrawer() {
+export function WorkspaceDrawer({ factory }: { factory?: boolean }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [open, setOpen] = useState(false);
 
@@ -190,7 +190,7 @@ export function WorkspaceDrawer() {
               <X size={18} aria-hidden="true" />
             </button>
           </div>
-          {open && <WorkspaceNavigation onSelect={close} />}
+          {open && <WorkspaceNavigation factory={factory} onSelect={close} />}
         </div>
       </dialog>
     </div>

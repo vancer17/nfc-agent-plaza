@@ -1,6 +1,7 @@
 /** 广场卡片与工作台共用的 Agent 图标。 */
 import {
   BarChart3,
+  Blocks,
   Clapperboard,
   FileVideo2,
   Gift,
@@ -30,4 +31,6 @@ export const AGENT_ICONS: Record<AgentManifest["iconKey"], LucideIcon> = {
   [AGENT_ICON_KEY.BATCH_VIDEO]: FileVideo2,
   /** 内容工作台 Agent。 */
   [AGENT_ICON_KEY.WORKSPACE]: LayoutPanelTop,
+  /** 门店应用搭建。 */
+  [AGENT_ICON_KEY.FACTORY]: Blocks,
 };

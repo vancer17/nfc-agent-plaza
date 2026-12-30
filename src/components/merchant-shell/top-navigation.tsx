@@ -15,11 +15,11 @@ export function PlazaBrand() {
 }
 
 /** 渲染首页或工作台的同品牌顶栏。 */
-export function TopNavigation({ workspace = false, user }: { workspace?: boolean; user?: AccountUser | null }) {
+export function TopNavigation({ workspace = false, user, factory }: { factory?: boolean; workspace?: boolean; user?: AccountUser | null }) {
   return (
     <header className={styles.bar + (workspace ? " b-topbar b-workspace-topbar" : " b-topbar")}>
       <div className="b-topbar-inner">
-        {workspace && <WorkspaceDrawer />}
+        {workspace && <WorkspaceDrawer factory={factory} />}
         <PlazaBrand />
         {workspace && <WorkspaceNavigation overviewOnly />}
         <nav aria-label="主导航" className={styles.actions}>
