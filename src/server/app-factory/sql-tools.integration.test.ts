@@ -39,6 +39,11 @@ it.skipIf(!socket || !browser)("修改代码会撤销既有检查，新增项目
     let second: Awaited<ReturnType<typeof sqlTools>> | undefined;
     try {
       const call = first.call;
+      const contradictory = { ...write, sql: "INSERT INTO notes(title) VALUES (:title); " +
+        "SELECT 'alert' AS component, '余额不足' AS title; SELECT 'alert' AS component, '保存成功' AS title;" };
+      expect((await call("bad", "write_project", { files: [home, contradictory, migration] })).success).toBe(true);
+      expect((await call("fault", "browser", form)).text).toContain("互斥");
+      expect((await call("blocked", "finish_project", finish)).success).toBe(false);
       expect((await call("a", "write_project", { files: [home, write, migration] })).success).toBe(true);
       expect((await call("b", "finish_project", finish)).success).toBe(false);
       expect((await call("c", "browser", { ...form, fields: [] })).success).toBe(false);
@@ -53,7 +58,7 @@ it.skipIf(!socket || !browser)("修改代码会撤销既有检查，新增项目
       refs.push(draft.ref);
       expect(await runtime.inspect(draft.ref, "notes")).toEqual([]);
       await runtime.request(draft.ref, { path: "/save.sql", method: "POST", body: "title=private" });
-      second = await sqlTools({ ...ctx, current: draft.ref });
+      second = await sqlTools({ ...ctx, current: draft.ref, attempt: { [migration.path]: "DROP TABLE notes;" } });
       const next = second.call;
       expect((await next("k", "write_project", { files: [{ ...migration, sql: "DROP TABLE notes;" }] })).success).toBe(false);
       const addition = { path: "sqlpage/migrations/002_note.sql", sql: "ALTER TABLE notes ADD COLUMN extra TEXT;" };

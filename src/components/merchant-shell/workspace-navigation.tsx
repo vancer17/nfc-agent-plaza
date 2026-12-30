@@ -4,11 +4,13 @@
 import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
 import { Menu, X } from "lucide-react";
-import { Suspense, useEffect, useRef, useState, type ReactElement } from "react";
+import { Fragment, Suspense, useEffect, useRef, useState, type ReactElement } from "react";
 import { readSource, workspace as studio, workspaceLocation } from "@/components/c1/navigation";
 import { A1_EXPERIENCE_HREF, factoryPath } from "@/domain/agent-catalog";
 import { SHOP_APPLICATIONS } from "@/domain/shops";
 import { MERCHANT_ROUTES, workspaceGroups, workspaceAppHref, workspaceOverviewHref } from "./navigation-items";
+import { ProjectLinks } from "@/components/app-factory/project-links";
+import { switchHash, useFactoryHash } from "@/components/app-factory/navigation";
 import { scopeCookie } from "@/domain/shop-scope";
 
 const aggregateRoutes = new Set<string>([
@@ -103,6 +105,9 @@ function PendingReplies({ query, drawer }: { query: string; drawer: boolean }): 
 function NavigationLinks({ pathname, shop: candidate, all, onSelect, overviewOnly, factory }: LinksProps): ReactElement {
   const shop = candidate && /^[a-zA-Z0-9_-]{1,90}$/.test(candidate) ? candidate : undefined;
   // 经营页未指定筛选时，服务端与页面共用上次记住的门店。无范围栏目展示经营者总数。
+  const route = useFactoryHash();
+  const current = pathname===factoryPath ? route : null;
+  const inApp = current?.endsWith("/live");
   const countQuery = shop ? "?shop=" + encodeURIComponent(shop) : all || !aggregateRoutes.has(pathname) ? "?scope=all" : "";
   useEffect(() => {
     if (onSelect || overviewOnly || (!shop && !all)) return;
@@ -123,8 +128,10 @@ function NavigationLinks({ pathname, shop: candidate, all, onSelect, overviewOnl
   }
   return (
     <nav aria-label="工作台导航" className="b-workspace-nav">
-      {workspaceGroups(factory).map(/** 保留应用和经营管理两组导航。 */ (group) => (
-        <section key={group.label} aria-label={group.label}>
+      {workspaceGroups(factory).map(/** 在经营管理前插入已启用的自建应用。 */ (group,index) => (
+        <Fragment key={group.label}>
+        {index===1 && factory && <ProjectLinks key={shop || "all"} shop={shop} current={current} onSelect={onSelect}/>}
+        <section aria-label={group.label}>
           <p className="b-nav-group-label">{group.label}</p>
           <ul>
             {group.items.map(/** 仅评价回复入口读取待审核数量。 */ ({ href, label, icon: Icon }) => (
@@ -133,8 +140,11 @@ function NavigationLinks({ pathname, shop: candidate, all, onSelect, overviewOnl
                   href={scopedHref(href)}
                   aria-label={href === replyPath ? label : undefined}
                   className="b-workspace-nav-link"
-                  aria-current={(pathname === href || (href !== "/merchant" && pathname.startsWith(href + "/"))) ? "page" : undefined}
-                  onNavigate={onSelect}
+                  aria-current={!(href===factoryPath && inApp) && (pathname === href || (href !== "/merchant" && pathname.startsWith(href + "/"))) ? "page" : undefined}
+                  onNavigate={href===factoryPath && pathname===factoryPath
+                    ? /** 当前工厂内仅清除选择，避免重复导航到相同路由。 */ (event): void => {
+                      event.preventDefault(); switchHash(""); onSelect?.();
+                    } : onSelect}
                 >
                   <Icon size={17} strokeWidth={1.7} aria-hidden="true" />
                   {label}
@@ -144,6 +154,7 @@ function NavigationLinks({ pathname, shop: candidate, all, onSelect, overviewOnl
             ))}
           </ul>
         </section>
+        </Fragment>
       ))}
     </nav>
   );
