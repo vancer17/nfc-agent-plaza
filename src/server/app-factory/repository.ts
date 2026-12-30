@@ -44,7 +44,7 @@ export function newTask(action: Assignment["task"]["action"], prompt = ""): Assi
 }
 
 /** 租约只覆盖已领取任务，待领取任务重启后可继续。 */
-function ready<T>(run: (db: DatabaseSync) => T): T {
+export function factoryDb<T>(run: (db: DatabaseSync) => T): T {
   return withShopDb(/** 确保新站点与已升级站点都有同一套目录表。 */ (db): T => {
     db.exec(`
       -- 同一商户的创建请求去重，已存在任务由领取者完成。
@@ -63,8 +63,10 @@ function ready<T>(run: (db: DatabaseSync) => T): T {
   });
 }
 
-const query = `SELECT a.*, json_extract(s.config,'$.merchant.name') shop_name FROM factory_apps a
+/** 旧版无引擎字段，新项目在同一目录中按引擎分发。 */
+export const catalogQuery = `SELECT a.*, json_extract(s.config,'$.merchant.name') shop_name FROM factory_apps a
   JOIN shops s ON s.id=a.shop_id AND s.owner=a.owner`;
+const query = catalogQuery + " AND json_extract(a.document,'$.engine') IS NULL";
 
 /** 从已按归属筛选的行还原，不信任损坏的 JSON。 */
 function read(row?: Record<string, SQLOutputValue>): AppRecord {
@@ -98,7 +100,7 @@ export function expose(app: AppRecord): FactoryApp {
 
 /** 列表不携带工作区绑定或工具令牌。 */
 export function listApps(owner: string, shopId: string | null): FactorySummary[] {
-  return ready(/** 所有门店仍限定登录主体。 */ (db): FactorySummary[] => {
+  return factoryDb(/** 所有门店仍限定登录主体。 */ (db): FactorySummary[] => {
     const rows = db.prepare(query + " WHERE a.owner=? AND (? IS NULL OR a.shop_id=?) ORDER BY updated_at DESC")
       .all(owner, shopId, shopId);
     return rows.map(/** 显式选择元数据，禁止通过全店视图传输应用详情。 */ (row): FactorySummary => {
@@ -112,14 +114,14 @@ export function listApps(owner: string, shopId: string | null): FactorySummary[]
 
 /** 唯一进入单个应用的读入口。 */
 export function getApp(scope: Scope, id: string): AppRecord {
-  return ready(/** 单次只读。 */ (db): AppRecord => select(db, scope, id));
+  return factoryDb(/** 单次只读。 */ (db): AppRecord => select(db, scope, id));
 }
 
 /** 新建与入队原子完成。重放相同提交时返回已有应用。 */
 export function createApp(scope: Scope, spec: FactorySpec, prompt: string, requestId: string): FactoryApp {
   const data = documentSchema.parse({ spec, undo: null, draft: null, production: null, liveSince: 0, version: 0, active: false,
     live: null, previous: null, history: [{ role: "user", text: prompt || "创建" + spec.title }], check: null, task: newTask("create") });
-  return ready(/** 验证商户仍拥有这家店后才能受理。 */ (db): FactoryApp =>
+  return factoryDb(/** 验证商户仍拥有这家店后才能受理。 */ (db): FactoryApp =>
     transaction(db, /** 一次提交只生成一个应用。 */ (): FactoryApp => {
       const { owner, shopId } = scope;
       const existing = db.prepare(query + " WHERE a.owner=? AND a.shop_id=? AND request_id=?").get(owner, shopId, requestId);
@@ -146,7 +148,7 @@ function persist(db: DatabaseSync, app: AppRecord): FactoryApp {
 
 /** 检查过期标签页和正在保存的业务单据，避免新旧版本交叉写。 */
 export function changeApp(scope: Scope, id: string, revision: number, change: (app: AppRecord) => void): FactoryApp {
-  return ready(/** 只在状态切换时加写锁。 */ (db): FactoryApp =>
+  return factoryDb(/** 只在状态切换时加写锁。 */ (db): FactoryApp =>
     transaction(db, /** 读取、验证和更新不能分开。 */ (): FactoryApp => {
       const app = select(db, scope, id);
       if (revision !== app.revision) throw new RequestError(409, "应用已经更新，请刷新后再操作。");
@@ -161,7 +163,7 @@ export function changeApp(scope: Scope, id: string, revision: number, change: (a
 export async function writeRow(scope: Scope, id: string, revision: number, live: boolean,
   run: (app: AppRecord) => Promise<FactoryRow>): Promise<FactoryRow> {
   const token = randomUUID();
-  const app = ready(/** 先固定目标版本，在事务外访问业务表。 */ (db): AppRecord =>
+  const app = factoryDb(/** 先固定目标版本，在事务外访问业务表。 */ (db): AppRecord =>
     transaction(db, /** 同一应用写入互斥，正式版仍可与新草稿并行使用。 */ (): AppRecord => {
       const current = select(db, scope, id), task = current.data.task;
       if (revision > current.revision || (live ? revision < current.data.liveSince : revision !== current.revision)) {
@@ -176,7 +178,7 @@ export async function writeRow(scope: Scope, id: string, revision: number, live:
     }));
   try { return await run(app); }
   finally {
-    ready(/** 失败也释放本次短租约。 */ (db): void => {
+    factoryDb(/** 失败也释放本次短租约。 */ (db): void => {
       db.prepare("UPDATE factory_apps SET write_id=NULL,write_until=0 WHERE id=? AND write_id=?").run(id, token);
     });
   }
@@ -184,9 +186,9 @@ export async function writeRow(scope: Scope, id: string, revision: number, live:
 
 /** 队列只在有任务时加写锁；过期任务保留可重试回执，不静默重复模型计费。 */
 export function claim(): Assignment | null {
-  return ready(/** 两个进程可同时轮询，最终领取以写事务为准。 */ (db): Assignment | null => {
+  return factoryDb(/** 两个进程可同时轮询，最终领取以写事务为准。 */ (db): Assignment | null => {
     const now = Date.now();
-    if (!db.prepare("SELECT 1 FROM factory_apps WHERE state='queued' OR (state='running' AND lease_until<=?) LIMIT 1").get(now)) return null;
+    if (!db.prepare("SELECT 1 FROM factory_apps WHERE (state='queued' OR (state='running' AND lease_until<=?)) AND json_extract(document,'$.engine') IS NULL LIMIT 1").get(now)) return null;
     return transaction(db, /** 按经营者限流和全局槽位在同一事务领取。 */ (): Assignment | null => {
       // 已经转属的记录不能再经原经营者查询，先回收它们的执行槽，避免跨店阻塞。
       db.prepare(`UPDATE factory_apps SET state='idle',lease_until=0,revision=revision+1,
@@ -208,8 +210,8 @@ export function claim(): Assignment | null {
 }
 
 /** 核对租约、门店归属与取消状态。进度回报不更改用户看到的版本号。 */
-export function renew(job: Assignment, stage?: string): boolean {
-  return ready(/** JSON 更新只写阶段名称，不写未核验的中间结果。 */ (db): boolean => {
+export function renew(job: { app: { id: string }; task: { id: string; stage: string } }, stage?: string): boolean {
+  return factoryDb(/** JSON 更新只写阶段名称，不写未核验的中间结果。 */ (db): boolean => {
     const now = Date.now();
     return !!db.prepare(`UPDATE factory_apps SET lease_until=?,document=json_set(document,'$.task.stage',?)
       WHERE id=? AND state='running' AND lease_until>? AND json_extract(document,'$.task.id')=?
@@ -220,7 +222,7 @@ export function renew(job: Assignment, stage?: string): boolean {
 
 /** 只有原任务仍然有效才提交变更，出错保留上次可用配置和失败回执。 */
 export function finish(job: Assignment, error?: string): boolean {
-  return ready(/** 最终核验防止迟到的结果覆盖新版本或停用状态。 */ (db): boolean =>
+  return factoryDb(/** 最终核验防止迟到的结果覆盖新版本或停用状态。 */ (db): boolean =>
     transaction(db, /** 提交范围只包含本次任务。 */ (): boolean => {
       const row = db.prepare(query + " WHERE a.id=? AND a.state='running' AND a.lease_until>?").get(job.app.id, Date.now());
       if (!row) return false;
