@@ -129,7 +129,7 @@ https://{$PLAZA_LAN_IP} {
 }
 
 # 边缘设备自身的 HTTPS 工作台入口，调试时也可以直接走回环上的 Web。
-https://localhost {
+https://localhost, https://127.0.0.1 {
 	bind 127.0.0.1
 	tls internal
 	respond /_gateway/ready 200
