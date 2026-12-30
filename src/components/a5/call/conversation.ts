@@ -15,8 +15,8 @@ export interface View {
   phase: Phase;
   mic: "off" | "starting" | "on";
   audible: boolean;
-  call?: A5Call;
-  result?: A5Reply;
+  call: A5Call | undefined;
+  result: A5Reply | undefined;
   lines: Line[];
   caption: string;
   notice: string;
@@ -27,7 +27,7 @@ export interface View {
 function initial(): View {
   return {
     stage: "welcome", phase: "idle", mic: "off", audible: true, offline: false,
-    lines: [], caption: "", notice: "",
+    call: undefined, result: undefined, lines: [], caption: "", notice: "",
   };
 }
 
