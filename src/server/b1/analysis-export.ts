@@ -5,6 +5,7 @@ import { workspaceFileLimit } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
 import type { Product } from "./analysis-product";
 import { publish, type Run } from "./chat-store";
+import { nextResultVersion } from "./result-version";
 import { insertWorkspaceItem, workspaceStorageSchema } from "./workspace-storage";
 
 /** 固定当前会话、来源和同名版本。含临时许可的资料不能转成可下载成果。 */
@@ -19,9 +20,7 @@ export function storeExports(db: DatabaseSync, run: Run, products: Product[]): {
   const records = [];
   for (const { title, mime, bytes } of products) {
     if (!bytes.length || bytes.length > workspaceFileLimit) throw new ShopError(413, "成果文件过大。");
-    const last = db.prepare(`SELECT MAX(version) n FROM b1_workspace_items
-      WHERE owner=? AND shop=? AND sessionId=? AND title=? AND kind='result'`).get(run.owner, run.scope, run.session, title);
-    const version = Number(last?.n ?? 0) + 1;
+    const version = nextResultVersion(db, run, { fileName: title });
     const id = insertWorkspaceItem(db, run.owner, run.scope, { title, mime, bytes, version,
       sessionId: run.session, turnId: run.turn_id, origin: "b1-analysis/" + randomUUID(), kind: "result", scope: "session" });
     // 固化交付时已提供的内容及其来源闭包。仅在目录出现的标题仍受上下文授权约束。

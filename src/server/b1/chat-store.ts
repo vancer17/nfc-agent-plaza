@@ -8,7 +8,7 @@ import type { HistoryExchange } from "@/domain/b1/history";
 import { withShopDb } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
 import { historySchema, requestTitle, transaction } from "./history-store";
-import { lifetimeEnd, resourceSchema } from "./run-resources";
+import { finishComputation, lifetimeEnd, resourceSchema } from "./run-resources";
 import { currentScope } from "./group-scope";
 import { discardPendingExports } from "./workspace-purge";
 
@@ -278,8 +278,10 @@ export function finish(db: DatabaseSync, run: Run, outcome: Outcome): void {
   db.prepare("UPDATE b1_sessions SET status=?,updated_at=?,pending=NULL WHERE id=?").run(
     outcome.status === "done" ? "done" : "interrupted", now.toISOString(), run.session,
   );
-  // 无法从正文剥离一次性材料或地图明细。失败、中断和不可续轮次同样替换上一轮，避免跳回更早的回答。
-  db.prepare("DELETE FROM b1_session_context WHERE session=?").run(run.session);
+  // 从未领取的排队超时没有接触原生线程，保留上一份成功状态和目录。停止、撤权及执行失败仍切断延续。
+  const unclaimedTimeout = outcome.status === "failed" && outcome.code === "queue_timeout" &&
+    run.status === "accepted" && run.attempt === 0 && run.thread === null && run.native_turn === null;
+  if (!unclaimedTimeout) db.prepare("DELETE FROM b1_session_context WHERE session=?").run(run.session);
   if (outcome.status === "done") {
     requestTitle(db, run.session, run.id, now.getTime());
     db.prepare(`INSERT INTO b1_session_context(session,run,files)
@@ -295,6 +297,10 @@ export function finish(db: DatabaseSync, run: Run, outcome: Outcome): void {
   db.prepare("DELETE FROM b1_run_locations WHERE run=?").run(run.id);
   db.prepare("DELETE FROM b1_run_context_files WHERE run=?").run(run.id);
   db.prepare("DELETE FROM b1_active_sources WHERE run=?").run(run.id);
+  // 进程失联或取消时可能收不到最终回执。只释放经过工具预留的调用，不改写原生执行记录。
+  for (const row of db.prepare("SELECT call_id FROM b1_run_tools WHERE run=? AND result IS NULL").all(run.id)) {
+    finishComputation(db, run, String(row.call_id), "failed", "");
+  }
   db.prepare("DELETE FROM b1_run_tools WHERE run=?").run(run.id);
   db.prepare("DELETE FROM b1_run_datasets WHERE run=?").run(run.id);
 }

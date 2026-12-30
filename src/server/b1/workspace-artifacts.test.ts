@@ -379,12 +379,13 @@ it.each(["浏览", "上传"])("新店没有任何会话表时可直接%s资料�
 async function generatedFiles(fileIds: string[], draftId?: string): Promise<{ sessionId: string; chart: string; workbook: string }> {
   const job = startField(shop, { workspaceFileIds: fileIds, draftId });
   const command = { callId: randomUUID(), digest: "e".repeat(64), fileIds, bytes: 150 };
-  await runAnalysis(job.access, { ...command, action: { op: "start" } });
-  await runAnalysis(job.access, { ...command, action: { op: "finish", result: { ok: true, output: "已装载" } } });
+  if (fileIds.length) {
+    await runAnalysis(job.access, { ...command, action: { op: "start" } });
+    await runAnalysis(job.access, { ...command, action: { op: "finish", result: { ok: true, output: "已装载" } } });
+  }
   /** 每个最终文件使用独立授权和收据。 */
   async function deliver(title: string, raw: Buffer): Promise<string> {
     const call = { ...command, callId: randomUUID(), fileIds: [] };
-    await runAnalysis(job.access, { ...call, action: { op: "start" } });
     const response = await runAnalysis(job.access, { ...call, action: { op: "deliver", title } }, undefined, raw);
     return (await response.json()).data.artifacts[0].id;
   }

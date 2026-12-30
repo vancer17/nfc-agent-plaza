@@ -80,12 +80,14 @@ export function nativeTarget(db: DatabaseSync, run: Run): Job["native"] {
   // 派发前失租重领时，丢弃上次领取引入的依赖，保留本次明确选择的原件。
   if (run.attempt) db.prepare(`DELETE FROM b1_run_context_files WHERE run=? AND file NOT IN
     (SELECT value FROM json_each(?,'$.files'))`).run(run.id, run.input);
+  // 只恢复终态事务保留的那一轮。允许中间有未领取的排队失败，不能跨过已领取的轮次或旧版待答记录。
   const last = db.prepare(`SELECT r.thread,r.input,c.files,n.storage
     FROM b1_runs r JOIN b1_session_context c ON c.session=r.session AND c.run=r.id
     JOIN b1_native_states n ON n.run=r.id AND n.catalog=?
     WHERE r.owner=? AND r.scope=? AND r.session=? AND r.status='done'
-      AND r.seq=(SELECT max(seq) FROM b1_runs WHERE session=? AND id<>?)`)
-    .get(catalog, run.owner, run.scope, run.session, run.session, run.id);
+      AND NOT EXISTS(SELECT 1 FROM b1_runs later WHERE later.session=r.session AND later.seq>r.seq AND later.id<>?
+        AND (later.status<>'failed' OR later.attempt<>0 OR later.thread IS NOT NULL OR later.native_turn IS NOT NULL))`)
+    .get(catalog, run.owner, run.scope, run.session, run.id);
   const fresh = temporary ? undefined : { key };
   if (!last || typeof last.thread !== "string") return fresh;
   const prior = contextSchema.parse(JSON.parse(String(last.input)));

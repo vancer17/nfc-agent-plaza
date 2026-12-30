@@ -527,7 +527,7 @@ it("跨店只读经营查询固定本轮快照，门店增减后目录、调用�
         body: JSON.stringify({ callId: randomUUID(), fileIds, bytes: 15, digest: "b".repeat(64), action: { op: "start" } }),
       }));
     }
-    expect((await compute([])).status).toBe(204);
+    expect((await compute([])).status).toBe(403);
     expect((await compute([randomUUID()])).status).toBe(403);
     const records = await tool(job.access, "get_business_records");
     for (const value of ["一店样本", "二店样本", "321", "234"]) expect(records).toContain(value);
@@ -1963,19 +1963,22 @@ it("分析成果按版本归档，导出工作表可复读且依赖撤销后不�
       const workbook = new ExcelJS.Workbook();
       workbook.addWorksheet("明细").addRows([["批次", "数量"], ["=1+1", 2], ["第二次", 12 + version]]);
       for (const [title, content] of [
-        ["入库.png", await sharp({ create: { width: 80, height: 70, channels: 3, background: "blue" } }).png().toBuffer()],
+        ["入库.png", await sharp({ create: { width: 80 + version, height: 70, channels: 3, background: "blue" } }).png().toBuffer()],
         ["入库.xlsx", Buffer.from(await workbook.xlsx.writeBuffer())],
       ] as const) {
         command.callId = randomUUID();
-        expect((await invoke({ op: "start" })).status).toBe(204);
         const action = { op: "deliver", title };
         expect((await invoke(action, Buffer.from("invalid"))).status).toBe(422);
+        expect((await invoke(action, content)).status).toBe(409);
+        command.callId = randomUUID();
         const response = await invoke(action, content);
         expect(response.status).toBe(200);
         const data = (await response.json()).data;
         expect(data.artifacts).toMatchObject([{ title, version }]);
         ids.push(data.artifacts[0].id);
-        expect((await invoke(action, content)).status).toBe(409);
+        expect((await (await invoke(action, content)).json()).data).toEqual(data);
+        expect((await invoke({ ...action, title: "替换.txt" }, content)).status).toBe(409);
+        expect((await invoke(action, Buffer.from("替换内容"))).status).toBe(409);
       }
     }
     const context = { sessionId: run.sessionId };
@@ -2048,6 +2051,53 @@ it("升级前在途任务可先续租再读取原件，无须先打开资料空�
     expect(renewed.status).toBe(200);
     expect(await renewed.json()).toEqual({ state: "running" });
     await report(job, 2, done);
+  },
+);
+
+it.each(["正常续问", "资料换版", "停止排队", "派发后失租"])("连续排队超时后%s，按原生状态与现有授权决定是否续聊",
+  /** 连续两次未领取的失败保留已提交目录。超时请求仍可回看，不能擅自重放给模型。 */
+  async (scenario: string): Promise<void> => {
+    const root = join(dir, "b1-threads");
+    const note = { noteId: randomUUID(), title: "销售记录", revision: 1, markdown: "零售收入 100 元" };
+    const file = seedNote(note);
+    const { sessionId } = await accept({ message: "核对销售记录" });
+    const first = await claim();
+    if (!first.native) throw new Error("未签发原生状态键");
+    mkdirSync(join(root, first.native.key), { recursive: true });
+    await report(first, 1, started);
+    expect(await tool(first.access, "open_workspace_file", { id: file.id })).toContain("零售收入");
+    await report(first, 2, done);
+
+    for (const message of ["增加毛利率", "改为税后口径"]) {
+      const pending = await accept({ sessionId, message });
+      withShopDb(
+        /** 只令待领取的请求到期，保留调度、收尾和清理过程。 */
+        (db: DatabaseSync): void => { db.prepare("UPDATE b1_runs SET deadline_ms=1 WHERE id=?").run(pending.runId); },
+      );
+      expect(claimJob()).toBeNull();
+      expect(historyDetail(owner, shop, sessionId).turns.at(-1)).toMatchObject({ question: message, errorCode: "queue_timeout" });
+      expect((await accept({ sessionId, message }, pending.requestId)).status).toBe("failed");
+      await cleanupSnapshots();
+      expect(readdirSync(root)).toEqual([first.native.key]);
+    }
+
+    if (scenario === "资料换版") seedNote({ ...note, revision: 2, markdown: "零售收入 110 元" });
+    if (scenario === "停止排队") {
+      const pending = await accept({ sessionId, message: "停止本次修改" });
+      expect((await DELETE(req("/", "DELETE"), params(pending.runId))).status).toBe(200);
+    }
+    if (scenario === "派发后失租") {
+      await accept({ sessionId, message: "再做一次" });
+      const lost = await claim();
+      await report(lost, 1, started);
+      lose(lost);
+      expect(claimJob()).toBeNull();
+    }
+    await accept({ sessionId, message: "继续" });
+    const next = await claim();
+    expect(next.prompt).not.toMatch(/毛利率|税后口径/);
+    if (scenario === "正常续问") expect(next.native?.resume).toEqual({ threadId: started.thread, key: first.native.key });
+    else expect(next.native?.resume).toBeUndefined();
   },
 );
 

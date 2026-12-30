@@ -171,6 +171,15 @@ export function reserveComputation(
   return true;
 }
 
+/** 在同一写事务中为经营查询、资料装载和成果交付占用执行位。命中缓存只计实际用量。 */
+export function trackTool(db: DatabaseSync, run: Run, callId: string, hash: string, cached?: string): void {
+  if (cached === undefined) {
+    const active = db.prepare("SELECT count(*) n FROM b1_run_tools WHERE run=? AND result IS NULL").get(run.id);
+    if (Number(active?.n) >= 4) throw new ShopError(429, "仍有多个查询在执行，请等待结果。");
+  }
+  db.prepare("INSERT INTO b1_run_tools(run,call_id,digest,result) VALUES(?,?,?,?)").run(run.id, callId, hash, cached ?? null);
+}
+
 /** 按业务操作号登记耗时和实际回执大小。缓存复用单列，重复回执不再次扣减。 */
 export function finishComputation(
   db: DatabaseSync, run: Run, callId: string, outcome: "completed" | "cached" | "failed", text: string,
@@ -181,5 +190,7 @@ export function finishComputation(
     WHERE run=? AND attempt=? AND call_id=? AND ended_ms IS NULL`).run(Date.now(), outcome, bytes, run.id, run.attempt, callId);
   if (!changed.changes) return;
   db.prepare("UPDATE b1_run_resources SET tool_bytes=tool_bytes-? WHERE run=?").run(executionLimits.receiptBytes - bytes, run.id);
+  db.prepare("UPDATE b1_run_tools SET result=? WHERE run=? AND call_id=? AND result IS NULL")
+    .run(outcome === "failed" ? "" : text, run.id, callId);
   if (outcome !== "failed") recordProgress(db, run);
 }

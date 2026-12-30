@@ -22,7 +22,7 @@ import {
   analyzeMaterial, checkContextFiles, datasetRef, openMaterial, openSchema, readOriginal, searchMaterials, searchSchema,
 } from "./run-materials";
 import { analysisRevision, checkReceipt, citeSchema, citeSources, saveResult, searchResult } from "./run-results";
-import { finishComputation, reserveComputation, reserveTransfer, settleTransfer } from "./run-resources";
+import { finishComputation, reserveComputation, reserveTransfer, settleTransfer, trackTool } from "./run-resources";
 import { authorizedRun, prepareSnapshot } from "./run-snapshot";
 import { publicSearchEnabled, runPublicTool, type PublicTool } from "./run-web";
 import { runFiles, workspaceSchema } from "./workspace-store";
@@ -196,9 +196,6 @@ function networkMeter(token: string, callId: string, web: boolean): (sent: numbe
   };
 }
 
-/** 单轮同时进行的异步工具数，已完成的调用不占执行槽。 */
-const parallelTools = 4;
-
 /** 本轮工具调用按编号防重放，按不可变输入复用。目录搜索随可见资料变化，仅同一调用重试时复用。 */
 export async function runTool(token: string, callId: unknown, tool: RunTool, signal: AbortSignal): Promise<string> {
   if (typeof callId !== "string" || !callId.trim() || callId.length > 200) throw new ShopError(422, "缺少本轮工具调用标识。");
@@ -226,8 +223,7 @@ export async function runTool(token: string, callId: unknown, tool: RunTool, sig
         db.prepare("SELECT result FROM b1_run_tools WHERE run=? AND digest=? AND (result IS NULL OR result!='') LIMIT 1")
           .get(run.id, hash) : undefined);
       if (cached && !cached.result) throw new ShopError(409, "相同查询正在执行，请等待本轮结果。");
-      if (!prior) db.prepare("INSERT INTO b1_run_tools(run,call_id,digest,result) VALUES(?,?,?,?)")
-        .run(run.id, callId, hash, cached?.result ?? null);
+      if (!prior) trackTool(db, run, callId, hash, cached ? String(cached.result) : undefined);
       if (cached) {
         let text = String(cached.result);
         if (tool.kind === "cite") citeSources(db, run, tool.input.ids);
@@ -244,8 +240,6 @@ export async function runTool(token: string, callId: unknown, tool: RunTool, sig
         if (!prior) finishComputation(db, run, callId, "cached", text);
         return text;
       }
-      const active = db.prepare("SELECT count(*) n FROM b1_run_tools WHERE run=? AND result IS NULL").get(run.id);
-      if (Number(active?.n) > parallelTools) throw new ShopError(429, "仍有多个查询在执行，请等待结果。");
       // 检索词只出现在本次对话中，异常日志沿用固定工具名。
       const text = tool.kind !== "area" ? "正在核对" + tool.name
         : "keyword" in tool.input ? "正在检索周边的「" + tool.input.keyword + "」" : "正在查找周边地点";
@@ -264,7 +258,6 @@ export async function runTool(token: string, callId: unknown, tool: RunTool, sig
         const current = authorizedRun(db, token);
         const text = commit(db, current);
         finishComputation(db, current, callId, "completed", text);
-        db.prepare("UPDATE b1_run_tools SET result=? WHERE run=? AND call_id=?").run(text, current.id, callId);
         return text;
       },
     );
@@ -273,7 +266,6 @@ export async function runTool(token: string, callId: unknown, tool: RunTool, sig
       /** 失败仍保留调用编号和入参用量，释放未交付的回执空间。 */
       (db: DatabaseSync): void => {
         finishComputation(db, pending, callId, "failed", "");
-        db.prepare("UPDATE b1_run_tools SET result='' WHERE run=? AND call_id=? AND result IS NULL").run(pending.id, callId);
       },
     );
     throw error;
