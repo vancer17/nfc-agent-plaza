@@ -21,6 +21,9 @@ export interface Runtime {
 export interface Creation {
   outputDir: string;
   outputLimit?: number;
+  capabilities?: string[];
+  musicPreview?: boolean;
+  transcribeCloud?: boolean;
   prompt: string;
   readOnly?: boolean;
   preview?: {path: string; version: number; durationMs: number;
@@ -58,7 +61,7 @@ const outputs = z.array(generatedFile.extend({
 })).min(1).max(4);
 const track = z.object({
   voiceCount:z.number().int().nonnegative().optional(), effectCount:z.number().int().nonnegative().optional(),
-  computedIds:z.array(computedId).optional(),
+  computedIds:z.array(computedId).optional(), generatedIds:z.array(generatedFile.shape.id).optional(),
   hasForeground: z.boolean().optional(), sound: soundSchema.optional(),
   logoId: z.string().regex(/^photo_[a-f0-9-]{36}$/).optional(),
   generated: z.never().optional(),
@@ -85,7 +88,7 @@ async function isolate(runtime: Runtime, request?: Creation): Promise<string[]> 
   const link = await readlink(python).catch(/** 解释器也可以直接安装在虚拟环境中。 */ () => "");
   if (link && !resolve(dirname(python), link).startsWith("/usr/"))
     dirs.add(dirname(dirname(resolve(dirname(python), link))));
-  if (request?.speech?.action === "transcribe") dirs.add(join(runtime.home, "c1-asr"));
+  if (request?.speech?.action === "transcribe" && !request.transcribeCloud) dirs.add(join(runtime.home, "c1-asr"));
   for (const track of request?.music ?? []) dirs.add(track.path);
   if (request?.preview) dirs.add(request.preview.path);
   if (request?.baseDir) dirs.add(join(request.baseDir, "snapshot.json"));
@@ -124,7 +127,7 @@ const progress = new Map<string, string>([
   ["revise_timeline", "正在修改时间线…"],
   ["propose_media", "正在核算生成费用…"],
   ["generate_approved", "正在生成已授权的素材…"],
-  ["provider_task", "正在等待原视频任务完成…"],
+  ["provider_task", "正在等待云端生成结果…"],
   ["render_video", "正在渲染成片…"],
 ]);
 
@@ -135,7 +138,11 @@ export async function runEngine(runtime: Runtime, request: Creation, signal: Abo
   const args = await isolate(runtime, request);
   signal.throwIfAborted();
   await new Promise<void>(/** 等待沙箱进程完全退出，之后才能删除工作目录。 */ (accept, reject) => {
-    const env = request.speech || request.sound ? {...runtime.environment,C1_MODEL_API_KEY:""} : runtime.environment;
+    const env = {...runtime.environment};
+    if (request.speech || request.sound) env.C1_MODEL_API_KEY = "";
+    if (request.generateOnly && request.approved?.spec.source && request.approved.kind === "effect") {
+      for (const k of ["C1_AUDIO_OSS_ID", "C1_AUDIO_OSS_SECRET", "C1_AUDIO_OSS_BUCKET"]) env[k] = process.env[k];
+    }
     const child = spawn("bwrap", args, { env, stdio: ["ignore", "pipe", "ignore"], detached: true });
     let pending = "";
     child.stdout.setEncoding("utf8");
@@ -243,21 +250,23 @@ export async function inspectOutput(request: Creation): Promise<{ reply: string;
     const text = question.safeParse(payload);
     if (text.success) return {...text.data,extras};
   }
-  const { voiceCount, effectCount, computedIds = [], ...data } = track.omit({reply:true}).parse(payload);
+  const { voiceCount, effectCount, computedIds = [], generatedIds, ...data } = track.omit({reply:true}).parse(payload);
   if (data.sound?.musicId && !request.music?.some(/** 仅接受本次提供的授权音轨。 */ item => item.id === data.sound?.musicId)) throw new Error("配乐未获授权");
   if (data.logoId && !request.assets.some(/** 标志只能来自本轮授权原件。 */ a => a.logo && a.id === data.logoId))
     throw new Error("门店标志不在授权范围");
-  if (request.approved && !request.generated?.some(/** 摘要只能来自已归档且挂载到本轮的授权文件。 */ item =>
+  if (request.approved?.kind === "music") {
+    if (data.sound?.musicId !== request.approved.assetId || !data.sound.volume) throw new Error("本轮生成配乐未入轨");
+  } else if (request.approved && !request.generated?.some(/** 摘要只能来自已归档且挂载到本轮的授权文件。 */ item =>
     item.id === request.approved?.assetId && item.kind === request.approved.kind)) throw new Error("未绑定本轮生成素材");
   // 不把服务端的绝对路径交给浏览器，也不复制历史文件。
   const previous = (request.generated ?? []).map(/** 历史元数据再次过白名单。 */ item => {
     const { id, kind, name, width, height, durationMs } = item;
     return { id, kind, name, width, height, durationMs };
   });
-  const included = new Set(computedIds);
+  const included = new Set([...computedIds, ...generatedIds ?? []]);
   const generated = [...previous, ...candidates ?? []].filter(
-    /** 不把预览过的计算候选错误标记成已入片。 */ item => !item.id.startsWith("c-") || included.has(item.id));
-  if (computedIds.some(/** 不能引入其他轮次中未授权的素材。 */ id => !generated.some(
+    /** 不把预览过的计算候选错误标记成已入片。 */ item => (generatedIds === undefined && item.id.startsWith("g-")) || included.has(item.id));
+  if ([...included].some(/** 不能引入其他轮次中未授权的素材。 */ id => !generated.some(
     /** 与已归档的候选或完成检查的本轮产物核对。 */ item => item.id === id))) throw new Error("未授权的计算素材");
   const info = { ...data, generated };
   await regular(video, 256 * 1024 * 1024);

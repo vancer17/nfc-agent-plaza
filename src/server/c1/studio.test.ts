@@ -132,7 +132,7 @@ it("只有所属账号可确认一次，生成配音按版本鉴权并可恢复�
   const paid = withLibrary(/** 确认后恢复原规格。 */ db => consumeAuthorization(db,job))!;
   expect(paid).toMatchObject({costFen:40,spec:{voice:"test"}});
   expect(withLibrary(/** 不重复向供应商提交。 */ db => consumeAuthorization(db,job))).toBeUndefined();
-  const item = { id:paid.assetId, name:"片头配音", kind:paid.kind, durationMs:900 };
+  const item = { id:paid.assetId, name:"片头配音", kind:"voice" as const, durationMs:900 };
   const directory = join(root,"c1",job.id,"generated");
   mkdirSync(directory,{recursive:true});
   writeFileSync(join(directory,item.id+".wav"),"12345678");
@@ -468,6 +468,29 @@ it("只有用户确认的音乐能用于本作品，试听、续改和删除逐�
   const action = {...prompt(),baseVersion:1,assetIds:[],previewVersion:1,
     sound:{musicId:track.id,denoise:false,normalize:false,duck:true,volume:15}};
   expect((await send(action,other)).status).toBe(404);
+  const preview = {...action, requestId:randomUUID(), soundPreview:true};
+  expect((await send({...preview,sound:undefined},id)).status).toBe(422);
+  for (const change of [{offsetMs:1000},{startMs:1200},{endMs:1500},{fadeInMs:700,fadeOutMs:550},
+    {levels:[{startMs:0,endMs:250,volume:10},{startMs:240,endMs:500,volume:25}]}]) {
+    expect((await send({...preview,sound:{...action.sound,...change}},id)).status).toBe(422);
+  }
+  await read(send(preview,id));
+  const job = withLibrary(claimJob)!;
+  mkdirSync(join(root,"c1",job.id),{recursive:true});
+  writeFileSync(join(root,"c1",job.id,"video.mp4"),"sample");
+  withLibrary(/** 通过验片后试听只生成授权地址。 */ db => finishJob(db,job,"试听",{...output,sound:action.sound}));
+  const session = (await read(send(undefined,id))).session!;
+  expect(session.versions).toHaveLength(1);
+  expect(session.baseVersion).toBe(1);
+  expect(session.mix).toMatchObject({version:1,sound:action.sound});
+  const previewUrl = origin + session.mix!.url;
+  expect((await media(new Request(previewUrl,{headers:{cookie}}))).status).toBe(200);
+  expect((await media(new Request(previewUrl.replace(id,other),{headers:{cookie}}))).status).toBe(404);
+  expect((await media(new Request(previewUrl+"&download=1",{headers:{cookie}}))).status).toBe(400);
+  await read(send({...preview,requestId:randomUUID()},id));
+  const latest = withLibrary(claimJob)!;
+  withLibrary(/** 新试听替换旧地址，不改变版本号。 */ db => finishJob(db,latest,"重听",{...output,sound:action.sound}));
+  expect((await media(new Request(previewUrl,{headers:{cookie}}))).status).toBe(404);
   expect((await send(action,id)).status).toBe(200);
   await read(send({action:"stop",requestId:action.requestId},id));
   const deleted = await DELETE(new Request(url.replace("/music?","?"),{method:"DELETE",headers:{cookie}}));
@@ -482,7 +505,7 @@ it("独立素材先于成片保存，中断后重建回执并跨轮复用，删�
   const paid = withLibrary(/** 消费一次真实授权记录。 */ db => consumeAuthorization(db,job))!;
   const charge = paid.assetId.slice(2);
   const dir = join(root,"c1","receipts",id,charge);
-  const item = {id:paid.assetId,name:"测试配音.wav",kind:paid.kind,durationMs:1000};
+  const item = {id:paid.assetId,name:"测试配音.wav",kind:"voice" as const,durationMs:1000};
   mkdirSync(join(dir,"generated"),{recursive:true});
   writeFileSync(join(dir,"generated",item.id+".wav"),"test-audio");
   writeFileSync(join(dir,"result.json"),JSON.stringify({generated:[item]}));
@@ -696,4 +719,50 @@ it("本地计算结果可独立预览、随版本复用及撤回，不计入供�
   expect(deletion.ok).toBe(true);
   expect(existsSync(dir)).toBe(false);
   expect((await media(new Request(origin+candidate.url,{headers:{cookie}}))).status).toBe(404);
+});
+
+it("等待云端期间允许别的作品出队，重启只查原任务，试听配乐不推进版本", async () => {
+  const session = (await read(send(prompt()))).session!.id;
+  const order = withLibrary(db => {
+    const first = claimJob(db)!;
+    quoteJob(db,first,{kind:"music",description:"器乐试听",currency:"CNY",costFen:20,
+      spec:{previewOnly:true,model:"happyshrimp-2.0"}},20,"music");
+    const active = claimJob(db)!;
+    const ticket = consumeAuthorization(db, active)!;
+    const id = ticket.assetId.slice(2);
+    db.prepare("INSERT INTO c1_generations(charge,providerTask) VALUES(?,?)").run(id,"original");
+    db.prepare("INSERT INTO c1_polls(turn,charge,due,deadline) VALUES(?,?,?,?)")
+      .run(first.id,id,Date.now()+60000,Date.now()+300000);
+    recoverInterrupted(db);
+    expect(claimJob(db)).toBeNull();
+    return ticket;
+  });
+  await read(send(prompt()));
+  withLibrary(db => {
+    const other = claimJob(db)!;
+    expect(other.session).not.toBe(session);
+    finishJob(db,other,"好了");
+    db.exec("UPDATE c1_polls SET due=1");
+  });
+  const task = withLibrary(claimJob)!;
+  expect(withLibrary(db=>consumeAuthorization(db,task))).toBeUndefined();
+  const dir = join(root,"c1","receipts",session,order.assetId.slice(2));
+  mkdirSync(join(dir,"generated"),{recursive:true});
+  const file = {id:order.assetId,kind:"music",name:"试听",durationMs:1200};
+  writeFileSync(join(dir,"generated",file.id+".m4a"),"dummy");
+  writeFileSync(join(dir,"result.json"),JSON.stringify({generated:[file]}));
+  const db = new DatabaseSync(join(root,"library.sqlite"));
+  try {
+    await collectReceipt(db,join(root,"c1"),session,order.assetId);
+    await collectReceipt(db,join(root,"c1"),session,order.assetId);
+    finishJob(db,task,"新配乐可试听");
+    expect(db.prepare("SELECT estimatedNano FROM c1_usage").get()?.estimatedNano).toBe(200000000);
+    const current = (await read(send(undefined,session))).session!;
+    expect(current.baseVersion).toBeNull();
+    expect(current.music).toHaveLength(1);
+    expect(current.turns[0].candidates?.[0]).toMatchObject(file);
+    await read(send({...prompt(),candidateId:file.id},session));
+    const next = claimJob(db)!;
+    expect(JSON.parse(revisionContext(db,next).reference!).id).toBe(current.music![0].id);
+  } finally {db.close();}
 });

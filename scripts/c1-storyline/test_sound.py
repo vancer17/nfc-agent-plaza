@@ -15,7 +15,7 @@ import numpy as np
 
 sys.dont_write_bytecode = True
 from run import save_json, stage_files, workspace
-from sound import Sound, edit_sound, prepare_sound, sound_request
+from sound import Sound, edit_sound, prepare_sound, sound_request, trim_music
 
 if TYPE_CHECKING:
     from open_storyline.config import Settings
@@ -53,8 +53,29 @@ class SoundTests(unittest.TestCase):
             prepare_sound({"plan_timeline": {"tracks": tracks}}, {})
         edit_sound(tracks, Sound(volume=0), {})
         self.assertNotIn("musicId", tracks["sound"])
-        edit_sound(tracks, request, assets)
+        edit_sound(tracks, Sound(musicId=MUSIC), assets)
+        self.assertEqual(tracks["sound"]["musicId"], MUSIC)
+        self.assertEqual(tracks["sound"]["volume"], 25)
         edit_sound(tracks, Sound(volume=45), assets, replace=True)
+        self.assertNotIn("musicId", tracks["sound"])
+
+    def test_windows(self) -> None:
+        """验证对话继承、跨曲切换、剪辑联动和阻止越界。"""
+        tracks: dict[str, Any] = {"video": [{"timeline_window": {"end": 2000}}]}
+        other = "music_94ac7e3a-051c-4fdd-bff0-51fe11a74b50"
+        assets = {MUSIC: {"kind": "music", "durationMs": 1500}, other: {"kind": "music", "durationMs": 800}}
+        edit_sound(tracks, Sound(musicId=MUSIC, offsetMs=900, startMs=200, endMs=1800, fadeOutMs=600,
+                                 levels=[{"startMs": 500, "endMs": 1000, "volume": 5}]), assets)
+        for patch in (Sound(offsetMs=1500), Sound(endMs=2100), Sound(fadeInMs=1200),
+                      Sound(levels=[{"startMs": 1100, "endMs": 1000, "volume": 5}])):
+            with self.assertRaises(ValueError):
+                edit_sound(tracks, patch, assets)
+        edit_sound(tracks, Sound(musicId=other), assets)
+        self.assertNotIn("offsetMs", tracks["sound"])
+        trim_music(tracks, lambda ms: max(0, ms - 600), 2000)
+        self.assertEqual(tracks["sound"]["levels"], [{"startMs": 0, "endMs": 400, "volume": 5}])
+        self.assertEqual(tracks["sound"]["endMs"], 1200)
+        trim_music(tracks, lambda ms: max(0, ms - 1200), 1400)
         self.assertNotIn("musicId", tracks["sound"])
 
     def test_audio_render(self) -> None:
@@ -108,6 +129,34 @@ class SoundTests(unittest.TestCase):
         high = "highpass=f=8000,highpass=f=8000"
         self.assertGreater(amplitude(path, 0.25, high), amplitude(path, 1.55, high) * 1.8)
         self.assertGreater(amplitude(path, 1.55, "lowpass=f=1500"), 0.04)
+        # 独立分轨重建声音。旧稿带原声和连续配乐，静音后区间外必须没有残留。
+        old = folder / "video.mp4"
+        old.write_bytes(path.read_bytes())
+        windowed = {**job, "preview": {"path": str(old)},
+                    "sound": {**job["sound"], "startMs": 300, "endMs": 1800, "muteOriginal": True,
+                              "offsetMs": 400, "fadeInMs": 400, "fadeOutMs": 400,
+                              "levels": [{"startMs": 900, "endMs": 1250, "volume": 5}]}}
+        actual, saved, sample = await sound_request(cfg, windowed, sources)
+        self.assertFalse(actual["hasForeground"])
+        self.assertEqual(saved["tracks"]["sound"], windowed["sound"])
+        self.assertGreater(amplitude(sample, 0.68, high), 0.02)
+        self.assertGreater(amplitude(sample, 0.68, high), amplitude(sample, 0.31, high) * 2)
+        self.assertGreater(amplitude(sample, 0.68, high), amplitude(sample, 1.54, high) * 2)
+        self.assertLess(amplitude(sample, 0.95, high), 0.009)
+        self.assertLess(amplitude(sample, 0, "anull"), 0.0001)
+        self.assertLess(amplitude(sample, 1.9, "anull"), 0.0001)
+        # 独立配音用高频测试信号表示。静音原片后仍能听见它，但低频原声不应混入。
+        voice = folder / "voice.wav"
+        subprocess.run([*cmd, "-i", str(bed), str(voice)], check=True)
+        speaker = {"id": "g-voice", "kind": "voice", "name": "独立配音", "durationMs": 1200, "path": str(voice)}
+        snapshot["tracks"]["voiceover"] = [{"assetId": speaker["id"], "timeline_window": {"start": 0, "end": 1000},
+                                              "source_window": {"start": 0, "end": 1000}}]
+        save_json(folder / "snapshot.json", snapshot)
+        actual, saved, sample = await sound_request(cfg, {**muted, "generated": [speaker],
+                                                   "sound": {**muted["sound"], "muteOriginal": True}}, sources)
+        self.assertTrue(actual["hasForeground"])
+        self.assertGreater(amplitude(sample, 0.25, high), 0.01)
+        self.assertLess(amplitude(sample, 1.65, "anull"), 0.0001)
         save_json(folder / "snapshot.json", mixed)
 
         for model in (cfg.llm, cfg.vlm):

@@ -10,7 +10,7 @@ type Speech = NonNullable<Extract<StudioAction,{action:"create"}>["speech"]>;
 
 /** 时间定位沿用当前播放器。旧版本需显式切换编辑基础再提交。 */
 interface Props {
-  local?: boolean; version: StudioVersion; turns: StudioTurn[]; different: boolean; locked: boolean; issue: string; ready: boolean;
+  cloud?: boolean; local?: boolean; version: StudioVersion; turns: StudioTurn[]; different: boolean; locked: boolean; issue: string; ready: boolean;
   close: () => void; seek: (atMs:number) => void; branch: () => void; run: (speech:Speech, prompt:string) => void;
 }
 
@@ -40,6 +40,10 @@ export function StudioLines(props: Props): ReactElement {
           onClick={/** 在对应版本上建立可回查的语音时间。 */ () =>
             run({action:"transcribe"}, "识别第 " + version.version + " 版的口播并按句列出。")}>
           {last && !locked ? "重新识别" : "识别口播"}</button>}
+        {props.cloud && version.durationMs<=300000 &&
+          <button className={s.stamp} disabled={locked || !ready}
+            onClick={() => run({action:"transcribe",cloud:true},"云端识别第 "+version.version+" 版口播。")}>
+            云端识别 · 仅发送音频</button>}
       </div>}
     {(issue || !ready) && <p role="alert" className={s.issue}>{issue || "创作助手暂时离线。"}</p>}
   </section>;

@@ -8,6 +8,8 @@ import asyncio
 from pathlib import Path
 import re
 import sys
+import os
+from cloud_audio import MUSIC, EFFECT, CAPTIONER, endpoint, instrumental, scene, normalize_music, extract_speech
 from typing import Any, Literal
 import wave
 
@@ -27,7 +29,8 @@ API = "https://dashscope.aliyuncs.com/api/v1"
 IMAGE = "wan2.6-t2i"
 VIDEO = "wan2.2-kf2v-flash"
 SPEECH = "qwen3-tts-flash"
-NAMES = {"illustration": "AI 插图", "decoration": "AI 装饰贴纸", "transition": "AI 过渡镜头", "voice": "AI 配音"}
+NAMES = {"illustration": "AI 插图", "decoration": "AI 装饰贴纸", "transition": "AI 过渡镜头", "voice": "AI 配音",
+         "music": "原创配乐", "effect": "场景音效"}
 VOICES = {"Cherry": "亲切女声", "Serena": "温柔女声", "Ethan": "阳光男声", "Ryan": "活力男声"}
 # 使用 16 的倍数，所有画幅均满足万相 2.6 的像素总数限制。
 SIZES = {"9:16": "1008*1792", "16:9": "1792*1008", "1:1": "1280*1280", "4:3": "1536*1152", "3:4": "1152*1536"}
@@ -37,7 +40,12 @@ class MediaRequest(BaseModel):
     """公开参数不接受模型、密钥、费用、路径、下载地址或授权信息。"""
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    kind: Literal["illustration", "decoration", "transition", "voice"]
+    kind: Literal["illustration", "decoration", "transition", "voice", "music", "effect"]
+    previewOnly: bool = Field(default=False, description="只提供候选供试听或预览，不制作成片")
+    seconds: int | None = Field(default=None, ge=10, le=600, description="原创纯音乐期望秒数，按实际成片时长填写")
+    source: str | None = Field(default=None, description="仅分离讲话用原片别名，设为 effect 后填写。只生成音效时省略。")
+    startMs: int = Field(default=0, ge=0)
+    stopMs: int | None = Field(default=None, ge=1)
     prompt: str = Field(min_length=1, max_length=600, description="完整口播稿或画面风格描述，不得编造门店事实")
     voice: Literal["Cherry", "Serena", "Ethan", "Ryan"] | None = Field(
         default=None, description="仅配音可选，依次为亲切女声、温柔女声、阳光男声、活力男声")
@@ -57,6 +65,22 @@ def quote(request: MediaRequest, names: dict[str, str] | None = None) -> Data:
         spec.update(model=SPEECH, voice=voice)
         detail = VOICES[voice] + "，将朗读下列文字"
         cost = (len(request.prompt) * 2 * 80 + 9999) // 10000
+    elif kind == "music":
+        spec.update(model=MUSIC, seconds=request.seconds or 15)
+        detail = f"1 首纯音乐，约 {spec['seconds']} 秒，仅发送文字，结尾可能有 AI 生成提示"
+        cost = 20
+    elif kind == "effect":
+        if request.source:
+            if not request.stopMs or not 0 < request.stopMs - request.startMs <= 300000:
+                raise ValueError("请选择不超过 5 分钟的音频范围")
+            spec.update(model=CAPTIONER, source=request.source, startMs=request.startMs, stopMs=request.stopMs)
+            name = (names or {}).get(request.source, request.source)
+            detail = f"分离讲话，向百炼临时发送《{name}》第 {request.startMs/1000:g}–{request.stopMs/1000:g} 秒的单声道音频，可能损失现场声"
+            cost = 0
+        else:
+            spec.update(model=EFFECT)
+            detail = "1 条，仅发送文字，可能含人声"
+            cost = 0
     elif kind == "transition":
         if not request.before or not request.after:
             raise ValueError("需明确连接哪两段素材")
@@ -71,6 +95,9 @@ def quote(request: MediaRequest, names: dict[str, str] | None = None) -> Data:
         spec.update(model=IMAGE, aspect=aspect)
         detail = f"{aspect}，1 张"
         cost = 20
+    if request.previewOnly or kind == "effect":
+        spec["previewOnly"] = True
+        detail += "，先预览"
     return {"kind": kind, "description": f"{NAMES[kind]}（{detail}） · {request.prompt}",
             "costFen": cost, "currency": "CNY", "spec": spec}
 
@@ -83,7 +110,8 @@ class ProposalNode(BaseNode):
         name="propose_media", node_id="propose_media", node_kind="propose_media",
         description=(
             "一次为一项付费生成报价，随后结束本轮。可选 AI 插图 illustration、装饰贴纸 decoration、"
-            "生成式过渡镜头 transition、配音 voice（只朗读文稿，不能作曲）。只用于确实需要生成的新素材，普通转场和动效请用"
+            "生成式过渡镜头 transition、配音 voice（只朗读文稿）、原创纯音乐 music、音效 effect。"
+            "以本轮可报价清单为准。music 只写原创风格与乐器，不传门店信息、歌词或参考曲。只用于确实需要生成的新素材，普通转场和动效请用"
             " revise_timeline。不得虚构门店、商品、顾客、服务效果或未提供的经营信息。"
         ),
         require_prior_kind=["load_media"], default_require_prior_kind=["load_media"],
@@ -97,6 +125,12 @@ class ProposalNode(BaseNode):
     async def process(self, node_state: NodeState, inputs: Data) -> Data:
         """只使用已加载的本轮素材，镜头衔接点必须在相应素材范围内。"""
         request = MediaRequest.model_validate({k: inputs[k] for k in MediaRequest.model_fields if k in inputs})
+        if request.source:
+            files = {Path(item["path"]).name: item for item in inputs["load_media"]["media"]}
+            file = files.get(request.source)
+            if (request.kind != "effect" or not file or file["media_type"] != "video"
+                    or not request.stopMs or request.stopMs > file["metadata"]["duration"]):
+                raise ValueError("请核对选中的视频与区间")
         if request.kind == "transition":
             files = {Path(item["path"]).name: item for item in inputs["load_media"]["media"]}
             for alias, at in ((request.before, (request.beforeEndMs or 1) - 1),
@@ -107,25 +141,25 @@ class ProposalNode(BaseNode):
                 if file["media_type"] == "video" and at >= file["metadata"]["duration"]:
                     raise ValueError("请使用已选素材对应的别名和真实取样范围")
         proposal = quote(request)
-        node_state.node_summary.info_for_llm(
-            f"已报价 {proposal['costFen']} 分。尚未生成或扣款，请结束本轮并等待系统处理。")
+        amount = f"{proposal['costFen']} 分" if proposal["costFen"] else "按使用量计费"
+        node_state.node_summary.info_for_llm(f"已报价，{amount}。尚未生成或扣款，请结束本轮并等待系统处理。")
         return {"proposal": proposal}
 
 
 def proposal_for(result: Data, sources: Data, selected: list[str] | None = None) -> Data:
     """将瞬时的媒体别名绑定到已授权的持久素材标识，避免重排后使用别的素材。"""
     proposal = result["proposal"]
-    if proposal["kind"] == "transition":
+    if proposal["kind"] == "transition" or proposal["spec"].get("source"):
         spec = proposal["spec"].copy()
         names = {}
-        for name in ("before", "after"):
+        for name in (("source",) if spec.get("source") else ("before", "after")):
             asset = sources[spec[name]]
             if selected and asset["id"] not in selected:
                 raise ValueError("请从本轮选定的素材中提取衔接帧")
             spec[name] = asset["id"]
             names[asset["id"]] = asset["name"][:120]
         spec.pop("model")
-        return quote(MediaRequest(kind="transition", **spec), names)
+        return quote(MediaRequest(kind=proposal["kind"], **spec), names)
     return proposal
 
 
@@ -167,6 +201,10 @@ def frame(path: Path, at_ms: int | None) -> Image.Image:
 
 def generation_payload(request: MediaRequest, assets: list[Data], cfg: Settings) -> Data:
     """固定模型和计费参数，视频复用 FireRed 首尾帧对齐与编码方法。"""
+    if request.kind == "music":
+        return instrumental(request.prompt, request.seconds or 15)
+    if request.kind == "effect" and not request.source:
+        return scene(request.prompt)
     if request.kind == "voice":
         return {"model": SPEECH, "input": {"text": request.prompt, "voice": request.voice, "language_type": "Auto"}}
     params: Data = {"watermark": True, "prompt_extend": False}
@@ -215,9 +253,11 @@ def record_video_status(directory: Path, task: str, output: Data, *, initial: bo
 
 
 async def video_result(client: httpx.AsyncClient, key: str, task: str, directory: Path,
-                       output: Data | None = None) -> str:
+                       output: Data | None = None, *, defer: bool = False) -> str | None:
     """恢复时立即核对原任务，轮询和下载失败都不会重新发起生成。"""
-    while output is None or output["task_status"] in {"PENDING", "RUNNING"}:
+    while output is None or output["task_status"] in {"PENDING", "RUNNING", "QUEUED"}:
+        if defer and output is not None:
+            return None
         if output is not None:
             await asyncio.sleep(5)
         poll = await client.get(f"{API}/tasks/{task}", headers={"Authorization": f"Bearer {key}"})
@@ -228,7 +268,7 @@ async def video_result(client: httpx.AsyncClient, key: str, task: str, directory
     return output["video_url"]
 
 
-async def request_once(client: httpx.AsyncClient, key: str, body: Data, directory: Path) -> str:
+async def request_once(client: httpx.AsyncClient, key: str, body: Data, directory: Path, *, defer: bool = False) -> str | None:
     """仅发一次计费 POST。先持久化视频任务编号，通知父进程后才开始查询。"""
     video = body["model"] == VIDEO
     endpoint = "image2video/video-synthesis" if video else "multimodal-generation/generation"
@@ -242,7 +282,7 @@ async def request_once(client: httpx.AsyncClient, key: str, body: Data, director
         return output["choices"][0]["message"]["content"][0]["image"]
     task = checked_task_id(output["task_id"])
     record_video_status(directory, task, output, initial=True)
-    return await video_result(client, key, task, directory, output)
+    return await video_result(client, key, task, directory, output, defer=defer)
 
 
 async def download(client: httpx.AsyncClient, url: str, dest: Path) -> None:
@@ -262,7 +302,7 @@ async def download(client: httpx.AsyncClient, url: str, dest: Path) -> None:
 
 def inspect_result(path: Path, kind: str) -> Data:
     """核对类型、尺寸与实际时长，贴纸仅将与边缘连通的近白背景变透明。"""
-    if kind == "voice":
+    if kind in ("voice", "effect"):
         with wave.open(str(path), "rb") as audio:
             duration = round(1000 * audio.getnframes() / audio.getframerate())
             if not 0 < duration <= 600_000:
@@ -292,7 +332,7 @@ def inspect_result(path: Path, kind: str) -> Data:
         return {"width": image.width, "height": image.height}
 
 
-async def generate_approved(job: Data, key: str, output: Path, cfg: Settings) -> Data:
+async def generate_approved(job: Data, key: str, output: Path, cfg: Settings) -> Data | None:
     """只能由受信任的入口在 Agent 启动前调用。一次授权只允许一个文件和一次生成请求。"""
     # 通用对话支持其他服务，禁止把第三方代理的凭证转交给百炼。
     provider = httpx.URL(cfg.llm.base_url)
@@ -303,6 +343,8 @@ async def generate_approved(job: Data, key: str, output: Path, cfg: Settings) ->
     asset_id = approved["assetId"]
     if not key or not re.fullmatch(r"g-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", asset_id):
         raise ValueError("生成配置无效")
+    if approved["kind"] in ("music", "effect"):
+        return await cloud_result(job, key, output, endpoint(os.environ.get("C1_BAILIAN_WORKSPACE_ID", "")))
     if "providerTaskId" in job:
         # 只查询服务端绑定的原任务。切换基础稿后可能已无原素材，空编号也不能降级为新下单。
         kind = approved["kind"]
@@ -324,9 +366,11 @@ async def generate_approved(job: Data, key: str, output: Path, cfg: Settings) ->
     try:
         async with asyncio.timeout(300), httpx.AsyncClient(timeout=120, trust_env=False, follow_redirects=False) as client:
             if task is not None:
-                url = await video_result(client, key, task, output)
+                url = await video_result(client, key, task, output, defer=bool(job.get("generateOnly")))
             else:
-                url = await request_once(client, key, body, output)
+                url = await request_once(client, key, body, output, defer=bool(job.get("generateOnly")))
+            if url is None:
+                return None
             await download(client, url, temp)
         meta = inspect_result(temp, kind)
         temp.replace(path)
@@ -339,3 +383,93 @@ async def generate_approved(job: Data, key: str, output: Path, cfg: Settings) ->
     if kind != "voice":
         job["assets"].append(asset)
     return result
+
+
+async def cloud_result(job: Data, key: str, output: Path, api: str) -> Data | None:
+    """每次执行只发起一次生成或一次查单。等待时释放主机锁，已接单后绝不改用新请求。"""
+    from cloud_audio import staging, foreground
+
+    approved = job["approved"]
+    kind, asset_id = approved["kind"], approved["assetId"]
+    model = approved["spec"]["model"]
+    separated = model == CAPTIONER
+    if (kind == "music" and model != MUSIC) or (kind == "effect" and model not in (EFFECT, CAPTIONER)):
+        raise ValueError("授权用途不匹配")
+    suffix = "m4a" if kind == "music" else "wav"
+    directory = output / "generated"
+    directory.mkdir(mode=0o700, exist_ok=False)
+    path = directory / f"{asset_id}.{suffix}"
+    raw = directory / ".download"
+    headers = {"Authorization": f"Bearer {key}"}
+    task = checked_task_id(job["providerTaskId"]) if "providerTaskId" in job else None
+    pending = False
+    stage = "query" if task else "submit"
+    trace: Data = {}
+    try:
+        async with asyncio.timeout(300), httpx.AsyncClient(timeout=180, trust_env=False, follow_redirects=False) as client:
+            if task:
+                if model == EFFECT:
+                    raise ValueError("同步音效无可查询的任务")
+                response = await client.get(f"{api}/tasks/{task}", headers=headers)
+            else:
+                assets = [a for a in job["assets"] if not job.get("selectedAssetIds") or a["id"] in job["selectedAssetIds"]]
+                request = approved_request(approved, assets)
+                if separated:
+                    source = next(Path(a["path"]) for a in assets if a["id"] == request.source)
+                    url = await asyncio.to_thread(staging, asset_id, source, request.startMs, request.stopMs)
+                    body = {"model": CAPTIONER, "input": {"file_url": url},
+                            "parameters": {"channel_id": [0], "captioner_enabled": True,
+                                           "audio_separation_enabled": True, "audio_separation_max_spk": 3}}
+                    route = "audio/asr/transcription"
+                elif model == MUSIC:
+                    body = instrumental(request.prompt, request.seconds or 15)
+                    route = "aigc/music-generation/music-synthesis"
+                else:
+                    body, route = scene(request.prompt), "audio/tts/SpeechSynthesizer"
+                if model != EFFECT:
+                    headers["X-DashScope-Async"] = "enable"
+                response = await client.post(f"{api}/services/{route}", headers=headers, json=body)
+            data = response.json()
+            trace = {"stage": stage, "status": response.status_code}
+            if re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", str(data.get("request_id", ""))):
+                trace["requestId"] = data["request_id"]
+            if re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", str(data.get("code", ""))):
+                trace["code"] = data["code"]
+            usage = data.get("usage") or {}
+            trace["usage"] = {k: v for k, v in usage.items() if k in ("input_tokens", "output_tokens", "duration")
+                              and isinstance(v, (int, float))}
+            save_json(output / (stage + ".json"), trace)
+            result = response.raise_for_status().json()["output"]
+            if model != EFFECT:
+                old = task
+                task = task or checked_task_id(result["task_id"])
+                record_video_status(output, task, result, initial=not old)
+                pending = result.get("task_status") in ("PENDING", "RUNNING", "QUEUED")
+                if pending:
+                    return None
+                if result.get("task_status") != "SUCCEEDED":
+                    raise ValueError("任务未成功")
+            stage = "download"
+            if separated:
+                await foreground(client, result["transcription_url"], raw, download)
+            else:
+                await download(client, result["audio_url"] if model == MUSIC else result["audio"]["url"], raw)
+            stage = "decode"
+            if model == MUSIC:
+                meta = await asyncio.to_thread(normalize_music, raw, path)
+                raw.replace(directory / "original.mp3")
+            else:
+                meta = inspect_result(raw, kind)
+                raw.replace(path)
+            name = "提取的讲话" if separated else NAMES[kind] + " · " + approved["spec"]["prompt"][:22]
+            return {"id": asset_id, "kind": kind, "name": f"{name}.{suffix}", **meta}
+    except Exception as exc:
+        save_json(output / "failure.json", {"stage": stage, "reason": type(exc).__name__})
+        raise RuntimeError("生成结果未交付") from None
+    finally:
+        raw.unlink(missing_ok=True)
+        if separated and not pending:
+            try:
+                await asyncio.to_thread(staging, asset_id)
+            except Exception:
+                print("cleanup_pending", file=sys.__stdout__, flush=True)

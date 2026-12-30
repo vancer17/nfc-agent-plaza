@@ -1,14 +1,16 @@
 /** 商户创作队列进程。持有独占服务锁的单实例按顺序处理，不在 Web 请求中运行模型和 FFmpeg。 */
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { access, lstat, mkdir, rm } from "node:fs/promises";
+import { access, lstat, mkdir, rm, statfs } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { activeJob, authorizedShop, claimJob, failJob, finishJob, heartbeat, jobHistory,
   timedLines, previewMaterials, jobMaterials, originalBrief, shopContext, recoverInterrupted, reportJob, revisionContext, type Job } from "../../src/server/c1/jobs.ts";
 import { quoteJob, consumeAuthorization } from "../../src/server/c1/charges.ts";
-import { computationLimit, computedItems, generationReceipt, generationMessage, generatedMedia, originTask, initializeStudio, turnInput } from "../../src/server/c1/storage.ts";
-import { reconcileReceipts, supplyAsset } from "./receipts.mts";
+import { latestMix, computationLimit, computedItems, generationReceipt, generationMessage, generatedMedia, originTask, initializeStudio, turnInput } from "../../src/server/c1/storage.ts";
+import { authorizedModels, cloudOptions } from "./bailian.mts";
+import type { StudioCapabilities } from "../../src/domain/c1/studio.ts";
+import { reconcileReceipts, supplyAsset, WaitingOnProvider } from "./receipts.mts";
 import { checkEngine, inspectOutput, runEngine, type Creation, type Runtime } from "./engine.mts";
 
 /** 部署时单独配置创作模型和私有卷，不继承 Web 的其他凭据。 */
@@ -45,7 +47,7 @@ const db = new DatabaseSync(join(root, "library.sqlite"));
 db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;");
 shops.exec("PRAGMA busy_timeout=5000");
 initializeStudio(db);
-const capabilities = {
+const capabilities:StudioCapabilities = {
   assistant: !!runtime.environment.C1_MODEL_API_KEY,
   localSpeech: ["zh","punc","vad"].every(name => existsSync(join(home,"c1-asr",name,"model_quant.onnx"))),
 };
@@ -53,6 +55,33 @@ db.prepare("INSERT OR REPLACE INTO c1_capabilities(singleton,features) VALUES(1,
 await reconcileReceipts(db,folder);
 recoverInterrupted(db);
 const shutdown = new AbortController();
+const workspace = process.env.C1_BAILIAN_WORKSPACE_ID?.trim();
+const beijing = !runtime.environment.C1_MODEL_BASE_URL ||
+  /^https:\/\/(?:dashscope|[a-z0-9-]+\.cn-beijing\.maas)\.aliyuncs\.com(?:\/|$)/.test(runtime.environment.C1_MODEL_BASE_URL);
+const legacy = beijing && capabilities.assistant ? ["illustration","decoration","voice","transition"] : [];
+const staging = ["C1_AUDIO_OSS_ID","C1_AUDIO_OSS_SECRET","C1_AUDIO_OSS_BUCKET"].every(key => !!process.env[key]) &&
+  existsSync(join(home,".venv/lib/python3.11/site-packages/oss2"));
+/** 权限刷新在队列外运行，离线时本地操作照常处理。 */
+async function refresh():Promise<void> {
+  if (!workspace || !beijing || !runtime.environment.C1_MODEL_API_KEY) return;
+  runtime.environment.C1_BAILIAN_WORKSPACE_ID = workspace;
+  while (!shutdown.signal.aborted) {
+    try {
+      const models = await authorizedModels(workspace,runtime.environment.C1_MODEL_API_KEY,shutdown.signal);
+      Object.assign(capabilities,cloudOptions(models,staging));
+      db.prepare("UPDATE c1_capabilities SET features=? WHERE singleton=1").run(JSON.stringify(capabilities));
+      console.info("[C1] 已核对专属域名模型权限",capabilities.generation?.length ?? 0);
+    } catch {
+      if (!shutdown.signal.aborted) {
+        delete capabilities.cloudSpeech;
+        delete capabilities.generation;
+        db.prepare("UPDATE c1_capabilities SET features=? WHERE singleton=1").run(JSON.stringify(capabilities));
+        console.error("[C1] 暂时无法刷新百炼业务空间权限");
+      }
+    }
+    await delay(300000,undefined,{signal:shutdown.signal}).catch(() => {});
+  }
+}
 for (const signal of ["SIGINT","SIGTERM"]) process.once(signal, /** 正常重启也要回收渲染进程。 */ () => shutdown.abort());
 
 /** 从媒体仓储还原受控路径，排除非正规文件和截断的输入。 */
@@ -117,6 +146,8 @@ async function prepare(job: Job, outputDir: string): Promise<Creation> {
     if (snapshot?.isFile()) versionRefs.push({ version: item.version, dir });
   }
   return {
+    capabilities:[...legacy,...(capabilities.generation ?? [])].filter(kind => kind !== "music" || (!onlySelected && music.length < 12)),
+    musicPreview:turnInput(job).musicPreview,
     outputLimit:computationLimit - computedItems(db, job.session).length,
     outputDir, prompt, assets: publish || speech?.action === "transcribe" ? [] : assets, generated,
     readOnly, publish, music, sound, preview: film, speech:edit, selectedAssetIds:assetIds, history:speech ? [] : jobHistory(db,job),
@@ -143,6 +174,9 @@ async function execute(job: Job): Promise<void> {
   try {
     check();
     signal.throwIfAborted();
+    const waiting = db.prepare("SELECT charge,deadline FROM c1_polls WHERE turn=?").get(job.id);
+    if (waiting && Number(waiting.deadline) < Date.now()) throw new Error("查询超时");
+    if (waiting) await rm(outputDir,{recursive:true,force:true});
     await mkdir(outputDir);
     const { revision: current, ...shop } = shopContext(shops, job);
     revision = current;
@@ -150,13 +184,43 @@ async function execute(job: Job): Promise<void> {
     if (!turnInput(job).onlySelected) input.shop = shop;
     check();
     signal.throwIfAborted();
-    const order = turnInput(job).resumeAssetId ?? consumeAuthorization(db, job);
+    const order = waiting ? "g-"+waiting.charge : turnInput(job).resumeAssetId ?? consumeAuthorization(db, job);
+    const speech = turnInput(job).speech;
+    if (speech?.action === "transcribe" && speech.cloud) {
+      const duration = input.preview?.durationMs;
+      if ((!order && !capabilities.cloudSpeech) || !duration || duration > 300000) throw new Error("云端识别暂不可用");
+      if (!order) {
+        await rm(outputDir,{recursive:true,force:true});
+        quoteJob(db,job,{kind:"transcript",description:"仅向百炼发送当前版本的音频，按句识别口播。",
+          currency:"CNY",costFen:Math.ceil(Math.ceil(duration/1000)*0.022),spec:{duration}},0);
+        return;
+      }
+      if (typeof order === "string" || order.kind !== "transcript" || order.spec.duration !== duration)
+        throw new Error("转写授权不匹配");
+      charge = order.assetId;
+      reportJob(db,job,"正在云端识别口播…");
+      await runEngine(runtime,{outputDir,prompt:"",assets:[],selectedAssetIds:[],history:[],preview:input.preview,
+        transcribeCloud:true},signal,()=>{});
+      const result = await inspectOutput(input);
+      const seconds = Math.ceil(duration/1000);
+      db.prepare("INSERT INTO c1_usage(charge,units,estimatedNano) VALUES(?,?,?)")
+        .run(charge.slice(2),JSON.stringify({seconds}),seconds*220000);
+      check();
+      signal.throwIfAborted();
+      finishJob(db,job,result.reply,undefined,result.extras);
+      return;
+    }
     if (order) {
       charge = typeof order === "string" ? order : order.assetId;
       await supplyAsset(db,folder,runtime,job.session,input,order,signal,
         /** 生成进度与剪辑进度分别展示，不向前端传递供应商编号。 */ message => reportJob(db,job,message));
       check();
       signal.throwIfAborted();
+      if (input.approved?.spec.previewOnly) {
+        finishJob(db,job,input.approved.kind === "music" ? "原创配乐已保存，可试听后选择使用。" :
+          "候选已保存，可预览或引用修改。");
+        return;
+      }
     }
     console.info("[C1] 开始创作", job.id, input.assets.length);
     await runEngine(runtime, input, signal, /** 仅传递预设的原生节点说明。 */ message => {
@@ -170,13 +234,31 @@ async function execute(job: Job): Promise<void> {
     if (proposal) {
       // 先清除询价沙箱再公开报价，防止重启后确认的同一任务遇到残留目录。
       await rm(outputDir, { recursive: true, force: true });
-      quoteJob(db, job, proposal, Number(budget));
+      if (proposal.kind === "music") {
+        if (!input.capabilities?.includes("music")) throw new Error("当前不可生成配乐");
+        const disk = await statfs(folder);
+        if (disk.bavail * disk.bsize < 256 * 1024 ** 2) throw new Error("配乐存储空间不足");
+      }
+      quoteJob(db, job, proposal, Number(budget), input.musicPreview ? "music" : undefined);
       return;
     }
+    const previousMix = turnInput(job).soundPreview && latestMix(db,job.session);
     retained = finishJob(db, job, reply, info, extras) && (!!info || !!extras?.candidates?.length);
+    // 单实例顺序出片。新预览成功提交后再回收旧试听，失败时仍能对照上一份。
+    if (retained && previousMix && /^[0-9a-f-]{36}$/.test(previousMix.id)) {
+      await rm(join(folder,previousMix.id),{recursive:true,force:true}).catch(
+        /** 回收失败不撤销已通过验片的试听。 */ () => console.warn("[C1] 旧试听未回收",previousMix.id));
+    }
     console.info("[C1] 任务结束", job.id, info ? "成片" : "无新版本");
   } catch (error) {
     if (!activeJob(db, job.id)) return;
+    if (error instanceof WaitingOnProvider && charge) {
+      const now = Date.now();
+      db.prepare(`INSERT INTO c1_polls(turn,charge,due,deadline) VALUES(?,?,?,?)
+        ON CONFLICT(turn) DO UPDATE SET due=excluded.due`).run(job.id,charge.slice(2),now+10000,now+1800000);
+      db.prepare("UPDATE c1_turns SET status='queued',reply='已提交生成，正在等待云端结果…' WHERE id=? AND status='running'").run(job.id);
+      return;
+    }
     console.error("[C1] 本次任务未交付", job.id, error instanceof Error ? error.name : "异常");
     const saved = charge && generationMessage(generationReceipt(db,job.session,charge));
     failJob(db, job, saved || (charge ? "生成未能交付，已发出的请求仍可能计费。请核对后再决定是否重新生成。"
@@ -190,6 +272,7 @@ async function execute(job: Job): Promise<void> {
 }
 
 heartbeat(db);
+const query = refresh();
 const timer = setInterval(/** 定期标记可接单。 */ () => heartbeat(db), 8000);
 console.info("[C1] 创作服务已启动");
 try {
@@ -199,6 +282,8 @@ try {
     else await delay(1000);
   }
 } finally {
+  shutdown.abort();
+  await query;
   clearInterval(timer);
   db.exec("DELETE FROM c1_worker");
   db.close();

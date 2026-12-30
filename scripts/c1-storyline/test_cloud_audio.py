@@ -1,0 +1,125 @@
+"""生成服务的离线契约测试。使用静音与模拟响应，不会外发任何素材或提交真实订单。"""
+import asyncio
+from pathlib import Path
+import json
+import os
+import shutil
+import subprocess
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+import wave
+
+import httpx
+
+from run import workspace
+from test_generation import BUCKET, sample_voice
+from cloud_audio import extract_speech, lines_from, transcribe
+
+
+class AudioTests(unittest.TestCase):
+    """下单和查单可跨进程执行，断开连接不能重复购买。"""
+
+    def test_propose_without_video(self):
+        """没有任何画面时可以提出试听需求，无需启动剪辑。"""
+        from langchain_core.messages import AIMessage
+        from langchain_core.outputs import ChatGeneration, ChatResult
+        from langchain_openai import ChatOpenAI
+
+        async def answer(llm, messages, **kw):
+            name = next(x["function"]["name"] for x in kw["tools"] if x["function"]["name"].endswith("propose_media"))
+            if messages[-1].type == "tool":
+                message = AIMessage(content="试听")
+            else:
+                message = AIMessage(content="", tool_calls=[{"name": name, "args": {"kind": "music", "prompt": "轻快"}, "id": "x"}])
+            return ChatResult(generations=[ChatGeneration(message=message)])
+
+        with workspace() as cfg:
+            from studio import create
+            for model in (cfg.llm, cfg.vlm):
+                model.api_key, model.model, model.base_url = "test", "fake", "http://127.0.0.1:9"
+            with patch.object(ChatOpenAI, "_should_stream", return_value=False), patch.object(ChatOpenAI, "_agenerate", answer):
+                result = asyncio.run(create(cfg, {"assets": [], "prompt": "试听", "capabilities": ["music"]}, {}))[0]
+            self.assertTrue(result["proposal"]["spec"]["previewOnly"])
+
+    def test_approved_music(self):
+        with workspace() as cfg, patch.dict(os.environ, {"C1_BAILIAN_WORKSPACE_ID": "llm-mock"}):
+            from generation import MediaRequest, generate_approved, quote
+            request = MediaRequest(kind="music", prompt="轻快的器乐", seconds=12, previewOnly=True)
+            order = {**quote(request), "assetId": "g-" + str(uuid4())}
+            self.assertEqual(order["costFen"], 20)
+            cfg.llm.base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+            job = {"assets": [], "approved": order}
+            original = Path.cwd() / "silence.mp3"
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=d=12", str(original)], check=True)
+            folder = Path.cwd() / "receipt"
+            folder.mkdir()
+            actions = []
+
+            def serve(req):
+                actions.append(req.method)
+                if req.url.host == BUCKET:
+                    self.assertNotIn("authorization", req.headers)
+                    return httpx.Response(200, content=original.read_bytes())
+                self.assertEqual(req.url.host, "llm-mock.cn-beijing.maas.aliyuncs.com")
+                if req.method == "POST":
+                    self.assertEqual(set(json.loads(req.content)["input"]), {"prompt"})
+                    self.assertTrue(req.url.path.endswith("/music-synthesis"))
+                    self.assertEqual(req.headers["X-DashScope-Async"], "enable")
+                    return httpx.Response(200, json={"output": {"task_id": "original", "task_status": "PENDING"}})
+                self.assertTrue(req.url.path.endswith("/tasks/original"))
+                return httpx.Response(200, json={"output": {"task_id": "original", "task_status": "SUCCEEDED",
+                                                         "audio_url": "https://" + BUCKET + "/result.mp3"}})
+
+            for attempt in range(2):
+                client = httpx.AsyncClient(transport=httpx.MockTransport(serve))
+                with patch("httpx.AsyncClient", return_value=client):
+                    result = asyncio.run(generate_approved(job, "test", folder, cfg))
+                if not attempt:
+                    self.assertIsNone(result)
+                    shutil.rmtree(folder / "generated")
+                    job["providerTaskId"] = json.loads((folder / "provider.json").read_text())["taskId"]
+            self.assertEqual(actions, ["POST", "GET", "GET"])
+            self.assertTrue((folder / "generated" / (order["assetId"] + ".m4a")).exists())
+            self.assertAlmostEqual(result["durationMs"], 12000, delta=60)
+
+    def test_foreground(self):
+        with workspace():
+            path, dest = Path("stems.wav"), Path("front.wav")
+            with wave.open(str(path), "wb") as audio:
+                audio.setparams((2, 2, 16000, 0, "NONE", ""))
+                audio.writeframes(bytes(64000))
+            info = {"separated": True, "assignment": {"SPK_0": {"stem": 0}}, "noise_stem": 1}
+            surround = Path("multi.wav")
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i",
+                            "anullsrc=d=1:cl=quad", str(surround)], check=True)
+            extract_speech(surround, Path("speaker.wav"), info)
+            with self.assertRaises(ValueError):
+                extract_speech(path, dest, {**info, "separated": False})
+            with self.assertRaises(ValueError):
+                extract_speech(path, dest, {**info, "noise_stem": 0})
+            extract_speech(path, dest, info)
+            with wave.open(str(dest), "rb") as audio:
+                self.assertEqual(audio.getnchannels(), 1)
+
+    def test_recognition(self):
+        with workspace():
+            expected = {"sentence": {"words": [{"text": "春天", "punctuation": "。", "begin_time": 0, "end_time": 300},
+                                             {"text": "你好", "begin_time": 500, "end_time": 900}]}}
+            self.assertEqual(lines_from(expected, 850)[-1]["endMs"], 850)
+            def serve(req):
+                audio = json.loads(req.content)["input"]["messages"][0]["content"][0]["input_audio"]["data"]
+                self.assertTrue(audio.startswith("data:audio/wav;base64,"))
+                return httpx.Response(200, json={"output": expected})
+            async def recognize():
+                src = Path("fixture.wav")
+                src.write_bytes(sample_voice())
+                async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+                    result = await transcribe(client, "https://example.invalid", "test", src, 1000, Path.cwd())
+                    self.assertEqual(result["transcript"][1]["id"], "speech-2")
+            asyncio.run(recognize())
+            self.assertFalse(Path("speech.wav").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

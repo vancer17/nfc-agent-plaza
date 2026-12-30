@@ -1,6 +1,6 @@
 /** C1 独立生成回执。只有新消费的授权可发起生成，重启和续作仅接收已有文件或查询原任务。 */
 import { lstatSync, readFileSync } from "node:fs";
-import { lstat, mkdir, rm } from "node:fs/promises";
+import { link, lstat, mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
@@ -37,7 +37,7 @@ function recordProviderTask(db:DatabaseSync, dir:string, id:string, kind:Authori
   const ticket = readReceipt(join(dir,"provider.json"));
   if (ticket === undefined) return;
   const {taskId,failure} = provider.parse(ticket);
-  if (kind !== "transition" || (existing && existing !== taskId)) throw new Error("生成任务不匹配");
+  if (kind === "voice" || kind === "transcript" || (existing && existing !== taskId)) throw new Error("生成任务不匹配");
   db.prepare(`UPDATE c1_generations SET providerTask=?,providerFailure=coalesce(providerFailure,?)
     WHERE charge=? AND asset IS NULL AND (providerTask IS NULL OR providerTask=?)`)
     .run(taskId,failure ?? null,id.slice(2),taskId);
@@ -56,6 +56,31 @@ export async function collectReceipt(db:DatabaseSync, folder:string, session:str
   if (item.id !== id || item.kind !== order.kind || !(await lstat(join(dir,"generated"))).isDirectory())
     throw new Error("生成回执与授权不符");
   await regular(join(dir,"generated",id+generatedMedia(item.kind).suffix),100 * 1024 * 1024);
+  if (item.kind === "music" || item.kind === "effect") {
+    const log = readReceipt(join(dir,order.spec.model === "qwen-audio-3.1-tts-next" ? "submit.json" : "query.json"));
+    const audit = z.object({usage:z.object({input_tokens:z.number().int().nonnegative(),output_tokens:z.number().int().nonnegative()})}).safeParse(log);
+    if (item.kind === "music" || audit.success) {
+      const usage = audit.data?.usage;
+      const nano = item.kind === "music" ? order.costFen*10000000 :
+        usage!.input_tokens*(order.spec.source ? 800 : 6000) + usage!.output_tokens*(order.spec.source ? 2700 : 12000);
+      db.prepare("INSERT OR IGNORE INTO c1_usage(charge,units,estimatedNano) VALUES(?,?,?)")
+        .run(id.slice(2), JSON.stringify(usage ?? {tracks:1}), nano);
+    }
+  }
+  if (item.kind === "music") {
+    if (!item.durationMs || item.durationMs > 600000 || item.durationMs < 1000) throw new Error("无效的配乐时长");
+    const music = "music_" + id.slice(2), library = join(folder,"music",session);
+    await mkdir(library,{recursive:true,mode:0o700});
+    const source = join(dir,"generated",id+".m4a"), target = join(library,music+".m4a");
+    await link(source,target).catch(async (error:NodeJS.ErrnoException) => {
+      // 断电后再次收取同一回执，只能复用指向同一文件的链接。
+      if (error.code !== "EEXIST" || (await lstat(target)).ino !== (await lstat(source)).ino) throw error;
+    });
+    const bytes = (await lstat(target)).size;
+    db.prepare(`INSERT OR IGNORE INTO c1_music(id,session,name,durationMs,bytes)
+      SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM c1_generations WHERE charge=?)`)
+      .run(music,session,item.name,item.durationMs,bytes,id.slice(2));
+  }
   db.prepare("UPDATE c1_generations SET asset=?,providerFailure=NULL WHERE charge=? AND asset IS NULL")
     .run(JSON.stringify(item),id.slice(2));
 }
@@ -93,8 +118,10 @@ export async function supplyAsset(db:DatabaseSync, folder:string, runtime:Runtim
     const providerTaskId = fresh ? undefined : provider.parse({taskId:entry.providerTask}).taskId;
     if (!fresh) await rm(join(dir,"generated"),{recursive:true,force:true});
     try {
-      await runEngine(runtime,{outputDir:dir,prompt:"",history:[],assets:fresh ? input.assets : [],
-        selectedAssetIds:fresh ? input.selectedAssetIds : [],approved,generateOnly:true,providerTaskId},signal,report,
+      const media = input.assets.filter(item => approved.spec.source ? item.id === approved.spec.source :
+        fresh && approved.kind === "transition" && (item.id === approved.spec.before || item.id === approved.spec.after));
+      await runEngine(runtime,{outputDir:dir,prompt:"",history:[],assets:media,
+        selectedAssetIds:input.selectedAssetIds,approved,generateOnly:true,providerTaskId},signal,report,
         /** 写入失败时保留磁盘回执，退出时再次核对，避免异常冒出子进程事件回调。 */ () => {
           try { recordProviderTask(db,dir,id,approved.kind,entry.providerTask); }
           catch { console.error("[C1] 退出时需核对任务回执",id); }
@@ -105,9 +132,22 @@ export async function supplyAsset(db:DatabaseSync, folder:string, runtime:Runtim
     }
   }
   const item = generationReceipt(db,session,id)?.asset;
-  if (!item) throw new Error("生成结果待核实");
-  await attach(input,dir,item);
-  input.approved = approved;
+  if (!item) {
+    const entry = generationReceipt(db,session,id);
+    if (entry?.providerTask && !entry.failure) throw new WaitingOnProvider();
+    throw new Error("生成结果待核实");
+  }
+  if (item.kind === "music") {
+    const musicId = "music_" + item.id.slice(2);
+    input.music ??= [];
+    if (!input.music.some(track => track.id === musicId)) input.music.push({
+      id:musicId,path:join(folder,"music",session,musicId+".m4a"),name:item.name,durationMs:item.durationMs!,
+    });
+    input.approved = {...approved,assetId:musicId};
+  } else {
+    await attach(input,dir,item);
+    input.approved = approved;
+  }
   report("生成素材已保存，正在编排成片…");
 }
 
@@ -120,3 +160,6 @@ async function attach(input:Creation, dir:string, item:GeneratedItem):Promise<vo
   input.generated.push({...item,path});
   if (item.kind !== "voice" && item.kind !== "effect") input.assets.push({id:item.id,name:item.name,path});
 }
+
+/** 已受理的异步任务并非失败，下次只执行查单。 */
+export class WaitingOnProvider extends Error {}

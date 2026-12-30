@@ -9,10 +9,17 @@ export type GeneratedItem = Omit<StudioGenerated, "url">;
 /** 生成素材通过报价关联到唯一的原始任务，后续版本无需重复拷贝。 */
 export type RenderInfo = Pick<StudioVersion, "durationMs" | "width" | "height" | "clips" | "subtitles" | "editable" | "effects" | "logoId" | "sound" | "hasForeground"> & { generated?: GeneratedItem[] };
 /** 只读助手产物随原请求返回，不会替换商户主动保存的发布草稿。 */
-export interface TurnExtras { publication?: StudioPublication; transcript?: StudioSubtitle[]; candidates?: GeneratedItem[] }
+export interface TurnExtras { mix?: boolean; publication?: StudioPublication; transcript?: StudioSubtitle[]; candidates?: GeneratedItem[] }
 /** 未渲染的产物只在相应类型的轮次中解包。 */
 export function turnExtras(row: TurnRow): TurnExtras {
   return row.result && !row.version ? JSON.parse(row.result) as TurnExtras : {};
+}
+
+/** 仅最近一次成功试听可播放，失败、取消和正式混音都不能占用试听地址。 */
+export function latestMix(db: DatabaseSync, session: string): TurnRow | undefined {
+  return db.prepare(`SELECT * FROM c1_turns WHERE session=? AND status='completed' AND version IS NULL
+    AND input->>'$.soundPreview'=1 AND result->>'$.mix'=1 ORDER BY rowid DESC LIMIT 1`)
+    .get(session) as unknown as TurnRow | undefined;
 }
 
 /** 会话绑定内容归属和门店，不绑定可能停用的单个点位。 */
@@ -52,6 +59,14 @@ export function initializeStudio(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS c1_generations (
       charge TEXT PRIMARY KEY REFERENCES c1_charges(id) ON DELETE CASCADE,
       providerTask TEXT, asset TEXT, ${failureColumn});
+    -- 只记录供应商回传的用量与按公开单价的估算，十亿分之一元。实际结算以供应商账单为准。
+    CREATE TABLE IF NOT EXISTS c1_usage (
+      charge TEXT PRIMARY KEY REFERENCES c1_charges(id) ON DELETE CASCADE,
+      units TEXT NOT NULL, estimatedNano INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS c1_polls (
+      turn TEXT PRIMARY KEY REFERENCES c1_turns(id) ON DELETE CASCADE,
+      charge TEXT NOT NULL REFERENCES c1_generations(charge) ON DELETE CASCADE,
+      due INTEGER NOT NULL, deadline INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS c1_cost ON c1_charges(owner,authorized);
     CREATE TABLE IF NOT EXISTS c1_past_cost (owner TEXT NOT NULL, cost INTEGER NOT NULL, authorized INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS c1_music (
@@ -102,6 +117,7 @@ export function workerReady(db: DatabaseSync): boolean {
 
 /** 文件类型来自已验证的供应商回执。请求和模型均不能直接指定扩展名。 */
 export function generatedMedia(kind: GeneratedItem["kind"]): { suffix:string; type:string } {
+  if (kind === "music") return {suffix:".m4a", type:"audio/mp4"};
   if (kind === "voice" || kind === "effect") return {suffix:".wav", type:"audio/wav"};
   if (kind === "transition") return {suffix:".mp4", type:"video/mp4"};
   return {suffix:".png", type:"image/png"};
@@ -110,7 +126,9 @@ export function generatedMedia(kind: GeneratedItem["kind"]): { suffix:string; ty
 /** 已消费的授权只在原作品内可查，交付素材和供应商任务号独立于成片版本。 */
 export function generationReceipt(db: DatabaseSync, session: string, id: string) {
   if (!/^g-[0-9a-f-]{36}$/.test(id)) return;
-  const row = db.prepare(`SELECT t.id,t.input,t.status,t.request,q.proposal,r.providerTask,r.providerFailure,r.asset FROM c1_generations r
+  const row = db.prepare(`SELECT t.id,t.input,t.status,t.request,q.proposal,r.providerTask,r.providerFailure,r.asset,
+    EXISTS(SELECT 1 FROM c1_turns u WHERE u.session=t.session AND u.status='completed'
+      AND u.input->>'$.resumeAssetId'='g-'||q.id) AS recovered FROM c1_generations r
     JOIN c1_charges q ON q.id=r.charge JOIN c1_turns t ON t.id=q.turn AND t.owner=q.owner
     WHERE t.session=? AND q.id=? AND q.state='used'`).get(session,id.slice(2));
   if (!row) return;
@@ -119,7 +137,7 @@ export function generationReceipt(db: DatabaseSync, session: string, id: string)
   const providerTask = row.providerTask ? String(row.providerTask) : undefined;
   const failure = !asset && (row.providerFailure === "FAILED" || row.providerFailure === "CANCELED")
     ? row.providerFailure : undefined;
-  return { asset, status:row.status, providerTask, failure, resumable: !!asset || (!!providerTask && !failure),
+  return { asset, recovered:!!row.recovered, status:row.status, providerTask, failure, resumable: !!asset || (!!providerTask && !failure),
     request: String(row.request), original: JSON.parse(String(row.input)) as CreateTurn, proposal: String(row.proposal) };
 }
 
@@ -128,9 +146,10 @@ export function generationMessage(entry: ReturnType<typeof generationReceipt>): 
   if (entry?.asset) return "素材已保存，成片未完成。可直接使用这份素材重试剪辑。";
   if (entry?.failure) {
     const result = entry.failure === "CANCELED" ? "已取消" : "失败";
-    return "过渡镜头生成" + result + "，原任务已结束。如需重新生成，请发起新请求。费用以供应商账单为准。";
+    return (JSON.parse(entry.proposal).kind === "transition" ? "过渡镜头生成" : "生成任务") + result + "，原任务已结束。如需重新生成，请发起新请求。费用以供应商账单为准。";
   }
-  if (entry?.providerTask) return "已记录原视频任务，可以继续查询，无需重新生成。";
+  if (entry?.providerTask) return JSON.parse(entry.proposal).kind === "transition" ?
+    "已记录原视频任务，可以继续查询，无需重新生成。" : "已记录原任务，可以继续查询，无需重新生成。";
 }
 
 /** 同作品内的计算候选按交付顺序读取。只使用已成功提交的原始轮次，不从版本反推来源。 */

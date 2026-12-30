@@ -9,13 +9,39 @@ export const studioPromptLimit = 4000;
 
 /** 作品中由商户明确授权的音频。原件路径只由服务端解析。 */
 export interface StudioMusic { id:string; name:string; url:string; durationMs:number }
+const soundMs = z.number().int().min(0).max(600000);
+const level = z.object({startMs:soundMs,endMs:soundMs,volume:z.number().int().min(0).max(100)}).strict();
 /** 预览与重开版本共用一份声音参数，零音量移除独立配乐。 */
 export const soundSchema = z.object({
-  denoise:z.boolean(), normalize:z.boolean(), duck:z.boolean(),
+  denoise:z.boolean(), normalize:z.boolean(), duck:z.boolean(), muteOriginal:z.boolean().optional(),
+  startMs:soundMs.optional(), endMs:soundMs.optional(), offsetMs:soundMs.optional(),
+  fadeInMs:soundMs.optional(), fadeOutMs:soundMs.optional(), levels:z.array(level).max(8).optional(),
   musicId:z.string().regex(/^music_[0-9a-f-]{36}$/).optional(), volume:z.number().int().min(0).max(100),
 }).strict();
 /** 音频处理快照。 */
 export type StudioSound = z.infer<typeof soundSchema>;
+
+/** 试听仅在当前作品中保留最近一次，不分配版本号。 */
+export interface StudioMix { version:number; url:string; sound:StudioSound }
+
+/** 配乐窗口和局部音量按成片定位，只有起播偏移量相对于原曲。客户端与提交接口共用范围检查。 */
+export function mixIssue(sound: StudioSound, durationMs: number, trackMs?: number): string {
+  const start = sound.startMs ?? 0, end = sound.endMs ?? durationMs;
+  if (!sound.musicId || !sound.volume) {
+    return start || sound.endMs || sound.offsetMs || sound.fadeInMs || sound.fadeOutMs || sound.levels?.length
+      ? "请先选择配乐并设置音量。" : "";
+  }
+  if (!trackMs || (sound.offsetMs ?? 0) >= trackMs) return "起播位置需在原曲时长内。";
+  if (start >= end || end > durationMs) return "请在成片内设置配乐起止时间。";
+  if ((sound.fadeInMs ?? 0) + (sound.fadeOutMs ?? 0) > end - start) return "淡入和淡出的总时长不能超过配乐区间。";
+  let cursor = start;
+  for (const part of sound.levels ?? []) {
+    if (part.startMs < cursor || part.startMs >= part.endMs || part.endMs > end)
+      return "请在配乐区间内依次设置局部音量，区间不能重叠。";
+    cursor = part.endMs;
+  }
+  return "";
+}
 
 /** 一份可独立修改的发布草稿。所有时间对应当前预览成片，单位毫秒。 */
 export const publicationSchema = z.object({
@@ -42,14 +68,16 @@ export const studioActionSchema = z.discriminatedUnion("action", [
     assetIds: z.array(z.string().min(1).max(180)).max(studioAssetLimit),
     baseVersion: z.number().int().positive().nullable(),
     reference: referenceSchema.optional(),
-    candidateId: z.string().regex(/^c-[0-9a-f-]{36}$/).optional(),
+    candidateId: z.string().regex(/^[cg]-[0-9a-f-]{36}$/).optional(),
     resumeAssetId: z.string().regex(/^g-[0-9a-f-]{36}$/).optional(),
     readOnly: z.boolean().optional(),
     onlySelected: z.boolean().optional(),
     publish: z.boolean().optional(),
-    sound: soundSchema.optional(),
+    sound: soundSchema.optional(), soundPreview: z.literal(true).optional(),
+    /** 仅从声音面板发起一次明确的文生音乐试听。 */
+    musicPreview:z.literal(true).optional(),
     speech: z.discriminatedUnion("action", [
-      z.object({action:z.literal("transcribe")}).strict(),
+      z.object({action:z.literal("transcribe"),cloud:z.literal(true).optional()}).strict(),
       z.object({action:z.literal("edit"),lines:z.array(z.object({
         id:z.string().min(1).max(180),text:z.string().trim().min(1).max(500),deleted:z.boolean().optional(),
       }).strict()).min(1).max(500)}).strict(),
@@ -78,14 +106,14 @@ export interface StudioClip {
 /** 可以单独引用的新增字幕。 */
 export interface StudioSubtitle { id: string; text: string; startMs: number; endMs: number }
 /** 供应商有独立费用的附加创作类型。 */
-export const generatedKind = z.enum(["illustration", "decoration", "transition", "voice", "effect"]);
+export const generatedKind = z.enum(["illustration", "decoration", "transition", "voice", "effect", "music"]);
 /** 只公开本次报价的内容与估算上限，不接收客户端单价和供应商请求参数。 */
 export interface StudioQuote {
-  id: string; kind: z.infer<typeof generatedKind>; description: string; costFen: number; currency: "CNY";
+  rate?: string; id: string; kind: z.infer<typeof generatedKind> | "transcript"; description: string; costFen: number; currency: "CNY";
 }
 /** 当前版本可以预览、引用的附加素材，使用独立鉴权地址。 */
 export interface StudioGenerated {
-  id: string; kind: StudioQuote["kind"]; url: string; name: string;
+  id: string; kind: z.infer<typeof generatedKind>; url: string; name: string;
   durationMs?: number; width?: number; height?: number;
 }
 /** 时间线上的画面、转场和文字效果以原镜头或字幕的稳定编号为目标。 */
@@ -108,13 +136,14 @@ export interface StudioTurn {
   status: "queued" | "running" | "confirming" | "stopped" | "failed" | "completed";
   version: number | null; baseVersion: number | null; assetIds: string[];
   reference?: StudioReference;
-  publish?: boolean; publication?: StudioPublication; speech?: "transcribe" | "edit";
+  soundPreview?: boolean; publish?: boolean; publication?: StudioPublication; speech?: "transcribe" | "edit";
   readOnly?: boolean; previewVersion?: number; transcriptVersion?: number; onlySelected?: boolean;
 }
 /** 当前门店的项目入口。 */
 export interface StudioSummary { id: string; title: string; updatedAt: string }
 /** 同一作品可以有多份草稿，仅采用动作改变默认成片。 */
 export interface StudioSession extends StudioSummary {
+  mix?: StudioMix;
   music?: StudioMusic[];
   assets: A2Asset[]; turns: StudioTurn[]; versions: StudioVersion[];
   adoptedVersion: number | null; baseVersion: number | null;
@@ -132,4 +161,6 @@ export interface StudioState {
 export interface StudioCapabilities {
   assistant: boolean;
   localSpeech: boolean;
+  cloudSpeech?: boolean;
+  generation?: string[];
 }

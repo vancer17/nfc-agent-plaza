@@ -1,4 +1,5 @@
 /** C1 任务队列仓储。除了抢占、停止、交付等短事务，渲染期间不持有数据库锁。 */
+import { generationReceipt } from "./storage.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { computedItems, computationLimit, turnExtras, readTurns, renderInfo, turnInput, type GeneratedItem, type TurnExtras, type RenderInfo, type TurnRow } from "./storage.ts";
 
@@ -9,6 +10,8 @@ export interface Material { id: string; name: string; kind: string; bytes: numbe
 
 /** 进程排他锁由服务入口持有，异常退出留下的运行任务不自动重复调用付费模型。 */
 export function recoverInterrupted(db: DatabaseSync): void {
+  db.exec(`UPDATE c1_turns SET status='queued',reply='已恢复原生成任务，等待查询…'
+    WHERE status='running' AND EXISTS(SELECT 1 FROM c1_polls p WHERE p.turn=c1_turns.id)`);
   db.prepare(`UPDATE c1_turns SET status='failed',reply=CASE WHEN EXISTS
     (SELECT 1 FROM c1_charges WHERE turn=c1_turns.id AND state='used')
     THEN '创作服务已重启。已发出的生成请求仍可能计费，请核对后再试。' ELSE '创作服务已重启，请重新发送要求。' END
@@ -24,8 +27,10 @@ export function heartbeat(db: DatabaseSync): void {
 /** 以单次条件更新领取一条待处理任务。 */
 export function claimJob(db: DatabaseSync): Job | null {
   const row = db.prepare(`UPDATE c1_turns SET status='running'
-    WHERE id=(SELECT id FROM c1_turns WHERE status='queued' ORDER BY created,rowid LIMIT 1) AND status='queued'
-    RETURNING *, (SELECT shop FROM c1_sessions s WHERE s.id=c1_turns.session) AS shop`).get();
+    WHERE id=(SELECT id FROM c1_turns WHERE status='queued'
+      AND NOT EXISTS(SELECT 1 FROM c1_polls p WHERE p.turn=c1_turns.id AND p.due>?)
+      ORDER BY created,rowid LIMIT 1) AND status='queued'
+    RETURNING *, (SELECT shop FROM c1_sessions s WHERE s.id=c1_turns.session) AS shop`).get(Date.now());
   return row ? row as unknown as Job : null;
 }
 
@@ -71,6 +76,12 @@ export function finishJob(db: DatabaseSync, job: Job, reply: string, result?: Re
   const {candidates = [], ...other} = extras ?? {};
   const input = turnInput(job);
   if ((result || candidates.length) && input.readOnly) throw new Error("只读请求不能新建版本或保存候选");
+  // 试听和正式改稿共用验片流程。只给正式改稿分配版号，试听文件不进入可恢复的历史。
+  if (input.soundPreview) {
+    if (!input.sound || !result?.sound || candidates.length) throw new Error("未生成混音试听");
+    result = undefined;
+    other.mix = true;
+  }
   const content = result ?? (Object.keys(other).length ? other : undefined);
   db.exec("BEGIN IMMEDIATE");
   try {
@@ -124,7 +135,7 @@ function resolvedPart(info: RenderInfo | null | undefined, ref: ReturnType<typeo
 export function jobHistory(db: DatabaseSync, job: Job) {
   if (turnInput(job).onlySelected) return [];
   const turns = readTurns(db,job.session).filter(/** 当前报价获批后仍为同一任务。 */ row =>
-    row.id !== job.id && (row.status === "completed" || row.status === "failed" || row.status === "stopped"));
+    row.id !== job.id && !turnInput(row).soundPreview && (row.status === "completed" || row.status === "failed" || row.status === "stopped"));
   const versions = new Map(turns.map(/** 按成片版本定位，避免跨版本串用同名片段。 */ row => [row.version,row]));
   return turns.slice(-10).map(/** 历史选区仅供理解对话，不会变成本轮素材授权。 */ row => {
     const input = turnInput(row);
@@ -176,6 +187,16 @@ export function revisionContext(db: DatabaseSync, job: Job): {
     for (const {asset} of computedItems(db,job.session)) {
       if (!ids.has(asset.id)) generated.push(asset);
       if (input.candidateId === asset.id) reference = JSON.stringify(asset);
+    }
+  }
+  if (input.candidateId?.startsWith("g-") && !input.readOnly && !input.speech && !input.sound) {
+    const receipt = generationReceipt(db,job.session,input.candidateId);
+    if (!receipt?.asset || (receipt.status !== "completed" && !receipt.recovered)) throw new Error("候选已失效");
+    const asset = receipt.asset;
+    if (asset.kind === "music") reference = JSON.stringify({...asset,id:"music_"+asset.id.slice(2)});
+    else {
+      if (!generated.some(item => item.id === asset.id)) generated.push(asset);
+      reference = JSON.stringify(asset);
     }
   }
   if (input.candidateId && !reference) throw new Error("候选素材不可用");

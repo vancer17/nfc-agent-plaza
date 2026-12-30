@@ -38,3 +38,18 @@
 .authorization label { display: flex; align-items: center; gap: 7px; }
 .authorization span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .authorization button.stamp { color:var(--aqua); background:#203b3c; }
+
+/* 混音时间设置默认收起，在窄屏仍保留两列和可点按的输入框。 */
+.timing { font-size:13px; background:var(--bar); padding:10px; border-radius:8px; }
+.timing summary { cursor:pointer; }
+.timing fieldset { border:0; display:grid; min-width:0; gap:10px; padding-top:8px; }
+.timing legend { color:var(--dim); padding-top:10px; font-size:12px; }
+.timing .stamp { background:#203b3c; color:var(--aqua); }
+.pair { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:end; gap:8px; }
+.pair label { display:grid; gap:4px; color:var(--dim); font-size:12px; }
+.pair input { min-width:0; width:100%; color:var(--txt); background:#1c1e23; border:1px solid #4e535d; border-radius:6px; padding:5px; font-size:16px; }
+.compare { display:flex; align-items:center; gap:5px; }
+.compare button { flex:1; }
+.compare button[aria-pressed=true] { background:#203b3c; color:var(--aqua); }
+.panel footer:has(.compare) { display:flex; }
+.panel footer .save { display:flex; gap:5px; }
