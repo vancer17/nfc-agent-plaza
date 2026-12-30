@@ -207,7 +207,11 @@ export const b2TaskPatchSchema = z.discriminatedUnion("action", [
   /** 旧客户端仍可保存原有授权文字。省略时沿用已存内容，不影响实际处理记录。 */
   z.object({ action: z.literal("save_facts"), revision, facts: b2FactsSchema.partial({ authorizedActions: true }) }).strict(),
   z.object({ action: z.literal("copied"), revision, draftVersion: z.number().int().positive() }).strict(),
-  z.object({ action: z.literal("mark_replied"), revision, draftVersion: z.number().int().positive() }).strict(),
+  z.strictObject({
+    action: z.literal("mark_replied"), revision, draftVersion: z.number().int().nonnegative(),
+    repliedDraft: note.min(1).optional(),
+  }).refine(/** 旧客户端未提供实发原文时必须有对应草稿。 */ ({ draftVersion, repliedDraft }): boolean =>
+    draftVersion > 0 || repliedDraft !== undefined, "请填写实际发出的回复。"),
   z.object({
     action: z.literal("set_handling"), revision,
     handlingStatus: z.enum(["pending", "in_progress", "resolved"]), handlingNote: note,

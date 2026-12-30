@@ -40,7 +40,7 @@
 .detail .textButton { padding: 0 5px; }
 .body { flex: 1; min-height: 0; overflow: auto; padding: 24px 28px 20px; line-height: 1.7; overflow-wrap: anywhere; }
 .original { padding-bottom: 21px; border-bottom: 1px solid var(--line); }
-.original blockquote, .memo, .replyNote, .snapshot, .disclosureBody p { white-space: pre-wrap; }
+.original blockquote, .memo, .replyNote, .snapshot, .quote { white-space: pre-wrap; }
 .original blockquote { margin: 13px 0 0; font-size: 16px; font-weight: 500; line-height: 1.8; }
 .meta { flex-wrap: wrap; gap: 8px 12px; font-size: 13px; color: var(--muted); }
 .meta strong { color: #445570; font-weight: 600; }
@@ -108,12 +108,65 @@
 .decisions { flex: none; flex-wrap: wrap; padding: 15px 28px; border-top: 1px solid var(--line); }
 .decisions button { min-height: 40px; padding: 0 16px; }
 .decisions .primary { margin-left: auto; }
-.disclosure { margin: 16px 0 8px; border-top: 1px solid var(--line); }
-.disclosure summary { display: flex; align-items: center; gap: 8px; padding: 12px 0; color: #53627b; }
-.disclosure summary svg:last-child { margin-left: auto; }
-.disclosureBody, .field { display: grid; gap: 10px; }
-.disclosureBody { font-size: 13px; }
-.field :is(textarea, select) { border: 1px solid var(--line); padding: 8px; border-radius: 8px; }
+.stepper .more { border: 0; }
+.decisions .muted { padding-inline: 0; color: #566782; }
+.dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(480px, calc(100vw - 32px));
+  max-height: min(84dvh, 760px);
+  padding: 0;
+  background: var(--surface);
+  color: var(--ink);
+  border: none;
+  border-radius: 16px;
+  box-shadow: 0 18px 54px #2030522e;
+  overscroll-behavior: contain;
+}
+.dialog[open] { display: flex; flex-direction: column; }
+.dialog::backdrop { background: #17233855; }
+.dialog header, .dialog footer {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  justify-content: space-between;
+  padding: 15px 21px;
+}
+.dialog header { border-bottom: 1px solid var(--line); }
+.dialog h2 { font-size: 17px; font-weight: 650; }
+.dialog header button { width: 32px; color: #52637b; }
+.dialog footer { justify-content: flex-end; border-top: 1px solid var(--line); }
+.dialog footer button { min-height: 40px; padding-inline: 15px; }
+.dialogBody {
+  display: grid;
+  gap: 16px;
+  padding: 22px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  line-height: 1.7;
+}
+.dialogBody textarea {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  border-radius: 9px;
+  border: 1px solid #dbe1ec;
+  padding: 10px 12px;
+  line-height: 1.6;
+  resize: vertical;
+}
+.check { display: flex; align-items: center; gap: 9px; }
+.check input { width: 16px; height: 16px; accent-color: var(--accent); }
+.quote, .dialogBody .error { padding: 12px 14px; border-radius: 10px; }
+.quote { background: #f4f6fa; }
+.quote time { font-size: 12px; color: var(--muted); }
+.dialog:has(.extras) { width: min(365px, calc(100vw - 32px)); }
+.dialogBody:has(.extras) { padding: 10px; }
+.extras { display: grid; gap: 4px; }
+.extras button { justify-content: flex-start; gap: 12px; padding: 10px 12px; font-size: 15px; }
 
 @media (max-width: 825px) {
   .header { gap: 10px; height: 52px; padding-inline: 14px; }
@@ -125,10 +178,11 @@
   .draftHead { margin-top: 17px; }
   .body:has(.error) .editor textarea { height: 105px; }
   .composer { margin-top: 12px; }
-  .composer textarea { font-size: 16px; }
+  .composer textarea, .dialogBody textarea { font-size: 16px; }
+  .dialog header, .dialog footer, .dialogBody { padding: 15px; }
   .decisions { padding: 11px 16px max(env(safe-area-inset-bottom), 10px); }
 }
-@media (max-width: 374px) {
+@media (max-width: 410px) {
   .stepper span, .sync { display: none; }
   .draftHead h3 { margin-right: auto; }
   .stepper { gap: 2px; }

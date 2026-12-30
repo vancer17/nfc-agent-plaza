@@ -1,13 +1,14 @@
 /** B2 单条评价编辑。详情传递商家主动选择的意图，正式版本由保存队列和服务器回执确定。 */
 "use client";
 
-import { useEffect, useEffectEvent, useRef, useState, type ChangeEvent, type FormEvent, type KeyboardEvent, type ReactElement } from "react";
-import { ArrowLeft, ArrowUp, CheckCheck, ChevronDown, ChevronLeft, ChevronRight, Copy, History, LoaderCircle, RefreshCw, Save, Scissors, ShieldAlert, Sparkles, Square, Star, Undo2 } from "lucide-react";
+import { useEffect, useEffectEvent, useRef, useState, type ChangeEvent, type FocusEvent, type FormEvent, type KeyboardEvent, type ReactElement } from "react";
+import { ArrowLeft, ArrowUp, Check, CheckCheck, ChevronLeft, ChevronRight, Copy, Ellipsis, FileClock, LoaderCircle, NotebookPen, RefreshCw, Scissors, ShieldAlert, Sparkles, Square, Star, Undo2 } from "lucide-react";
 import { copyText } from "@/lib/clipboard";
+import { RecordDialog, TaskDialog, type RecordAction } from "./task-editor-dialog";
 import { ReplyLaunch } from "./reply-launch";
 import {
-  b2ArchivedDraft, b2MerchantMessages, b2RequestMessage, b2RequestSchema, b2TaskRisk, b2ShortcutSchema,
-  type B2HandlingStatus, type B2Message, type B2ReviewInput, type B2SendMessage, type B2Shortcut, type B2Task,
+  b2ArchivedDraft, b2ComplaintSignal, b2MerchantMessages, b2RequestMessage, b2RequestSchema, b2TaskRisk, b2ShortcutSchema,
+  type B2Message, type B2ReviewInput, type B2SendMessage, type B2Shortcut, type B2Task,
 } from "@/domain/b2/schema";
 import { B2ApiError, b2Request, b2ReviewTime, b2Time } from "./api";
 import { useTaskDraft } from "./use-task-draft";
@@ -29,8 +30,21 @@ interface TaskEditorProps {
   onDismiss?: () => void;
   position?: number; count?: number;
   onPrevious?: () => void; onNext?: () => void;
-  onReview?: (action: B2ReviewInput["action"], current: B2Task) => Promise<void>;
+  onRecord?: (next: B2Task) => void;
+  onReview?: (action: B2ReviewInput["action"], current: B2Task, copied?: boolean, copyUnsynced?: boolean) => Promise<void>;
 }
+
+/** 核实时固定正在阅读的正文和版本，避免把对旧稿的确认应用在新版上。 */
+interface Decision {
+  base: B2Task;
+  value: string;
+  choice: B2ReviewInput["action"];
+  copy: boolean;
+}
+
+/** 点击更多或操作受阻时才挂载的单层弹窗。 */
+type Overlay = { kind: "more" | "log" } | { kind: "actual" | "memo"; base: B2Task; value: string }
+  | { kind: "manual"; value: string } | { kind: "verify"; decision: Decision; tip: string };
 
 /** 核实提示只在商家侧显示，不进入稿件。风险原因沿用服务端批量资格的判断。 */
 const merchantTips: Record<NonNullable<ReturnType<typeof b2TaskRisk>>, string> = {
@@ -63,19 +77,18 @@ export function TaskEditor(props: TaskEditorProps): ReactElement {
 
 /** 保存、改写与处理记录共享服务器版本；复制不依赖保存或确认成功。 */
 function TaskEditorSession({
-  task: incoming, onTask, autoGenerate = false, onDismiss, onReview, position, count, onPrevious, onNext,
+  task: incoming, onTask, autoGenerate = false, onDismiss, onReview, onRecord, position, count, onPrevious, onNext,
 }: TaskEditorProps): ReactElement {
   const [busy, setBusy] = useState(""), [cancelling, setCancelling] = useState(false);
-  const { state, latest, live, saving, endpoint, editDraft, takeServer, accept, enqueue, patch, saveDraft, readLatest } =
+  const { state, latest, live, saving, endpoint, editDraft, matchesEdit, keepEdit, takeServer,
+    accept, enqueue, patch, saveDraft, readLatest } =
     useTaskDraft(incoming, onTask, Boolean(busy || (incoming.run && !incoming.automation)));
   const { task, edit, pause, previous } = state;
   const draft = edit?.value ?? task.draft;
   const conflict = pause === "conflict";
   const [composer, setComposer] = useState("");
-  const handlingBase = JSON.stringify([task.handlingStatus, task.handlingNote]);
-  const [handlingEdit, setHandlingEdit] = useState<{ base: string; status: B2HandlingStatus; note: string } | null>(null);
-  const handlingStatus = handlingEdit?.base === handlingBase ? handlingEdit.status : task.handlingStatus;
-  const handlingNote = handlingEdit?.base === handlingBase ? handlingEdit.note : task.handlingNote;
+  const [overlay, setOverlay] = useState<Overlay | null>(null);
+  const [uncertain, setUncertain] = useState("");
   const [copying, setCopying] = useState(false);
   const [error, setError] = useState(""), [notice, setNotice] = useState(""), [pollError, setPollError] = useState("");
   const busyRef = useRef(""), copyingRef = useRef(false), autoStarted = useRef(false);
@@ -86,11 +99,14 @@ function TaskEditorSession({
   const tip = risk && task.handlingStatus !== "resolved" ? merchantTips[risk] : "";
   const draftDirty = draft.trim() !== task.draft;
   const generating = busy === "send" || Boolean(task.run || task.automation);
-  const disabled = Boolean(busy || generating || pause);
-  const editingBlocked = Boolean(busy || (task.run && !task.automation));
+  const disabled = Boolean(busy || generating || pause || uncertain);
+  const editingBlocked = Boolean(busy || uncertain || (task.run && !task.automation));
   const history = b2MerchantMessages(task);
   const retry = retryTarget(task);
   const hasSupplement = history.length > 0 || Boolean(task.facts.verifiedFacts || task.facts.completedActions);
+
+  /** 每次只占用一个弹层，返回时继续原位编辑。 */
+  function closeOverlay(): void { setOverlay(null); }
 
   /** 未受理的操作不清空输入，连接异常时读取一次以确认实际保存情况。 */
   async function recover(failure: unknown): Promise<void> {
@@ -124,11 +140,8 @@ function TaskEditorSession({
   /** 队列等待期间可能收到复制或轮询回执。除本地编辑同步外，新版本必须由商家重新确认。 */
   function stillCurrent(): boolean {
     if (!live.current) return false;
-    const current = latest.current;
-    if (current.task.revision === task.revision) return true;
-    if (current.pause) return false;
-    if (draftDirty && !current.task.run && !current.task.decision && !current.task.manuallyRepliedAt &&
-      (current.edit?.value ?? current.task.draft).trim() === draft.trim()) return true;
+    if (matchesEdit(task, draft)) return true;
+    if (latest.current.pause) return false;
     setError("这条回复有更新，请核对后再操作。");
     return false;
   }
@@ -210,15 +223,22 @@ function TaskEditorSession({
     finally { if (live.current) setCancelling(false); }
   }
 
+  /** 必须在点击手势内启动复制，拒绝时只显示待手动选取的这份正文。 */
+  async function copyNow(value: string): Promise<boolean> {
+    if (await copyText(value)) return true;
+    if (live.current) setOverlay({ kind: "manual", value });
+    return false;
+  }
+
   /** 本地复制先行。冲突中的编辑只进入剪贴板，不能登记成复制了其他版本。 */
-  async function copyDraft(): Promise<boolean> {
+  async function copyDraft(): Promise<void> {
     const value = archived && !pause ? snapshot : draft;
-    if (!value.trim() || copyingRef.current) return false;
+    if (!value.trim() || copyingRef.current) return;
     copyingRef.current = true; setCopying(true); setError("");
     try {
-      if (!await copyText(value)) throw new Error("浏览器未允许复制，请选中回复正文后手动复制。");
+      if (!await copyNow(value)) return;
       if (live.current) setNotice(pause ? "已复制你的编辑" : "已复制回复");
-      if (pause || latest.current.pause) return false;
+      if (pause || latest.current.pause) return;
       void enqueue(/** 剪贴板授权期间可能又有新输入，不能为旧稿回写正文。 */ async (): Promise<void> => {
         const current = latest.current;
         if (!live.current || current.pause || (!archived && (current.edit?.value ?? current.task.draft) !== value)) return;
@@ -236,10 +256,8 @@ function TaskEditorSession({
       }).catch(/** 已完成本机复制，登记失败单独提示。 */ (): void => {
         if (live.current) setNotice("已复制回复，保存记录暂未同步。");
       });
-      return live.current && (archived || (latest.current.edit?.value ?? latest.current.task.draft) === value);
     } catch (failure) {
       if (live.current) setError(failure instanceof Error ? failure.message : "复制未完成，请手动复制正文。");
-      return false;
     } finally { copyingRef.current = false; if (live.current) setCopying(false); }
   }
 
@@ -249,13 +267,83 @@ function TaskEditorSession({
     void send({ action: "revise", message: composer.trim() });
   }
 
-  /** 审核前等待手改稿落库，并以服务端实际回执作为本次审核依据。 */
-  function review(choice: B2ReviewInput["action"]): void {
-    if (!onReview || pause || (choice === "skip" ? editingBlocked : disabled)) return;
-    void action(choice, /** 移回时不重写历史快照。 */ async (): Promise<void> => {
-      const next = archived ? task : await saveDraft();
-      if (next && live.current) await onReview(choice, next);
-    });
+  /** 执行最终点击。先写本机剪贴板，再串行保存、登记复制并提交同一版本的决定。 */
+  async function decide({ base, value, choice, copy }: Decision): Promise<void> {
+    closeOverlay();
+    if (!onReview || busyRef.current || copyingRef.current || uncertain) return;
+    if (latest.current.pause || !matchesEdit(base, value)) {
+      setError("这条回复有更新，请核对后再操作。");
+      return;
+    }
+    busyRef.current = choice; setBusy(choice); setNotice(""); setError("");
+    let submitted = false;
+    /** 只保留本次文字，不把决定重试到服务器新版上。 */
+    function changed(): void {
+      if (!live.current) return;
+      if (copy) {
+        keepEdit(base, value);
+        setNotice("已复制，稿件有更新，请核对后采用");
+      } else setError("这条回复有更新，请核对后再操作。");
+    }
+    try {
+      if (copy && !await copyNow(value)) return;
+      await enqueue(/** 排队期间仅接受当前窗口对这份手稿的保存回执。 */ async (): Promise<void> => {
+        if (!live.current) return;
+        if (latest.current.pause || !matchesEdit(base, value)) return changed();
+        const next = choice === "reopen" ? base : await saveDraft();
+        if (!live.current) return;
+        if (!next || next.draft !== value.trim() || !matchesEdit(next, value) || latest.current.pause) return changed();
+        let copyUnsynced = false;
+        if (copy) {
+          try {
+            await patch({ action: "copied", draftVersion: next.draftVersion });
+          } catch (failure) {
+            // 登记不变更版本。即便登记失败，也只允许用原版本提交采用。
+            if (failure instanceof B2ApiError && failure.status === 409) throw failure;
+            copyUnsynced = true;
+          }
+          if (!live.current) return;
+          if (!matchesEdit(next, value) || latest.current.pause) return changed();
+        }
+        submitted = true;
+        await onReview(choice, next, copy, copyUnsynced);
+      });
+    } catch (failure) {
+      if (!live.current) return;
+      if (failure instanceof B2ApiError && failure.status === 409) {
+        await recover(failure);
+        changed();
+      } else if (submitted && (!(failure instanceof B2ApiError) || failure.status >= 500)) {
+        // 列表已尝试回读。结果仍不确定时只允许重查，不代替商家再次提交。
+        setUncertain((copy ? "已复制，" : "") + "暂时无法确认操作结果。");
+      } else {
+        if (copy) setNotice("已复制回复");
+        await recover(failure);
+      }
+    } finally {
+      busyRef.current = "";
+      if (live.current) setBusy("");
+    }
+  }
+
+  /** 普通评价直接执行，待核实的评价在确认点击时才取得剪贴板权限。 */
+  function review(choice: B2ReviewInput["action"], copy = false): void {
+    if (!onReview || disabled || copying || (choice === "adopt" && !draft.trim())) return;
+    const decision = { base: task, value: draft, choice, copy };
+    if (tip && choice !== "reopen") setOverlay({ kind: "verify", decision, tip });
+    else void decide(decision);
+  }
+
+  /** 只读复查未确认的决定，不能把其他窗口已完成的决定认作自己的撤销凭据。 */
+  async function checkDecision(): Promise<void> {
+    if (busyRef.current) return;
+    busyRef.current = "read"; setBusy("read");
+    try {
+      const fresh = (await b2Request<{ task: B2Task }>(endpoint)).task;
+      accept(fresh);
+      if (live.current && latest.current.task === fresh) setUncertain("");
+    } catch { /* 继续显示重新读取入口。 */ }
+    finally { busyRef.current = ""; if (live.current) setBusy(""); }
   }
 
   /** 冲突和离线编辑仅在本标签暂存，正常关闭先补存防抖窗口内的编辑。 */
@@ -267,27 +355,22 @@ function TaskEditorSession({
     });
   }
 
-  /** 问题处理进展独立于审核，已解决需要实际处理说明。 */
-  function saveHandling(event: FormEvent): void {
-    event.preventDefault();
-    if (handlingStatus === "resolved" && !handlingNote.trim()) {
-      setError("请填写实际处理结果。");
+  /** 先保留手稿，再按明确操作写入实发或备注。二者都不改写已采用稿。 */
+  function saveRecord(record: RecordAction): void {
+    if (overlay?.kind !== "actual" && overlay?.kind !== "memo") return;
+    if (disabled || !matchesEdit(overlay.base, overlay.value)) {
+      setError("这条回复有更新，请核对后再操作。");
       return;
     }
-    void action("handling", /** 先保存正文，避免提交过程中丢失编辑。 */ async (): Promise<void> => {
-      if (!archived && !await saveDraft()) return;
-      await patch({ action: "set_handling", handlingStatus, handlingNote });
-      setNotice("处理记录已保存。");
-    });
-  }
-
-  /** 只有人工登记才记录实际回复的时间和正文。 */
-  function markReplied(): void {
-    void action("replied", /** 使用实际保存过的回复版本。 */ async (): Promise<void> => {
+    void action(record.action, /** 不接受打开弹窗后另一窗口写入的新版。 */ async (): Promise<void> => {
       const next = archived ? task : await saveDraft();
-      if (!next) return;
-      await patch({ action: "mark_replied", draftVersion: next.draftVersion });
-      setNotice("已登记人工回复。");
+      if (!next || !live.current || !matchesEdit(next, draft)) {
+        if (live.current) setError("草稿尚未同步，请核对后再操作。");
+        return;
+      }
+      const result = record.action === "mark_replied"
+        ? await patch({ ...record, draftVersion: next.draftVersion }) : await patch(record);
+      if (live.current) { closeOverlay(); setNotice("已保存"); onRecord?.(result); }
     });
   }
 
@@ -295,6 +378,10 @@ function TaskEditorSession({
 
   const title = archived ? "回复记录" : "评价详情";
   const hasDraft = Boolean(draft.trim());
+  const canMemo = Boolean(risk || task.handlingNote || task.handlingStatus !== "pending" || b2ComplaintSignal(task.review.text));
+  const canRecord = !task.manuallyRepliedAt && !skip;
+  const hasMore = canRecord || canMemo || hasSupplement;
+  const recordOpen = overlay?.kind === "actual" || overlay?.kind === "memo";
   const navLocked = Boolean(busy) && busy !== "send";
   return <section className={styles.detail} aria-label={title}>
     <header className={styles.header}>
@@ -313,6 +400,10 @@ function TaskEditorSession({
           onClick={/** 切换前保存当前编辑。 */ (): void => navigate(onNext)}>
           <ChevronRight size={16} aria-hidden="true" />
         </button>
+        {hasMore && <button type="button" aria-label="更多" title="更多" disabled={navLocked} className={styles.more}
+          onClick={/** 不占用日常写作空间的操作。 */ (): void => { setError(""); setOverlay({ kind: "more" }); }}>
+          <Ellipsis size={18} aria-hidden="true" />
+        </button>}
       </div>
     </header>
     <div className={styles.body}>
@@ -350,7 +441,12 @@ function TaskEditorSession({
         {pause === "retry" && <button type="button" className={styles.textButton} disabled={saving || Boolean(busy)}
           onClick={confirmEdit}>重新保存</button>}
       </div>}
-      {(error || (!archived && task.runError)) && !generating && !pause && <div className={styles.notice + " " + styles.error} role="alert">
+      {uncertain && <div role="alert" className={styles.notice + " " + styles.error}>
+        {uncertain}
+        <button type="button" className={styles.textButton} disabled={Boolean(busy)}
+          onClick={/** 不重新发送决定。 */ (): void => { void checkDecision(); }}>重新读取</button>
+      </div>}
+      {!recordOpen && !uncertain && (error || (!archived && task.runError)) && !generating && !pause && <div className={styles.notice + " " + styles.error} role="alert">
         <p>{error || task.runError}</p>
         {!archived && task.runError && (retry ? <>
           <p>重试内容为「{retry.label}」</p>
@@ -379,7 +475,7 @@ function TaskEditorSession({
               onClick={/** 撤回当前改写，恢复的手稿走正常保存路径。 */ (): void => editDraft(previous)}>
               <Undo2 size={15} aria-hidden="true" />撤销改写
             </button>}
-          {hasDraft && <button type="button" title="仅复制回复" className={styles.copy} disabled={copying}
+          {hasDraft && <button type="button" title="仅复制回复" className={styles.copy} disabled={copying || navLocked}
             aria-label={conflict ? "复制我的编辑" : "仅复制回复"}
             onClick={/** 仅复制，不执行审核。 */ (): void => { void copyDraft(); }}>
             <Copy size={16} aria-hidden="true" />
@@ -427,58 +523,66 @@ function TaskEditorSession({
         </form>}
       </section>}
       {!archived && !generating && !pause && task.replyNote?.trim() && <p className={styles.replyNote}>{task.replyNote}</p>}
-      {hasSupplement && <details className={styles.disclosure}>
-        <summary><History size={15} aria-hidden="true" />补充与修改记录<ChevronDown size={15} aria-hidden="true" /></summary>
-        <div className={styles.disclosureBody}>
-          {task.facts.verifiedFacts && <p>{task.facts.verifiedFacts}</p>}
-          {task.facts.completedActions && <p>{task.facts.completedActions}</p>}
-          {history.map(/** 仅展示商家自己的输入。 */ (message: B2Message): ReactElement => <div key={message.id}>
-            <time dateTime={message.createdAt}>{b2Time(message.createdAt)}</time><p>{message.content}</p>
-          </div>)}
-        </div>
-      </details>}
-      <details className={styles.disclosure}>
-        <summary><CheckCheck size={15} aria-hidden="true" />实际处理记录<ChevronDown size={15} aria-hidden="true" /></summary>
-        <form className={styles.disclosureBody} onSubmit={saveHandling}>
-          <label className={styles.field}><span>处理进展</span>
-            <select value={handlingStatus} onChange={/** 状态修改明确受已有记录约束。 */ (event: ChangeEvent<HTMLSelectElement>): void => {
-              const status = event.target.value;
-              if (status === "pending" || status === "in_progress" || status === "resolved") {
-                setHandlingEdit({ base: handlingBase, status, note: handlingNote });
-              }
-            }} disabled={disabled}>
-              <option value="pending">待处理</option><option value="in_progress">处理中</option><option value="resolved">已解决（商家登记）</option>
-            </select>
-          </label>
-          <label className={styles.field}><span>处理说明</span>
-            <textarea value={handlingNote} required={handlingStatus === "resolved"}
-              onChange={/** 处理说明与对客正文分别保存。 */ (event: ChangeEvent<HTMLTextAreaElement>): void =>
-                setHandlingEdit({ base: handlingBase, status: handlingStatus, note: event.target.value })}
-              maxLength={4000} rows={3} disabled={disabled} placeholder="记录实际处理进展。" />
-          </label>
-          <div className={styles.actions}>
-            <button type="submit" className={styles.secondary}
-              disabled={disabled || (handlingStatus === task.handlingStatus && handlingNote === task.handlingNote)}>
-              <Save size={14} aria-hidden="true" />保存处理记录</button>
-          </div>
-        </form>
-      </details>
-      {!skip && !task.manuallyRepliedAt && <button type="button" className={styles.textButton}
-        disabled={disabled || !draft.trim() || (archived && snapshot !== task.draft)} onClick={markReplied}>登记已人工回复</button>}
-
     </div>
     {onReview && <footer className={styles.decisions}>
       {archived ? <>
-        {!task.manuallyRepliedAt && <button type="button" className={styles.secondary} disabled={disabled}
-          onClick={/** 保留当前稿件，撤销审核决定。 */ (): void => review("reopen")}>移回待处理</button>}
-        {!skip && <button type="button" className={styles.primary} disabled={!snapshot || copying || Boolean(pause)}
-          onClick={/** 按原记录复制。 */ (): void => { void copyDraft(); }}>复制回复</button>}
+        {!task.manuallyRepliedAt && <button type="button" className={styles.muted} disabled={disabled || copying}
+          onClick={/** 保留当前稿件，撤销审核决定。 */ (): void => review("reopen")}>
+          <Undo2 size={16} aria-hidden="true" />移回待处理
+        </button>}
+        {!skip && <button type="button" className={styles.primary} disabled={!snapshot || copying || navLocked || Boolean(pause)}
+          onClick={/** 按原记录复制。 */ (): void => { void copyDraft(); }}>
+          <Copy size={16} aria-hidden="true" />复制回复
+        </button>}
       </> : <>
-        <button type="button" className={styles.secondary} disabled={editingBlocked || Boolean(pause)}
+        <button type="button" className={styles.muted} disabled={disabled || copying}
           onClick={/** 无稿也允许逐条跳过。 */ (): void => review("skip")}>无需回复</button>
-        <button type="button" className={styles.primary} disabled={disabled || !hasDraft}
-          onClick={/** 核实后采用当前版本。 */ (): void => review("adopt")}>采用此条</button>
+        <button type="button" className={styles.primary} disabled={disabled || copying || !hasDraft}
+          onClick={/** 核实后采用当前版本。 */ (): void => review("adopt", true)}>
+          <Copy size={16} aria-hidden="true" />采用并复制
+        </button>
       </>}
     </footer>}
+    {overlay?.kind === "more" && <TaskDialog title="更多" onDismiss={closeOverlay}>
+      <div className={styles.extras}>
+        {onReview && !archived && hasDraft && <button type="button" disabled={disabled || copying}
+          onClick={/** 仅采用，不接触剪贴板。 */ (): void => review("adopt")}>
+          <Check size={18} aria-hidden="true" />只采用
+        </button>}
+        {canRecord && <button type="button" disabled={disabled}
+          onClick={/** 允许从空稿开始补记。 */ (): void => setOverlay({ kind: "actual", base: task, value: draft })}>
+          <CheckCheck size={18} aria-hidden="true" />我已回复
+        </button>}
+        {canMemo && <button type="button" disabled={disabled}
+          onClick={/** 对客文案与跟进内容各自独立。 */ (): void => setOverlay({ kind: "memo", base: task, value: draft })}>
+          <NotebookPen size={18} aria-hidden="true" />{task.handlingNote ? "查看备注" : "添加备注"}
+        </button>}
+        {hasSupplement && <button type="button"
+          onClick={/** 只读查看本条补充。 */ (): void => setOverlay({ kind: "log" })}>
+          <FileClock size={18} aria-hidden="true" />修改记录
+        </button>}
+      </div>
+    </TaskDialog>}
+    {overlay?.kind === "log" && <TaskDialog title="修改记录" onDismiss={closeOverlay}>
+      {task.facts.verifiedFacts && <p className={styles.quote}>{task.facts.verifiedFacts}</p>}
+      {task.facts.completedActions && <p className={styles.quote}>{task.facts.completedActions}</p>}
+      {history.map(/** 仅展示商家已有记录。 */ (message: B2Message): ReactElement => <div className={styles.quote} key={message.id}>
+        <time dateTime={message.createdAt}>{b2Time(message.createdAt)}</time><p>{message.content}</p>
+      </div>)}
+    </TaskDialog>}
+    {recordOpen && <RecordDialog kind={overlay.kind} task={overlay.base}
+      draft={overlay.base.decision?.draft ?? overlay.value} locked={Boolean(busy)} error={error}
+      onDismiss={closeOverlay} onSave={saveRecord} />}
+    {overlay?.kind === "manual" && <TaskDialog title="手动复制回复" onDismiss={closeOverlay}>
+      <p>浏览器未允许自动复制。请选中下方正文手动复制。</p>
+      <textarea aria-label="待复制的正文" readOnly rows={6} value={overlay.value}
+        onFocus={/** 选中整份正文供手动复制。 */ (event: FocusEvent<HTMLTextAreaElement>): void => event.currentTarget.select()} />
+    </TaskDialog>}
+    {overlay?.kind === "verify" && <TaskDialog title="请核对这条评价" onDismiss={closeOverlay}
+      confirmLabel={overlay.decision.choice === "skip" ? "确认无需回复" : overlay.decision.copy ? "采用并复制" : "确认采用"}
+      onConfirm={/** 使用首次点击时的完整快照。 */ (): void => { void decide(overlay.decision); }}>
+      <p>{overlay.tip}</p>
+      <p className={styles.quote}>{overlay.decision.choice === "skip" ? overlay.decision.base.review.text : overlay.decision.value}</p>
+    </TaskDialog>}
   </section>;
 }

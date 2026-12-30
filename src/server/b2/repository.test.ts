@@ -1086,3 +1086,51 @@ it("用作口吻样例的旧确认稿被替换后，读过它的运行不可继�
     expect(getB2Task("owner", running.id).draft).toBe("");
   },
 );
+
+it("商家可无稿补记实发正文，重试只回读，不能补成草稿或覆盖历史",
+  /** 校验当前双版本、零版本、空白、长度和实际样例来源。 */
+  (): void => {
+    const { store, task } = feedbackTask();
+    const { id, revision, draftVersion } = task;
+    const patch = { action: "mark_replied", revision, draftVersion };
+    for (const repliedDraft of [undefined, "  ", "字".repeat(4001)]) {
+      expect(/** 无稿必须有实发内容。 */ (): B2Task => patchB2Task("owner", id, { ...patch, repliedDraft })).toThrow();
+    }
+    const actual = { ...patch, repliedDraft: "今晚让您久等了，很抱歉。" };
+    for (const stale of [{ revision: revision + 1 }, { draftVersion: draftVersion + 1 }]) {
+      expect(/** 不接受其他窗口提供的过期版本。 */ (): B2Task => patchB2Task("owner", id, { ...actual, ...stale }))
+        .toThrow(expect.objectContaining({ status: 409 }));
+    }
+    const recorded = patchB2Task("owner", id, actual);
+    expect(recorded).toMatchObject({ draft: "", draftVersion: 0, repliedDraftVersion: null, repliedDraft: actual.repliedDraft });
+    expect(patchB2Task("owner", id, actual)).toEqual(recorded);
+    expect(/** 最新任务版本也不能重新登记。 */ (): B2Task =>
+      patchB2Task("owner", id, { ...actual, revision: recorded.revision, repliedDraft: "覆盖回复。" }),
+    ).toThrow(/已有实际回复/);
+    const next = getB2GenerationContext("owner", startDraft(anotherTask(store)));
+    expect(next.readExamples({ limit: 4 })).toEqual([{ source: "replied", text: actual.repliedDraft }]);
+    expect(getB2Task("owner", id).repliedDraftVersion).toBeNull();
+  },
+);
+
+it("实发内容与采用稿分开保存，后续编辑、备注和处理完成均保留当时的两份正文",
+  /** 处理完成只影响跟进，不恢复批量资格，也不改变回复决定。 */
+  (): void => {
+    const task = generated(feedbackTask().task);
+    const [adopted] = reviewB2Tasks("owner", decision([task], "adopt"));
+    const repliedDraft = "谢谢你告诉我们，当晚让您久等了。";
+    let current = patchB2Task("owner", task.id, {
+      action: "mark_replied", revision: adopted.revision, draftVersion: adopted.draftVersion, repliedDraft,
+    });
+    expect(current).toMatchObject({ draft: task.draft, decision: adopted.decision, repliedDraft, repliedDraftVersion: null });
+    for (const patch of [
+      { action: "save_draft", draft: "另外编辑的草稿。" },
+      { action: "set_handling", handlingStatus: "in_progress", handlingNote: "店长已接手。" },
+      { action: "set_handling", handlingStatus: "resolved", handlingNote: "已核对并解释原因。" },
+    ]) {
+      current = patchB2Task("owner", task.id, { ...patch, revision: current.revision });
+      expect(current).toMatchObject({ decision: adopted.decision, repliedDraft, repliedDraftVersion: null });
+      expect(b2CanBatch(current)).toBe(false);
+    }
+  },
+);

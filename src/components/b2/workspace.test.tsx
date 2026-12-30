@@ -52,6 +52,7 @@ afterEach((): void => {
   cleanup();
   Object.assign(HTMLDialogElement.prototype, { showModal, close });
   sessionStorage.clear();
+  Reflect.deleteProperty(navigator, "clipboard");
   vi.unstubAllGlobals();
 });
 
@@ -72,7 +73,8 @@ it("全选排除需核实反馈，刷新保留同版勾选，撤销使用审核�
   click("批量处理");
   expect(screen.getByLabelText("选择第 2 条反馈")).toBeDisabled();
   expect(screen.getByLabelText("选择第 2 条反馈")).toHaveAccessibleDescription("需核实款项");
-  fireEvent.click(screen.getByLabelText("全选本页可批量处理的反馈"));
+  expect(screen.getByLabelText("全选待起草")).toBeDisabled();
+  fireEvent.click(screen.getByLabelText("选择第 1 条反馈"));
   click("刷新评价列表");
   await waitFor(/** 同版手动刷新允许继续审核。 */ (): void => {
     expect(screen.getByRole("button", { name: "采用所选 (1)" })).toBeEnabled();
@@ -101,7 +103,10 @@ it("五星、无评分和已有稿件混选时只起草无稿项，完成后不�
     Response.json({ progress: { ...progress, queued: 0, ready: 2 } }));
   render(<B2Workspace shop={shop} shops={[shop]} />);
   fireEvent.click(await screen.findByRole("button", { name: "批量处理" }));
-  fireEvent.click(await screen.findByLabelText("全选本页可批量处理的反馈"));
+  fireEvent.click(await screen.findByLabelText("全选待起草"));
+  expect(screen.getByLabelText("选择第 3 条反馈")).not.toBeChecked();
+  expect(screen.queryByRole("button", { name: /采用所选/u })).toBeNull();
+  fireEvent.click(screen.getByLabelText("选择第 3 条反馈"));
   expect(screen.getByRole("button", { name: "采用所选 (1)" })).toBeEnabled();
   expect(screen.getByText("已选 3 条")).toBeVisible();
   expect(screen.getByRole("button", { name: "无需回复 (1)" })).toBeEnabled();
@@ -115,7 +120,7 @@ it("五星、无评分和已有稿件混选时只起草无稿项，完成后不�
   expect(screen.getByLabelText("选择第 2 条反馈")).not.toBeChecked();
   expect(screen.getByLabelText("选择第 3 条反馈")).toBeChecked();
   expect(screen.getByLabelText("选择第 4 条反馈")).toBeDisabled();
-  expect(screen.getByLabelText("全选本页可批量处理的反馈")).toBePartiallyChecked();
+  expect(screen.getByLabelText("全选待起草")).toBeDisabled();
 });
 
 it("已在起草、需单独重试的记录显示禁用原因，恢复的批次可取消，失败重试带原任务版本", async () => {
@@ -212,7 +217,8 @@ it("混选跳过只处理已审校稿，即使只有一条也按批量决定和�
     render(<B2Workspace shop={shop} shops={[shop]} />);
     fireEvent.click(await screen.findByRole("button", { name: "批量处理" }));
     expect(screen.getByText("可选 2 条")).toBeVisible();
-    fireEvent.click(screen.getByLabelText("全选本页可批量处理的反馈"));
+    fireEvent.click(screen.getByLabelText("全选待起草"));
+    fireEvent.click(screen.getByLabelText("选择第 3 条反馈"));
     expect(screen.getByText("已选 2 条")).toBeVisible();
     expect(screen.getByLabelText("选择第 2 条反馈")).toBeDisabled();
     expect(screen.getByRole("button", { name: "批量起草 (1)" })).toBeEnabled();
@@ -246,7 +252,8 @@ it("批量决定遇到并发改稿时刷新资格，重新审校后也不恢复�
       list([changed, other]), list([reviewed, other]));
     render(<B2Workspace shop={shop} shops={[shop]} />);
     fireEvent.click(await screen.findByRole("button", { name: "批量处理" }));
-    fireEvent.click(screen.getByLabelText("全选本页可批量处理的反馈"));
+    fireEvent.click(screen.getByLabelText("选择第 1 条反馈"));
+    fireEvent.click(screen.getByLabelText("选择第 2 条反馈"));
     click("采用所选 (2)");
     await screen.findByText(changed.draft);
     expect(screen.getByRole("alert")).toHaveTextContent("回复内容或状态已有更新");
@@ -271,7 +278,9 @@ it("需要单条审核时在详情编辑，提交手动保存的新版本", asyn
   fireEvent.click(await screen.findByRole("button", { name: /扫码后扣了两次款/u }));
   const drawer = within(await screen.findByRole("region", { name: "评价详情" }));
   fireEvent.change(drawer.getByLabelText("回复草稿"), { target: { value: changed.draft } });
-  click("采用此条");
+  click("更多");
+  click("只采用");
+  fireEvent.click(await screen.findByRole("button", { name: "确认采用" }));
   await screen.findByText("已采用 1 条，未发送。");
   expect(JSON.parse(String(api.mock.calls[2][1]?.body))).toMatchObject({ action: "save_draft", draft: changed.draft });
   expect(JSON.parse(String(api.mock.calls[3][1]?.body))).toMatchObject({
@@ -556,4 +565,77 @@ it("手机从列表点开、切换和返回，保留当前筛选", async (): Pro
   expect(screen.queryByLabelText("回复草稿")).toBeNull();
   expect(api.mock.calls[4][0]).toContain("scores=2");
   expect(panel.scrollTop).toBe(65);
+});
+
+/** 采用后优先选择原结果的下一条，即使服务端重排；撤销回原评，不影响剪贴板。 */
+it("采用并复制后切到原顺序下一条，撤销恢复原评价和位置", async (): Promise<void> => {
+  const previous = { ...base, id: "prev", review: { ...base.review, id: "visit0", text: "餐品很适合小朋友。" } };
+  const next = { ...base, id: "next", review: { ...base.review, id: "visit3", text: "出餐速度很快。" }, draft: "谢谢您的鼓励！" };
+  const adopted = { ...base, revision: 3, decision: { kind: "adopt", at: timestamp, draftVersion: 1, draft: base.draft } };
+  const restored = { ...base, revision: 4 };
+  const api = respond(list([previous, base, next]), Response.json({ task: base }),
+    Response.json({ task: { ...base, copiedAt: timestamp } }), Response.json({ tasks: [adopted] }),
+    list([previous, next]), Response.json({ tasks: [restored] }), list([previous, restored, next]));
+  const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
+  vi.stubGlobal("isSecureContext", true);
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  render(<B2Workspace shop={shop} shops={[shop]} />);
+  const row = await screen.findByRole("article", { name: "第 2 条反馈" });
+  const panel = row.parentElement!;
+  panel.scrollTop = 82;
+  fireEvent.click(within(row).getByRole("button"));
+  fireEvent.click(await screen.findByRole("button", { name: "采用并复制" }));
+  await waitFor(/** 服务器确认采用后前进。 */ (): void => {
+    expect(screen.getByLabelText("回复草稿")).toHaveValue(next.draft);
+  });
+  expect(writeText).toHaveBeenCalledWith(base.draft);
+  expect(JSON.parse(String(api.mock.calls[2][1]?.body))).toMatchObject({ action: "copied", draftVersion: 1 });
+  expect(JSON.parse(String(api.mock.calls[3][1]?.body))).toMatchObject({ action: "adopt", scope: "single" });
+  expect(screen.getByText("已采用并复制。")).toBeVisible();
+  panel.scrollTop = 1;
+  click("撤销");
+  await waitFor(/** 撤销使用原决定的版本且焦点回到原任务。 */ (): void => {
+    expect(screen.getByLabelText("回复草稿")).toHaveValue(base.draft);
+  });
+  expect(panel.scrollTop).toBe(82);
+  expect(JSON.parse(String(api.mock.calls[5][1]?.body))).toMatchObject({
+    action: "reopen", items: [{ id: base.id, revision: 3, draftVersion: 1 }],
+  });
+  expect(writeText).toHaveBeenCalledOnce();
+});
+
+/** 断网时只读核对，无法证明哪一窗口做出的同文决定，不能直接撤销。 */
+it("采用请求超时只回读一次，相同决定可继续，未收到直接回执时无撤销", async (): Promise<void> => {
+  const adopted = { ...base, revision: 3, decision: { kind: "adopt", at: timestamp, draftVersion: 1, draft: base.draft } };
+  const api = respond(list([base]), Response.json({ task: base }),
+    Response.json({ error: "请求超时" }, { status: 504 }), Response.json({ task: adopted }), list([]));
+  render(<B2Workspace shop={shop} shops={[shop]} />);
+  fireEvent.click(await screen.findByRole("button", { name: /等了很久/u }));
+  fireEvent.click(await screen.findByRole("button", { name: "更多" }));
+  click("只采用");
+  await screen.findByText("暂无待处理评价");
+  expect(screen.getByText("这条回复已采用。")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "撤销" })).toBeNull();
+  expect(api.mock.calls[2][0]).toBe("/api/b2/review");
+  expect(api.mock.calls[3][0]).toBe("/api/b2/tasks/first");
+  expect(api.mock.calls[3][1]?.method).toBeUndefined();
+  expect(api).toHaveBeenCalledTimes(5);
+});
+
+/** 无法确认时允许重新读取，商家决定是否再试。 */
+it("断网后回读不到相同决定时停留当前稿件，不自动重试", async (): Promise<void> => {
+  const api = respond(list([base]), Response.json({ task: base }), Response.json({ error: "超时" }, { status: 504 }),
+    Response.json({ task: base }), Response.json({ task: base }));
+  render(<B2Workspace shop={shop} shops={[shop]} />);
+  fireEvent.click(await screen.findByRole("button", { name: /等了很久/u }));
+  fireEvent.click(await screen.findByRole("button", { name: "更多" }));
+  click("只采用");
+  await screen.findByText(/暂时无法确认操作结果/u);
+  expect(api).toHaveBeenCalledTimes(4);
+  expect(screen.getByLabelText("回复草稿")).toHaveValue(base.draft);
+  expect(screen.queryByRole("button", { name: "撤销" })).toBeNull();
+  click("重新读取");
+  await waitFor(/** 只读重查成功解除锁定。 */ (): void => { expect(screen.queryByText(/暂时无法确认操作结果/u)).toBeNull(); });
+  expect(api.mock.calls[4][0]).toBe("/api/b2/tasks/first");
+  expect(api.mock.calls[4][1]?.method).toBeUndefined();
 });

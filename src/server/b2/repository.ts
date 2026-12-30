@@ -460,6 +460,13 @@ export function patchB2Task(owner: string, id: string, input: unknown): B2Task {
   return withB2Db(/** 取当前任务并核对原始版本。 */ (db: DatabaseSync): B2Task =>
     transaction(db, /** 实际回复、复制和处理进展各自独立。 */ (): B2Task => {
       const task = recoverExpired(db, owner, taskRow(db, owner, id));
+      if (patch.action === "mark_replied" && task.manuallyRepliedAt) {
+        // 回执丢失时允许同稿同内容回读。已登记的实发正文不可因重试或后来手改而改变。
+        if (patch.draftVersion === task.draftVersion && task.repliedDraft && task.repliedDraft === (patch.repliedDraft ?? task.draft)) {
+          return task;
+        }
+        throw new ShopError(409, "此评价已有实际回复，请刷新后核对。");
+      }
       // 复制只登记浏览器已完成的事件，按正文版本核对，不与生成启动争抢编辑版本。
       if (patch.action !== "copied" && patch.revision !== task.revision) throw new ShopError(409, "任务已有更新，请重新载入后再操作。");
       if (task.run && !["save_draft", "save_facts", "cancel_run", "copied"].includes(patch.action)) {
@@ -473,7 +480,7 @@ export function patchB2Task(owner: string, id: string, input: unknown): B2Task {
           task.reviewedDraft = null;
           task.replyNote = "";
           task.draftVersion++;
-          task.decision = null;
+          if (!task.manuallyRepliedAt) task.decision = null;
           revokeApproval(task);
           break;
         case "save_facts": {
@@ -481,27 +488,31 @@ export function patchB2Task(owner: string, id: string, input: unknown): B2Task {
           if (verifiedFacts !== task.facts.verifiedFacts || completedActions !== task.facts.completedActions) {
             stopRun(task);
             updateReviewState(task);
-            task.decision = null;
+            if (!task.manuallyRepliedAt) task.decision = null;
             revokeApproval(task);
           } else if (authorizedActions === task.facts.authorizedActions) return task;
           task.facts = { verifiedFacts, completedActions, authorizedActions };
           break;
         }
         case "copied":
-        case "mark_replied":
           if (!task.draft || patch.draftVersion !== task.draftVersion) {
             throw new ShopError(409, "回复版本已更新，请使用当前草稿再操作。");
           }
-          if (patch.action === "copied") {
-            task.copiedAt = new Date().toISOString();
-            task.copiedDraftVersion = task.draftVersion;
-          } else {
-            stopRun(task);
-            task.manuallyRepliedAt = new Date().toISOString();
-            task.repliedDraftVersion = task.draftVersion;
-            task.repliedDraft = task.draft;
-          }
+          task.copiedAt = new Date().toISOString();
+          task.copiedDraftVersion = task.draftVersion;
           break;
+        case "mark_replied": {
+          const actual = patch.repliedDraft ?? task.draft;
+          if (task.decision?.kind === "skip") throw new ShopError(409, "请先撤销无需回复，再登记实际回复。");
+          if (!actual || patch.draftVersion !== task.draftVersion) {
+            throw new ShopError(409, "回复版本已更新，请核对实际发出的内容。");
+          }
+          stopRun(task);
+          task.manuallyRepliedAt = new Date().toISOString();
+          task.repliedDraftVersion = actual === task.draft && task.draftVersion > 0 ? task.draftVersion : null;
+          task.repliedDraft = actual;
+          break;
+        }
         case "set_handling":
           if (patch.handlingStatus === "resolved" && !patch.handlingNote.trim()) {
             throw new ShopError(422, "请补充实际处理结果，再登记为已解决。");
@@ -594,7 +605,7 @@ export function finishB2Run(
       updateReviewState(task, result, fields);
       appendAssistantMessage(task, "message", result.message);
       stopRun(task);
-      task.decision = null;
+      if (!task.manuallyRepliedAt) task.decision = null;
       revokeApproval(task);
       touch(task);
       saveTask(db, owner, task, true);

@@ -1,7 +1,7 @@
 /** B2 交互回归：首次可用、即时复制、串行自动保存，以及任务切换与停止后的内容保护。 */
 import { StrictMode, useState } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { B2Task } from "@/domain/b2/schema";
 import { TaskEditor } from "./task-editor";
 
@@ -34,6 +34,21 @@ function clipboard() {
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
   return writeText;
 }
+const { showModal, close } = HTMLDialogElement.prototype;
+beforeAll(/** 单元测试环境不挂载浏览器顶层，模拟原生模态框开关。 */ (): void => {
+  HTMLDialogElement.prototype.showModal = /** 标记当前弹窗可见。 */ function (): void { this.open = true; };
+  HTMLDialogElement.prototype.close = /** 恢复触发位置。 */ function (): void { this.open = false; };
+});
+afterAll(/** 归还浏览器实现。 */ (): void => {
+  Object.assign(HTMLDialogElement.prototype, { showModal, close });
+});
+
+/** 从详情进入低频操作，不依赖按钮的屏幕位置。 */
+function openExtras(name: string): void {
+  fireEvent.click(screen.getByRole("button", { name: "更多" }));
+  fireEvent.click(screen.getByRole("button", { name }));
+}
+
 afterEach(() => {
   vi.useRealTimers(); vi.unstubAllGlobals(); Reflect.deleteProperty(navigator, "clipboard");
 });
@@ -143,7 +158,9 @@ describe("评价回复的直接生成与本地编辑", () => {
       expect(screen.getByLabelText("你的编辑")).toHaveValue(local);
       expect(screen.getByLabelText("服务器新版")).toHaveTextContent(server.draft);
       expect(screen.getByRole("button", { name: "换个说法" })).toBeDisabled();
-      expect(screen.getByRole("button", { name: "登记已人工回复" })).toBeDisabled();
+      fireEvent.click(screen.getByRole("button", { name: "更多" }));
+      expect(screen.getByRole("button", { name: "我已回复" })).toBeDisabled();
+      fireEvent.click(screen.getByRole("button", { name: "关闭" }));
       await act(/** 等待旧的防抖窗口结束。 */ async (): Promise<void> => { await vi.advanceTimersByTimeAsync(1000); });
       view.unmount();
       render(<StatefulEditor initial={server} />);
@@ -408,7 +425,8 @@ describe("评价回复的直接生成与本地编辑", () => {
       render(<StatefulEditor initial={initial} />);
       fireEvent.click(screen.getByRole("button", { name: "仅复制回复" }));
       await waitFor(/** 确认复制登记正在等待响应。 */ (): void => { expect(transport).toHaveBeenCalledOnce(); });
-      fireEvent.click(screen.getByRole("button", { name: "登记已人工回复" }));
+      openExtras("我已回复");
+      fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "保存" }));
       await act(/** 同文复制可成功，不同正文则需要回读。 */ async (): Promise<void> => {
         pending.resolve(same ? Response.json({ task: changed }) : Response.json({ error: "版本冲突" }, { status: 409 }));
       });
@@ -525,4 +543,209 @@ describe("评价回复的直接生成与本地编辑", () => {
     fireEvent.click(screen.getByRole("button", { name: "仅复制回复" }));
     await waitFor(() => expect(copied).toHaveBeenCalledWith(initial.draft));
   });
+});
+
+/** 当前条目等待列表的决定回执；用独立替身区分复制和审核两个事件。 */
+function reviewHandler() {
+  return vi.fn<(action: string, current: B2Task, copied?: boolean, unsynced?: boolean) => Promise<void>>().mockResolvedValue(undefined);
+}
+
+/** 只查找当前模态框的按钮，避免误点背景上的同名操作。 */
+function dialogButton(name: string): HTMLElement {
+  return within(screen.getByRole("dialog")).getByRole("button", { name });
+}
+
+describe("单条决定与更多操作", /** 组件负责确定输入版本，列表负责提交决定和保留撤销凭据。 */ (): void => {
+  it.each([false, true])("采用并复制只提交已保存的手稿，自动保存在途为 %s",
+    /** 先写本机，确认保存成功后登记同一版本的复制并传回列表。 */ async (inFlight: boolean): Promise<void> => {
+      vi.useFakeTimers();
+      const original = fixture(), saved = fixture({ revision: 2, draftVersion: 2, draft: "不好意思，这次上菜慢了。" });
+      const saving = deferred<Response>(), review = reviewHandler(), copied = clipboard();
+      const fetchMock = vi.fn<typeof fetch>().mockReturnValueOnce(saving.promise).mockResolvedValueOnce(Response.json({ task: saved }));
+      vi.stubGlobal("fetch", fetchMock);
+      render(<TaskEditor task={original} onTask={vi.fn()} onReview={review} />);
+      expect(screen.queryByText("处理进展")).toBeNull();
+      expect(screen.queryByText("我已回复")).toBeNull();
+      fireEvent.change(screen.getByLabelText("回复草稿"), { target: { value: saved.draft } });
+      if (inFlight) await act(/** 触发自动保存但暂不返回。 */ async (): Promise<void> => { await vi.advanceTimersByTimeAsync(650); });
+      const button = screen.getByRole("button", { name: "采用并复制" });
+      fireEvent.click(button);
+      fireEvent.click(button);
+      expect(copied).toHaveBeenCalledExactlyOnceWith(saved.draft);
+      expect(review).not.toHaveBeenCalled();
+      await act(/** 等待手稿保存和复制登记。 */ async (): Promise<void> => { saving.resolve(Response.json({ task: saved })); });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ action: "save_draft", revision: 1, draft: saved.draft });
+      expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({ action: "copied", revision: 2, draftVersion: 2 });
+      expect(review).toHaveBeenCalledExactlyOnceWith("adopt", saved, true, false);
+    });
+
+  it("复制被拒只显示手动选区，不保存决定、不切换评价",
+    /** 用户拒绝权限后继续保留正文。 */ async (): Promise<void> => {
+      const initial = fixture(), copied = clipboard(), review = reviewHandler(), transport = vi.fn<typeof fetch>();
+      copied.mockRejectedValueOnce(new Error("权限不足"));
+      vi.stubGlobal("fetch", transport);
+      render(<TaskEditor task={initial} onTask={vi.fn()} onReview={review} />);
+      fireEvent.click(screen.getByRole("button", { name: "采用并复制" }));
+      expect(await screen.findByLabelText("待复制的正文")).toHaveValue(initial.draft);
+      fireEvent.click(dialogButton("关闭"));
+      expect(screen.getByLabelText("回复草稿")).toHaveValue(initial.draft);
+      expect(transport).not.toHaveBeenCalled();
+      expect(review).not.toHaveBeenCalled();
+    });
+
+  it("核实后只复制对客正文，商家备注和说明不混入剪贴板",
+    /** 关闭核实弹窗不产生动作，最后一次确认才使用复制手势。 */ async (): Promise<void> => {
+      const initial = fixture({ review: { ...fixture().review, text: "我的订单多扣了一笔钱。", score: 5 },
+        handlingNote: "请值班员核对", handlingStatus: "in_progress", replyNote: "需要先查账" });
+      const copied = clipboard(), review = reviewHandler();
+      vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ task: initial })));
+      render(<TaskEditor task={initial} onTask={vi.fn()} onReview={review} />);
+      fireEvent.click(screen.getByRole("button", { name: "无需回复" }));
+      expect(screen.getByRole("dialog")).toHaveTextContent(initial.review.text);
+      fireEvent.click(dialogButton("取消"));
+      fireEvent.click(screen.getByRole("button", { name: "采用并复制" }));
+      expect(copied).not.toHaveBeenCalled();
+      expect(review).not.toHaveBeenCalled();
+      expect(screen.getByRole("dialog")).toHaveTextContent(initial.draft);
+      fireEvent.click(dialogButton("采用并复制"));
+      expect(copied).toHaveBeenCalledExactlyOnceWith(initial.draft);
+      await waitFor(/** 只提交最终确认的一份。 */ (): void => expect(review).toHaveBeenCalledOnce());
+    });
+
+  it("复制授权等待期间另一窗口保存同文，不能冒充本次手改回执",
+    /** 即使内容完全相同，未确认的外部版本也必须由商家重新按下采用。 */ async (): Promise<void> => {
+      const initial = fixture(), other = fixture({ draft: "这次让您久等了。", draftVersion: 2, revision: 2 });
+      const copied = clipboard(), permission = deferred<void>(), review = reviewHandler(), transport = vi.fn<typeof fetch>();
+      copied.mockReturnValueOnce(permission.promise);
+      vi.stubGlobal("fetch", transport);
+      const view = render(<TaskEditor task={initial} onTask={vi.fn()} onReview={review} />);
+      fireEvent.change(screen.getByLabelText("回复草稿"), { target: { value: other.draft } });
+      fireEvent.click(screen.getByRole("button", { name: "采用并复制" }));
+      view.rerender(<TaskEditor task={other} onTask={vi.fn()} onReview={review} />);
+      await act(/** 联动到达的同文内容不代表本机发起了保存。 */ async (): Promise<void> => { permission.resolve(); });
+      expect(screen.getByText("已复制，稿件有更新，请核对后采用")).toBeVisible();
+      expect(transport).not.toHaveBeenCalled();
+      expect(review).not.toHaveBeenCalled();
+    });
+
+  it.each(["save", "copied"] as const)("已复制后 %s 冲突保留两份正文并停止采用",
+    /** 冲突时不能把刚写进剪贴板的旧稿自动覆盖到另一窗口的新稿上。 */
+    async (phase: "save" | "copied"): Promise<void> => {
+      const base = fixture(), local = fixture({ draft: "我刚才核对了上菜时间。", draftVersion: 2, revision: 2 });
+      const other = fixture({ draft: "另一标签页的后续手稿。", draftVersion: 3, revision: 3 });
+      const copied = clipboard(), review = reviewHandler(), transport = vi.fn<typeof fetch>();
+      if (phase === "copied") transport.mockResolvedValueOnce(Response.json({ task: local }));
+      transport.mockResolvedValueOnce(Response.json({ error: "版本变化", task: other }, { status: 409 }));
+      vi.stubGlobal("fetch", transport);
+      render(<TaskEditor task={base} onTask={vi.fn()} onReview={review} />);
+      fireEvent.change(screen.getByLabelText("回复草稿"), { target: { value: local.draft } });
+      fireEvent.click(screen.getByRole("button", { name: "采用并复制" }));
+      expect(await screen.findByText("已复制，稿件有更新，请核对后采用")).toBeVisible();
+      expect(screen.getByLabelText("你的编辑")).toHaveValue(local.draft);
+      expect(screen.getByLabelText("服务器新版")).toHaveTextContent(other.draft);
+      expect(copied).toHaveBeenCalledExactlyOnceWith(local.draft);
+      expect(transport).toHaveBeenCalledTimes(phase === "save" ? 1 : 2);
+      expect(review).not.toHaveBeenCalled();
+    });
+
+  it("登记失败不重写剪贴板，采用超时只复查同一条记录",
+    /** 已经发出的决定只能查询结果，不能靠重新发送来推断。 */ async (): Promise<void> => {
+      const base = fixture(), review = reviewHandler(), copied = clipboard();
+      const adopted = fixture({ revision: 2, decision: { kind: "adopt", draftVersion: 1, draft: base.draft, at: base.updatedAt } });
+      review.mockRejectedValueOnce(new Error("连接超时"));
+      const transport = vi.fn<typeof fetch>().mockRejectedValueOnce(new Error("登记失败"))
+        .mockResolvedValueOnce(Response.json({ task: adopted }));
+      vi.stubGlobal("fetch", transport);
+      render(<TaskEditor task={base} onTask={vi.fn()} onReview={review} />);
+      fireEvent.click(screen.getByRole("button", { name: "采用并复制" }));
+      fireEvent.click(await screen.findByRole("button", { name: "重新读取" }));
+      expect(await screen.findByText("已采用")).toBeVisible();
+      expect(copied).toHaveBeenCalledExactlyOnceWith(base.draft);
+      expect(review).toHaveBeenCalledExactlyOnceWith("adopt", base, true, true);
+      expect(transport).toHaveBeenCalledTimes(2);
+      expect(transport.mock.calls[1][1]?.method).toBeUndefined();
+    });
+
+  it("只采用和无需回复不碰剪贴板，普通稿无需二次确认",
+    /** 详情将选择传给列表，未确认移动前不自行替换任务。 */ async (): Promise<void> => {
+      const initial = fixture(), copied = clipboard(), review = reviewHandler();
+      render(<TaskEditor task={initial} onTask={vi.fn()} onReview={review} />);
+      openExtras("只采用");
+      await waitFor(/** 明确只采用。 */ (): void => expect(review).toHaveBeenCalledExactlyOnceWith("adopt", initial, false, false));
+      fireEvent.click(screen.getByRole("button", { name: "无需回复" }));
+      await waitFor(/** 跳过也不触发复制。 */ (): void => expect(review).toHaveBeenLastCalledWith("skip", initial, false, false));
+      expect(copied).not.toHaveBeenCalled();
+    });
+});
+
+describe("实发与跟进记录", /** 独立事件只写对应字段。 */ (): void => {
+  it.each([false, true])("补记实发保存商家输入的独立快照，已有采用为 %s",
+    /** 无稿也可补记，历史稿件默认带入当时采用的正文。 */ async (adopted: boolean): Promise<void> => {
+      const initial = adopted ? fixture({ decision: { kind: "adopt", draft: fixture().draft,
+        draftVersion: 1, at: fixture().updatedAt } }) : fixture({ draft: "", draftVersion: 0 });
+      const replied = "您好，我们重新调整了出餐顺序。", copied = clipboard();
+      const transport = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ task: { ...initial,
+        revision: 2, repliedDraft: replied, manuallyRepliedAt: initial.updatedAt } }));
+      vi.stubGlobal("fetch", transport);
+      render(<StatefulEditor initial={initial} />);
+      openExtras("我已回复");
+      const field = screen.getByLabelText("发出的回复");
+      expect(field).toHaveValue(initial.draft);
+      if (!adopted) {
+        fireEvent.click(dialogButton("保存"));
+        expect(screen.getByRole("alert")).toHaveTextContent("请填入已发出的回复");
+        expect(transport).not.toHaveBeenCalled();
+      }
+      fireEvent.change(field, { target: { value: replied } });
+      fireEvent.click(dialogButton("保存"));
+      expect(await screen.findByText("已回复")).toBeVisible();
+      expect(screen.getByText(replied)).toBeVisible();
+      if (adopted) {
+        fireEvent.click(screen.getByText("查看最初采用的稿件"));
+        expect(screen.getByText(initial.draft)).toBeVisible();
+      }
+      expect(screen.queryByText("移回待处理")).toBeNull();
+      expect(transport).toHaveBeenCalledOnce();
+      expect(JSON.parse(String(transport.mock.calls[0][1]?.body))).toEqual({
+        action: "mark_replied", draftVersion: initial.draftVersion, revision: 1, repliedDraft: replied,
+      });
+      expect(copied).not.toHaveBeenCalled();
+    });
+
+  it("投诉备注自动跟进，写明结果后才能结束，也可重新打开",
+    /** 备注、结束、重新开启均不登记实发或改写草稿。 */ async (): Promise<void> => {
+      let task = fixture({ review: { ...fixture().review, text: "服务很好，但这次被扣了两笔款。" } });
+      const note = "已对照订单，确认一笔实际扣款。";
+      const statuses: string[] = [];
+      vi.stubGlobal("fetch", vi.fn<typeof fetch>(/** 仅回传备注相关的变更。 */
+        async (_url: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+          const { action, handlingStatus, handlingNote, revision } = JSON.parse(String(init?.body));
+          expect(action).toBe("set_handling");
+          expect(handlingNote).toBe(note);
+          expect(revision).toBe(task.revision);
+          statuses.push(handlingStatus);
+          task = { ...task, handlingStatus, handlingNote, revision: task.revision + 1 };
+          return Response.json({ task });
+        }));
+      render(<StatefulEditor initial={task} />);
+      openExtras("添加备注");
+      fireEvent.click(screen.getByLabelText("这件事已处理好"));
+      fireEvent.click(dialogButton("保存"));
+      expect(screen.getByRole("alert")).toHaveTextContent("请简单写下处理结果");
+      expect(statuses).toEqual([]);
+      fireEvent.click(screen.getByLabelText("这件事已处理好"));
+      fireEvent.change(screen.getByRole("textbox", { name: "跟进备注" }), { target: { value: note } });
+      fireEvent.click(dialogButton("保存"));
+      expect(await screen.findByText("备注")).toBeVisible();
+      for (const heading of ["已处理", "备注"]) {
+        openExtras("查看备注");
+        fireEvent.click(screen.getByLabelText("这件事已处理好"));
+        fireEvent.click(dialogButton("保存"));
+        expect(await screen.findByText(heading)).toBeVisible();
+      }
+      expect(statuses).toEqual(["in_progress", "resolved", "in_progress"]);
+      expect(task.manuallyRepliedAt).toBeNull();
+      expect(screen.getByLabelText("回复草稿")).toHaveValue(fixture().draft);
+    });
 });

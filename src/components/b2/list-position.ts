@@ -26,6 +26,11 @@ export function useWideWorkspace(): boolean {
 export function useListPosition(data?: B2Workspace) {
   const list = useRef<HTMLDivElement>(null);
   const anchors = useRef<Anchor[]>([]);
+  const restore = useRef<number | undefined>(undefined);
+  const scrollTop = useCallback(/** 撤销时恢复决定前的位置。 */ (): number => list.current?.scrollTop ?? 0, []);
+  const restoreOnRefresh = useCallback(/** 先等原评价回到列表，避免滚动位置被短列表截断。 */ (top: number): void => {
+    restore.current = top;
+  }, []);
   const capture = useCallback(/** 仅记录滚动区域中的可见项。 */ (): void => {
     anchors.current = [];
     const panel = list.current;
@@ -39,6 +44,12 @@ export function useListPosition(data?: B2Workspace) {
   }, []);
   useLayoutEffect(/** 更新后只滚动列表，不影响广场的顶部和导航。 */ (): void => {
     const panel = list.current;
+    if (panel && restore.current !== undefined) {
+      panel.scrollTop = restore.current;
+      restore.current = undefined;
+      anchors.current = [];
+      return;
+    }
     if (!anchors.current.length || !panel) return;
     const rows = Array.from(panel.querySelectorAll<HTMLElement>("[data-feedback-id]"));
     for (const anchor of anchors.current) {
@@ -51,9 +62,10 @@ export function useListPosition(data?: B2Workspace) {
   }, [data]);
   const reset = useCallback(/** 新范围始终从第一条开始。 */ (): void => {
     anchors.current = [];
+    restore.current = undefined;
     if (list.current) list.current.scrollTop = 0;
   }, []);
-  return { list, capture, reset };
+  return { list, capture, reset, scrollTop, restoreOnRefresh };
 }
 
 /** 后台轮询只更新当前页的内容。相同记录集不打乱阅读顺序，主动刷新恢复最新排序。 */

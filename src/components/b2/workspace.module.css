@@ -42,7 +42,8 @@
 .preview header span { margin-left: auto; color: var(--muted); font-size: 13px; margin-right: 6px; }
 .preview header button { padding: 0; width: 32px; min-height: 32px; }
 .preview > div { padding: 24px 28px; }
-.preview small { color: var(--muted); font-size: 13px; }
+.origin { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; color: var(--muted); font-size: 13px; }
+.preview .reminder { padding: 10px 12px; margin-bottom: 20px; color: #87500f; border-radius: 8px; background: #fff6e4; font-size: 13px; }
 .preview blockquote { margin: 12px 0 24px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 15px; line-height: 1.75; }
 .tabs .refresh:hover { color: var(--accent-deep); }
 .toolbar { background: #f6f8fc; padding: .55rem 1.1rem .55rem .55rem; flex-wrap: wrap; }

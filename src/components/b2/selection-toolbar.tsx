@@ -6,6 +6,7 @@ import styles from "./workspace.module.css";
 interface SelectionProps {
   disabled: boolean;
   eligible: number;
+  draftable: number;
   drafts: number;
   ready: number;
   retry: boolean;
@@ -14,18 +15,18 @@ interface SelectionProps {
 }
 
 /** 按实际可提交的条数展示动作，无适用稿件时隐藏对应按钮。 */
-export function SelectionToolbar({ disabled, eligible, drafts, ready, retry, onToggle, onAction }: SelectionProps): ReactElement {
+export function SelectionToolbar({ disabled, eligible, draftable, drafts, ready, retry, onToggle, onAction }: SelectionProps): ReactElement {
   const checked = drafts + ready;
   const all = useRef<HTMLInputElement>(null);
   useEffect(/** 按当前页的选择同步原生复选框的半选状态。 */ (): void => {
-    if (all.current) all.current.indeterminate = checked > 0 && checked < eligible;
-  }, [checked, eligible]);
+    if (all.current) all.current.indeterminate = drafts > 0 && drafts < draftable;
+  }, [drafts, draftable]);
   return <div className={styles.toolbar}>
     <div className={styles.selection}>
       <label className={styles.selectAll}><span className={styles.square}>
-        <input ref={all} type="checkbox" aria-label="全选本页可批量处理的反馈" disabled={disabled || !eligible}
-          checked={checked > 0 && checked === eligible} onChange={onToggle} />
-      </span>全选本页</label>
+        <input ref={all} type="checkbox" aria-label="全选待起草" disabled={disabled || !draftable}
+          checked={drafts > 0 && drafts === draftable} onChange={onToggle} />
+      </span>全选待起草</label>
       <span className={styles.count} aria-live="polite">{checked ? `已选 ${checked} 条` : `可选 ${eligible} 条`}</span>
     </div>
     {checked > 0 && <div className={styles.batchButtons}>
