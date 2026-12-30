@@ -12,7 +12,7 @@ from open_storyline.storage.agent_memory import ArtifactMeta, ArtifactStore
 from run import save_json
 
 Data = dict[str, Any]
-# 固定版 FireRed 中后一个节点均依赖前一个。时间线、渲染、报价和计算文件另有交付及授权流程。
+# 固定版 FireRed 中后一个节点均依赖前一个。可选工作稿独立于节点前缀，手工剪辑可只依赖 load_media。
 STEPS = ("load_media", "split_shots", "understand_clips", "filter_clips", "group_clips", "generate_script")
 MAX_BYTES = 4 * 1024 * 1024
 INVALID = (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError)
@@ -132,11 +132,13 @@ class ProgressStore(ArtifactStore):
         super().__init__(folder, session)
         self.restored: tuple[str, ...] = ()
         self.replan_after = 0.0
+        self.restored_draft = False
+        self._draft: Data | None = None
         self._stale: set[str] = set()
         self._steps: Data = {}
         self._checkpoint: Path | None = None
 
-    def enable_progress(self, job: Data, aliases: dict[str, str]) -> None:
+    def enable_progress(self, job: Data, aliases: dict[str, str]) -> Data | None:
         """核对只读回执后按依赖顺序写入新工作区，不沿用旧的元数据、绝对路径或工具摘要。"""
         key = job.get("checkpointKey")
         if (not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key) or not aliases or not job.get("outputDir")
@@ -167,14 +169,16 @@ class ProgressStore(ArtifactStore):
                                                        "summary": "已恢复", "tool_excute_result": payload})
         self._steps = steps
         self.restored = tuple(steps)
-        self._persist()
+        # 工作稿还要在 StudioStore 里核对图层、配乐和当前原片，不直接交给原生存储。
+        return data.get("draft")
 
     def dependencies(self, name: str) -> tuple[Data | None, ...]:
         """原生工具可能并发运行。传回启动时的上游结果，供提交之前核对是否已被替换。"""
         if not self._checkpoint:
             return ()
-        if name == "plan_timeline_pro":
-            return tuple(self._steps.values())
+        if name in ("plan_timeline_pro", "revise_timeline", "render_video"):
+            # 并发重选即使得到相同描述，已作废的旧时间线也不能由迟到的编辑或渲染重新提交。
+            return ({"replan_after": self.replan_after}, *self._steps.values())
         if name in STEPS:
             return tuple(self._steps.get(key) for key in STEPS[:STEPS.index(name)])
         return ()
@@ -191,10 +195,18 @@ class ProgressStore(ArtifactStore):
         meta = super().save_result(session_id, node_id, data, search_media_dir)
         if self._checkpoint and node_id in STEPS:
             payload = data["tool_excute_result"]
-            if node_id == "load_media" and self._steps.get(node_id) == payload:
-                return meta
-            if "group_clips" in self._steps:
+            if node_id == "load_media" and node_id in self._steps:
+                # 新加载可能多带 orig_path 等临时字段。只比较实际保存的素材和媒体属性。
+                try:
+                    before = media_nodes({node_id: self._steps[node_id]}, self._inputs, False)
+                    if before == media_nodes({node_id: payload}, self._inputs, False):
+                        return meta
+                except INVALID:
+                    pass
+            if self._draft or "group_clips" in self._steps:
                 self.replan_after = meta.created_at
+            self._draft = None
+            self.restored_draft = False
             self._stale.discard(node_id)
             for child in STEPS[STEPS.index(node_id) + 1:]:
                 self._stale.add(child)
@@ -211,6 +223,11 @@ class ProgressStore(ArtifactStore):
             try:
                 nodes = project({k: self._steps[k] for k in STEPS[:n]}, self._inputs, restore=False)
                 record = {"checkpointKey": self._scope, "nodes": nodes}
+                if self._draft:
+                    complete = {**record, "draft": self._draft}
+                    if len(json.dumps(complete, ensure_ascii=False, allow_nan=False).encode()) <= MAX_BYTES:
+                        save_json(self._checkpoint, complete)
+                        return
                 if len(json.dumps(record, ensure_ascii=False, allow_nan=False).encode()) <= MAX_BYTES:
                     save_json(self._checkpoint, record)
                     return

@@ -28,9 +28,6 @@ from open_storyline.mcp.hooks.node_interceptors import ToolInterceptor
 from langgraph.errors import GraphRecursionError
 from turn_outcome import VIDEO_TOOLS, TurnEvents, InvalidEdit, MissingTimeline, failed_tool, parameter_error, diagnostic
 from open_storyline.mcp.server import create_server
-from open_storyline.nodes.core_nodes.filter_clips import FilterClipsNode
-from open_storyline.nodes.core_nodes.generate_script import GenerateScriptNode
-from open_storyline.nodes.core_nodes.group_clips import GroupClipsNode
 from open_storyline.nodes.core_nodes.load_media import LoadMediaNode
 from open_storyline.nodes.core_nodes.plan_timeline_pro import PlanTimelineProNode
 from open_storyline.nodes.core_nodes.render_video import RenderVideoNode
@@ -38,6 +35,8 @@ from open_storyline.nodes.core_nodes.understand_clips import UnderstandClipsNode
 from open_storyline.nodes.node_state import NodeState
 from open_storyline.storage.agent_memory import ArtifactStore
 from open_storyline.utils.register import NODE_REGISTRY
+from checkpoint import STEPS
+from direction import StudioFilter, StudioGroup, StudioScript, clip_table
 from computation import COMPUTE, compute, register_compute
 from effects import EffectsPipeline, edit_effects
 from generation import MediaRequest, ProposalNode, available_generation, media_capability, proposal_for, quote
@@ -79,14 +78,6 @@ class StudioMedia(LoadMediaNode):
                 f'时长 {meta.get("duration", 0)} ms，含原声 {bool(meta.get("has_audio"))}'
             )
         return result
-
-
-@NODE_REGISTRY.register()
-class StudioScript(GenerateScriptNode):
-    """保留上游脚本生成，移除指向未安装仿写技能和直接配音节点的指引。"""
-
-    meta = replace(GenerateScriptNode.meta, next_available_node=["plan_timeline_pro"],
-                   description="结合素材分组生成脚本或字幕文案。只要文字时可直接回复，无需编排或导出。")
 
 
 @NODE_REGISTRY.register()
@@ -202,10 +193,10 @@ class StudioRender(RenderVideoNode):
 
 
 # 明确列出允许模型使用的本地能力，禁止动态扫描第三方包和通用历史文件访问。
-NODES = (StudioMedia, StudioShots, UnderstandClipsNode, FilterClipsNode,
-         GroupClipsNode, StudioScript, StudioPlan, RevisionNode, StudioRender, ProposalNode)
+NODES = (StudioMedia, StudioShots, UnderstandClipsNode, StudioFilter,
+         StudioGroup, StudioScript, StudioPlan, RevisionNode, StudioRender, ProposalNode)
 # 选镜与脚本变化使先前的导出失效，但这些步骤可以单独完成文字任务。
-INVALIDATES_RENDER = VIDEO_TOOLS | {node.meta.name for node in (FilterClipsNode, GroupClipsNode, StudioScript)}
+INVALIDATES_RENDER = VIDEO_TOOLS | {node.meta.name for node in (StudioFilter, StudioGroup, StudioScript)}
 
 
 async def server_for(cfg: Settings, job: Data | None = None, sources: Sources | None = None,
@@ -234,7 +225,7 @@ async def server_for(cfg: Settings, job: Data | None = None, sources: Sources | 
     if job and job.get("preview"):
         files["preview.mp4"] = Path(job["preview"]["path"])
     for name, data in (job or {}).get("documents", {}).items():
-        if name not in {"timeline.json", "versions.json", "transcript.json", "draft.json"}:
+        if name not in {"timeline.json", "versions.json", "transcript.json", "draft.json", "analysis.json"}:
             raise ValueError("未知的工作资料")
         path = Path(cfg.project.media_dir).parent / name
         with path.open("x", encoding="utf-8") as output:
@@ -411,12 +402,12 @@ async def execute_tool(request: MCPToolCallRequest, handler: Any) -> Any:
         args.update(basis=store.current_tracks(), historyShots=store.shots, layerInfo=store.layer_info)
     if node is StudioRender:
         plan = store.current_tracks()
+        if store.upstream_time() > store.plan_time():
+            raise MissingTimeline("文案或选镜已改变，但时间线尚未更新。请重建时间线后渲染。")
         if not plan:
             raise MissingTimeline("请先调用 plan_timeline_pro 或 revise_timeline 安排本次镜头，再渲染。")
         if not store.includes_approved(plan):
             raise ValueError("本轮获批素材还没有入片，请先通过 revise_timeline 将其放进对应轨道")
-        if store.upstream_time() > store.plan_time():
-            raise MissingTimeline("文案或选镜已改变，但时间线尚未更新。请重建时间线后渲染。")
         prior_render = store.get_latest_meta(session_id=SESSION, node_id=request.name)
         previous = store.snapshot.get("style")
         if previous:
@@ -438,11 +429,17 @@ async def execute_tool(request: MCPToolCallRequest, handler: Any) -> Any:
 
     after = partial(ToolInterceptor.save_media_content_after, handler=checked)
     response = await ToolInterceptor.inject_media_content_before(request.override(args=args), after)
+    root = Path(request.runtime.context.media_dir).parent
+    if request.name in STEPS and (root / "analysis.json").exists():
+        # 原生节点重选、重写后同步刷新两份索引，避免将旧稿或已失效的脚本留给后续计算。
+        save_json(root / "analysis.json", analysis_for(store))
+        save_json(root / "draft.json", store.draft())
     if edit and store.plan_time() > before:
         store.revision += 1
+        store.save_draft()
         draft = store.draft()
         # 原子发布新索引，预览成片的 timeline.json 始终指向原版本。
-        save_json(Path(request.runtime.context.media_dir).parent / "draft.json", draft)
+        save_json(root / "draft.json", draft)
         if attempt == store.edit_attempt:
             store.pending_render = request.runtime.tool_call_id
         return ToolMessage(content="时间线已更新，尚未导出。" + draft_summary(draft),
@@ -464,6 +461,36 @@ def source_reference(reference: Data, store: StudioStore) -> Data:
     return part
 
 
+def analysis_for(store: StudioStore) -> Data:
+    """展示当前仍有效的素材事实和创作选择。仅映射授权别名，隐去本机路径和上游回执。"""
+    media = {row["media_id"]: Path(row["path"]).name for row in latest(store, "load_media").get("media", [])}
+    analysis = latest(store, "understand_clips")
+    clips = clip_table(latest(store, "split_shots"), analysis.get("clip_captions", []))
+    selection = latest(store, "filter_clips").get("selected")
+    selected = set(selection or [])
+    return {
+        "media": media, "clips": clips, "selected": selection,
+        "selectedVideoMs": sum(row.get("durationMs", 0) for row in clips if row["clip_id"] in selected),
+        "groups": latest(store, "group_clips").get("groups", []),
+        "script": latest(store, "generate_script").get("group_scripts", []),
+    }
+
+
+def restored_selection(job: Data, store: StudioStore) -> Data | None:
+    """为恢复轮展示选镜和未选区间的对照，长描述、分组、文案按需从授权资料读取。"""
+    if not store.restored:
+        return None
+    index = job.get("documents", {}).get("analysis.json") or analysis_for(store)
+    return {
+        "素材": index["media"], "已选镜头": (index["selected"] or [])[:40],
+        "选中原视频共毫秒": index["selectedVideoMs"], "原片镜头数": len(index["clips"]),
+        "原片片段（前16段，完整内容见 analysis.json）": [
+            {**row, "caption": row["caption"][:90]} for row in index["clips"][:16]
+        ],
+        "未交付工作稿": draft_summary(store.draft()) if store.restored_draft else None,
+    }
+
+
 def documents_for(job: Data, store: StudioStore) -> Data:
     """复用授权版本的镜头索引、字幕和本轮附上的转写。工作快照、任务与本机路径均不进入计算沙箱。"""
     files: Data = {}
@@ -479,6 +506,7 @@ def documents_for(job: Data, store: StudioStore) -> Data:
         files["transcript.json"] = {"version": preview["version"], "lines": preview["transcript"]}
     if store.aliases and not job.get("readOnly"):
         files["draft.json"] = store.draft()
+        files["analysis.json"] = analysis_for(store)
     if store.context:
         files["versions.json"] = store.context
     return files
@@ -504,13 +532,17 @@ def messages_for(job: Data, sources: Sources, store: StudioStore) -> list[BaseMe
         instruction += "本轮没有原片，无法出片。可讨论创意、写稿或按工具支持的范围提供独立候选。"
     else:
         instruction += (
-            "用户要求剪辑，或选定此前讨论的拍片方向且素材足够时，直接制作预览稿。按依赖逐步执行，编排或修改时间线后导出。"
-            "沿用基础版，局部修改保留无关的镜头、声音、字幕和图层。优先复用授权素材。独立配乐以实际绑定的可听曲目为准，原片可能已混音。"
-            "出片后简述创作取舍和可调整处，轨道事实由系统展示。"
+            "用户要求剪辑或选定此前创意且素材足够时，直接做出可预览的初稿。用户最新要求优先。"
+            "已有合适的成片或分镜时可直接用 revise_timeline 取用原片区间。按需选用自动节点，传达选定方向的主体、时长和声音要求。"
+            "可用通用计算查看 /input/analysis.json 中的原片区间、画面描述、选镜和脚本。"
+            "导出前对照工作稿与创作目标，发现遗漏主体、时长明显偏离或改动无关轨道时先调整。"
+            "保留用户未要求改变的声音和图层。原片可能已混音，独立配乐以实际绑定为准。出片后简述创作取舍。"
         )
         if store.restored:
             instruction += ("上次未交付，已恢复 " + "、".join(store.restored) +
-                            "。继续时从下一步做起，改变方向时可重做所需步骤，后续结果随之失效。")
+                            "。复用素材分析，先核对上次选择与原目标。旧选镜、分组和脚本均可改，偏离要求时重选或直接编辑。")
+            if store.restored_draft:
+                instruction += "已恢复未导出的工作稿。按最新要求决定沿用或修改，核对后再导出。"
         else:
             instruction += "开始剪辑时先加载素材。"
         if store.approved_id:
@@ -537,6 +569,7 @@ def messages_for(job: Data, sources: Sources, store: StudioStore) -> list[BaseMe
     selected = [store.aliases[key] for key in job.get("selectedAssetIds") or []]
     part = source_reference(json.loads(job["reference"]), store) if job.get("reference") else None
     messages.append(HumanMessage(content=json.dumps({
+        "上次未交付的创作选择": restored_selection(job, store),
         "素材名称": names, "本次指定素材（顺序有效）": [{name: names[name]} for name in selected],
         "本店登记信息": job.get("shop"),
         "出片要求与分镜": {store.aliases[item["id"]]: item["brief"] for item in job.get("assets", []) if item.get("brief")},
