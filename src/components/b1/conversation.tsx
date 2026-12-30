@@ -1,15 +1,15 @@
 /** 门店经营诊断会话。只读执行进度、经营者答复和可核对的最终报告分别呈现。 */
 "use client";
 
-import { memo, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type MutableRefObject, type ReactElement, type ReactNode, type UIEvent } from "react";
+import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type MutableRefObject, type ReactElement, type ReactNode, type UIEvent } from "react";
 import { diagnosisTimeZone, diagnosisWindows, formatDiagnosisTimestamp, formatDiagnosisWindow } from "@/domain/b1/evidence";
 import { ActionMenu } from "./materials-menu";
 import { StarterQuestions } from "./starter-questions";
 import { Answer } from "./answer";
 import { InputFiles } from "./turn-media";
-import { TurnSources } from "./turn-sources";
-import { useTurnPage } from "./turn-page";
-import { ArrowDown, ChevronRight, Copy, Database, Ellipsis, NotebookPen, Plus, Square, Terminal } from "lucide-react";
+import { TurnReferences } from "./turn-sources";
+import { AnalysisProcess } from "./analysis-process";
+import { ArrowDown, Copy, Ellipsis, NotebookPen, Plus, Square } from "lucide-react";
 import { mergeChatSources, type B1Processor, type ChatEvent, type ChatSource, type ClientRun } from "@/domain/b1/chat";
 import type { WorkspaceItem } from "@/domain/b1/workspace";
 import type { NoteProposal } from "@/domain/b1/operating-note";
@@ -45,80 +45,6 @@ type Props = ConversationProps & {
   mode?:"running"|"expired";navigating:boolean;header:ReactNode;
   onThread:(id:string,title:string,state:"running"|"waiting"|"done"|"interrupted"|"expired")=>void;
   onReload:()=>void;
-}
-function duration(ms?:number) {
-  if(ms===undefined)return "";
-  const seconds=Math.max(1,Math.round(ms/1000));
-  return seconds<60?seconds+" 秒":Math.floor(seconds/60)+" 分 "+(seconds%60)+" 秒";
-}
-/** 阶段保留原顺序，仅连续工具记录组成可折叠分组。 */
-type TimelineItem = { kind: "stage"; text: string } | { kind: "tool"; items: string[] };
-
-/** 将当前业务事件与历史进度整理为相同的显示结构。 */
-function progressTimeline(progress: ProgressEntry[]): TimelineItem[] {
-  const timeline: TimelineItem[] = [];
-  for (const { kind, text } of progress) {
-    if (!text) continue;
-    const last = timeline.at(-1);
-    if (kind !== "tool") timeline.push({ kind, text });
-    else if (last?.kind === "tool") last.items.push(text);
-    else timeline.push({ kind, items: [text] });
-  }
-  return timeline;
-}
-/** 分组计数来自全部可见步骤，分页切换保留序号及重复的同名操作。 */
-const ToolGroup = memo(
-  /** 展开连续的工具进度，运行中的末组随新增步骤更新。 */
-  function ToolGroup({ items, active }: { items: string[]; active: boolean }): ReactElement {
-    const { rows, offset, pager } = useTurnPage(items, "分析步骤分页", active);
-    return <details className={styles.toolGroup}>
-      <summary><Terminal size={14} aria-hidden/>
-        <span>{active ? "正在执行 " : "已执行 "}{items.length} 个分析步骤</span><ChevronRight size={14} aria-hidden/>
-      </summary>
-      {pager}
-      <ol start={offset + 1}>{rows.map(
-        /** 使用组内原始序号区分同名步骤。 */
-        (step: string, i: number): ReactElement => <li key={offset + i}>{step}</li>,
-      )}</ol>
-    </details>;
-  },
-);
-/** 展示服务端公开的过程和已确认的终态，连接暂时丢失时不推定任务已失败。 */
-function Process({turn,running,waiting,disconnected,shopId,sessionId,windowLabel}:{
-  shopId?:string;sessionId?:string;windowLabel:string;
-  turn:Exchange;running:boolean;waiting:boolean;disconnected:boolean;
-}):ReactElement{
-  const space = useContext(SpaceContext);
-  const read = turn.sources?.some(
-    /** 检索命中和仅提供的文件不能显示为已读。 */
-    (source: ChatSource): boolean => source.stage === "read" || source.stage === "cited",
-  );
-  const phase=running?"正在分析":disconnected?"连接中断":turn.errorCode==="user_stopped"?"已手动停止":turn.error?"分析已中断":waiting?"等待补充资料":read?"已查看经营数据":"分析过程";
-  const timeline=useMemo(
-    /** 仅在进度快照变化时重组时间线。 */
-    (): TimelineItem[] => progressTimeline(turn.progress), [turn.progress],
-  );
-  return <details className={styles.steps} open={running}>
-    <summary><span>{phase}</span><ChevronRight size={15} aria-hidden/></summary>
-    {!running && turn.elapsedMs!==undefined && <small>用时 {duration(turn.elapsedMs)}</small>}
-    {turn.evidenceScope === "store" && windowLabel && <p>{windowLabel}</p>}
-    {turn.evidenceScope === "selectedFiles" && <p>仅用选中文件</p>}
-    {timeline.length ? <div className={styles.progressTimeline}>{timeline.map(
-      /** 运行中只有最后一个工具分组仍可能追加步骤。 */
-      (item: TimelineItem, index: number): ReactElement => {
-        if (item.kind !== "tool") {
-          return <p className={styles.stageProgress} key={index}>{item.text}</p>;
-        }
-        return <ToolGroup key={index} items={item.items} active={running && index === timeline.length - 1}/>;
-      },
-    )}</div> : running && !turn.answer && <p role="status">正在提交问题…</p>}
-    {!!turn.sources?.length && <TurnSources sources={turn.sources} shopId={shopId} sessionId={sessionId}/>}
-    {shopId && space && sessionId && !running && !turn.error && !!turn.fieldEvidence?.length &&
-      <button className={styles.evidenceLink} type="button" onClick={
-        /** 只展示本轮可回看的现场记录。 */
-        (): void => space.open({ mode: "sources", sessionId, fieldEvidence: turn.fieldEvidence })
-      }><Database size={13}/>查看现场依据</button>}
-  </details>;
 }
 
 /** 复制只写入本机剪贴板，写入经营笔记仍需原有资格检查与经营者确认。 */
@@ -594,10 +520,6 @@ export function Conversation(props:Props):ReactElement {
         const running=busy && i===thread.turns.length-1;
         const disconnected=Boolean(unconfirmed && turn.requestId===unconfirmed.submission.requestId);
         const delivered=!!turn.turnId && !running && !disconnected && !turn.error && !turn.errorCode;
-        const processTurn=delivered || !turn.sources?.length ? turn : { ...turn, sources: turn.sources.filter(
-          /** 在途事件和旧历史可能含有未交付的成果，分析过程里也不能展示其下载入口。 */
-          (source: ChatSource): boolean => !source.generated,
-        ) };
         const hasFiles = !!shopId && Boolean(turn.workspaceFileIds?.length);
         const showQuestion=turn.question && !(hasFiles && turn.attachmentsOnly);
         return <article className={styles.exchange} key={i} id={turn.turnId?"b1-turn-"+turn.turnId:undefined}>
@@ -615,12 +537,13 @@ export function Conversation(props:Props):ReactElement {
             {shopId && turn.supplement && <SupplementCard supplement={turn.supplement} period={period} asOf={asOf}/>}
           </div>}
           <div className={styles.reply}>
-            {(running || disconnected || turn.errorCode || turn.progress.length>0 || turn.elapsedMs!==undefined ||
-              !!processTurn.sources?.length || !!turn.fieldEvidence?.length) &&
-              <Process turn={processTurn} shopId={shopId} sessionId={thread.sessionId} windowLabel={windowLabel} running={running} waiting={Boolean(question && turn===completed)} disconnected={disconnected}/>}
+            <AnalysisProcess turn={turn} running={running} disconnected={disconnected}
+              waiting={Boolean(question && turn===completed)} windowLabel={windowLabel}/>
             {turn.clarification?<div className={styles.pending}><strong>{turn.answer}</strong>
               {turn.clarification.questions.map((q,j)=><div key={j}>{q!==turn.answer && <p>{q}</p>}{turn.clarification?.descriptions?.[j] && <p>{turn.clarification.descriptions[j]}</p>}</div>)}</div>
               : turn.answer && <Answer text={turn.answer}/>}
+            {!running && !disconnected && !turn.error && !turn.errorCode &&
+              <TurnReferences turn={turn} shopId={shopId} sessionId={thread.sessionId}/>}
             {shopId && thread.sessionId && turn.sources && delivered &&
               <AnalysisCards shopId={shopId} sessionId={thread.sessionId} sources={turn.sources}/>}
             {shopId && thread.sessionId && turn.turnId && turn.report && !running && <ReportCard key={turn.turnId}
