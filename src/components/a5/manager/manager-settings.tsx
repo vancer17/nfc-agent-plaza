@@ -3,8 +3,9 @@
 
 import { useRef, useState, type ReactElement } from "react";
 import Link from "next/link";
+import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
-import { ChevronRight, CirclePause, MapPin, Plus, Store, Trash2 } from "lucide-react";
+import { Headset, ChevronRight, CirclePause, MapPin, Plus, Store, Trash2 } from "lucide-react";
 import { XiaoheAvatar, type AvatarControl } from "@/components/a5/call/avatar/xiaohe-avatar";
 import { merchantExperienceHref } from "@/components/agent-experience/merchant-experience";
 import { ConfirmDialog } from "@/components/merchant-shell/confirm-dialog";
@@ -16,6 +17,9 @@ import type { ShopConfig } from "@/domain/shops";
 import { ProjectOptions, type ItemOption } from "./project-options";
 import field from "@/components/shops/stores.module.css";
 import styles from "./manager.module.css";
+
+const PreviewCall = dynamic(/** 试用时再加载通话与麦克风代码。 */ () =>
+  import("./preview-call").then(/** 使用预览专属模态窗口。 */ module => module.PreviewCall));
 
 type Section = "profile" | "projects" | "points";
 type Update = "draft" | "publish" | "remove";
@@ -77,6 +81,7 @@ export function ManagerSettings({ stores, shop, initial }: ManagerProps): ReactE
   const [section, setSection] = useState<Section>("profile");
   const [pointId, setPointId] = useState("");
   const [busy, setBusy] = useState<Update>();
+  const [preview, setPreview] = useState<A5Profile>();
   const [confirmStop, setConfirmStop] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -239,15 +244,27 @@ export function ManagerSettings({ stores, shop, initial }: ManagerProps): ReactE
       <aside className={styles.aside} aria-label="小禾接待">
         <div className={styles.identity} onPointerMove={/** 预览也保留轻缓跟随。 */ event =>
           avatar.current?.follow(event.clientX, event.clientY)} onPointerLeave={/** 离开后缓慢回正。 */ () => avatar.current?.release()}>
-          <div className={styles.avatar}><XiaoheAvatar ref={avatar} /></div>
+          <div className={styles.avatar}>{!preview && <XiaoheAvatar ref={avatar} />}</div>
           <div><h2>你好呀，我是小禾</h2>
             <p>虚拟店长 · 软萌</p></div>
         </div>
         <div className={styles.summary}>
           <span><MapPin size={15} aria-hidden="true" />{selected?.pointLabel ?? "线上门店"}</span>
           <p>{form.faqs.length} 组问答 · {form.items.length} 个项目</p>
-          {active && <Link href={merchantExperienceHref(shop.id, selected?.cardId, "a5")} prefetch={false}
-            className={field.textAction}>体验已发布版本<ChevronRight size={15} aria-hidden="true" /></Link>}
+          <button type="button" className="b-button-primary" disabled={!!busy} aria-haspopup="dialog"
+            onClick={/** 使用未发布的当前表单，预览不记顾客访问。 */ () => {
+              const profile = checkedProfile();
+              if (profile) setPreview(profile);
+            }}>
+            <Headset size={16} aria-hidden="true" />预览接待
+          </button>
+          <p className={styles.previewNote}>试用当前草稿，不记录顾客访问。</p>
+          {active && <div className={styles.live}>
+            <Link href={merchantExperienceHref(shop.id, selected?.cardId, "a5")} prefetch={false} className={field.textAction}>
+              体验已发布版本<ChevronRight size={15} aria-hidden="true" />
+            </Link>
+            <p>正式体验会记录访问和实际操作。</p>
+          </div>}
         </div>
       </aside>
     </div>
@@ -271,6 +288,8 @@ export function ManagerSettings({ stores, shop, initial }: ManagerProps): ReactE
         </div>
       </div>
     </div>
+    {preview && <PreviewCall shopId={shop.id} shopName={shop.name} pointId={pointId}
+      pointLabel={selected?.pointLabel} profile={preview} close={/** 不改动当前输入。 */ () => setPreview(undefined)} />}
     {confirmStop && <ConfirmDialog title="停用小禾接待？" confirmLabel="确认停用"
       onCancel={/** 保留公开版本。 */ () => setConfirmStop(false)}
       onConfirm={/** 撤下公开版本，保留草稿。 */ () => void save("remove")}>
