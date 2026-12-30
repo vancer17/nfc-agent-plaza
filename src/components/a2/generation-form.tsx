@@ -1,4 +1,4 @@
-/** 从创意、方向或可选参考图开始创作，母版只保存本次匿名会话的创作设置。 */
+/** 从创意、方向或可选参考图开始创作，母版随当前出片入口保存创作设置。 */
 "use client";
 
 import Image from "next/image";
@@ -9,6 +9,7 @@ import { A2_PHOTO_ROLE_LABELS, type A2GenerationJob, type A2GenerationPhoto, typ
 import { createAnonymousId } from "@/lib/anonymous-id";
 import { A2_FILMING_STYLES, type CreativeTemplate } from "@/domain/a2/creative-templates";
 import { deleteCreativeTemplate, loadCreativeTemplates, saveCreativeTemplate } from "./creative-templates-client";
+import { useContentScope } from "./content-scope";
 import type { UploadResult } from "./studio-media";
 export type { UploadResult } from "./studio-media";
 export type { GenerationInput } from "@/domain/a2/generation";
@@ -59,6 +60,7 @@ function PhotoOption({ photo, label, selected, disabled, onClick }: {
 
 /** 编辑创作内容并发出建单意图，未收到任务编号前由表单保留所有选择。 */
 export function GenerationForm({ merchantId, merchantName, assets, photos, logos, retryJob, busy, submitError, onUpload, onStart }: FormProps): React.JSX.Element {
+  const scope = useContentScope();
   const picker = useRef<HTMLDialogElement>(null);
   const submitPanel = useRef<HTMLDivElement>(null);
   useEffect(/** 手机端错误提示展开后滚到提交区域，避免悬浮栏遮住素材和创作设置。 */ (): void => {
@@ -83,7 +85,7 @@ export function GenerationForm({ merchantId, merchantName, assets, photos, logos
   const templatesLoading = templateLoadedFor !== merchantId;
   useEffect(() => {
     const controller = new AbortController();
-    loadCreativeTemplates(merchantId, controller.signal).then(items => {
+    loadCreativeTemplates(merchantId, controller.signal, scope).then(items => {
       if (!controller.signal.aborted) { setTemplates(items); setTemplateLoadedFor(merchantId); setTemplateError(""); }
     }).catch((error: unknown) => {
       if (!controller.signal.aborted) {
@@ -92,7 +94,7 @@ export function GenerationForm({ merchantId, merchantName, assets, photos, logos
       }
     });
     return () => controller.abort();
-  }, [merchantId, templateAttempt]);
+  }, [merchantId, templateAttempt, scope]);
   const [templateId, setTemplateId] = useState("");
   const [naming, setNaming] = useState(false);
   const [templateName, setTemplateName] = useState("");
@@ -160,9 +162,9 @@ export function GenerationForm({ merchantId, merchantName, assets, photos, logos
     const template = { id: prior?.id || createAnonymousId(), name, style, brief, shopName };
     setSavingTemplate(true);
     try {
-      setTemplates(await saveCreativeTemplate(merchantId, template));
+      setTemplates(await saveCreativeTemplate(merchantId, template, scope));
       setTemplateId(template.id); setNaming(false); setTemplateName("");
-      setMessage("母版已保存，可在本次会话内继续套用。");
+      setMessage(scope === "merchant" ? "母版已保存，可在本店继续套用。" : "母版已保存，可在本次会话内继续套用。");
     } catch (error) { setMessage(error instanceof Error ? error.message : "母版暂未保存成功，请重试。"); }
     finally { setSavingTemplate(false); }
   }
@@ -170,7 +172,7 @@ export function GenerationForm({ merchantId, merchantName, assets, photos, logos
   async function removeTemplate() {
     if (!templateId || savingTemplate || !window.confirm("删除选中的创作母版？")) return;
     setSavingTemplate(true);
-    try { setTemplates(await deleteCreativeTemplate(merchantId, templateId)); setTemplateId(""); }
+    try { setTemplates(await deleteCreativeTemplate(merchantId, templateId, scope)); setTemplateId(""); }
     catch (error) { setMessage(error instanceof Error ? error.message : "母版暂未删除成功，请重试。"); }
     finally { setSavingTemplate(false); }
   }
@@ -245,7 +247,7 @@ export function GenerationForm({ merchantId, merchantName, assets, photos, logos
       </select></label>}
       </details>
       <details className={styles.template}><summary>我的创作母版</summary>
-        <p className={styles.hint}>母版只保存拍摄方向、想法和片尾店名设置。套用时保留当前选图和标识，换设备后不会自动恢复。</p>
+        <p className={styles.hint}>母版只保存拍摄方向、想法和片尾店名设置。套用时保留当前选图和标识{scope === "customer" ? "，换设备后不会自动恢复。" : "。"}</p>
         {templatesLoading && <p className={styles.hint} role="status">正在读取创作母版…</p>}
         {templateError && <p className={styles.hint} role="alert">{templateError} <button type="button" className={shared.button} onClick={() => {
           setTemplateLoadedFor(""); setTemplateError(""); setTemplateAttempt(value => value + 1);

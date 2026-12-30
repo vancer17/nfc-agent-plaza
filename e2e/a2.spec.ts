@@ -70,10 +70,13 @@ test("同一真实门店同步出现在工作台和顾客卡页，样片须由�
     .getByRole("link",{name:"打开应用"}).click();
   await expect(page).toHaveURL("/agents/tap-video");
   await expect(page.getByRole("heading", { name: "碰卡出片", level: 1 })).toBeVisible();
-  await page.locator('a[href="/agents/tap-video?card=' + card + '"]').click();
+  await page.locator('a[href="/agents/tap-video?card=' + card + '&contentScope=merchant"]').click();
   const scene = page.getByRole("region", { name: "当前点位" });
   await expect(scene.getByText(shop.merchant.name, {exact:false}).first()).toBeVisible();
   await expect(page.getByRole("button", { name: "查看插画样片" })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "打开剪辑台" })).toHaveAttribute("href", /contentScope=merchant/);
+  // 旧无范围链接继续操作匿名项目库，不能把该浏览器里的历史作品转入经营账号。
+  await page.goto("/agents/tap-video?card=" + card);
   await c1FromCard(page, card, "workspace", "library");
   await page.getByRole("button", { name: "查看插画样片" }).click();
   await expect(page.getByRole("button",{name:/预览：/})).toHaveCount(3);
