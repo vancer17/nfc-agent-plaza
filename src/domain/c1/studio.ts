@@ -35,6 +35,12 @@ export const studioActionSchema = z.discriminatedUnion("action", [
     readOnly: z.boolean().optional(),
     onlySelected: z.boolean().optional(),
     publish: z.boolean().optional(),
+    speech: z.discriminatedUnion("action", [
+      z.object({action:z.literal("transcribe")}).strict(),
+      z.object({action:z.literal("edit"),lines:z.array(z.object({
+        id:z.string().min(1).max(180),text:z.string().trim().min(1).max(500),deleted:z.boolean().optional(),
+      }).strict()).min(1).max(500)}).strict(),
+    ]).optional(),
     previewVersion: z.number().int().positive().optional(),
   }).strict(),
   z.object({action: z.literal("approve"), requestId: z.uuid(), quoteId: z.uuid()}).strict(),
@@ -74,7 +80,7 @@ export interface StudioEffect { kind: string; targetId: string; durationMs: numb
 export interface StudioVersion {
   version: number; parentVersion: number | null; createdAt: string;
   url: string; downloadUrl: string; durationMs: number; width: number; height: number;
-  logoId?: string;
+  logoId?: string; transcript?: StudioSubtitle[];
   clips: StudioClip[]; subtitles: StudioSubtitle[]; editable: boolean; effects?: StudioEffect[]; generated?: StudioGenerated[];
 }
 /** 一次对话，失败、停止和仅回复时不分配版本。 */
@@ -84,7 +90,7 @@ export interface StudioTurn {
   status: "queued" | "running" | "confirming" | "stopped" | "failed" | "completed";
   version: number | null; baseVersion: number | null; assetIds: string[];
   reference?: StudioReference;
-  publish?: boolean; publication?: StudioPublication;
+  publish?: boolean; publication?: StudioPublication; speech?: "transcribe" | "edit";
   readOnly?: boolean; previewVersion?: number; onlySelected?: boolean;
 }
 /** 当前门店的项目入口。 */

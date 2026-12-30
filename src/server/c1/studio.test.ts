@@ -375,3 +375,28 @@ it("发布准备只影响预览稿，冲突时保留手改，SRT 使用本版毫
   expect((await media(files[0])).status).toBe(404);
   expect(await (await media(files[1])).text()).toContain("00:00:00,100 --> 00:00:00,900\r\n欢迎进店");
 });
+
+it("转写不改变版号，删句仅接受这版原顺序的句子标识", /** 不允许客户端伪造时长和删段范围。 */ async () => {
+  const id = (await read(send(prompt()))).session!.id;
+  const first = withLibrary(claimJob)!;
+  withLibrary(/** 原片无独立字幕。 */ db => finishJob(db,first,"一",{...output,subtitles:[]}));
+  const preview = {...prompt(),baseVersion:1,previewVersion:1,assetIds:[]};
+  const ask = {...preview,readOnly:true,speech:{action:"transcribe"}};
+  await read(send(ask,id));
+  const job = withLibrary(claimJob)!;
+  const transcript = [{id:"speech-1",text:"大家好",startMs:20,endMs:520},{id:"speech-2",text:"来看看",startMs:630,endMs:998}];
+  withLibrary(/** 模拟经过工作进程校验的结果。 */ db => finishJob(db,job,"已识别",undefined,{transcript}));
+  const session = (await read(send(undefined,id))).session!;
+  expect(session.versions).toHaveLength(1);
+  expect(session.versions[0].transcript).toEqual(transcript);
+  const file = await media(new Request(origin+session.versions[0].url+"&format=srt",{headers:{cookie}}));
+  expect(await file.text()).toContain("00:00:00,630 --> 00:00:00,998");
+  expect((await send({...ask,requestId:randomUUID()},id)).status).toBe(409);
+  /** 只传改动后的文字和删除状态。 */
+  const edit = (lines:object[]) => send({...preview,requestId:randomUUID(),speech:{action:"edit",lines}},id);
+  const one = {id:"speech-1",text:"大家好",deleted:true}, two = {id:"speech-2",text:"来看一看"};
+  expect((await edit([{...one,startMs:0},two])).status).toBe(422);
+  expect((await edit([two,one])).status).toBe(422);
+  expect((await edit([one,{...two,deleted:true}])).status).toBe(422);
+  expect((await edit([one,two])).status).toBe(200);
+});

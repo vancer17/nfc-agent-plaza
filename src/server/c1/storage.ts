@@ -1,6 +1,6 @@
 /** C1 持久化契约。由 Web 和独立 Node 进程共用，不依赖 Next、模型或客户端。 */
 import type { DatabaseSync } from "node:sqlite";
-import type { StudioPublication, StudioAction, StudioTurn, StudioVersion, StudioGenerated } from "../../domain/c1/studio.ts";
+import type { StudioSubtitle, StudioPublication, StudioAction, StudioTurn, StudioVersion, StudioGenerated } from "../../domain/c1/studio.ts";
 
 /** 每轮请求的用户输入。 */
 export type CreateTurn = Extract<StudioAction, { action: "create" }>;
@@ -9,7 +9,7 @@ export type GeneratedItem = Omit<StudioGenerated, "url">;
 /** 生成素材通过报价关联到唯一的原始任务，后续版本无需重复拷贝。 */
 export type RenderInfo = Pick<StudioVersion, "durationMs" | "width" | "height" | "clips" | "subtitles" | "editable" | "effects" | "logoId"> & { generated?: GeneratedItem[] };
 /** 只读助手产物随原请求返回，不会替换商户主动保存的发布草稿。 */
-export interface TurnExtras { publication?: StudioPublication }
+export interface TurnExtras { publication?: StudioPublication; transcript?: StudioSubtitle[] }
 /** 未渲染的产物只在相应类型的轮次中解包。 */
 export function turnExtras(row: TurnRow): TurnExtras {
   return row.result && !row.version ? JSON.parse(row.result) as TurnExtras : {};

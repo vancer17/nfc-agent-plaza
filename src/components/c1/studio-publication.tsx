@@ -138,6 +138,7 @@ function PublicationEditor({initial, url, version, turns, atMs, busy, ready, iss
             : <button disabled={saving || busy || !ready} onClick={generate}><Sparkles/>
               {generating ? "正在生成…" : latest || initial.draft ? "重新生成" : "让助手生成"}</button>}
         </div>
+        {latest && <p>请核对涉及商品或服务的描述。</p>}
         {(message || issue) && <p role="status">{message || issue}</p>}
         {task?.status === "failed" && <p role="alert">{task.reply || "发布文案生成失败，仍可手动编辑。"}</p>}
         {conflict && <p role="alert">这版草稿有更新。请先复制要保留的文字。
@@ -146,7 +147,7 @@ function PublicationEditor({initial, url, version, turns, atMs, busy, ready, iss
     </div>
     <footer>
       <a href={version.downloadUrl} download><Download/>MP4</a>
-      {!!version.subtitles.length && <a href={version.url + "&format=srt"} download><Captions/>字幕 SRT</a>}
+      {!!(version.subtitles.length || version.transcript?.length) && <a href={version.url + "&format=srt"} download><Captions/>字幕 SRT</a>}
       <button className={s.save} disabled={locked || conflict} onClick={save}>{saving ? "保存中…" : "保存到这版"}</button>
     </footer>
   </>;

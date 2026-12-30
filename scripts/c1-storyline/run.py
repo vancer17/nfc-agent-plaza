@@ -109,7 +109,7 @@ def main() -> None:
             asyncio.run(check(cfg))
             return
 
-        key = os.environ.pop("C1_MODEL_API_KEY")
+        key = os.environ.pop("C1_MODEL_API_KEY", "")
         url = os.environ.get("C1_MODEL_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
         for model in (cfg.llm, cfg.vlm):
             model.api_key = key
@@ -133,7 +133,11 @@ def main() -> None:
             print("generate_approved", file=sys.__stdout__, flush=True)
             generated = asyncio.run(generate_approved(job, key, output, cfg))
         sources = stage_files(job, Path.cwd())
-        result, snapshot, video = asyncio.run(create(cfg, job, sources))
+        if job.get("speech"):
+            from speech import speech_request
+            result, snapshot, video = asyncio.run(speech_request(cfg, job, sources, ROOT / "c1-asr"))
+        else:
+            result, snapshot, video = asyncio.run(create(cfg, job, sources))
         if generated:
             if not snapshot or not video:
                 raise RuntimeError("已生成的素材未能加入成片")

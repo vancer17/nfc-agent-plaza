@@ -4,7 +4,7 @@ import { access, lstat, mkdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { activeJob, authorizedShop, claimJob, failJob, finishJob, heartbeat, jobHistory,
-  jobMaterials, originalBrief, shopContext, recoverInterrupted, reportJob, revisionContext, type Job } from "../../src/server/c1/jobs.ts";
+  timedLines, jobMaterials, originalBrief, shopContext, recoverInterrupted, reportJob, revisionContext, type Job } from "../../src/server/c1/jobs.ts";
 import { quoteJob, consumeAuthorization } from "../../src/server/c1/charges.ts";
 import { generatedMedia, originTask, initializeStudio, turnInput } from "../../src/server/c1/storage.ts";
 import { checkEngine, inspectOutput, runEngine, type Creation, type Runtime } from "./engine.mts";
@@ -58,10 +58,22 @@ async function prepare(job: Job, outputDir: string): Promise<Creation> {
     const brief = !photo && !asset.id.startsWith("usr_") ? originalBrief(db,shops,job,asset.id) : undefined;
     assets.push({ id: asset.id, name: asset.name, path, brief, logo: asset.logo });
   }
-  const { prompt, assetIds, readOnly, publish } = turnInput(job);
+  const { prompt, assetIds, readOnly, publish, speech } = turnInput(job);
   const { base, previous, reference, generated: records, preview } = revisionContext(db, job);
   const film = preview && {version: preview.version, durationMs:preview.durationMs, path: join(folder, preview.id, "video.mp4")};
   if (film && !(await lstat(film.path)).isFile()) throw new Error("预览成片不可用");
+  let edit: Creation["speech"];
+  if (speech?.action === "transcribe") edit = speech;
+  if (speech?.action === "edit") {
+    if (!base || base.version !== preview?.version) throw new Error("版本已变更");
+    const rows = timedLines(db,job.session,base.version);
+    if (rows.length !== speech.lines.length) throw new Error("字幕发生变化");
+    edit = {action:"edit",lines:rows.map(/** 时间只来自保存的字幕或识别回执。 */ (line,index) => {
+      const replacement = speech.lines[index];
+      if (line.id !== replacement.id) throw new Error("字幕引用失效");
+      return {...line,text:replacement.text,deleted:replacement.deleted};
+    })};
+  }
   const generated: NonNullable<Creation["generated"]> = [];
   for (const item of records) {
     const task = originTask(db, job.session, item.id);
@@ -78,7 +90,8 @@ async function prepare(job: Job, outputDir: string): Promise<Creation> {
     if (snapshot?.isFile()) versionRefs.push({ version: item.version, dir });
   }
   return {
-    outputDir, prompt, assets: publish ? [] : assets, generated, readOnly, publish, preview: film, selectedAssetIds: assetIds, history: jobHistory(db, job),
+    outputDir, prompt, assets: publish || speech?.action === "transcribe" ? [] : assets, generated,
+    readOnly, publish, preview: film, speech:edit, selectedAssetIds:assetIds, history:speech ? [] : jobHistory(db,job),
     reference, versionRefs, baseVersion: base?.version, baseDir: base ? join(folder, base.id) : undefined,
   };
 }

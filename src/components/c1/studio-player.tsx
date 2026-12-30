@@ -58,6 +58,7 @@ interface PlayerProps {
   capture: Ref<() => number | undefined>;
   zoomed: boolean;
   header: ReactNode;
+  tools: ReactNode;
   zoom: () => void;
   reference?: StudioReference;
   position?: {version: number; atMs?: number};
@@ -65,7 +66,7 @@ interface PlayerProps {
 }
 
 /** 单击播放或暂停，可通过时间尺、键盘和相邻镜头按钮定位。 */
-export function StudioPlayer({media, capture, header, zoomed, zoom, reference, quote, position}: PlayerProps): ReactElement {
+export function StudioPlayer({media, capture, header, tools, zoomed, zoom, reference, quote, position}: PlayerProps): ReactElement {
   const video = useRef<HTMLVideoElement>(null);
   const [time, setTime] = useState(0);
   const [playing, setPlaying] = useState(false);
@@ -173,11 +174,12 @@ export function StudioPlayer({media, capture, header, zoomed, zoom, reference, q
     {version && !zoomed && <section className={s.rail} aria-label="镜头时间线">
       <div className={s.tools}>
         <strong><GalleryHorizontalEnd/>镜头</strong>
-        <button onClick={/** 定位片尾，便于检查字幕和收尾画面。 */ () => {
+        <button className={s.endFrame} onClick={/** 定位片尾，便于检查字幕和收尾画面。 */ () => {
           video.current?.pause(); seek(Math.max(0, length - 1200));
         }}>看片尾</button>
         {version.editable && here && <button onClick={/** 引用当前播放位置的镜头。 */ () =>
           pick("clip", here.id, here.startMs)}><MessageSquarePlus/>问助手</button>}
+        {tools}
         <button aria-label={folded ? "展开时间线" : "折叠时间线"} onClick={/** 收起镜头区获得更大的画面。 */ () => setFolded(!folded)}>
           {folded ? <ChevronUp/> : <ChevronDown/>}
         </button>

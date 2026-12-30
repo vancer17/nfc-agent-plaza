@@ -10,6 +10,7 @@ import { assetView, dataRoot, transaction, type AssetRow } from "@/server/a2/lib
 import { generationGallery, withGenerationLibrary } from "@/server/a2/generation-store";
 import { resolveMerchantContext } from "@/server/merchant-context";
 import { RequestError } from "@/server/request";
+import { timedLines } from "./jobs";
 import { listStudioSources } from "./projects";
 import { decideQuote, pendingQuote, releaseQuotes } from "./charges";
 import { turnExtras, generatedMedia, originTask, initializeStudio, readTurns, renderInfo, turnInput, workerReady, type CreateTurn,
@@ -148,6 +149,20 @@ function update(db: DatabaseSync, scope: Scope, action: StudioAction, sources: S
   if (action.publish && (!action.previewVersion || !action.readOnly || action.assetIds.length || action.reference))
     throw new RequestError(422, "发布准备只使用指定版本的成片。");
   if (action.previewVersion !== undefined) checkedVersion(db, session.id, action.previewVersion);
+  if (action.speech) {
+    const identify = action.speech.action === "transcribe";
+    if (action.publish || !action.previewVersion || !!action.readOnly !== identify || action.assetIds.length
+      || action.reference || (!identify && action.previewVersion !== session.base))
+      throw new RequestError(422,"请选择要校对或剪辑的版本。");
+    const lines = timedLines(db,session.id,action.previewVersion);
+    if (identify && lines.length) throw new RequestError(409,"已存在可编辑字幕，请重新打开。");
+    if (action.speech.action === "edit") {
+      const entries = action.speech.lines;
+      if (entries.length !== lines.length || entries.every(/** 不允许删除整部作品。 */ item => item.deleted)
+        || entries.some(/** 不能替换时间位置或打乱顺序。 */ (item,index) => item.id !== lines[index].id))
+        throw new RequestError(422,"字幕顺序已变更或全部删除，请重新核对。");
+    }
+  }
   if (action.reference) {
     const ref = action.reference;
     const target = action.readOnly ? action.previewVersion ?? session.base : session.base;
@@ -177,7 +192,12 @@ function details(db: DatabaseSync, scope: Scope): StudioSession {
   for (const row of readTurns(db, session.id)) {
     const input = turnInput(row);
     const quote = pending?.request === row.request ? pending.quote : undefined;
-    turns.push({ ...turnExtras(row), publish:input.publish, requestId: row.request, prompt: input.prompt, reply: row.reply, createdAt: row.created,
+    const extras = turnExtras(row);
+    if (extras.transcript?.length) {
+      const target = versions.find(/** 识别回执只属于被识别的成片。 */ v => v.version === input.previewVersion);
+      if (target) target.transcript = extras.transcript;
+    }
+    turns.push({ publication:extras.publication, speech:input.speech?.action, publish:input.publish, requestId: row.request, prompt: input.prompt, reply: row.reply, createdAt: row.created,
       status: quote ? "confirming" : row.status, quote, version: row.version, baseVersion: input.baseVersion,
       onlySelected: input.onlySelected, reference: input.reference, assetIds: input.assetIds, previewVersion: input.previewVersion, readOnly: input.readOnly });
     const result = renderInfo(row);
@@ -252,8 +272,8 @@ export function studioPublication(request: Request, change?: {revision:number; d
 
 /** 直接序列化已交付的独立字幕轨，时间与原版相同，不再调用模型。 */
 export function studioCaptions(request: Request): Response {
-  return withPreview(request, /** 只导出当前成片中确实存在的字幕。 */ (_db,row,version) => {
-    const lines = renderInfo(row)!.subtitles;
+  return withPreview(request, /** 只导出当前成片中确实存在的字幕。 */ (db,row,version) => {
+    const lines = timedLines(db,row.session,version);
     if (!lines.length) throw new RequestError(404,"这一版没有独立字幕。");
     /** 作品最长十分钟，使用 UTC 格式化毫秒，避免本地时区偏移。 */
     const time = (ms:number): string => new Date(ms).toISOString().slice(11,23).replace(".",",");
