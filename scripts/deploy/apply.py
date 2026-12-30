@@ -27,7 +27,7 @@ def _env_file(path: Path) -> dict[str, str]:
     """读取纯部署参数。禁止隐式 shell 展开和父进程覆盖，否则宿主核验与实际挂载会分叉。"""
     values: dict[str, str] = {}
     allowed = {"PLAZA_REGISTRY", "PLAZA_IMAGE_TAG", "PLAZA_WEB_IMAGE_TAG", "PLAZA_CONFIG_ROOT", "PLAZA_STATE_ROOT",
-               "PLAZA_SECRETS_ROOT", "PLAZA_UID", "PLAZA_GID", "PLAZA_TZ"}
+               "PLAZA_SECRETS_ROOT", "PLAZA_UID", "PLAZA_GID", "PLAZA_TZ", "PLAZA_CUSTOMER_LAN"}
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
@@ -36,6 +36,8 @@ def _env_file(path: Path) -> dict[str, str]:
         if name not in allowed or name in values or len(fields) != 1 or not re.fullmatch(r"[a-zA-Z0-9_./:+-]+", fields[0]):
             raise SystemExit(f"部署参数第 {number} 行无效，业务选项和凭据请放入各自挂载文件")
         values[name] = fields[0]
+    if values.get("PLAZA_CUSTOMER_LAN", "0") not in ("0", "1"):
+        raise SystemExit("PLAZA_CUSTOMER_LAN 只能是 0 或 1")
     for name in allowed | {"COMPOSE_PROFILES", "PLAZA_LAN_ADDRESS"}:
         os.environ.pop(name, None)
     for name in ("PLAZA_IMAGE_TAG", "PLAZA_WEB_IMAGE_TAG"):
@@ -134,6 +136,10 @@ def _publish(args: argparse.Namespace, config: Path, secrets: Path, state: Path,
     profiles = _profiles(data, args.profile, doc.with_name("b1.yaml"))
     flags = [item for profile in profiles for item in ("--profile", profile)]
     command = ["docker", "compose", "--env-file", str(env), "-f", str(ROOT / "deploy/compose.yaml"), *flags]
+    if args.customer_lan:
+        # 顾客入口单独变更地址，Web 只需读取当前站点地址，不持有网关证书。
+        (state / "lan/public").mkdir(parents=True, exist_ok=True, mode=0o700)
+        command.extend(["-f", str(ROOT / "deploy/compose.edge-web.yaml")])
     manifest = json.loads(_run(command + ["config", "--format", "json"], capture=True))
     specs = manifest["services"]
     selected = {name for name, spec in specs.items() if spec.get("restart") != "no"}
@@ -252,6 +258,7 @@ def main() -> None:
     args = parser.parse_args()
     env = args.env_file.resolve()
     values = _env_file(env)
+    args.customer_lan = values.get("PLAZA_CUSTOMER_LAN") == "1"
     if os.getuid() != int(values.get("PLAZA_UID", "1000")) or os.getgid() != int(values.get("PLAZA_GID", "1000")):
         raise SystemExit("请以 PLAZA_UID 和 PLAZA_GID 指定的部署用户执行")
     config = Path(values.get("PLAZA_CONFIG_ROOT", "/etc/nfc-agent-plaza"))
