@@ -41,16 +41,6 @@ function chooseFiles(): void {
   fireEvent.click(screen.getByRole("button", { name: "添加资料空间文件" }));
 }
 
-/** 运行时已展开，历史或完成后通过同一分析过程入口核对来源。 */
-async function openSources(count: number): Promise<void> {
-  const title = await screen.findByText("资料来源（" + count + "）");
-  const panel = title.closest("details");
-  const summary = panel?.querySelector("summary");
-  if (!panel || !summary) throw Error("未找到本轮公开分析过程");
-  if (!panel.open) fireEvent.click(summary);
-  expect(title).toBeVisible();
-}
-
 const fetchMock = vi.fn<typeof fetch>();
 const starterMock = vi.fn<typeof fetch>();
 const processor = { id: "9".repeat(64) };
@@ -549,147 +539,68 @@ it("复选保留选项与自填答案，未绑定轮次的旧会话文件不能�
     responses:[{questionId:"q1",choiceIds:["c1-1","c1-2"],text:"周末更明显"},{questionId:"q2",choiceIds:[],text:"附近施工"}]});
 });
 
-it("生成和完成期间仅折叠公开进度，最终正文替换增量文案",
-  /** 从增量到最终答复不清空正文，只有明确的错误提示单独展示。 */
+it("手动收起后新增步骤不重新展开，流式正文独立更新，完成时自动收起",
+  /** 由真实订阅事件驱动展开状态，正文快照只替换增量文字。 */
   async (): Promise<void> => {
-  const stream = liveStream("s");
-  const frame = stream.send;
-  const {container}=render(<DiagnosisChat {...props}/>);
-  fireEvent.click(await screen.findByRole("button",{name:"最近实收有哪些变化？"}));
-  await act(
-    /** 展示服务端发出的首段进度和回答。 */
-    async (): Promise<void> => {
-    frame({type:"session",sessionId:"s"});
-    frame({type:"progress",kind:"stage",text:"核对两期已支付订单"});
-    frame({type:"delta",text:"我将检查两期订单覆盖。"});
-  });
-  expect((await screen.findByText("核对两期已支付订单")).closest("details")).toHaveAttribute("open");
-  expect(screen.getAllByText("核对两期已支付订单")).toHaveLength(1);
-  const draft=await screen.findByText("我将检查两期订单覆盖。");
-  expect(draft.closest("details")).toBeNull();
-  fireEvent.click(screen.getByText("正在分析"));
-  expect(draft).toBeVisible();
-  const body = draft.parentElement;
-  await act(
-    /** 进度更新不会删除增量文本。 */
-    async (): Promise<void> => frame({ type: "progress", kind: "stage", text: "整理诊断" }),
-  );
-  await screen.findByText("整理诊断");
-  expect(draft).toBeVisible();
-  const text = "11-23~11-29 与 11-30~12-06。~~已作废~~";
-  await act(
-    /** 服务端完整答案替换增量草稿。 */
-    async (): Promise<void> => frame({ type: "answer", turnId: "t", text }),
-  );
-  await screen.findByText("已作废");
-  expect(body).toHaveTextContent("11-23~11-29 与 11-30~12-06。已作废");
-  expect(body).not.toHaveTextContent("我将检查两期订单覆盖。");
-  await act(
-    /** 完成事件携带同一份正式结果。 */
-    async (): Promise<void> => { frame({ type: "done", turnId: "t", text }); stream.close(); },
-  );
-  expect(screen.getByText("核对两期已支付订单").closest("details")).not.toHaveAttribute("open");
-  expect(body).toBeVisible();
-  expect(container.querySelectorAll("del")).toHaveLength(1);
-  expect(container.querySelector("del")).toHaveTextContent("已作废");
-});
-it("连续工具执行合并为默认折叠组，阶段状态独立保留",
-  /** 按照服务端显式的进度类型分组，完成后默认收起。 */
-  async (): Promise<void> => {
-  const stream = liveStream("grouped");
-  const frame = stream.send;
-  render(<DiagnosisChat {...props}/>);
-  fireEvent.click(await screen.findByRole("button",{name:"最近实收有哪些变化？"}));
-  await act(
-    /** 连续业务工具只展示公开的进度描述。 */
-    async (): Promise<void> => {
-    frame({type:"session",sessionId:"grouped"});
-    frame({type:"progress",kind:"stage",text:"经营诊断已开始"});
-    frame({type:"progress",kind:"tool",text:"正在查询门店数据"});
-    frame({type:"progress",kind:"tool",text:"正在核对分析结果"});
-    frame({type:"progress",kind:"tool",text:"正在查询门店数据"});
-    frame({type:"progress",kind:"stage",text:"正在整理经营报告"});
-    frame({type:"progress",kind:"tool",text:"正在整理经营报告"});
-  });
-  expect(await screen.findByText("经营诊断已开始")).toBeVisible();
-  await screen.findByText("正在执行 1 个分析步骤");
-  const first=screen.getByText("已执行 3 个分析步骤").closest("details")!;
-  expect(first).not.toHaveAttribute("open");
-  expect(first).toHaveTextContent("正在查询门店数据");
-  expect(first).toHaveTextContent("正在核对分析结果");
-  const active=screen.getByText("正在执行 1 个分析步骤").closest("details")!;
-  expect(active).not.toHaveAttribute("open");
-  await act(async()=>{
-    frame({type:"done",text:"完整结论"});
+    const stream = liveStream("s");
+    render(<DiagnosisChat {...props}/>);
+    fireEvent.click(await screen.findByRole("button", { name: "最近实收有哪些变化？" }));
+    stream.send({ type: "session", sessionId: "s" });
+    stream.send({ type: "progress", kind: "tool", text: "正在装载只读资料" });
+    stream.send({ type: "delta", text: "我将检查两期订单覆盖。" });
+    const draft = await screen.findByText("我将检查两期订单覆盖。");
+    const body = draft.parentElement;
+    const title = screen.getByText("正在思考");
+    const panel = title.closest("details");
+    expect(panel).toHaveAttribute("open");
+    expect(panel).toHaveTextContent("查看资料");
+    expect(draft.closest("details")).toBeNull();
+    fireEvent.click(title);
+    stream.send({ type: "progress", kind: "tool", text: "正在运行分析程序" });
+    stream.send({ type: "delta", text: "已核对明细。" });
+    expect(await screen.findByText(/已核对明细。/)).toBeVisible();
+    expect(panel).not.toHaveAttribute("open");
+    fireEvent.click(title);
+    expect(panel).toHaveTextContent("处理数据");
+    expect(draft).toBeVisible();
+    const text = "11-23~11-29 与 11-30~12-06。~~已作废~~";
+    stream.send({ type: "answer", turnId: "t", text });
+    expect(await screen.findByText("已作废", { selector: "del" })).toBeVisible();
+    expect(body).toHaveTextContent("11-23~11-29 与 11-30~12-06。已作废");
+    expect(body).not.toHaveTextContent("我将检查两期订单覆盖。");
+    stream.send({ type: "done", turnId: "t", text });
     stream.close();
-  });
-  expect(screen.getByText("分析过程").closest("details")).not.toHaveAttribute("open");
-  expect(screen.getByText("已执行 3 个分析步骤").closest("details")).not.toHaveAttribute("open");
-  expect(screen.getByText("已执行 1 个分析步骤").closest("details")).not.toHaveAttribute("open");
-});
-it("长回合按页核对全部步骤与依据，翻页后的增量消息保留阅读位置",
-  /** 跨过旧调用和来源上限，验证新引用只更新已有条目，资源不足时已完成的报告仍可查看。 */
+    expect((await screen.findByText(/^已思考/)).closest("details")).not.toHaveAttribute("open");
+    expect(screen.queryByText(/默认统计区间/)).toBeNull();
+    expect(body).toBeVisible();
+  },
+);
+it("长回合重复处理数据只显示一行，资源不足仍可查看已完成的报告",
+  /** 过程不再展开资料卡或技术步骤分组，已登记的报告仍独立可见。 */
   async (): Promise<void> => {
     const stream = liveStream("many");
     render(<DiagnosisChat {...props}/>);
     fireEvent.click(await screen.findByRole("button", { name: "最近实收有哪些变化？" }));
-    await act(
-      /** 末页含有受限来源，首屏也需要提醒。 */
-      async (): Promise<void> => {
-        for (let i = 1; i <= 29; i++) {
-          stream.send({ type: "progress", kind: "tool", text: "核对订单 " + i });
-          stream.send({ type: "source", source: {
-            id: String(i), name: "经营记录", summary: "第 " + i + " 周", stage: "read", truncated: i === 29,
-          } });
-        }
-      },
-    );
-    fireEvent.click(await screen.findByText("正在执行 29 个分析步骤"));
-    await screen.findByText("资料来源（29）");
-    expect(screen.getByText("核对订单 29")).toBeVisible();
-    expect(screen.queryByText("核对订单 1")).toBeNull();
-    const steps = within(screen.getByRole("navigation", { name: "分析步骤分页" }));
-    fireEvent.click(steps.getByText("上一页"));
-    expect(screen.getByText("核对订单 24")).toBeVisible();
-    fireEvent.click(steps.getByRole("button", { name: "首页" }));
-    expect(screen.getByText("核对订单 1")).toBeVisible();
-    expect(screen.getByText("部分资料受限")).toBeVisible();
-    await openSources(29);
-    expect(screen.getByText("第 1 周")).toBeVisible();
-    expect(screen.queryByText("第 29 周")).toBeNull();
-    const pager = within(screen.getByRole("navigation", { name: "本轮依据分页" }));
-    fireEvent.click(pager.getByText("下一页"));
-    expect(screen.getByText("第 9 周")).toBeVisible();
-    fireEvent.click(pager.getByRole("button", { name: "末页" }));
-    expect(screen.getByText("第 29 周")).toBeVisible();
-    await act(
-      /** 同一依据升级为显式引用，随后继续分析。 */
-      async (): Promise<void> => {
-        stream.send({ type: "source", source: { id: "29", name: "经营记录", summary: "第 29 周", stage: "cited" } });
-        stream.send({ type: "progress", kind: "tool", text: "核对第三十周" });
-        stream.send({ type: "delta", text: "已核对前二十九周。" });
-      },
-    );
-    await screen.findByText("正在执行 30 个分析步骤");
-    expect(screen.getByText("核对订单 1")).toBeVisible();
-    expect(screen.getByText("资料来源（29）")).toBeVisible();
-    expect(screen.getByText("已引用")).toBeVisible();
-    expect(screen.queryByText("部分资料受限")).toBeNull();
-    await act(
-      /** 正文未完成时单独交付已核实的报告。 */
-      async (): Promise<void> => {
-        stream.send({ type: "error", text: "额度不足，请核对现有结果后继续。", turnId: "t",
-          report: { title: "订单汇总", html: true, excel: false } });
-        stream.close();
-      },
-    );
-    expect(screen.getByRole("alert")).toHaveTextContent("额度不足");
+    for (let i = 1; i <= 29; i++) {
+      stream.send({ type: "progress", kind: "tool", text: "正在运行分析程序" });
+      stream.send({ type: "source", source: {
+        id: String(i), name: "经营记录", summary: "第 " + i + " 周", stage: "read", truncated: i === 29,
+      } });
+    }
+    stream.send({ type: "delta", text: "已核对前二十九周。" });
+    await screen.findByText("已核对前二十九周。");
+    const panel = screen.getByText("正在思考").closest("details");
+    expect(panel?.querySelector("details")).toBeNull();
+    expect(panel?.querySelectorAll("li")).toHaveLength(1);
+    expect(panel).toHaveTextContent("处理数据");
+    expect(panel).not.toHaveTextContent(/个分析步骤|分析程序|资料来源|第 29 周|部分资料受限/);
+    stream.send({ type: "error", text: "额度不足，请核对现有结果后继续。", turnId: "t",
+      report: { title: "订单汇总", html: true, excel: false } });
+    stream.close();
+    expect(await screen.findByRole("alert")).toHaveTextContent("额度不足");
     expect(screen.getByText("已核对前二十九周。")).toBeVisible();
     expect(screen.getByRole("button", { name: "查看图文报告：订单汇总" })).toBeVisible();
     expect(screen.getByRole("textbox", { name: "想分析的经营问题" })).toBeEnabled();
-    await openSources(29);
-    fireEvent.click(pager.getByRole("button", { name: "首页" }));
-    expect(screen.getByText("第 1 周")).toBeVisible();
     expect(fetchMock).toHaveBeenCalledOnce();
   },
 );
@@ -931,7 +842,7 @@ it.each([false, true])("旧追问只预览自动继承的图片，主动重选�
   },
 );
 
-it("已送达的图片与明确引用独立，完整正文和归档报告刷新后各自可读",
+it("图片投递回执不混入分析过程，完整正文和归档报告刷新后各自可读",
   /** 模拟用户可见的消息快照与独立报告，测试未授权、发送未知和已引用状态。 */
   async (): Promise<void> => {
     const sessionId = crypto.randomUUID(), turnId = crypto.randomUUID();
@@ -949,7 +860,7 @@ it("已送达的图片与明确引用独立，完整正文和归档报告刷新�
       { type: "done", text: answer, turnId, report }));
     const page = render(<DiagnosisChat {...props}/>);
     fireEvent.click(await screen.findByRole("button", { name: "最近实收有哪些变化？" }));
-    /** 两次展示读取同一份业务回执，展开摘要与依据不应请求模型。 */
+    /** 两次展示读取同一份业务回执，展开报告摘要不应请求模型。 */
     async function verify(): Promise<void> {
       expect(await screen.findByText("第二张图的过道略窄。")).toBeVisible();
       expect(screen.getByText("午间营业额最高，建议先调整午间排队路线。")).toBeVisible();
@@ -958,12 +869,9 @@ it("已送达的图片与明确引用独立，完整正文和归档报告刷新�
       expect(summary.closest("details")).not.toHaveAttribute("open");
       fireEvent.click(summary);
       expect(card.getByText("本周已核对营业额。")).toBeVisible();
-      await openSources(3);
-      expect(screen.getByText(/这张图片仅供预览，未随本问发送/)).toBeVisible();
-      expect(screen.getByText(second.summary)).toBeVisible();
-      expect(screen.getByText(unknown.summary)).toBeVisible();
-      expect(screen.getAllByText("已引用")).toHaveLength(1);
-      expect(screen.queryByText("已读取")).toBeNull();
+      expect(screen.queryByText(/资料来源|已引用|仅供预览/)).toBeNull();
+      expect(screen.queryByText(second.summary)).toBeNull();
+      expect(screen.queryByText(unknown.summary)).toBeNull();
     }
     await verify();
     page.unmount();
@@ -1014,7 +922,7 @@ it.each([false,true])("跳过补充后长回答及历史默认完整可见，跨
   const finalText="**"+title+"**\n\n### 记录覆盖\n\n"+evidence+"\n\n| 时段 | 覆盖 |\n| --- | --- |\n| 周末 | 暂缺 |\n\n- 建议核对同口径记录。";
   const prompt=all?"各店本周经营表现如何？":"最近实收有哪些变化？";
   fetchMock.mockResolvedValueOnce(response({type:"session",sessionId:"skip-long"},{type:"clarification",text:"有两期客流吗？",...clarification("q",["有两期客流吗？"])}))
-    .mockResolvedValueOnce(response({type:"session",sessionId:"skip-long"},{type:"progress",kind:"stage",text:"查阅资料"},{type:"done",text:finalText}));
+    .mockResolvedValueOnce(response({type:"session",sessionId:"skip-long"},{type:"progress",kind:"tool",text:"正在装载只读资料"},{type:"done",text:finalText}));
   /** 在实时结果和重新读取的业务记录中核对相同正文。 */
   async function check(): Promise<void> {
     expect(await screen.findByText(title)).toBeVisible();
@@ -1022,7 +930,7 @@ it.each([false,true])("跳过补充后长回答及历史默认完整可见，跨
     expect(screen.getByText(evidence)).toBeVisible();
     expect(screen.getByRole("table")).toHaveTextContent("周末暂缺");
     expect(screen.getByText("建议核对同口径记录。")).toBeVisible();
-    expect(screen.getByText("查阅资料").closest("details")).not.toHaveAttribute("open");
+    expect(screen.getByText(title).closest("article")?.querySelector("details")).not.toHaveAttribute("open");
   }
   const first=render(app);
   fireEvent.click(await screen.findByRole("button",{name:prompt}));
@@ -1031,7 +939,7 @@ it.each([false,true])("跳过补充后长回答及历史默认完整可见，跨
   first.unmount();
   sessionStorage.clear();
   histories.set("skip-long",{id:"skip-long",title:prompt,period:"week",asOf:props.asOf,updatedAt:props.asOf,kind:"diagnosis",status:"done",
-    turns:[{question:"本次跳过，按已有资料继续。",answer:finalText,progress:[{kind:"stage",text:"查阅资料"}],skipped:true}]});
+    turns:[{question:"本次跳过，按已有资料继续。",answer:finalText,progress:[{kind:"tool",text:"正在装载只读资料"}],skipped:true}]});
   render(app);
   await check();
   expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -1291,7 +1199,7 @@ it("推荐问题默认结合本店资料和所选文件，不要求额外选择�
   },
 );
 
-it("换设备后仍能查看本轮依据并在仅文件范围内继续作答",
+it("换设备后仍能打开原附件并在仅文件范围内继续作答",
   /** 仅从历史恢复追问和依据，既无本地续读键，也不允许根据位置文案扩大范围。 */
   async (): Promise<void> => {
     const source = { id: "source", name: "预约记录", summary: "本期有 8 条预约，缺少渠道。" };
@@ -1306,8 +1214,9 @@ it("换设备后仍能查看本轮依据并在仅文件范围内继续作答",
     fetchMock.mockResolvedValueOnce(response({ type: "session", sessionId: "files" }, { type: "done", text: "已核对渠道。" }));
     window.history.replaceState({}, "", "?sessionId=files");
     render(<DiagnosisChat {...props}/>);
-    await openSources(1);
-    expect(screen.getByText(source.summary)).toBeVisible();
+    const attachments = await screen.findByRole("group", { name: "本条消息的附件" });
+    expect(await within(attachments).findByRole("link", { name: "预约.csv" })).toHaveAttribute("href", "/preview/a");
+    expect(screen.queryByText(source.summary)).toBeNull();
     expect(await screen.findByText("沿用原问题范围，仅用选中文件")).toBeVisible();
     expect(screen.queryByRole("button", { name: /补录经营数据|授权自动整理/ })).toBeNull();
     expect(screen.queryByText("同时使用门店资料")).toBeNull();
@@ -1322,99 +1231,63 @@ it("换设备后仍能查看本轮依据并在仅文件范围内继续作答",
   },
 );
 
-it("同一文件的使用状态逐步升级，两次独立核算与资料缺口能从历史完整回看",
-  /** 先通过流查看来源变化，再清空本机记录，仅依靠服务端保存的结果快照恢复界面。 */
+it("不展示资料卡，已引用网页与交付文件在正文下方和历史中可打开",
+  /** 同轮的搜索结果、只读资料和未交付成果不产生链接。交付后按实际文件编号回看。 */
   async (): Promise<void> => {
-    const id = crypto.randomUUID();
-    const file: ChatSource = {
-      id, fileId: id, version: 2, name: "两周预约.xlsx", summary: "商家选入本轮。", stage: "provided",
-    };
-    const read: ChatSource = { ...file, stage: "read", summary: "已读取 180 条预约。" };
-    const cited: ChatSource = { ...read, stage: "cited" };
-    const resultId = crypto.randomUUID();
-    const rate: ChatSource = {
-      ...cited, id: resultId, resultId, fileName: file.name, sheet: "预约明细", name: "取消率",
-      metric: "取消数合计 ÷ 预约数合计", summary: "本期上升 2.5 个百分点。",
-      details: ["上期 6/80（7.5%）", "本期 10/100（10%）"],
-    };
-    const otherId = crypto.randomUUID();
-    const channel: ChatSource = {
-      ...rate, id: otherId, resultId: otherId, name: "渠道变化", stage: "read", metric: "按渠道汇总取消数",
-      summary: "线上增加 4 笔。", details: ["线上 4 → 8", "到店 2 → 2"], truncated: true,
-    };
-    const oldId = crypto.randomUUID();
-    const previous: ChatSource = {
-      ...file, id: oldId, fileId: oldId, version: 1, stage: "searched",
-      summary: "命中同名旧表。", limitations: ["没有可用工作表。"],
-    };
-    const scanned: ChatSource = {
-      id: "scan", name: "说明.pdf", stage: "provided", summary: "已选中扫描件。", limitations: ["未能提取正文。"],
-    };
+    const fileId = crypto.randomUUID();
+    const cited = { index: 1, title: "市集安排", url: "https://example.org/fair" };
+    const sources: ChatSource[] = [
+      { id: "search", stage: "searched", name: "公开检索", summary: "检索结果",
+        publicLinks: [{ index: 1, title: "未选网页", url: "https://example.org/list" }] },
+      { id: "read", stage: "read", name: "公开网页", summary: "已打开网页",
+        publicLinks: [{ index: 1, title: "只读网页", url: "https://example.org/read" }] },
+      { id: "cited", stage: "cited", name: "公开网页", summary: "已核对入口", publicLinks: [cited] },
+      { id: "repeat", stage: "cited", name: "公开检索", summary: "同一网址", publicLinks: [cited] },
+      { id: "file", stage: "read", name: "销售额", summary: "营业明细", fileId: crypto.randomUUID(),
+        sheet: "账单", metric: "两周合计", details: ["销售额 3000 元"], truncated: true },
+      { id: fileId, name: "分析成果", summary: "已登记", generated: true, fileId, fileName: "复盘.xlsx", version: 2 },
+    ];
+    const question = "最近实收有哪些变化？", answer = "建议复盘市集期间的收入。";
     const stream = liveStream("rates");
-    const view = <SpaceContext.Provider value={{ open: vi.fn(), register: vi.fn() }}>
-      <DiagnosisChat {...props}/>
-    </SpaceContext.Provider>;
-    const page = render(view);
-    const question = "最近实收有哪些变化？";
+    const page = render(<DiagnosisChat {...props}/>);
     fireEvent.click(await screen.findByRole("button", { name: question }));
-    stream.send({ type: "session", sessionId: "rates", workspaceFileIds: [id] });
-    stream.send({ type: "source", source: file });
-    await openSources(1);
-    expect(screen.getByText("仅提供")).toBeVisible();
-    stream.send({ type: "source", source: { ...file, stage: "searched" } });
-    expect(await screen.findByText("已检索")).toBeVisible();
-    stream.send({ type: "source", source: read });
-    expect(await screen.findByText("已读取")).toBeVisible();
-    const sources = [cited, rate, channel, previous, scanned];
+    stream.send({ type: "session", sessionId: "rates" });
     for (const source of sources) stream.send({ type: "source", source });
-    stream.send({ type: "source", source: file });
-    const answer = "线上取消增加。";
+    stream.send({ type: "progress", kind: "tool", text: "正在检查交付文件" });
+    expect(await screen.findByText(/检查生成的文件/)).toBeVisible();
+    expect(screen.queryByText(/资料来源|营业明细|销售额 3000 元|复盘.xlsx/)).toBeNull();
+    expect(screen.queryByRole("link", { name: cited.title })).toBeNull();
     stream.send({ type: "done", text: answer, turnId: "calculation" });
     stream.close();
-    await screen.findByText(answer);
-    /** 核对可见的业务数据，链接只能指向本店本轮的具体文件版本。 */
-    function checkSources(): void {
-      expect(screen.getByText("资料来源（5）")).toBeVisible();
-      expect(screen.getByText("部分资料受限")).toBeVisible();
-      expect(screen.getAllByText("已引用")).toHaveLength(2);
-      expect(screen.getByText("已读取")).toBeVisible();
-      expect(screen.getByText("已检索")).toBeVisible();
-      expect(screen.getByText("仅提供")).toBeVisible();
-      expect(screen.queryByText(file.summary)).toBeNull();
-      expect(screen.getAllByText("两周预约.xlsx · 版本 2 · 工作表「预约明细」")).toHaveLength(2);
-      expect(screen.getByText("统计口径 · 取消数合计 ÷ 预约数合计")).toBeVisible();
-      for (const item of sources) {
-        expect(screen.getByText(item.summary)).toBeVisible();
-        for (const line of [...item.details ?? [], ...item.limitations ?? []]) expect(screen.getByText(line)).toBeVisible();
-      }
-      expect(screen.getByText("内容已截断，仅展示部分数据。")).toBeVisible();
-      expect(screen.queryByRole("button", { name: "本次引用资料" })).toBeNull();
-      const base = "/api/merchant/shops/test-store/diagnosis/workspace?sessionId=rates&id=";
-      for (const [i, link] of screen.getAllByRole("link", { name: "预览原件" }).entries()) {
-        expect(link).toHaveAttribute("href", base + sources[i].fileId + "&format=preview");
-      }
-      const downloads = screen.getAllByRole("link", { name: "下载原件" });
-      expect(downloads).toHaveLength(4);
-      expect(downloads[1]).toHaveAttribute("href", base + id + "&format=download");
+    /** 引用链接仅从服务端来源读取，文件交付独立于思考区域。 */
+    async function verify(): Promise<void> {
+      expect(await screen.findByText(answer)).toBeVisible();
+      const webpage = screen.getByRole("link", { name: cited.title });
+      expect(webpage).toHaveAttribute("href", cited.url);
+      expect(webpage).toHaveAttribute("rel", expect.stringContaining("noreferrer"));
+      expect(webpage.closest("details")).toBeNull();
+      expect(screen.queryByRole("link", { name: /未选网页|只读网页|原件/ })).toBeNull();
+      expect(screen.queryByText(/资料来源|营业明细|销售额 3000 元/)).toBeNull();
+      const base = "/api/merchant/shops/test-store/diagnosis/workspace?sessionId=rates&id=" + fileId;
+      expect(screen.getByRole("link", { name: /预览 · 版本 2/ })).toHaveAttribute("href", base + "&format=preview");
+      expect(screen.getByRole("link", { name: "下载复盘.xlsx" })).toHaveAttribute("href", base + "&format=download");
     }
-    await openSources(5);
-    checkSources();
+    await verify();
     page.unmount();
     sessionStorage.clear();
     histories.set("rates", {
       id: "rates", title: question, period: "week", asOf: props.asOf, updatedAt: props.asOf,
-      status: "done", kind: "diagnosis", turns: [{ question, answer, sources, progress: [], turnId: "calculation", runId: "run-1",
-        workspaceFileIds: [id], evidenceScope: "selectedFiles" }],
+      status: "done", kind: "diagnosis", turns: [{ question, answer, sources, progress: [], turnId: "calculation" }],
     });
     window.history.replaceState({}, "", "?sessionId=rates");
-    render(view);
-    await openSources(5);
-    checkSources();
+    render(<DiagnosisChat {...props}/>);
+    await verify();
+    expect(screen.queryByText("分析过程")).toBeNull();
     expect(fetchMock).toHaveBeenCalledOnce();
   },
 );
 
-it("跨店依据按纯文本展示，历史中残留的文件编号不会生成单店入口",
+it("跨店历史中残留的摘要和文件编号不会生成单店入口",
   /** 使用真实历史选择流程验证跨店视图不会拼接预览地址，也不会执行摘要内的标签。 */
   async (): Promise<void> => {
     const id = "group";
@@ -1426,8 +1299,8 @@ it("跨店依据按纯文本展示，历史中残留的文件编号不会生成�
     });
     window.history.replaceState({}, "", "?scope=all&sessionId=group");
     render(<DiagnosisChat allScopeKey="group-1" shopName="所有门店" enabled period="week" asOf={props.asOf} location={null}/>);
-    await openSources(1);
-    expect(screen.getByText(summary)).toBeVisible();
+    expect(await screen.findByText("部分缺测。")).toBeVisible();
+    expect(screen.queryByText(summary)).toBeNull();
     expect(screen.queryByRole("link", { name: /原件|查看附件/ })).toBeNull();
     expect(screen.queryByRole("button", { name: /补录经营数据|授权自动整理/ })).toBeNull();
   },
@@ -1460,7 +1333,6 @@ it("回看照片、地图与评价原文无需查询旧报告目录",
     ));
     render(<SpaceContext.Provider value={{ open, register: vi.fn() }}><DiagnosisChat {...props}/></SpaceContext.Provider>);
     fireEvent.click(await screen.findByRole("button", { name: "最近实收有哪些变化？" }));
-    fireEvent.click(await screen.findByText("分析过程"));
     fireEvent.click(await screen.findByRole("button", { name: "查看现场依据" }));
     expect(screen.queryByRole("group", { name: "本条消息的附件" })).toBeNull();
     const request = open.mock.calls[0][0];
@@ -1483,7 +1355,7 @@ it("回看照片、地图与评价原文无需查询旧报告目录",
   },
 );
 
-it("坏帧暂停订阅，手动恢复只重读原运行，正文和依据不会重复",
+it("坏帧暂停订阅，手动恢复只重读原运行，不重复正文或显示资料卡",
   /** 手动重连前保留部分回答，重放后仅渲染一次。 */
   async (): Promise<void> => {
     fetchMock.mockResolvedValueOnce(new Response('id: 1\ndata: {"type":"delta","text":"已看到部分结果"}\n\nid: 2\ndata: {\n\n',
@@ -1497,7 +1369,8 @@ it("坏帧暂停订阅，手动恢复只重读原运行，正文和依据不会�
     expect(await screen.findByRole("alert")).toHaveTextContent("重新连接");
     expect(screen.getByText("已看到部分结果")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "重新连接" }));
-    await openSources(1);
+    await screen.findByRole("button", { name: "复制回答" });
+    expect(screen.queryByText("本期有记录")).toBeNull();
     expect(screen.getAllByText("已看到部分结果")).toHaveLength(1);
     expect(screen.getAllByLabelText("店主消息")).toHaveLength(1);
     expect(fetchMock).toHaveBeenCalledOnce();
@@ -1846,13 +1719,13 @@ it("历史附件读取失败时仅文件边界不变，可移除后重新选择"
 );
 
 it("桌面中文输入与换行不误发，回车只发送一次，复制不包含工具进度",
-  /** 公开回执可展开核对，复制动作不写入门店，也不重新执行。 */
+  /** 展开经营步骤可核对统计窗口，复制动作不写入门店，也不重新执行。 */
   async (): Promise<void> => {
     const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
     try {
       fetchMock.mockResolvedValueOnce(response({ type: "session", sessionId: "keys" },
-        { type: "progress", kind: "stage", text: "核对本店经营数据" },
+        { type: "progress", kind: "tool", text: "正在核对经营记录" },
         { type: "source", source: { id: "record", name: "收款", summary: "本期收款 10 笔", stage: "read" } },
         { type: "done", text: "合计 10 笔。", turnId: "receipt" }));
       render(<DiagnosisChat {...props}/>);
@@ -1863,12 +1736,12 @@ it("桌面中文输入与换行不误发，回车只发送一次，复制不包�
       fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
       expect(fetchMock).not.toHaveBeenCalled();
       fireEvent.keyDown(input, { key: "Enter" });
-      const receipt = await screen.findByText("已查看经营数据");
-      expect(receipt.closest("details")).not.toHaveAttribute("open");
-      expect(screen.getByText("资料来源（1）")).not.toBeVisible();
-      fireEvent.click(receipt);
-      expect(screen.getByText("本期收款 10 笔")).toBeVisible();
+      const summary = await screen.findByText(/^已思考/);
+      expect(summary.closest("details")).not.toHaveAttribute("open");
+      fireEvent.click(summary);
+      expect(screen.getByText("核对经营记录")).toBeVisible();
       expect(screen.getByText(/默认统计区间.*截止.*默认按北京时间/)).toBeVisible();
+      expect(screen.queryByText(/资料来源|本期收款 10 笔/)).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: "复制回答" }));
       expect(await screen.findByText("已复制")).toBeVisible();
       expect(writeText).toHaveBeenCalledWith("合计 10 笔。");
