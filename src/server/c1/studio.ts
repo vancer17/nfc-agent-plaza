@@ -3,7 +3,7 @@ import { rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { studioAssetLimit, type StudioPublication, type StudioAction, type StudioSession, type StudioSource,
+import { studioAssetLimit, type StudioMusic, type StudioPublication, type StudioAction, type StudioSession, type StudioSource,
   type StudioState, type StudioTurn, type StudioVersion } from "@/domain/c1/studio";
 import { currentA2Entry, requireContentCard } from "@/server/a2/entry-scope";
 import { assetView, dataRoot, transaction, type AssetRow } from "@/server/a2/library";
@@ -149,6 +149,13 @@ function update(db: DatabaseSync, scope: Scope, action: StudioAction, sources: S
   if (action.publish && (!action.previewVersion || !action.readOnly || action.assetIds.length || action.reference))
     throw new RequestError(422, "发布准备只使用指定版本的成片。");
   if (action.previewVersion !== undefined) checkedVersion(db, session.id, action.previewVersion);
+  if (action.sound) {
+    if (action.speech || action.publish || !action.previewVersion || action.previewVersion !== session.base ||
+      action.readOnly || action.assetIds.length || action.reference)
+      throw new RequestError(422,"请从正在编辑的版本调整声音。");
+    if (action.sound.musicId && !db.prepare("SELECT 1 FROM c1_music WHERE session=? AND id=?")
+      .get(session.id,action.sound.musicId)) throw new RequestError(404,"找不到这份授权配乐。");
+  }
   if (action.speech) {
     const identify = action.speech.action === "transcribe";
     if (action.publish || !action.previewVersion || !!action.readOnly !== identify || action.assetIds.length
@@ -213,7 +220,9 @@ function details(db: DatabaseSync, scope: Scope): StudioSession {
   const ids = new Set(db.prepare("SELECT asset FROM c1_materials WHERE session=?").all(session.id)
     .map(/** 已加入当前作品的素材。 */ row => String(row.asset)));
   const photos = scope.photos.filter(/** 撤销授权后不再返回图像引用。 */ item => ids.has(item.id));
-  return { id: session.id, title: session.title, updatedAt: session.updated, assets: [...assets.map(assetView), ...photos],
+  const music = db.prepare("SELECT id,name,durationMs FROM c1_music WHERE session=? ORDER BY rowid DESC").all(session.id)
+    .map(/** 可试听地址与当前门店和会话绑定。 */ item => musicView(scope.card,session.id,item));
+  return { music, id: session.id, title: session.title, updatedAt: session.updated, assets: [...assets.map(assetView), ...photos],
     baseVersion: session.base, adoptedVersion: session.adopted, turns, versions };
 }
 
@@ -322,10 +331,43 @@ export async function deleteStudioSession(request: Request): Promise<void> {
       return turns.map(/** 只清理服务端的本轮输出。 */ row => row.id);
     });
   });
+  if (scope.session) await rm(join(dataRoot(),"c1","music",scope.session),{recursive:true,force:true})
+    .catch(/** 业务记录已删除，不再允许通过路由读取。 */ () => console.error("[C1] 配乐目录待清理",scope.session));
   for (const id of jobs) {
     if (/^[a-f0-9-]{36}$/.test(id)) {
       await rm(join(dataRoot(), "c1", id), { recursive:true, force:true, maxRetries:2 })
         .catch(/** 引用已解除，记录孤立文件供运维回收。 */ () => console.error("[C1] 作品目录待清理", id));
     }
   }
+}
+
+/** 将本作品的授权配乐编号转换成需再次鉴权的流式地址。 */
+function musicView(card:string, session:string, item:Record<string,unknown>): StudioMusic {
+  const params = new URLSearchParams({cardId:card, sessionId:session, id:String(item.id)});
+  return {id:String(item.id),name:String(item.name),durationMs:Number(item.durationMs),url:"/api/c1/studio/music?"+params};
+}
+
+/** 上传前及落库前分别验证作品归属，读取时只接受本作品已登记的文件编号。 */
+export function studioMusic(request:Request, operation:"prepare"|"listen"|{id:string; name:string; durationMs:number; bytes:number}) {
+  const scope = scopeOf(request);
+  return withGenerationLibrary(/** 转码期间不持有数据库事务。 */ db => {
+    initializeStudio(db);
+    return transaction(db, /** 最终提交时再次核验配额和会话。 */ () => {
+      const session = requireSession(db,scope);
+      const root = join(dataRoot(),"c1","music",session.id);
+      if (operation === "listen") {
+        const id = new URL(request.url).searchParams.get("id");
+        if (!id || !/^music_[a-f0-9-]{36}$/.test(id) ||
+            !db.prepare("SELECT 1 FROM c1_music WHERE session=? AND id=?").get(session.id,id))
+          throw new RequestError(404,"此作品没有这份配乐。");
+        return {root,file:join(root,id+".m4a")};
+      }
+      const total = db.prepare("SELECT count(*) AS n FROM c1_music WHERE session=?").get(session.id);
+      if (Number(total?.n) >= studioAssetLimit) throw new RequestError(413,"本作品的配乐数量已达到上限。");
+      if (operation === "prepare") return {root};
+      db.prepare("INSERT INTO c1_music(id,session,name,durationMs,bytes) VALUES(?,?,?,?,?)")
+        .run(operation.id,session.id,operation.name,operation.durationMs,operation.bytes);
+      return {root, music:musicView(scope.card,session.id,operation)};
+    });
+  });
 }

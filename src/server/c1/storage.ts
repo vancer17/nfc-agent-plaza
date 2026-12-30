@@ -7,7 +7,7 @@ export type CreateTurn = Extract<StudioAction, { action: "create" }>;
 /** 只持久化工程和视频元数据。可访问的链接按请求身份生成。 */
 export type GeneratedItem = Omit<StudioGenerated, "url">;
 /** 生成素材通过报价关联到唯一的原始任务，后续版本无需重复拷贝。 */
-export type RenderInfo = Pick<StudioVersion, "durationMs" | "width" | "height" | "clips" | "subtitles" | "editable" | "effects" | "logoId"> & { generated?: GeneratedItem[] };
+export type RenderInfo = Pick<StudioVersion, "durationMs" | "width" | "height" | "clips" | "subtitles" | "editable" | "effects" | "logoId" | "sound"> & { generated?: GeneratedItem[] };
 /** 只读助手产物随原请求返回，不会替换商户主动保存的发布草稿。 */
 export interface TurnExtras { publication?: StudioPublication; transcript?: StudioSubtitle[] }
 /** 未渲染的产物只在相应类型的轮次中解包。 */
@@ -49,6 +49,10 @@ export function initializeStudio(db: DatabaseSync): void {
       state TEXT NOT NULL CHECK(state IN ('waiting','declined','approved','used')), authorized INTEGER);
     CREATE INDEX IF NOT EXISTS c1_cost ON c1_charges(owner,authorized);
     CREATE TABLE IF NOT EXISTS c1_past_cost (owner TEXT NOT NULL, cost INTEGER NOT NULL, authorized INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS c1_music (
+      id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES c1_sessions(id) ON DELETE CASCADE,
+      name TEXT NOT NULL, durationMs INTEGER NOT NULL, bytes INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS c1_music_session ON c1_music(session);
     CREATE TABLE IF NOT EXISTS c1_publications (
       session TEXT NOT NULL REFERENCES c1_sessions(id) ON DELETE CASCADE, version INTEGER NOT NULL,
       revision INTEGER NOT NULL, draft TEXT NOT NULL, PRIMARY KEY(session,version));

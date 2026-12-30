@@ -7,6 +7,16 @@ export const studioAssetLimit = 12;
 /** 一轮创作指令的最大字符数。 */
 export const studioPromptLimit = 4000;
 
+/** 作品中由商户明确授权的音频。原件路径只由服务端解析。 */
+export interface StudioMusic { id:string; name:string; url:string; durationMs:number }
+/** 预览与重开版本共用一份声音参数，零音量移除独立配乐。 */
+export const soundSchema = z.object({
+  denoise:z.boolean(), normalize:z.boolean(), duck:z.boolean(),
+  musicId:z.string().regex(/^music_[0-9a-f-]{36}$/).optional(), volume:z.number().int().min(0).max(100),
+}).strict();
+/** 音频处理快照。 */
+export type StudioSound = z.infer<typeof soundSchema>;
+
 /** 一份可独立修改的发布草稿。所有时间对应当前预览成片，单位毫秒。 */
 export const publicationSchema = z.object({
   title: z.string().max(80), xhs: z.string().max(4000), moments: z.string().max(4000),
@@ -35,6 +45,7 @@ export const studioActionSchema = z.discriminatedUnion("action", [
     readOnly: z.boolean().optional(),
     onlySelected: z.boolean().optional(),
     publish: z.boolean().optional(),
+    sound: soundSchema.optional(),
     speech: z.discriminatedUnion("action", [
       z.object({action:z.literal("transcribe")}).strict(),
       z.object({action:z.literal("edit"),lines:z.array(z.object({
@@ -80,7 +91,7 @@ export interface StudioEffect { kind: string; targetId: string; durationMs: numb
 export interface StudioVersion {
   version: number; parentVersion: number | null; createdAt: string;
   url: string; downloadUrl: string; durationMs: number; width: number; height: number;
-  logoId?: string; transcript?: StudioSubtitle[];
+  logoId?: string; transcript?: StudioSubtitle[]; sound?: StudioSound;
   clips: StudioClip[]; subtitles: StudioSubtitle[]; editable: boolean; effects?: StudioEffect[]; generated?: StudioGenerated[];
 }
 /** 一次对话，失败、停止和仅回复时不分配版本。 */
@@ -97,6 +108,7 @@ export interface StudioTurn {
 export interface StudioSummary { id: string; title: string; updatedAt: string }
 /** 同一作品可以有多份草稿，仅采用动作改变默认成片。 */
 export interface StudioSession extends StudioSummary {
+  music?: StudioMusic[];
   assets: A2Asset[]; turns: StudioTurn[]; versions: StudioVersion[];
   adoptedVersion: number | null; baseVersion: number | null;
 }

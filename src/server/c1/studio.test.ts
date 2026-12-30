@@ -1,3 +1,4 @@
+// @vitest-environment node
 /** 在独立 SQLite 库中验证经营授权、队列幂等与受控媒体接口。 */
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -6,6 +7,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { GET, POST, DELETE } from "@/app/api/c1/studio/route";
 import { GET as publication, PUT as savePublication } from "@/app/api/c1/studio/publication/route";
+import { GET as listen, POST as music } from "@/app/api/c1/studio/music/route";
 import { GET as media } from "@/app/api/c1/studio/media/route";
 import type { StudioState } from "@/domain/c1/studio";
 import { insertAsset, removeAsset, withLibrary } from "@/server/a2/library";
@@ -399,4 +401,42 @@ it("转写不改变版号，删句仅接受这版原顺序的句子标识", /** 
   expect((await edit([two,one])).status).toBe(422);
   expect((await edit([one,{...two,deleted:true}])).status).toBe(422);
   expect((await edit([one,two])).status).toBe(200);
+});
+
+it("只有用户确认的音乐能用于本作品，试听、续改和删除逐次验证归属", /** 通过真实 FFmpeg 归一化无声 WAV。 */ async () => {
+  const id = (await read(send(prompt()))).session!.id;
+  const first = withLibrary(claimJob)!;
+  withLibrary(/** 两个作品归属于同一店铺。 */ db => finishJob(db,first,"一",output));
+  const other = (await read(send(prompt()))).session!.id;
+  const second = withLibrary(claimJob)!;
+  withLibrary(/** 准备另一个可编辑版本。 */ db => finishJob(db,second,"二",output));
+  const url = origin+"/api/c1/studio/music?cardId="+card+"&sessionId="+id;
+  /** 一秒单声道静音。测试只需要合法容器，不包含任何音乐。 */
+  function file(allowed:boolean):Request {
+    const wave = Buffer.alloc(16044);
+    wave.write("RIFF"); wave.writeUInt32LE(16036,4); wave.write("WAVEfmt ",8); wave.writeUInt32LE(16,16);
+    wave.writeUInt16LE(1,20); wave.writeUInt16LE(1,22); wave.writeUInt32LE(8000,24); wave.writeUInt32LE(16000,28);
+    wave.writeUInt16LE(2,32); wave.writeUInt16LE(16,34); wave.write("data",36); wave.writeUInt32LE(16000,40);
+    const form = new FormData();
+    form.append("file",new Blob([new Uint8Array(wave)],{type:"audio/wav"}),"静音.wav");
+    if (allowed) form.append("authorized","true");
+    return new Request(url,{method:"POST",headers:{cookie},body:form});
+  }
+  expect((await music(file(false))).status).toBe(422);
+  const response = await music(file(true));
+  expect(response.status).toBe(200);
+  const track = await response.json();
+  expect(track.durationMs).toBe(1000);
+  expect((await read(send(undefined,id))).session?.music).toMatchObject([track]);
+  expect((await listen(new Request(origin+track.url.replace(id,other),{headers:{cookie}}))).status).toBe(404);
+  expect((await listen(new Request(origin+track.url,{headers:{cookie,range:"bytes=0-3"}}))).status).toBe(206);
+  const action = {...prompt(),baseVersion:1,assetIds:[],previewVersion:1,
+    sound:{musicId:track.id,denoise:false,normalize:false,duck:true,volume:15}};
+  expect((await send(action,other)).status).toBe(404);
+  expect((await send(action,id)).status).toBe(200);
+  await read(send({action:"stop",requestId:action.requestId},id));
+  const deleted = await DELETE(new Request(url.replace("/music?","?"),{method:"DELETE",headers:{cookie}}));
+  expect(deleted.status).toBe(204);
+  expect(existsSync(join(root,"c1","music",id))).toBe(false);
+  expect((await listen(new Request(origin+track.url,{headers:{cookie}}))).status).toBe(404);
 });

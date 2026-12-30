@@ -3,7 +3,7 @@ import Image from "next/image";
 import { Check, FileVideo, Layers, Plus, X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
 import type { A2Asset } from "@/domain/a2/model";
-import type { StudioSource, StudioState, StudioVersion } from "@/domain/c1/studio";
+import type { StudioMusic, StudioSource, StudioState, StudioVersion } from "@/domain/c1/studio";
 import { clock, durationMs } from "./studio-view";
 import s from "./creative-studio.module.css";
 
@@ -33,6 +33,7 @@ interface MaterialsProps {
   assets: A2Asset[];
   sources: StudioSource[];
   shopPhotos: StudioState["shopPhotos"];
+  music?: StudioMusic[];
   version?: StudioVersion;
   selected: string[];
   current?: string;
@@ -44,7 +45,7 @@ interface MaterialsProps {
 }
 
 /** 已经进入会话的原片仍按真实来源归类。 */
-export function StudioMaterials({children, assets, sources, shopPhotos = [], version, selected, current, loading, locked, preview, toggle, upload}: MaterialsProps): ReactElement {
+export function StudioMaterials({children, assets, sources, shopPhotos = [], music, version, selected, current, loading, locked, preview, toggle, upload}: MaterialsProps): ReactElement {
   const generated = new Set(sources.map(/** 提取可用出片标识。 */ item => item.asset.id));
   const photos = new Set(shopPhotos.map(/** 区分门店资料与个人上传。 */ item => item.id));
   const logos = new Set(shopPhotos.filter(/** 仅已标注的标志可叠入片尾。 */ item => item.logo)
@@ -70,7 +71,8 @@ export function StudioMaterials({children, assets, sources, shopPhotos = [], ver
     </div>;
   }
   return <div className={s.materials}>
-    {version && <UsedMaterials version={version} assets={assets} sources={generated} photos={photos}/>}
+    {version && <UsedMaterials version={version} assets={assets} sources={generated} photos={photos}
+      track={music?.find(/** 上传但未混入的音乐不属于这版成片。 */ item => item.id === version.sound?.musicId)}/>}
     {children}
     <h3>碰卡出片 <span>{sources.length}</span></h3>
     {!sources.length && <p>本店暂无可用成片。可以先导入照片或视频。</p>}
@@ -87,8 +89,8 @@ export function StudioMaterials({children, assets, sources, shopPhotos = [], ver
 }
 
 /** 只从当前成片的实际轨道和生成素材记录展示出处，其他回合提交的附件不计入。 */
-function UsedMaterials({version, assets, sources, photos}: {
-  version: StudioVersion; assets: A2Asset[]; sources: Set<string>; photos: Set<string>;
+function UsedMaterials({version, assets, sources, photos, track}: {
+  version: StudioVersion; assets: A2Asset[]; sources: Set<string>; photos: Set<string>; track?: StudioMusic;
 }): ReactElement {
   const dialog = useRef<HTMLDialogElement>(null);
   const roles = new Map<string, string[]>();
@@ -118,7 +120,8 @@ function UsedMaterials({version, assets, sources, photos}: {
           <span>{[source, ...labels].filter(Boolean).join(" · ")}</span>
         </div>;
       })}
-      {!roles.size && <p>这一版没有可查的素材记录。</p>}
+      {track && <div className={s.origin}><strong>{track.name}</strong><span>授权配乐</span></div>}
+      {!roles.size && !track && <p>这一版没有可查的素材记录。</p>}
     </dialog>
   </>;
 }
