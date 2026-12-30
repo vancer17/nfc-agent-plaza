@@ -11,6 +11,7 @@ from moviepy import CompositeVideoClip, ImageClip, VideoClip, vfx
 from open_storyline.nodes.core_nodes.render_video import PillowSubtitleRenderer, RenderVideoPipeline
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
+from layers import decoration_clip
 
 Data = dict[str, Any]
 
@@ -148,7 +149,8 @@ class EffectsPipeline(RenderVideoPipeline):
     def __init__(self, pipeline: RenderVideoPipeline, tracks: Data, style: Data) -> None:
         """每轮效果独立绑定当前稿，避免编辑并发造成片段或样式串用。"""
         super().__init__(server_cache_dir=pipeline._server_cache_dir, font_info_path=pipeline.font_info_path)
-        self.effects = tracks["effects"]
+        self.effects = tracks.get("effects", [])
+        self.decorations = tracks.get("decorations", [])
         self.subtitles = tracks["subtitles"]
         self.style = style
 
@@ -162,13 +164,15 @@ class EffectsPipeline(RenderVideoPipeline):
         base, resources, fps = super()._build_base_video_concat(**kwargs)
         base = motion(base, kwargs["video_items"], self.effects, fps)
         animated = {fx["targetId"]: fx for fx in self.effects if fx["kind"].startswith("text_")}
-        if not animated:
+        if not animated and not self.decorations:
             return base, resources, fps
         renderer = PillowSubtitleRenderer(font_path=self._fontname2path["Noto"])
         layers = [base]
-        for number, item in enumerate(self.subtitles, 1):
-            effect = animated.get(f"text-{number}")
-            for title in renderer.render([item], video_size=kwargs["canvas_size"], **self.style):
-                layers.append(animate(title, effect, base.h) if effect else title)
+        layers.extend(decoration_clip(item, kwargs["canvas_size"]) for item in self.decorations)
+        if animated:
+            for number, item in enumerate(self.subtitles, 1):
+                effect = animated.get(f"text-{number}")
+                for title in renderer.render([item], video_size=kwargs["canvas_size"], **self.style):
+                    layers.append(animate(title, effect, base.h) if effect else title)
         resources.extend(layers)
         return CompositeVideoClip(layers).with_duration(kwargs["final_duration_s"]), resources, fps

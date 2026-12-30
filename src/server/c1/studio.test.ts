@@ -11,6 +11,7 @@ import { insertAsset, withLibrary } from "@/server/a2/library";
 import { register } from "@/server/auth/accounts";
 import { SESSION_COOKIE } from "@/server/merchant-context";
 import { createShop, saveShop, withShopDb } from "@/server/shops/store";
+import { consumeAuthorization, quoteJob } from "./charges";
 import { authorizedShop, claimJob, finishJob, heartbeat, jobMaterials, recoverInterrupted, revisionContext } from "./jobs";
 import { initializeStudio, type RenderInfo } from "./storage";
 
@@ -65,6 +66,91 @@ async function read(response: Promise<Response>): Promise<StudioState> {
   expect(res.status).toBe(200);
   return res.json();
 }
+
+/** 通过队列挂起配音报价，模拟创作进程给出的固定规格，不调用供应商。 */
+async function quoteVoice(budgetFen = 0) {
+  const id = (await read(send({...prompt(), prompt:"为片头配音"}))).session!.id;
+  const job = withLibrary(claimJob)!;
+  withLibrary(/** 金额及调用参数来自受控的后端工具。 */ db => quoteJob(db, job, {
+    kind:"voice", description:"欢迎进店", costFen:40, currency:"CNY", spec:{voice:"test"},
+  }, budgetFen));
+  const turn = (await read(send(undefined,id))).session!.turns[0];
+  return { id, job, turn };
+}
+
+it("零额度须等待决定，不能修改金额、绕过或重复处理已放弃的报价", /** 放弃后不再排队。 */ async () => {
+  const {id,job,turn} = await quoteVoice();
+  expect(turn.status).toBe("confirming");
+  expect(turn.quote).toEqual({ id:expect.any(String), kind:"voice", description:"欢迎进店", costFen:40, currency:"CNY" });
+  const decision = { action:"approve", requestId:turn.requestId, quoteId:turn.quote!.id };
+  expect((await send({...decision,costFen:1},id)).status).toBe(422);
+  expect((await send({...decision,requestId:randomUUID()},id)).status).toBe(409);
+  expect((await send({...decision,quoteId:randomUUID()},id)).status).toBe(409);
+  expect((await send(prompt(),id)).status).toBe(409);
+  expect(withLibrary(claimJob)).toBeNull();
+  expect(withLibrary(/** 确认前没有授权。 */ db => consumeAuthorization(db,job))).toBeUndefined();
+  const decline = {...decision,action:"decline"};
+  expect((await read(send(decline,id))).session?.turns[0]).toMatchObject({status:"stopped"});
+  expect((await send(decline,id)).status).toBe(409);
+  expect((await send(decision,id)).status).toBe(409);
+  expect(withLibrary(claimJob)).toBeNull();
+});
+
+it("同一账号跨作品累计额度，恰好够用可自动生成，超出后手动确认", /** 额度与浏览器会话无关。 */ async () => {
+  const first = await quoteVoice(40);
+  expect(first.turn.status).toBe("queued");
+  expect(first.turn.quote).toBeUndefined();
+  const job = withLibrary(claimJob)!;
+  expect(job.id).toBe(first.job.id);
+  const second = await quoteVoice(40);
+  expect(second.id).not.toBe(first.id);
+  expect(second.turn.status).toBe("confirming");
+  expect(withLibrary(/** 尚未消费的授权也占用额度。 */ db => consumeAuthorization(db,job))).toMatchObject({costFen:40});
+  withLibrary(recoverInterrupted);
+  expect(withLibrary(claimJob)).toBeNull();
+  expect((await quoteVoice(40)).turn.status).toBe("confirming");
+});
+
+it("只有所属账号可确认一次，生成配音按版本鉴权并可恢复续改", /** 从确认到续改均走业务接口。 */ async () => {
+  const {id,turn} = await quoteVoice();
+  const other = await register(headers,{username:"store-b",password:"test-only-secret",displayName:"另一经营者"});
+  const otherCookie = SESSION_COOKIE + "=" + other.token;
+  const decision = {action:"approve", requestId:turn.requestId, quoteId:turn.quote!.id};
+  expect((await send(decision,id,card,otherCookie)).status).toBe(404);
+  expect((await read(send(decision,id))).session?.turns[0].status).toBe("queued");
+  expect((await send(decision,id)).status).toBe(409);
+  expect((await send({...decision,action:"decline"},id)).status).toBe(409);
+  const job = withLibrary(claimJob)!;
+  const paid = withLibrary(/** 确认后恢复原规格。 */ db => consumeAuthorization(db,job))!;
+  expect(paid).toMatchObject({costFen:40,spec:{voice:"test"}});
+  expect(withLibrary(/** 不重复向供应商提交。 */ db => consumeAuthorization(db,job))).toBeUndefined();
+  const item = { id:paid.assetId, name:"片头配音", kind:paid.kind, durationMs:900 };
+  const directory = join(root,"c1",job.id,"generated");
+  mkdirSync(directory,{recursive:true});
+  writeFileSync(join(directory,item.id+".wav"),"12345678");
+  withLibrary(/** 成片记录可引用的生成素材。 */ db => finishJob(db,job,"已配音",{...output,generated:[item]}));
+  const voice = (await read(send(undefined,id))).session!.versions[0].generated![0];
+  const audio = await media(new Request(origin+voice.url,{headers:{cookie,range:"bytes=2-5"}}));
+  expect(audio.status).toBe(206);
+  expect(audio.headers.get("content-type")).toBe("audio/wav");
+  expect(await audio.text()).toBe("3456");
+  expect((await media(new Request(origin+voice.url,{headers:{cookie:otherCookie}}))).status).toBe(404);
+  expect((await media(new Request(origin+voice.url))).status).toBe(401);
+  const reference = {kind:"generated",version:1,id:item.id};
+  await read(send({...prompt(),prompt:"去掉这段配音",assetIds:[],baseVersion:1,reference},id));
+  const next = withLibrary(claimJob)!;
+  const context = withLibrary(/** 续改获得原版素材，无需重新生成。 */ db => revisionContext(db,next));
+  expect(context.generated).toEqual([item]);
+  expect(JSON.parse(context.reference!)).toMatchObject(reference);
+  withLibrary(/** 新版移除配音。 */ db => finishJob(db,next,"已移除",output));
+  const wrong = new URL(voice.url,origin);
+  wrong.searchParams.set("version","2");
+  expect((await media(new Request(wrong,{headers:{cookie}}))).status).toBe(404);
+  expect((await send({...prompt(),baseVersion:2,reference:{...reference,version:2}},id)).status).toBe(422);
+  const restored = (await read(send({action:"branch",version:1},id))).session!;
+  expect(restored.baseVersion).toBe(1);
+  expect(restored.versions[0].generated).toEqual([voice]);
+});
 
 it("禁止匿名或跨店读写，无法猜测素材编号，离线时不接受收费任务", async () => {
   expect((await send(undefined,undefined,card,"")).status).toBe(401);

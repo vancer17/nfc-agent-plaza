@@ -36,7 +36,9 @@ from open_storyline.storage.agent_memory import ArtifactStore
 from open_storyline.utils.media_handler import scan_media_dir
 from open_storyline.utils.prompts import get_prompt
 from open_storyline.utils.register import NODE_REGISTRY
-from effects import EffectsPipeline
+from effects import EffectsPipeline, edit_effects
+from generation import ProposalNode, proposal_for
+from layers import validate_layers
 from revisions import RevisionNode, StudioStore
 
 # 每次执行均使用进程隔离的媒体目录、MCP 套接字、会话与工作副本。
@@ -80,6 +82,7 @@ class StudioPlan(PlanTimelineProNode):
     def _parse_input(self, node_state: NodeState, inputs: Data) -> Data:
         """保留原始媒体编号和毫秒起点，供轨道从分片切换回可长期引用的授权原片。"""
         parsed = super()._parse_input(node_state, inputs)
+        parsed["basis"] = inputs.get("basis") or {}
         by_id = {item["media_id"]: Path(item["path"]).name for item in inputs["load_media"]["media"]}
         parsed["source_files"] = {
             item["clip_id"]: by_id[item["source_ref"]["media_id"]] for item in inputs["split_shots"]["clips"]
@@ -95,6 +98,12 @@ class StudioPlan(PlanTimelineProNode):
             item["source"] = values["source_files"][item["clip_id"]]
             item["source_window"]["start"] += offset
             item["source_window"]["end"] += offset
+        prior = values["basis"]
+        if prior:
+            # 即使重新自动排镜，独立编辑过的声音、装饰及基础效果也要交由用户决定去留。
+            plan["tracks"]["effects"] = edit_effects(None, prior, plan["tracks"])
+            for key in ("voiceover", "decorations"):
+                plan["tracks"][key] = prior.get(key, [])
         return plan
 
 
@@ -124,7 +133,7 @@ class StudioRender(RenderVideoNode):
         style["crf"] = max(10, min(30, style["crf"]))
         files = {Path(item["path"]).name: item for item in inputs["load_media"]["media"]}
         tracks = inputs["plan_timeline"]["tracks"]
-        if tracks.get("voiceover") or tracks.get("bgm") or not tracks["video"]:
+        if tracks.get("bgm") or not tracks["video"]:
             raise ValueError("轨道不可用")
         if not 0 < tracks["video"][-1]["timeline_window"]["end"] <= 600_000:
             raise ValueError("时长超出范围")
@@ -139,14 +148,20 @@ class StudioRender(RenderVideoNode):
                 if window["duration"] <= 0:
                     raise ValueError("原片区间无效")
             video.append({**item, "source_path": media["path"], "fps": min(item.get("fps") or 25, 60)})
+        generated = inputs["authorizedLayers"]
+        validate_layers(tracks, generated, tracks["video"][-1]["timeline_window"]["end"])
         ready = {**tracks, "video": video}
+        for key in ("voiceover", "decorations"):
+            ready[key] = [
+                {**item, "path": generated[item["assetId"]]["path"]} for item in tracks.get(key, [])
+            ]
         params = {
             **style, "load_media": inputs["load_media"], "plan_timeline": {"tracks": ready},
             "text_rec": [{"font_name": "Noto"}],
         }
-        if tracks.get("effects"):
-            pipeline = EffectsPipeline(self._pipeline, tracks, style)
-            if any(fx["kind"].startswith("text_") for fx in tracks["effects"]):
+        if tracks.get("effects") or tracks.get("decorations"):
+            pipeline = EffectsPipeline(self._pipeline, ready, style)
+            if any(fx["kind"].startswith("text_") for fx in tracks.get("effects", [])):
                 # 动效字幕与静态字幕一起按原有层级绘制，避免原生流程再次绘制同一条。
                 ready["subtitles"] = []
             output = await pipeline.render(node_state=node_state, inputs=params)
@@ -157,7 +172,7 @@ class StudioRender(RenderVideoNode):
 
 # 明确列出允许模型使用的本地能力，禁止动态扫描第三方包和通用历史文件访问。
 NODES = (StudioMedia, SplitShotsNode, UnderstandClipsNode, FilterClipsNode,
-         GroupClipsNode, GenerateScriptNode, StudioPlan, RevisionNode, StudioRender)
+         GroupClipsNode, GenerateScriptNode, StudioPlan, RevisionNode, StudioRender, ProposalNode)
 
 
 async def server_for(cfg: Settings) -> FastMCP:
@@ -228,12 +243,20 @@ async def restricted(request: MCPToolCallRequest, handler: Any) -> Any:
     validate_keys(request.args)
     args = schema.model_validate(request.args).model_dump(exclude_unset=True)
     store: StudioStore = request.runtime.store
+    if latest(store, "propose_media"):
+        raise ValueError("已向用户报价，请结束本轮，等待用户确认")
+    if node is ProposalNode and (store.approved_id or latest(store, "render_video")):
+        raise ValueError("本轮只交付已确认的作品，不能追加付费生成")
+    if node is StudioPlan:
+        args.update(basis=store.current_tracks())
     if node is RevisionNode:
-        args.update(basis=store.current_tracks(), historyShots=store.shots)
+        args.update(basis=store.current_tracks(), historyShots=store.shots, layerInfo=store.layer_info)
     if node is StudioRender:
         plan = store.current_tracks()
         if not plan:
             raise ValueError("请先调用 plan_timeline_pro 或 revise_timeline 安排本次镜头，再渲染。")
+        if not store.includes_approved(plan):
+            raise ValueError("本轮获批素材还没有入片，请先通过 revise_timeline 将其放进对应轨道")
         for upstream in ("generate_script", "group_clips"):
             changed = store.get_latest_meta(session_id=SESSION, node_id=upstream)
             if changed and changed.created_at > store.plan_time():
@@ -241,6 +264,7 @@ async def restricted(request: MCPToolCallRequest, handler: Any) -> Any:
         previous = store.snapshot.get("style")
         if previous:
             args = {**previous, **args} if args.get("change_settings") else previous.copy()
+        args["authorizedLayers"] = store.generated
     print(request.name, file=sys.__stdout__, flush=True)
     return await handler(request.override(args=args))
 
@@ -254,11 +278,18 @@ def messages_for(job: Data, cfg: Settings, sources: Sources, store: StudioStore)
         SystemMessage(content=(
             "这是商户自助创作工作台。用户发起剪辑即授权直接制作一份可预览的独立草稿，"
             "已确认默认工作流，无需另行确认计划。素材只限本次提供的文件，可用工具以实际列表为准。"
-            "保留已有原声，除非明确要求静音。无声原片保持无声。不添加外部素材、音乐、配音，不杜撰门店经营信息。"
+            "保留已有原声，除非明确要求静音。不要擅自添加外部素材、配乐或配音，不杜撰门店经营信息。"
+            "需要新生成的插画、装饰、过渡镜头或语音时，先 load_media，再调用 propose_media 报价一次即结束本轮。"
+            "仅界面确认可以授权付费，聊天文字不能授权。普通剪辑与基础特效直接完成，无需报价。"
+            "已有生成素材直接复用，本轮已生成时必须实际加入成片，不得重复报价。"
+            "在 revise_timeline 中，插画和过渡视频用素材别名放入 video，贴纸按 id 放入 decorations，"
+            "配音按 id 放入 voiceover 并留足口播时长。只改已有素材的位置、时长、大小或移除时不用重新生成。"
             "在本轮返回之前完成实际处理，调用技能只会加载说明，不会产生视频。"
             "指定时长、修改现有稿或引用历史镜头时，可用 revise_timeline 直接更新轨道，再调用 render_video。"
             "根据创作目标、画面节奏和用户偏好自主决定是否在 revise_timeline 的 effects 添加首尾淡入淡出、"
             "镜头间叠化或擦除、镜头推拉及字幕动效。可在自动排片后单独调整，局部修改时保留未涉及的效果。"
+            "每次只提交需修改的轨道。仅调整特效时，只传 effects，绝不传 video、subtitles 或其他轨道。"
+            "转场以进入镜头的编号为目标，如开头两镜头之间用 shot-2。revise_timeline 成功后必须调用 render_video。"
             "更改现有稿时以续改基础版为准，必须先 load_media。"
             "历史镜头依次为镜头编号、素材别名、原片起止毫秒、在作品中的播放时长毫秒。"
             "字幕依次为文字、开始毫秒、结束毫秒。"
@@ -274,6 +305,10 @@ def messages_for(job: Data, cfg: Settings, sources: Sources, store: StudioStore)
         part["source"] = store.aliases[part.pop("assetId")]
     messages.append(HumanMessage(content=json.dumps({
         "素材名称": names, "本次指定素材（顺序有效）": [{name: names[name]} for name in selected],
+        "可复用的生成素材": {key: {**value, "source": store.aliases.get(key)}
+                        for key, value in store.layer_info.items()},
+        "本轮已生成需入片的素材 id": store.approved_id,
+        "本轮已生成的内容": (job.get("approved") or {}).get("description"),
         "续改基础版": job.get("baseVersion"), "旧稿": store.context, "原剪辑设置": store.snapshot.get("style"),
         "引用": part, "本次要求": job["prompt"],
     }, ensure_ascii=False)))
@@ -331,7 +366,8 @@ async def create(cfg: Settings, job: Data, sources: Sources) -> tuple[Data, Data
                                      config={"recursion_limit": 46})
         render = latest(store, "render_video")
         tools_ran = any(getattr(msg, "tool_calls", None) for msg in result["messages"])
-        if not render and tools_ran:
+        proposal = latest(store, "propose_media")
+        if not render and not proposal and (tools_ran or store.approved_id):
             # 上游有时在加载剪辑技能或描述计划后结束。当且仅当没有实际交付时续接一次原流程。
             reminder = SystemMessage(content=(
                 "本轮已返回，渲染节点尚未产出视频，也没有后台任务。若用户要求制作，"
@@ -340,8 +376,16 @@ async def create(cfg: Settings, job: Data, sources: Sources) -> tuple[Data, Data
             result = await agent.ainvoke({"messages": [*result["messages"], reminder]},
                                          context=context, config={"recursion_limit": 32})
             render = latest(store, "render_video")
-            if not render:
+            proposal = latest(store, "propose_media")
+            if not render and not proposal:
                 return {"reply": "这次没能生成新视频。可以换个说法，或指出具体想改的片段再试。"}, None, None
+        if proposal:
+            if render or store.approved_id:
+                raise ValueError("本轮生成状态冲突")
+            return {
+                "reply": "已准备好创作方案。确认费用后才会生成这项素材并加入成片。",
+                "proposal": proposal_for(proposal, sources, job.get("selectedAssetIds")),
+            }, None, None
         final = result["messages"][-1]
         reply = final.content if isinstance(final, AIMessage) and isinstance(final.content, str) else ""
         reply = re.sub(r"\S*[/\\]\S*\.mp4", "", reply)[:1800].strip()

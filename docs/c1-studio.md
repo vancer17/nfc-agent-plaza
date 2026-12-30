@@ -10,11 +10,17 @@
 
 「项目库」保留原有工程、母版及 OpenChatCut 手动编辑。新稿以独立的 FireRed 快照恢复，两个引擎不同时编辑同一工程。原片与导出文件可以分别下载。
 
+## 效果和生成素材
+
+可以说“整体更有高级感”，或选中一个镜头说“这里改为慢慢推近”。助手可选用首尾淡化、叠化、左右擦除、推近拉远、字幕淡入淡出或上浮。片间转场从上一镜头末帧过渡，保持切点和时长。想撤回时可要求移除效果，或在「版本」中从之前的稿件继续。
+
+首次创作至少选择一份照片或视频。需要插图、装饰贴纸、过渡视频或 AI 配音时，助手一次可申请生成一份素材。创作助手的确认区显示具体内容和本次额外费用。生成并加入成片后，可在该版素材区单独预览、试听或引用修改。复用上一版的生成素材无需重新付费生成。生成内容可能不准确，请勿将其用作门店实景或商品效果的证明。供应商、费用、输入范围和异常处置见[附加生成说明](c1-generation.md)。
+
 ## 运行方式
 
 Web 通过 A2 的私有 SQLite 库收发任务。独立进程持有排他锁，每次将一个任务交给 Bubblewrap 内的 Python 进程。它只能访问本轮原片、同一作品的必要快照、只读运行资源及独立的工作目录。模型使用内部 Unix 套接字上的工具服务。工作进程在提交结果前复查门店权限。停止、超时或重启不自动重发有费用的模型请求。备份时一并保存 A2 数据库、media 原片目录和 c1 版本目录，恢复时保持文件与库一致。
 
-上游使用 [FireRed-OpenStoryline 固定版本](https://github.com/FireRedTeam/FireRed-OpenStoryline/tree/c9e945215586f45c12a61c1951ee9a8e9c43a027)。安装脚本保留源码和 LICENSE，补丁接入进程内配置与独立套接字客户端。应用在原生工具上补充授权素材映射、原片区间、快照与局部时间线编辑。默认模型是 qwen-plus 和 qwen3-vl-plus。未接入在线素材搜索、配乐、配音与自动发布。
+上游使用 [FireRed-OpenStoryline 固定版本](https://github.com/FireRedTeam/FireRed-OpenStoryline/tree/c9e945215586f45c12a61c1951ee9a8e9c43a027)。安装脚本保留源码和 LICENSE，补丁接入进程内配置与独立套接字客户端。应用在原生工具上补充授权素材映射、原片区间、快照与局部时间线编辑。默认模型是 qwen-plus 和 qwen3-vl-plus。未接入在线素材搜索、配乐与自动发布。
 
 ## 独立部署
 
@@ -25,12 +31,13 @@ umask 077
 export C1_STORYLINE_HOME="$HOME/.local/share/c1-storyline"
 bash scripts/c1-storyline/install.sh
 "$C1_STORYLINE_HOME/.venv/bin/python" scripts/c1-storyline/test_studio.py
+"$C1_STORYLINE_HOME/.venv/bin/python" scripts/c1-storyline/test_generation.py
 root=/var/lib/nfc-agent-plaza/c1-engine
 revision=$(git rev-parse HEAD)
 bash scripts/c1-worker/prepare.sh "$root/$revision"
 ```
 
-在该服务的私有文件 `/var/lib/nfc-agent-plaza/c1-engine/worker.env` 设置 `C1_MODEL_API_KEY`，文件权限 0600。按需覆盖 `C1_MODEL_BASE_URL`、`C1_MODEL` 和 `C1_VISION_MODEL`。不要把 Web 的完整凭据文件加载给创作进程。首次发布前检查单元名和目录没有同名服务。升级前等待已有任务结束，并记录原 current 指针。
+在该服务的私有文件 `/var/lib/nfc-agent-plaza/c1-engine/worker.env` 设置 `C1_MODEL_API_KEY`，文件权限 0600。按需覆盖 `C1_MODEL_BASE_URL`、`C1_MODEL` 和 `C1_VISION_MODEL`。附加生成额度 `C1_GENERATION_BUDGET_FEN` 表示每个内容账号在滚动 24 小时内可免逐笔确认的人民币分数。默认值为零，每次均需确认。普通对话、素材理解和剪辑模型调用另计。不要把 Web 的完整凭据文件加载给创作进程。首次发布前检查单元名和目录没有同名服务。升级前等待已有任务结束，并记录原 current 指针。
 
 ```sh
 ln -s "$revision" "$root/next-$revision"

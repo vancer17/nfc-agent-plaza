@@ -5,7 +5,8 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { activeJob, authorizedShop, claimJob, failJob, finishJob, heartbeat, jobHistory,
   jobMaterials, recoverInterrupted, reportJob, revisionContext, type Job } from "../../src/server/c1/jobs.ts";
-import { initializeStudio, turnInput } from "../../src/server/c1/storage.ts";
+import { quoteJob, consumeAuthorization } from "../../src/server/c1/charges.ts";
+import { generatedMedia, originTask, initializeStudio, turnInput } from "../../src/server/c1/storage.ts";
 import { checkEngine, inspectOutput, runEngine, type Creation, type Runtime } from "./engine.mts";
 
 /** 部署时单独配置创作模型和私有卷，不继承 Web 的其他凭据。 */
@@ -16,6 +17,8 @@ function required(key: string): string {
 }
 
 process.umask(0o077);
+const budget = process.env.C1_GENERATION_BUDGET_FEN?.trim() || "0";
+if (!/^\d+$/.test(budget) || !Number.isSafeInteger(Number(budget))) throw new Error("额外生成额度必须是整数分");
 const home = resolve(required("C1_STORYLINE_HOME"));
 const root = resolve(required("A2_DATA_DIR"));
 const runtime: Runtime = {
@@ -53,7 +56,16 @@ async function prepare(job: Job, outputDir: string): Promise<Creation> {
     assets.push({ id: asset.id, name: asset.name, path });
   }
   const { prompt, assetIds } = turnInput(job);
-  const { base, previous, reference } = revisionContext(db, job);
+  const { base, previous, reference, generated: records } = revisionContext(db, job);
+  const generated: NonNullable<Creation["generated"]> = [];
+  for (const item of records) {
+    const task = originTask(db, job.session, item.id);
+    if (!task || !/^g-[0-9a-f-]{36}$/.test(item.id)) throw new Error("生成素材未授权");
+    const path = join(folder, task, "generated", item.id + generatedMedia(item.kind).suffix);
+    if (!(await lstat(path)).isFile()) throw new Error("生成素材缺失");
+    generated.push({ ...item, path });
+    if (item.kind !== "voice") assets.push({ id: item.id, name: item.name, path });
+  }
   const versionRefs: NonNullable<Creation["versionRefs"]> = [];
   for (const item of previous) {
     const dir = join(folder, item.id);
@@ -61,7 +73,7 @@ async function prepare(job: Job, outputDir: string): Promise<Creation> {
     if (snapshot?.isFile()) versionRefs.push({ version: item.version, dir });
   }
   return {
-    outputDir, prompt, assets, selectedAssetIds: assetIds, history: jobHistory(db, job),
+    outputDir, prompt, assets, generated, selectedAssetIds: assetIds, history: jobHistory(db, job),
     reference, versionRefs, baseVersion: base?.version, baseDir: base ? join(folder, base.id) : undefined,
   };
 }
@@ -72,7 +84,7 @@ async function execute(job: Job): Promise<void> {
   const controller = new AbortController();
   const timeout = AbortSignal.timeout(600_000);
   const signal = AbortSignal.any([controller.signal, timeout, shutdown.signal]);
-  let retained = false;
+  let retained = false, charged = false;
   /** 在创作期间复查授权，停止操作不必等待模型结束。 */
   function check(): void {
     if (!activeJob(db, job.id) || !authorizedShop(shops, job)) controller.abort();
@@ -83,21 +95,32 @@ async function execute(job: Job): Promise<void> {
     signal.throwIfAborted();
     await mkdir(outputDir);
     const input = await prepare(job, outputDir);
+    check();
+    signal.throwIfAborted();
+    input.approved = consumeAuthorization(db, job);
+    charged = !!input.approved;
     console.info("[C1] 开始创作", job.id, input.assets.length);
     await runEngine(runtime, input, signal, /** 仅传递预设的原生节点说明。 */ message => {
       reportJob(db, job, message);
       console.info("[C1] 创作进度", job.id, message);
     });
-    const { reply, info } = await inspectOutput(input);
+    const { reply, info, proposal } = await inspectOutput(input);
     await rm(join(outputDir, "request.json"), { force: true });
     check();
     signal.throwIfAborted();
+    if (proposal) {
+      // 先清除询价沙箱再公开报价，防止重启后确认的同一任务遇到残留目录。
+      await rm(outputDir, { recursive: true, force: true });
+      quoteJob(db, job, proposal, Number(budget));
+      return;
+    }
     retained = finishJob(db, job, reply, info) && !!info;
     console.info("[C1] 任务结束", job.id, retained ? "成片" : "无新版本");
   } catch (error) {
     if (!activeJob(db, job.id)) return;
     console.error("[C1] 本次任务未交付", job.id, error instanceof Error ? error.name : "异常");
-    failJob(db, job, timeout.aborted ? "创作等待超时，请简化要求后再试。"
+    failJob(db, job, charged ? "生成未能交付，已发出的请求仍可能计费。请核对后再决定是否重新生成。"
+      : timeout.aborted ? "创作等待超时，请简化要求后再试。"
       : controller.signal.aborted ? "门店状态发生变化，请重新打开工作台。"
       : "本次未生成可用的成片，已有作品未改变。可以重新发送或更换素材。");
   } finally {

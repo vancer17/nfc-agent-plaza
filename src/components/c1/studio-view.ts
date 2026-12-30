@@ -83,6 +83,10 @@ export function referenceName(reference: StudioReference, versions: StudioVersio
   const version = versions.find(/** 仅翻译引用自己的版本。 */ item => item.version === reference.version);
   const effect = effectLabel(version, reference.id);
   const prefix = "第 " + reference.version + " 版 · " + (effect ? effect + " · " : "");
+  if (reference.kind === "generated") {
+    const item = version?.generated?.find(/** 版本隔离，不能显示其他稿件的配音或画面。 */ part => part.id === reference.id);
+    return prefix + (item?.name || "生成素材");
+  }
   if (reference.kind === "subtitle") {
     const cue = version?.subtitles.find(/** 查找真实追加的文字。 */ item => item.id === reference.id);
     return prefix + "字幕" + (cue ? "「" + cue.text + "」" : "");

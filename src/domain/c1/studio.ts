@@ -10,7 +10,7 @@ export const studioPromptLimit = 4000;
 /** 正在预览的字幕或镜头，服务器从指定版本查找其真实范围。 */
 export const referenceSchema = z.object({
   version: z.number().int().positive(),
-  kind: z.enum(["clip", "subtitle"]),
+  kind: z.enum(["clip", "subtitle", "generated"]),
   id: z.string().min(1).max(180),
 }).strict();
 
@@ -24,6 +24,8 @@ export const studioActionSchema = z.discriminatedUnion("action", [
     baseVersion: z.number().int().positive().nullable(),
     reference: referenceSchema.optional(),
   }).strict(),
+  z.object({action: z.literal("approve"), requestId: z.uuid(), quoteId: z.uuid()}).strict(),
+  z.object({action: z.literal("decline"), requestId: z.uuid(), quoteId: z.uuid()}).strict(),
   z.object({action: z.literal("stop"), requestId: z.uuid()}).strict(),
   z.object({action: z.literal("adopt"), version: z.number().int().positive()}).strict(),
   z.object({action: z.literal("branch"), version: z.number().int().positive()}).strict(),
@@ -42,18 +44,30 @@ export interface StudioClip {
 }
 /** 可以单独引用的新增字幕。 */
 export interface StudioSubtitle { id: string; text: string; startMs: number; endMs: number }
+/** 供应商有独立费用的附加创作类型。 */
+export const generatedKind = z.enum(["illustration", "decoration", "transition", "voice"]);
+/** 只公开本次报价的内容与估算上限，不接收客户端单价和供应商请求参数。 */
+export interface StudioQuote {
+  id: string; kind: z.infer<typeof generatedKind>; description: string; costFen: number; currency: "CNY";
+}
+/** 当前版本可以预览、引用的附加素材，使用独立鉴权地址。 */
+export interface StudioGenerated {
+  id: string; kind: StudioQuote["kind"]; url: string; name: string;
+  durationMs?: number; width?: number; height?: number;
+}
 /** 时间线上的画面、转场和文字效果以原镜头或字幕的稳定编号为目标。 */
 export interface StudioEffect { kind: string; targetId: string; durationMs: number }
 /** 按升序展示的真实成片版本。 */
 export interface StudioVersion {
   version: number; parentVersion: number | null; createdAt: string;
   url: string; downloadUrl: string; durationMs: number; width: number; height: number;
-  clips: StudioClip[]; subtitles: StudioSubtitle[]; editable: boolean; effects?: StudioEffect[];
+  clips: StudioClip[]; subtitles: StudioSubtitle[]; editable: boolean; effects?: StudioEffect[]; generated?: StudioGenerated[];
 }
 /** 一次对话，失败、停止和仅回复时不分配版本。 */
 export interface StudioTurn {
   requestId: string; prompt: string; reply: string; createdAt: string;
-  status: "queued" | "running" | "stopped" | "failed" | "completed";
+  quote?: StudioQuote;
+  status: "queued" | "running" | "confirming" | "stopped" | "failed" | "completed";
   version: number | null; baseVersion: number | null; assetIds: string[];
   reference?: StudioReference;
 }

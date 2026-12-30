@@ -17,11 +17,13 @@ export function useStudioSession(card: string, initial: StudioState): {
   const [issue, setIssue] = useState("");
   const [sending, setSending] = useState(false);
   const active = useRef<AbortController | null>(null);
+  const writing = useRef(false);
   const previous = useRef<{ input: string; requestId: string } | null>(null);
   const pending = state.session?.turns.find(/** 已归档的消息无需继续请求。 */ turn =>
-    turn.status === "queued" || turn.status === "running");
+    turn.status === "queued" || turn.status === "running" || turn.status === "confirming");
   const url = studioUrl(card, state.session?.id);
   const task = pending?.requestId;
+  const waiting = pending?.status === "confirming";
   const ready = state.ready;
 
   useEffect(/** 切换到其他门店、作品或离开时销毁旧请求。 */ () => {
@@ -35,7 +37,7 @@ export function useStudioSession(card: string, initial: StudioState): {
     let timer: ReturnType<typeof setTimeout>;
     /** 正常每两秒同步，网络故障时降低频率。 */
     async function update(): Promise<void> {
-      let delay = task ? 2000 : 15000;
+      let delay = task && !waiting ? 2000 : 15000;
       try {
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
         const next = await readStudioJson<StudioState>(await fetch(url, { signal, cache: "no-store" }));
@@ -44,18 +46,23 @@ export function useStudioSession(card: string, initial: StudioState): {
         setIssue("");
       } catch {
         if (controller.signal.aborted) return;
-        delay = task ? 5000 : 15000;
+        delay = task && !waiting ? 5000 : 15000;
         setIssue("暂时无法获取进度，正在重新连接…");
       }
       timer = setTimeout(update, delay);
     }
-    timer = setTimeout(update, task ? 1200 : 15000);
+    timer = setTimeout(update, task && !waiting ? 1200 : 15000);
     return /** 离开任务后不再读取它的回执。 */ (): void => { clearTimeout(timer); controller.abort(); };
-  }, [url, task, sending, ready]);
+  }, [url, task, sending, ready, waiting]);
 
   /** 回执成功后才清空输入框并更新可恢复地址。 */
   async function submit(input: Prompt | Exclude<StudioAction, {action: "create"}>): Promise<boolean> {
-    if (sending) return false;
+    if (writing.current) return false;
+    // 报价确认必须对应当前挂起的一轮。放弃和同意也不能并发提交。
+    if (input.action === "approve" || input.action === "decline") {
+      if (!waiting || input.requestId !== task || input.quoteId !== pending.quote?.id) return false;
+    } else if (waiting) return false;
+    writing.current = true;
     active.current?.abort();
     const controller = new AbortController();
     active.current = controller;
@@ -79,6 +86,7 @@ export function useStudioSession(card: string, initial: StudioState): {
       if (!controller.signal.aborted) setIssue(error instanceof Error ? error.message : "操作没有完成，请稍后重试。");
       return false;
     } finally {
+      writing.current = false;
       if (!controller.signal.aborted) setSending(false);
     }
   }

@@ -105,3 +105,73 @@ it("回看旧稿不覆盖采用版，续改会连同该版的字幕标识和本�
   fireEvent.click(screen.getByRole("button", {name:"采用这版"}));
   expect(await screen.findByText("已采用第 1 版")).toBeVisible();
 });
+
+it.each(["approve", "decline"] as const)("等待额外付费时只提交显式选择和当前报价标识 %s", /** 不允许回车、预览和重试触发购买。 */ async action => {
+  const requestId = crypto.randomUUID(), quoteId = crypto.randomUUID();
+  const actions: StudioAction[] = [];
+  const state: StudioState = {...initial, session: {
+    id:"session", title:"新书简介", updatedAt:"2026-12-30", assets:[sources[0].asset],
+    versions:[], baseVersion:null, adoptedVersion:null,
+    turns:[{requestId, prompt:"给这段加介绍", reply:"可以添加旁白。", createdAt:"2026-12-30", status:"confirming",
+      version:null, baseVersion:null, assetIds:[], quote:{id:quoteId, currency:"CNY", costFen:123,
+        kind:"voice", description:"朗读「周末来店，一起读新书」"}}],
+  }};
+  vi.stubGlobal("fetch", /** 决策后改为停止或已排队。 */ async (_url:string, init?: RequestInit): Promise<Response> => {
+    if (init?.method === "POST" && state.session) {
+      const choice = studioActionSchema.parse(JSON.parse(String(init.body)));
+      actions.push(choice);
+      state.session.turns[0].status = choice.action === "approve" ? "queued" : "stopped";
+    }
+    return Response.json(state);
+  });
+  render(<CreativeStudio shops={shops} cardId="BOOKS" sessionId="session"/>);
+  const quote = await screen.findByRole("region", {name:"确认额外费用"});
+  expect(quote).toHaveTextContent("朗读「周末来店，一起读新书」");
+  expect(quote).toHaveTextContent("费用上限 1.23 元（CNY）");
+  expect(screen.queryByLabelText("发送")).toBeNull();
+  fireEvent.keyDown(quote, {key:"Enter"});
+  fireEvent.click(screen.getByLabelText("预览 窗边"));
+  expect(actions).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", {name:action === "approve" ? "确认并生成" : "放弃"}));
+  await waitFor(/** 只有服务端响应决定是否结束等待。 */ () => expect(quote).not.toBeInTheDocument());
+  expect(actions).toEqual([{action, requestId, quoteId}]);
+  expect(screen.getByLabelText(action === "approve" ? "停止创作" : "发送")).toBeVisible();
+});
+
+it("生成画面与配音只在当前稿中可见，试听不发送，修改按生成素材引用", /** 引用跟随版本而非原片列表。 */ async () => {
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  const actions: StudioAction[] = [];
+  const state: StudioState = {...initial, session: {
+    id:"session", title:"新书的声音", updatedAt:"2026-12-30", assets:[sources[0].asset], turns:[],
+    adoptedVersion:1, baseVersion:2, versions:[1,2].map(/** 新一版增加插画和旁白。 */ version => ({
+      version, parentVersion:version === 1 ? null : 1, createdAt:"2026-12-30",
+      url:"/video/" + version, downloadUrl:"/download/" + version, durationMs:6000, width:720, height:1280,
+      editable:true, clips:[], subtitles:[], generated:version === 1 ? [] : [
+        {id:"story", kind:"voice", url:"/voice.wav", name:"片尾介绍", durationMs:3000},
+        {id:"art", kind:"illustration", url:"/art.webp", name:"书架"},
+      ],
+    })),
+  }};
+  vi.stubGlobal("fetch", /** 只记录用户点击提交的明确指令。 */ async (_url:string, init?: RequestInit): Promise<Response> => {
+    if (init?.method === "POST") actions.push(studioActionSchema.parse(JSON.parse(String(init.body))));
+    return Response.json(state);
+  });
+  render(<CreativeStudio shops={shops} cardId="BOOKS" sessionId="session"/>);
+  fireEvent.click(await screen.findByLabelText("预览插画 书架"));
+  expect(screen.getByRole("img", {name:"书架"})).toHaveAttribute("src", expect.stringMatching(/\/art\.webp$/));
+  fireEvent.click(screen.getByLabelText("预览AI 配音 片尾介绍"));
+  expect(screen.getByLabelText("试听 AI 配音")).toHaveAttribute("src", "/voice.wav");
+  expect(screen.getByLabelText("试听 AI 配音")).not.toHaveAttribute("autoplay");
+  fireEvent.click(screen.getByRole("button", {name:"引用修改"}));
+  expect(screen.getByLabelText("清除片段引用")).toHaveTextContent("第 2 版 · 片尾介绍");
+  expect(actions).toHaveLength(0);
+  fireEvent.change(screen.getByRole("textbox"), {target:{value:"这里说得慢一点"}});
+  fireEvent.click(screen.getByLabelText("发送"));
+  await waitFor(/** 本轮只引用配音，不重新提交之前的原片。 */ () => expect(actions).toHaveLength(1));
+  expect(actions[0]).toMatchObject({action:"create", baseVersion:2, assetIds:[],
+    reference:{kind:"generated",version:2,id:"story"}});
+  fireEvent.click(screen.getByRole("button", {name:"版本"}));
+  fireEvent.click(screen.getByRole("button", {name:/第 1 版/}));
+  fireEvent.click(screen.getByRole("button", {name:"素材"}));
+  expect(screen.queryByLabelText("预览AI 配音 片尾介绍")).toBeNull();
+});

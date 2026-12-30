@@ -13,6 +13,7 @@ from open_storyline.nodes.node_state import NodeState
 from open_storyline.storage.agent_memory import ArtifactMeta, ArtifactStore
 from open_storyline.utils.register import NODE_REGISTRY
 from effects import Effect, edit_effects
+from layers import Decoration, Voice, edit_layers, layer_assets
 
 Data = dict[str, Any]
 
@@ -39,10 +40,20 @@ class Caption(BaseModel):
 class ReviseInput(BaseModel):
     """任何一条轨道均可省略，避免模型在只修改文字时重写底片。"""
 
-    video: list[Shot] | None = Field(default=None, min_length=1, max_length=500, description="按播放顺序提交新镜头列表，省略保留画面")
-    subtitles: list[Caption] | None = Field(default=None, max_length=500, description="新字幕列表，省略保留现有字幕，空数组清空")
+    video: list[Shot] | None = Field(default=None, min_length=1, max_length=500, description=(
+        "只有变更镜头内容、顺序或播放时长时才传。按顺序给新列表，复用旧镜头直接传历史编号，无需换算原片起止"
+    ))
+    subtitles: list[Caption] | None = Field(default=None, max_length=500, description=(
+        "只有修改字幕文案或显示时间时才传。[] 清空，仅文字动效请省略此字段"
+    ))
     effects: list[Effect] | None = Field(default=None, max_length=1000, description=(
         "整份特效列表，省略继承，[] 撤掉全部。镜头可同时有一种缩放和一种转场。局部修改时保留其他效果"
+    ))
+    voiceover: list[Voice] | None = Field(default=None, max_length=50, description=(
+        "完整画外音轨，用已生成 voice 的 id，不接收音频文件名。省略继承，[] 清空"
+    ))
+    decorations: list[Decoration] | None = Field(default=None, max_length=50, description=(
+        "叠在镜头上的完整贴纸列表，用已生成 decoration 的 id。省略继承，[] 清空"
     ))
 
 
@@ -90,7 +101,9 @@ class RevisionNode(BaseNode):
         name="revise_timeline", node_id="revise_timeline", node_kind="plan_timeline", priority=1,
         description=(
             "精确修改或新建时间线。改字、加减特效、指定片段时长、替换或复用旧镜头时优先用此工具，"
-            "无需重新生成文案或分组。先 load_media，成功后直接调用 render_video。"
+            "不变的轨道必须省略，只改特效只传 effects，不要重写 video、subtitles。"
+            "转场指向进入的镜头，例如第一、二镜头间叠化用 kind=dissolve、targetId=shot-2。"
+            "无需重新生成文案或分组。先 load_media，本工具成功后必须调用 render_video 导出。"
         ),
         require_prior_kind=["load_media"], default_require_prior_kind=["load_media"],
         next_available_node=["render_video"],
@@ -121,9 +134,10 @@ class RevisionNode(BaseNode):
             if not 0 <= window["start"] < window["end"] <= length:
                 raise ValueError(f"字幕需在成片范围内，当前总时长为 {length} ms")
         tracks["effects"] = edit_effects(patch.effects, inputs.get("basis") or {}, tracks)
+        edit_layers(tracks, patch.voiceover, patch.decorations, inputs["layerInfo"], length)
         node_state.node_summary.info_for_llm(
             f"时间线共 {length} ms，{len(tracks['video'])} 个镜头，{len(tracks['subtitles'])} 条字幕，"
-            f"{len(tracks['effects'])} 个特效。完成编辑后调用 render_video。"
+            f"{len(tracks['effects'])} 个特效。尚未生成视频，下一步请直接调用 render_video 导出。"
         )
         return {"tracks": tracks}
 
@@ -147,6 +161,12 @@ class StudioStore(ArtifactStore):
         super().__init__(folder, session)
         self.shots: Data = {}
         self.snapshot: Data = {}
+        self.generated = layer_assets(job)
+        self.approved_id = (job.get("approved") or {}).get("assetId")
+        self.layer_info = {
+            key: {k: asset[k] for k in ("kind", "durationMs", "name") if k in asset}
+            for key, asset in self.generated.items()
+        }
         self.aliases = {item["id"]: name for name, item in sources.items()}
         self.context: Data = {}
         if job.get("baseDir"):
@@ -174,7 +194,29 @@ class StudioStore(ArtifactStore):
                             item["source_window"]["end"], item["timeline_window"]["duration"]])
         texts = [[item["text"], item["timeline_window"]["start"], item["timeline_window"]["end"]]
                  for item in tracks["subtitles"]]
-        self.context[f"第{version}版"] = {"镜头": outline, "字幕": texts, "特效": tracks.get("effects", [])}
+        self.context[f"第{version}版"] = {
+            "镜头": outline, "字幕": texts, "特效": tracks.get("effects", []),
+            "配音": [{
+                "assetId": item["assetId"], "startMs": item["timeline_window"]["start"],
+                "endMs": item["timeline_window"]["end"], "offsetMs": item["source_window"]["start"],
+            } for item in tracks.get("voiceover", [])],
+            "装饰": [{
+                "assetId": item["assetId"], "startMs": item["timeline_window"]["start"],
+                "endMs": item["timeline_window"]["end"], "position": item["position"],
+                "widthPercent": item["widthPercent"],
+            } for item in tracks.get("decorations", [])],
+        }
+
+    def includes_approved(self, tracks: Data) -> bool:
+        """交付前确认本轮付费素材已排入作品，历史素材不会触发重复生成。"""
+        key = self.approved_id
+        if not key:
+            return True
+        kind = self.generated[key]["kind"]
+        if kind in ("voice", "decoration"):
+            track = "voiceover" if kind == "voice" else "decorations"
+            return any(item["assetId"] == key for item in tracks.get(track, []))
+        return any(item["source"] == self.aliases[key] for item in tracks["video"])
 
     def plan_time(self) -> float:
         """比较工具产物更新时间，避免修改文案后又把上一次时间线导出。"""
