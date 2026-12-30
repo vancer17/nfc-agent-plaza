@@ -49,6 +49,14 @@ export function configuredProviders(): MapProvider[] {
   return providers;
 }
 
+/** 注册和恢复线程时统一判断当前地图是否提供独立的分类检索。 */
+export function hasMapCategorySearch(): boolean {
+  return configuredProviders().some(
+    /** 国内地图通过关键词直接检索类别。 */
+    (provider: MapProvider): boolean => !!provider.supportsOsmTags,
+  );
+}
+
 /** 保留历史地图证据的通用形状，只有真正检索成功后才会有点位计数。 */
 export function mapReceipt(label: string, keyword = "", radiusMeters = 0): B1MapResult {
   return {kind: "map", status: "ready", label, source: "", observedAt: new Date().toISOString(),

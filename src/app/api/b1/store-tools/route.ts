@@ -11,8 +11,7 @@ import { calculationSchema } from "@/server/b1/calculate-metrics";
 import { aggregateDatasetSchema, comparePeriodsSchema, describeDatasetSchema } from "@/server/b1/dataset";
 import { proposalSchema } from "@/server/b1/note-proposals";
 import { reportSchema } from "@/server/b1/report-generate";
-import { configuredProviders } from "@/server/b1/map-investigation";
-import type { MapProvider } from "@/server/b1/maps/providers";
+import { hasMapCategorySearch } from "@/server/b1/map-investigation";
 import { areaSchema, categorySchema, discoverSchema, locateSchema, placeSchema, reviewsSchema, walkSchema } from "@/server/b1/run-field";
 import { openSchema, searchSchema } from "@/server/b1/run-materials";
 import { citeSchema } from "@/server/b1/run-results";
@@ -129,7 +128,7 @@ export async function POST(request: Request): Promise<Response> {
   }
   if (scope.store && publicSearchEnabled()) {
     server.registerTool("search_public_web", {
-      description: "店主要求查公开资料或需核对外部影响时搜索。纯店内计算不联网。不要发送附件、姓名、私有数字或具体门址。返回来源清单，引用前先用 read_public_page 核对原文和日期，区分相关和因果。失败时继续交付店内可证实部分。",
+      description: "店主要求查公开资料或需核对外部影响时搜索。纯店内计算不联网。不要发送附件、姓名、私有数字或具体门址。返回来源清单，引用前先用 read_public_page 核对原文和日期，区分相关和因果。查不到原文时说明未核实，不得虚构出处。",
       inputSchema: publicSearchSchema, annotations: { readOnlyHint: true, openWorldHint: true },
     },
     /** 公开检索仅接收最少的独立条件。 */
@@ -236,10 +235,7 @@ export async function POST(request: Request): Promise<Response> {
     /** 概览标识由服务端写入，独立于定位和关键词检索的缓存。 */
     (input: z.infer<typeof discoverSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
       reply(extra, { kind: "area", name: "周边地点概览", input: { ...input, discover: true } }));
-    const byTag = configuredProviders().some(
-      /** 国内地图通过关键词直接检索类别，备用地图提供独立的分类检索。 */
-      (provider: MapProvider): boolean => !!provider.supportsOsmTags,
-    );
+    const byTag = hasMapCategorySearch();
     if (byTag) server.registerTool("search_nearby_by_category", {
       description: "按类别查找周边地点，默认以本店为中心。不要求地点名称中出现类别词。返回的标签表示地图分类，不代表客源或客流。",
       inputSchema: categorySchema, annotations: { readOnlyHint: true },

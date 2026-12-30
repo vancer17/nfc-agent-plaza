@@ -10,7 +10,7 @@ import { requireOwnedShop, withShopDb } from "@/server/shops/store";
 import { chatSchema } from "./chat-store";
 import { transaction } from "./history-store";
 import { validateWorkspaceFormat } from "./workspace-format";
-import { discardUnreferencedBlobs } from "./workspace-purge";
+import { discardUnreferencedBlobs, validExport } from "./workspace-purge";
 import { hasWorkspaceSession, insertWorkspaceItem, workspaceStorageSchema } from "./workspace-storage";
 export { insertWorkspaceItem, insertWorkspaceNote } from "./workspace-storage";
 
@@ -74,17 +74,6 @@ function toItem(db:DatabaseSync,shop:string,row:Meta,ctx:WorkspaceContext): Work
     updatedAt:row.updatedAt,sessionId:row.sessionId,turnId:row.turnId,sourceNoteId:row.sourceNoteId,
     sourceIds,url:base+"&format=preview",downloadUrl:base+"&format=download"};
 }
-/** 计算成果只有在轮次成功且其全部直接或间接原件仍可用时才允许展示、下载和继续分析。 */
-const validExport = `(i.origin NOT LIKE 'b1-analysis/%' OR (
-  EXISTS(SELECT 1 FROM b1_runs r WHERE r.owner=i.owner AND r.scope=i.shop
-    AND r.session=i.sessionId AND r.turn_id=i.turnId AND r.status='done')
-  AND NOT EXISTS(SELECT 1 FROM b1_analysis_sources e LEFT JOIN b1_workspace_items s
-    ON s.id=e.source AND s.owner=i.owner AND s.shop=i.shop AND s.version=e.version
-      AND (s.scope='shop' OR s.sessionId=i.sessionId)
-    WHERE e.item=i.id AND (s.id IS NULL OR EXISTS(SELECT 1 FROM b1_workspace_items n
-      WHERE n.owner=i.owner AND n.shop=i.shop AND n.sourceNoteId=s.sourceNoteId AND n.version>s.version
-        AND (n.scope='shop' OR n.sessionId=i.sessionId))))))`;
-
 /** 退役或删除的会话编号不再授权私有资料。共享报告仅允许逐份只读访问已登记的直接来源。 */
 function visibleRow(db: DatabaseSync, owner: string, shop: string, ctx: WorkspaceContext, id: string): Meta {
   const sessionId = ctx.sessionId && hasWorkspaceSession(db, owner, shop, ctx.sessionId) ? ctx.sessionId : null;

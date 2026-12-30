@@ -14,6 +14,7 @@
 | secrets/monitor/devices/ | 标准摄像头与录像机授权、机位、共享读者及虚拟设备标识。仅设备管理器挂载，需受限备份 |
 | secrets/monitor/state/、secrets/lianjing/ | 持久化监控及连镜身份。恢复时必须与业务库一起恢复 |
 | /var/lib/nfc-agent-plaza/ | shop-data/ 含门店、账号会话、图片、标定与 monitor/traffic.sqlite，a2-data/ 为素材、作品和任务，按轮生成的临时快照位于 shop-data/b1-runs/，models/monitor/ 为视觉模型，lianjing/ 为 PostgreSQL 和生成素材 |
+| /var/lib/nfc-agent-plaza/b1-threads/ | B1 原生会话状态，可能包含对话和资料内容。仅工作台和 B1 执行服务挂载，与门店数据库按同一时间点受控备份和恢复 |
 
 默认路径可通过部署参数换根。生成的 runtime/、generated/ 由部署器及设备管理器维护，其中包含敏感信息。不要手工编辑或提交它们。视觉服务用 mode=ro 查询门店主库。SQLite 需要在其父目录创建 WAL 共享文件，不能将整个目录挂为只读。业务策略与密钥文件归部署用户所有，目录权限 0700，文件权限 0600。工作台只取得普通服务账号，初始化任务单独持有连镜管理权限。门店正式用户与游客会话沿用原 SQLite 记录。
 
@@ -72,10 +73,14 @@ docker compose --env-file deploy/.env -f deploy/compose.yaml run --rm --no-deps 
 
 首次升级时，将原 `plaza.yaml` 中的 `b1` 和 `ai.b1` 按原层级移入同目录下权限为 0600 的 `b1.yaml`。若已单独部署工作台，先核对在线工作台和执行服务使用的模型与端点，以实际生效值为准。预检拒绝站点文件中的诊断专有设置。发布时，校验器将两份输入合成为仅供工作台挂载的 `generated/web.yaml`，从同一策略派生 `generated/b1-worker.json`。网关和设备管理器继续仅读取站点文件。变更诊断配置后重新执行发布，勿手动编辑生成文件。
 
+部署器在 `PLAZA_STATE_ROOT` 下创建与 `shop-data/` 同级的 `b1-threads/`，权限为 0700。直接使用 Compose 时，部署用户需先建好该目录，工作台即使未启用执行服务也会挂载它。工作台挂到 `/var/lib/plaza/shop-data/b1-threads`，执行服务挂到 `/var/lib/plaza/b1-threads`。视觉服务的门店数据卷不含线程内容。
+
+备份宿主机时单独纳入 `b1-threads/`。若试用版本已将线程写入宿主机的 `shop-data/b1-threads/`，先排空任务并停用旧工作台和执行服务，备份门店库与线程，再将线程移到新的独立目录。迁移时保留目录键和属主，避免覆盖已有线程。部署器不会自动迁移旧目录。
+
 1. 在镜像工作流选择 `scope=b1` 预构建工作台与执行镜像。按同一提交下载 `plaza-web` 和 `plaza-b1-worker`，校验摘要再导入。保留原版本镜像、部署清单、私密配置、门店库及外部文件，先在独立副本完成[退役与恢复演练](../docs/b1-retirement.md)。只读盘点旧会话无需配置执行进程。
 2. 在 `b1.yaml` 中按示例填写 `b1.execution` 的 `baseUrl`、`model` 和可选的 `concurrency`。在 `secrets/plaza.env` 分别填入独立随机的 `B1_WORKER_TOKEN` 和已授权的 `B1_RESPONSES_API_KEY`。只保留示例列出的现行字段。若使用 ReMe，请显式填写 `b1.remeShopId` 并核对服务端口和原映射。未配置 `execution` 时不运行执行容器，工作台仍可查阅资料。具体能力与范围见[经营诊断执行服务](../docs/b1-multi-shop.md)。
 3. 用 `docker info --format '{{json .SecurityOptions}}'` 核对主机安全模块。启用 AppArmor 时需支持 4.0 策略，由管理员使用 `sudo apparmor_parser --replace deploy/config/b1-worker.apparmor` 加载[执行服务专属策略](config/b1-worker.apparmor)，在主机启动时恢复该策略。它允许无特权子进程创建独立的用户命名空间和临时挂载。运行 `apply.py --check`。部署器从配置推导 `b1` profile，用无外网、无挂载的执行镜像检查真实原生进程与双向工具通信。主机须允许非特权用户命名空间，容器按[系统调用清单](config/b1-worker-seccomp.json)执行，禁止使用特权容器或关闭隔离来绕过失败。离线自检无法判定供应商授权、费用及模型的工具续答兼容性。正式切换前，使用隔离测试门店和批准的端点完成[发布前验收](../scripts/b1-field-tools/methods/validate-b1-analysis.md)，核对停止、断线恢复、权限、原件、明细与来源。
-4. 进入维护窗口，停止受理和扫描，排空诊断任务与笔记整理。用原清单停止旧隧道与快照服务，单独保留受控的远端维护通道。执行正式发布。执行容器只读挂载 `generated/b1-worker.json` 和 `generated/b1-worker.env`。独立的 `shop-data/b1-threads` 子目录由部署用户以 0700 创建，挂到执行容器的 `B1_THREAD_DIR`，随门店数据一起保护和备份。不得挂载完整门店目录。执行容器经回环访问工作台，外部反向代理须拒绝访问 `/api/internal/b1/*` 与 `/api/b1/store-tools`。原生子进程只访问独立网络中的代理，不挂载宿主或容器的 procfs。沙箱仅提供指向固定原生程序的 `/proc/self/exe` 链接。成功领取轮询或续租会刷新心跳，超过 30 秒未更新则探针失败。
+4. 进入维护窗口，停止受理和扫描，排空诊断任务与笔记整理。用原清单停止旧隧道与快照服务，单独保留受控的远端维护通道。执行正式发布。核对执行容器只读挂载 `generated/b1-worker.json` 和 `generated/b1-worker.env`，只对专用线程卷授予读写权限。不得挂载完整门店目录。执行容器经回环访问工作台，外部反向代理须拒绝访问 `/api/internal/b1/*` 与 `/api/b1/store-tools`。原生子进程只访问独立网络中的代理，不挂载宿主或容器的 procfs。沙箱仅提供指向固定原生程序的 `/proc/self/exe` 链接。成功领取轮询或续租会刷新心跳，超过 30 秒未更新则探针失败。
 5. 检查 `verify.py` 结果、工作台及执行服务日志。核对单店、跨店新目录，以及对话上传分析、旧单表历史、共享成果、笔记和历史补录。出现越权、错误写入、指标错误或关键功能故障时，立即停止受理，终止运行并复核租约、凭据及在途写入，停止执行容器，使用原清单、镜像和配套配置回退。保留切换后的合法业务记录，不能用备份覆盖现库。
 6. 观察通过后再按[会话退役](../docs/b1-retirement.md)逐个清理核准的实验会话。远端未完成项与共享原件缺口须先处理。确认无其他消费者，再撤销旧密钥、下线旧服务、移除旧配置。部署器不会自动删除旧线程、旧卷或门店数据。
 
