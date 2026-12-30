@@ -3,6 +3,7 @@ import { act, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { A2GenerationJob } from "@/domain/a2/generation";
 import { GenerationStudio } from "./generation-studio";
+import { VideoStudio } from "./video-studio";
 
 vi.mock("./generation-form", () => ({ GenerationForm: () => null }));
 vi.mock("./generation-plan", () => ({ ReviewPlan: () => null, SavedPlan: () => null }));
@@ -14,6 +15,36 @@ const job: A2GenerationJob = {
 };
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+it("经营出片从读取、轮询、下载到继续创作均使用经营范围，切换为顾客体验时清空旧成片", /** 同点位切换范围时组件重新读取。 */ async (): Promise<void> => {
+  const url = "/api/a2/assets/gen_movie?contentScope=merchant";
+  const fetcher = vi.fn(/** 服务端返回授权后的可播放原片。 */ async (path: string): Promise<Response> => {
+    if (path.includes("/library")) return Response.json({ assets: [], works: [] });
+    if (path.includes("/generations/")) return Response.json({ job: {
+      ...job, status: "succeeded", workId: "removed-work", asset: { id: "gen_movie", kind: "video", url },
+    } });
+    return Response.json({ jobs: path.includes("contentScope=merchant") ? [job] : [], merchantPhotos: [], logos: [] });
+  });
+  vi.stubGlobal("fetch", fetcher);
+  const props = {cardId: "CARD3", merchantId: "shop", merchantName: "测试店"};
+  const view = render(<VideoStudio {...props} surface="workspace" contentScope="merchant" initialJobId={job.id}/>);
+  await act(/** 等待初始素材与任务列表。 */ async (): Promise<void> => { await vi.advanceTimersByTimeAsync(0); });
+  await act(/** 等待首轮任务更新。 */ async (): Promise<void> => { await vi.advanceTimersByTimeAsync(900); });
+  expect(fetcher.mock.calls.map(/** 所有请求保留相同归属。 */ ([path]): string => path)).toEqual([
+    "/api/a2/library?cardId=CARD3&contentScope=merchant",
+    "/api/a2/generations?cardId=CARD3&contentScope=merchant",
+    "/api/a2/generations/existing-job?cardId=CARD3&contentScope=merchant",
+    "/api/a2/library?cardId=CARD3&contentScope=merchant",
+  ]);
+  expect(screen.getByRole("link", {name: "下载 MP4"})).toHaveAttribute("href", url);
+  expect(screen.getByRole("link", {name: "去内容工作台创作"})).toHaveAttribute("href",
+    "/agents/content-workspace?from=workspace-a2&contentScope=merchant&card=CARD3&job=existing-job");
+  await act(/** 模拟经营者在本店顾客页重新打开。 */ async (): Promise<void> => {
+    view.rerender(<VideoStudio {...props} surface="tap" contentScope="merchant"/>);
+  });
+  expect(fetcher).toHaveBeenLastCalledWith("/api/a2/generations?cardId=CARD3", expect.any(Object));
+  expect(screen.queryByRole("link", {name: "下载 MP4"})).toBeNull();
+});
 
 async function mount(poll: () => Promise<Response>) {
   const onFinish = vi.fn();

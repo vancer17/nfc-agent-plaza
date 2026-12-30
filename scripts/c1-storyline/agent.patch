@@ -1,0 +1,14 @@
+--- a/src/open_storyline/agent.py
++++ b/src/open_storyline/agent.py
+@@ -151,0 +152 @@
++    httpx_client_factory=None,  # C1 自定义 MCP 客户端，仅连接本任务专用 Unix 套接字。
+@@ -170,2 +171 @@
+-    # Validate LLM API key before creating the model
+-    await validate_api_key(llm_base_url, llm_api_key, llm_model, "LLM", llm_timeout)
++    # C1 仅使用服务端凭据，鉴权随实际请求完成。
+@@ -195,2 +195 @@
+-    # Validate VLM API key before creating the model
+-    await validate_api_key(vlm_base_url, vlm_api_key, vlm_model, "VLM", vlm_timeout)
++    # 无需视觉识别的任务不额外调用 VLM。
+@@ -214,0 +214 @@
++            "httpx_client_factory": httpx_client_factory,

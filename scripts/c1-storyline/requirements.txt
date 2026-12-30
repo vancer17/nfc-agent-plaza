@@ -1,0 +1,21 @@
+# C1 FireRed c9e9452 启用节点依赖。只安装 Linux CPython 3.11 CPU 版。
+langchain-core==1.2.7
+langchain==1.2.4
+langgraph==1.0.10
+langgraph-prebuilt==1.0.8
+langchain_mcp_adapters==0.2.1
+langchain_openai==1.1.6
+mcp==1.26.0
+uvicorn==0.40.0
+openai==2.16.0
+colorlog==6.9.0
+ffmpeg-python==0.2.0
+aiofiles==23.2.1
+skillkit==0.4.0
+moviepy==2.2.1
+av==16.1.0
+emoji==2.15.0
+numpy==2.2.6
+pandas==2.3.3
+transnetv2_pytorch==1.0.5
+torch @ https://download-r2.pytorch.org/whl/cpu/torch-2.11.0%2Bcpu-cp311-cp311-manylinux_2_28_x86_64.whl#sha256=8a56a8c95531ef0e454510ba8bbd9d11dc7a9000337265210b10f6bfeacdd485

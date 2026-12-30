@@ -1,0 +1,60 @@
+/** C1 持久化契约。由 Web 和独立 Node 进程共用，不依赖 Next、模型或客户端。 */
+import type { DatabaseSync } from "node:sqlite";
+import type { StudioAction, StudioTurn, StudioVersion } from "../../domain/c1/studio.ts";
+
+/** 每轮请求的用户输入。 */
+export type CreateTurn = Extract<StudioAction, { action: "create" }>;
+/** 只持久化工程和视频元数据。可访问的链接按请求身份生成。 */
+export type RenderInfo = Pick<StudioVersion, "durationMs" | "width" | "height" | "clips" | "subtitles" | "editable">;
+/** 会话绑定内容归属和门店，不绑定可能停用的单个点位。 */
+export interface SessionRow {
+  id: string; owner: string; shop: string; title: string; updated: string;
+  base: number | null; adopted: number | null;
+}
+/** 服务端分配独立任务编号，避免用浏览器的去重键作为文件路径。 */
+export interface TurnRow {
+  id: string; session: string; owner: string; request: string;
+  input: string; status: StudioTurn["status"]; created: string; reply: string;
+  version: number | null; result: string | null;
+}
+
+/** 任务与产物一对一。没有实际成片的追问、失败或停止不会分配版号。 */
+export function initializeStudio(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS c1_sessions (
+      id TEXT PRIMARY KEY, owner TEXT NOT NULL, shop TEXT NOT NULL, title TEXT NOT NULL,
+      updated TEXT NOT NULL, base INTEGER, adopted INTEGER);
+    CREATE INDEX IF NOT EXISTS c1_recent ON c1_sessions(owner,shop,updated DESC);
+    CREATE TABLE IF NOT EXISTS c1_turns (
+      id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES c1_sessions(id), owner TEXT NOT NULL,
+      request TEXT NOT NULL, input TEXT NOT NULL, created TEXT NOT NULL, reply TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL CHECK(status IN ('queued','running','failed','stopped','completed')),
+      version INTEGER, result TEXT, UNIQUE(owner,request), UNIQUE(session,version));
+    CREATE INDEX IF NOT EXISTS c1_queue ON c1_turns(status,created);
+    CREATE UNIQUE INDEX IF NOT EXISTS c1_active ON c1_turns(session) WHERE status IN ('queued','running');
+    CREATE TABLE IF NOT EXISTS c1_materials (
+      session TEXT NOT NULL REFERENCES c1_sessions(id), asset TEXT NOT NULL, PRIMARY KEY(session,asset));
+    CREATE TABLE IF NOT EXISTS c1_worker (singleton INTEGER PRIMARY KEY CHECK(singleton=1), heartbeat INTEGER NOT NULL);
+  `);
+}
+
+/** 已验证的请求只在入库前解析用户输入，读回同一个应用版本写入的结构。 */
+export function turnInput(row: TurnRow): CreateTurn {
+  return JSON.parse(row.input) as CreateTurn;
+}
+
+/** 返回有实际文件的版本摘要。 */
+export function renderInfo(row: TurnRow): RenderInfo | null {
+  return row.result ? JSON.parse(row.result) as RenderInfo : null;
+}
+
+/** 一次最多交付的成片和记录条数有上限，历史按提交顺序读取。 */
+export function readTurns(db: DatabaseSync, session: string): TurnRow[] {
+  return db.prepare("SELECT * FROM c1_turns WHERE session=? ORDER BY rowid").all(session) as unknown as TurnRow[];
+}
+
+/** 以时间戳区分可接单服务和已离线的历史队列。 */
+export function workerReady(db: DatabaseSync): boolean {
+  const last = db.prepare("SELECT heartbeat FROM c1_worker WHERE singleton=1").get();
+  return !!last && Date.now() - Number(last.heartbeat) < 30_000;
+}

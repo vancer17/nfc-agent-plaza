@@ -1,0 +1,85 @@
+/** C1 任务提交和状态同步。一次只同步一个会话，切换页面取消旧的读取与通知。 */
+import { useEffect, useRef, useState } from "react";
+import type { StudioAction, StudioState, StudioTurn } from "@/domain/c1/studio";
+import { readStudioJson } from "@/components/a2/studio-media";
+import { createAnonymousId } from "@/lib/anonymous-id";
+import { studioHref, studioUrl } from "./studio-view";
+
+/** 相同内容的失败重发复用去重标识，避免首次创建时因回执丢失生成两个会话。 */
+type Prompt = Omit<Extract<StudioAction, { action: "create" }>, "requestId">;
+
+/** 一个已加载的工作台在会话切换后整体重建。 */
+export function useStudioSession(card: string, initial: StudioState): {
+  state: StudioState; pending?: StudioTurn; sending: boolean; issue: string;
+  submit: (input: Prompt | Exclude<StudioAction, {action: "create"}>) => Promise<boolean>;
+} {
+  const [state, setState] = useState(initial);
+  const [issue, setIssue] = useState("");
+  const [sending, setSending] = useState(false);
+  const active = useRef<AbortController | null>(null);
+  const previous = useRef<{ input: string; requestId: string } | null>(null);
+  const pending = state.session?.turns.find(/** 已归档的消息无需继续请求。 */ turn =>
+    turn.status === "queued" || turn.status === "running");
+  const url = studioUrl(card, state.session?.id);
+  const task = pending?.requestId;
+
+  useEffect(/** 切换到其他门店、作品或离开时销毁旧请求。 */ () => {
+    return /** 仅取消前端等待，任务由服务端管理。 */ (): void => { active.current?.abort(); };
+  }, []);
+
+  useEffect(/** 只在生成期间串行轮询，写操作期间暂停，以免晚到的进度覆盖提交结果。 */ () => {
+    if (!task || sending) return;
+    const controller = new AbortController();
+    active.current = controller;
+    let timer: ReturnType<typeof setTimeout>;
+    /** 正常每两秒同步，网络故障时降低频率。 */
+    async function update(): Promise<void> {
+      let delay = 2000;
+      try {
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
+        const next = await readStudioJson<StudioState>(await fetch(url, { signal, cache: "no-store" }));
+        if (controller.signal.aborted) return;
+        setState(next);
+        setIssue("");
+      } catch {
+        if (controller.signal.aborted) return;
+        delay = 5000;
+        setIssue("暂时无法获取进度，正在重新连接…");
+      }
+      timer = setTimeout(update, delay);
+    }
+    timer = setTimeout(update, 1200);
+    return /** 离开任务后不再读取它的回执。 */ (): void => { clearTimeout(timer); controller.abort(); };
+  }, [url, task, sending]);
+
+  /** 回执成功后才清空输入框并更新可恢复地址。 */
+  async function submit(input: Prompt | Exclude<StudioAction, {action: "create"}>): Promise<boolean> {
+    if (sending) return false;
+    active.current?.abort();
+    const controller = new AbortController();
+    active.current = controller;
+    setSending(true);
+    setIssue("");
+    try {
+      const payload = JSON.stringify(input);
+      if (input.action === "create" && previous.current?.input !== payload) {
+        previous.current = {input: payload, requestId: createAnonymousId()};
+      }
+      const body = input.action === "create" ? JSON.stringify({...input, requestId: previous.current?.requestId}) : payload;
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
+      const response = await fetch(url, { method: "POST", signal, body, headers: {"Content-Type":"application/json"} });
+      const next = await readStudioJson<StudioState>(response);
+      if (controller.signal.aborted) return false;
+      if (!state.session && next.session) window.history.replaceState(null, "", studioHref(card, next.session.id));
+      previous.current = null;
+      setState(next);
+      return true;
+    } catch (error) {
+      if (!controller.signal.aborted) setIssue(error instanceof Error ? error.message : "操作没有完成，请稍后重试。");
+      return false;
+    } finally {
+      if (!controller.signal.aborted) setSending(false);
+    }
+  }
+  return {state, pending, sending, issue, submit};
+}

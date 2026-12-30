@@ -1,0 +1,126 @@
+"""C1 商户创作的单次执行入口。任务路径由受信任的服务端提供，原片在隔离进程内只读。"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+from typing import Any
+
+ROOT = Path(os.environ.get("C1_STORYLINE_HOME", Path.home() / ".local/share/c1-storyline"))
+UPSTREAM = ROOT / "upstream"
+FONT = Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
+
+
+def stage_files(job: dict[str, Any], work: Path) -> dict[str, dict[str, str]]:
+    """将已授权的文件放在本任务独有的媒体区，避免原始路径和文件名进入工具调用。"""
+    media = work / "media"
+    media.mkdir()
+    sources = {}
+    extensions = {
+        "video/mp4": ".mp4",
+        "video/quicktime": ".mov",
+        "video/webm": ".mkv",
+        "image/jpeg": ".jpg",
+        "image/png": ".png",
+        "image/webp": ".webp",
+    }
+    for index, asset in enumerate(job["assets"], 1):
+        source = Path(asset["path"])
+        suffix = extensions.get(asset.get("mimeType"), source.suffix.lower())
+        if suffix == ".webm":
+            suffix = ".mkv"
+        if not source.is_absolute() or not source.is_file() or source.is_symlink():
+            raise ValueError("素材路径无效")
+        if suffix not in {".mp4", ".mov", ".mkv", ".jpg", ".jpeg", ".png", ".webp", ".avi"}:
+            raise ValueError("素材类型无效")
+        name = f"m{index}{suffix}"
+        shutil.copyfile(source, media / name)
+        sources[name] = {"id": asset["id"], "name": asset["name"][:120]}
+    if not sources or len({source["id"] for source in sources.values()}) != len(sources):
+        raise ValueError("缺少素材或重复的素材标识")
+    return sources
+
+
+def save_json(path: Path, data: dict[str, Any] | list[dict[str, str]]) -> None:
+    """在同一文件系统内原子提交，result.json 是交付完成的最后一项。"""
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+    temp.replace(path)
+
+
+def main() -> None:
+    """装配独立运行环境和模型配置。原生调试日志可能包含工具内容，仅转发进度。"""
+    os.umask(0o077)
+    os.environ.update({
+        "OMP_NUM_THREADS": "2", "MKL_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "1",
+        "IMAGEIO_FFMPEG_EXE": "ffmpeg", "FFMPEG_BINARY": "ffmpeg",
+        "LANGCHAIN_TRACING_V2": "false", "LANGSMITH_TRACING": "false",
+    })
+    logging.disable()
+    sys.dont_write_bytecode = True
+    sys.path[:0] = [str(UPSTREAM / "src"), str(UPSTREAM)]
+    with tempfile.TemporaryDirectory(prefix="c1-") as directory, contextlib.chdir(directory):
+        work = Path(directory)
+        (work / "prompts").symlink_to(UPSTREAM / "prompts", target_is_directory=True)
+        skills = work / "skills" / "default_editing_workflow_skill"
+        skills.mkdir(parents=True)
+        shutil.copyfile(UPSTREAM / ".storyline/skills" / skills.name / "SKILL.md", skills / "SKILL.md")
+        if not FONT.is_file():
+            raise FileNotFoundError("缺少中文字体")
+        save_json(work / "font.json", [{"font_name": "Noto", "font_path": str(FONT)}])
+        from open_storyline.config import load_settings
+        from studio import check, create
+
+        cfg = load_settings(UPSTREAM / "config.toml")
+        cfg.developer.developer_mode = False
+        cfg.project.media_dir = work / "media"
+        cfg.project.outputs_dir = work / "artifacts"
+        cfg.local_mcp_server.server_cache_dir = str(work / "cache")
+        cfg.skills.skill_dir = work / "skills"
+        cfg.recommend_text.font_info_path = work / "font.json"
+        cfg.split_shots.transnet_weights = next(
+            (ROOT / ".venv/lib/python3.11/site-packages/transnetv2_pytorch").rglob("*.pth")
+        )
+        if sys.argv[1] == "--check":
+            asyncio.run(check(cfg))
+            return
+
+        key = os.environ.pop("C1_MODEL_API_KEY")
+        url = os.environ.get("C1_MODEL_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
+        for model in (cfg.llm, cfg.vlm):
+            model.api_key = key
+            model.base_url = url
+            model.timeout = 75
+            model.max_retries = 1
+        cfg.llm.model = os.environ.get("C1_MODEL", "qwen-plus")
+        cfg.vlm.model = os.environ.get("C1_VISION_MODEL", "qwen3-vl-plus")
+        job = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+        output = Path(job["outputDir"])
+        if not output.is_absolute() or output.is_symlink():
+            raise ValueError("交付路径无效")
+        output.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if any((output / name).exists() for name in ["result.json", "video.mp4", "snapshot.json"]):
+            raise FileExistsError("禁止写入已有版本")
+        sources = stage_files(job, work)
+        result, snapshot, video = asyncio.run(create(cfg, job, sources))
+        if snapshot and video:
+            shutil.copyfile(video, output / "video.mp4")
+            save_json(output / "snapshot.json", snapshot)
+        save_json(output / "result.json", result)
+
+
+if __name__ == "__main__":
+    try:
+        with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+            main()
+    except Exception as exc:
+        # 上游异常文本可能包含文件路径、用户输入及服务端配置，不直接交给客户端。
+        print(f"C1 Storyline failed ({type(exc).__name__})", file=sys.stderr)
+        sys.exit(1)

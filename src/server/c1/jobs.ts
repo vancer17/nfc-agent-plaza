@@ -1,0 +1,93 @@
+/** C1 任务队列仓储。除了抢占、停止、交付等短事务，渲染期间不持有数据库锁。 */
+import type { DatabaseSync } from "node:sqlite";
+import { readTurns, turnInput, type RenderInfo, type TurnRow } from "./storage.ts";
+
+/** 工作进程获得的最小授权上下文。 */
+export interface Job extends TurnRow { shop: string }
+/** 独立程序可以访问的媒体，文件路径仅由可信的工作进程生成。 */
+export interface Material { id: string; name: string; kind: string; bytes: number }
+
+/** 进程排他锁由服务入口持有，异常退出留下的运行任务不自动重复调用付费模型。 */
+export function recoverInterrupted(db: DatabaseSync): void {
+  db.prepare(`UPDATE c1_turns SET status='failed',reply='创作服务已重启，请重新发送要求。'
+    WHERE status='running'`).run();
+}
+
+/** 保持在线状态，使页面可区分排队、离线和等待模型响应。 */
+export function heartbeat(db: DatabaseSync): void {
+  db.prepare(`INSERT INTO c1_worker(singleton,heartbeat) VALUES(1,?)
+    ON CONFLICT(singleton) DO UPDATE SET heartbeat=excluded.heartbeat`).run(Date.now());
+}
+
+/** 以单次条件更新领取一条待处理任务。 */
+export function claimJob(db: DatabaseSync): Job | null {
+  const row = db.prepare(`UPDATE c1_turns SET status='running'
+    WHERE id=(SELECT id FROM c1_turns WHERE status='queued' ORDER BY created,rowid LIMIT 1) AND status='queued'
+    RETURNING *, (SELECT shop FROM c1_sessions s WHERE s.id=c1_turns.session) AS shop`).get();
+  return row ? row as unknown as Job : null;
+}
+
+/** 取消与结束存在竞争时，只有仍在运行的任务可以提交产物。 */
+export function activeJob(db: DatabaseSync, id: string): boolean {
+  return !!db.prepare("SELECT 1 FROM c1_turns WHERE id=? AND status='running'").get(id);
+}
+
+/** 在排队结束后与交付前分别复查当前经营者和门店的实际开放状态。 */
+export function authorizedShop(shops: DatabaseSync, job: Job): boolean {
+  return !!shops.prepare(`SELECT 1 FROM shops s JOIN users u ON u.owner_key=s.owner
+    WHERE s.id=? AND u.content_owner=? AND json_extract(s.config,'$.status')='active'
+    AND EXISTS(SELECT 1 FROM json_each(s.config,'$.enabledApps') WHERE value='a2')`).get(job.shop, job.owner);
+}
+
+/** 所有输入都必须仍存在于本人的内容库。素材删除时停止本轮，不能偷偷换片。 */
+export function jobMaterials(db: DatabaseSync, job: Job): Material[] {
+  const rows = db.prepare(`SELECT m.asset AS id,a.name,a.kind,a.bytes FROM c1_materials m
+    LEFT JOIN assets a ON a.id=m.asset AND a.owner=? WHERE m.session=? ORDER BY m.rowid`).all(job.owner, job.session);
+  const inputs: Material[] = [];
+  for (const row of rows) {
+    if (!row.name || !["image","video"].includes(String(row.kind)) || !/^[a-zA-Z0-9_-]+$/.test(String(row.id)))
+      throw new Error("原始素材不可用");
+    inputs.push({ id: String(row.id), name: String(row.name), kind: String(row.kind), bytes: Number(row.bytes) });
+  }
+  if (!inputs.length) throw new Error("没有获准使用的素材");
+  return inputs;
+}
+
+/** 真正生成且仍未被停止的成片才能更新续改基础，已采用版由用户单独决定。 */
+export function finishJob(db: DatabaseSync, job: Job, reply: string, result?: RenderInfo): boolean {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const number = result ? Number(db.prepare("SELECT max(version) AS n FROM c1_turns WHERE session=?")
+      .get(job.session)?.n ?? 0) + 1 : null;
+    const changed = db.prepare(`UPDATE c1_turns SET reply=?,status='completed',version=?,result=?
+      WHERE id=? AND status='running'`).run(reply, number, result ? JSON.stringify(result) : null, job.id);
+    if (changed.changes) {
+      db.prepare("UPDATE c1_sessions SET updated=?,base=coalesce(?,base) WHERE id=?")
+        .run(new Date().toISOString(), result?.editable ? number : null, job.session);
+    }
+    db.exec("COMMIT");
+    return !!changed.changes;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+/** 只更新仍在运行的任务，不能覆盖取消与失败文案。 */
+export function reportJob(db: DatabaseSync, job: Job, message: string): void {
+  db.prepare("UPDATE c1_turns SET reply=? WHERE id=? AND status='running'").run(message, job.id);
+}
+
+/** 仅在尚未停止或完成时记录对外错误，日志和用户消息分开。 */
+export function failJob(db: DatabaseSync, job: Job, message: string): void {
+  db.prepare("UPDATE c1_turns SET status='failed',reply=? WHERE id=? AND status='running'").run(message, job.id);
+}
+
+/** 截取已完成的对话，失败、停止与当前任务都不构成模型已做的修改。 */
+export function jobHistory(db: DatabaseSync, job: Job): { prompt: string; reply: string }[] {
+  return readTurns(db, job.session)
+    .filter(/** 只保留实际返回的历史轮次。 */ row => row.status === "completed")
+    .slice(-12).map(/** 给模型当前对话的自然语言上下文。 */ row => ({
+      prompt: turnInput(row).prompt, reply: row.reply,
+    }));
+}

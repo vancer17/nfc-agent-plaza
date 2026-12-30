@@ -1,0 +1,163 @@
+/** FireRed 调用边界。子进程只读本次授权的资料和历史版本，只能写本次输出及临时目录。 */
+import { spawn, execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { lstat, readFile, readlink, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { z } from "zod";
+import type { RenderInfo } from "../../src/server/c1/storage.ts";
+
+/** 由启动入口固定的引擎目录和子进程白名单环境。 */
+export interface Runtime {
+  home: string;
+  scripts: string;
+  environment: Record<string, string>;
+}
+
+/** 引擎只接收指定素材、当前会话的原生快照和对话。 */
+export interface Creation {
+  outputDir: string;
+  prompt: string;
+  assets: { id: string; name: string; path: string }[];
+  history: { prompt: string; reply: string }[];
+  baseDir?: string;
+  baseVersion?: number;
+  reference?: string;
+  versionRefs?: { version: number; dir: string }[];
+}
+
+/** 细化可引用片段，拒绝引擎返回任意文件路径作为客户端结果。 */
+const interval = z.object({ id: z.string().min(1).max(180), startMs: z.number().int().nonnegative(), endMs: z.number().int().positive() });
+const track = z.object({
+  reply: z.string().max(16000),
+  width: z.number().int().positive(), height: z.number().int().positive(),
+  durationMs: z.number().int().positive(),
+  clips: z.array(interval.extend({
+    assetId: z.string().min(1).max(180), label: z.string().max(240),
+    sourceStartMs: z.number().int().nonnegative(), sourceEndMs: z.number().int().nonnegative(),
+  })).max(500),
+  subtitles: z.array(interval.extend({ text: z.string().max(2000) })).max(500),
+});
+const question = z.object({ reply: z.string().min(1).max(16000) }).strict();
+
+/** 子进程使用私有进程、临时目录和只读的运行环境，不能发现其他顾客的素材或配置。 */
+async function isolate(runtime: Runtime, request?: Creation): Promise<string[]> {
+  const python = join(runtime.home, ".venv/bin/python");
+  const dirs = new Set(["/usr", "/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf", "/etc/ssl/certs",
+    "/etc/fonts", "/etc/localtime", "/var/cache/fontconfig", join(runtime.home, "upstream"), join(runtime.home, ".venv"), runtime.scripts]);
+  const link = await readlink(python).catch(/** 解释器也可以直接安装在虚拟环境中。 */ () => "");
+  if (link && !resolve(dirname(python), link).startsWith("/usr/"))
+    dirs.add(dirname(dirname(resolve(dirname(python), link))));
+  if (request?.baseDir) dirs.add(request.baseDir);
+  for (const ref of request?.versionRefs ?? []) dirs.add(ref.dir);
+  for (const asset of request?.assets ?? []) dirs.add(asset.path);
+  const args = ["--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
+    "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+    "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64"];
+  for (const path of dirs) args.push("--ro-bind", path, path);
+  if (request) args.push("--bind", request.outputDir, request.outputDir);
+  args.push("--chdir", "/tmp", "--", python,
+    join(runtime.scripts, "run.py"), request ? join(request.outputDir, "request.json") : "--check");
+  return args;
+}
+
+/** 不带用户资料启动同一个沙箱，确认 Python、工具、字体和原生权重已就绪。 */
+export async function checkEngine(runtime: Runtime): Promise<void> {
+  await promisify(execFile)("bwrap", await isolate(runtime), {
+    timeout: 60000, maxBuffer: 65536, env: { ...runtime.environment, C1_MODEL_API_KEY: "" },
+  });
+}
+
+/** 仅显示上游已经进入的步骤，空闲等待期间不虚构进度百分比。 */
+const progress = new Map<string, string>([
+  ["load_media", "正在读取已选素材…"],
+  ["split_shots", "正在识别镜头…"],
+  ["understand_clips", "正在查看画面…"],
+  ["filter_clips", "正在挑选片段…"],
+  ["group_clips", "正在整理镜头…"],
+  ["generate_script", "正在编排短片内容…"],
+  ["plan_timeline_pro", "正在安排镜头和字幕…"],
+  ["render_video", "正在渲染成片…"],
+]);
+
+/** 停止、超时或退出时结束整组渲染子进程。禁止把模型请求、素材或上游日志透传给浏览器。 */
+export async function runEngine(runtime: Runtime, request: Creation, signal: AbortSignal, report: (message: string) => void): Promise<void> {
+  await writeFile(join(request.outputDir, "request.json"), JSON.stringify(request), { mode: 0o600 });
+  const args = await isolate(runtime, request);
+  signal.throwIfAborted();
+  await new Promise<void>(/** 等待沙箱进程完全退出，之后才能删除工作目录。 */ (accept, reject) => {
+    const child = spawn("bwrap", args, { env: runtime.environment, stdio: ["ignore", "pipe", "ignore"], detached: true });
+    let pending = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", /** 原生节点标识可能在两次读之间被切开，不接收其他动态文本。 */ (chunk: string) => {
+      const lines = (pending + chunk).split("\n");
+      pending = (lines.pop() ?? "").slice(0, 128);
+      for (const line of lines) {
+        const label = progress.get(line.trim());
+        if (label) report(label);
+      }
+    });
+    /** 进程组已结束时无需再次发送信号。 */
+    function cancel(): void {
+      if (!child.pid) return;
+      try { process.kill(-child.pid, "SIGKILL"); } catch { /* 进程已退出 */ }
+    }
+    signal.addEventListener("abort", cancel, { once: true });
+    child.once("error", reject);
+    child.once("close", /** 按退出状态区分正常结束和失败。 */ code => {
+      signal.removeEventListener("abort", cancel);
+      if (signal.aborted || code !== 0) reject(new Error("创作进程退出 " + code));
+      else accept();
+    });
+  });
+}
+
+/** 逐块读取，不把整条 MP4 加载进内存。 */
+async function fingerprint(file: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const block of createReadStream(file)) hash.update(block);
+  return hash.digest("hex");
+}
+
+/** 读取成片前拒绝链接和过大的结果。 */
+async function regular(path: string, max: number): Promise<void> {
+  const info = await lstat(path);
+  if (!info.isFile() || !info.size || info.size > max) throw new Error("成片文件不符合要求");
+}
+
+/** 只接收有效的视频、真实时长与可引用的时间段。原样导出不算修改成功。 */
+export async function inspectOutput(request: Creation): Promise<{ reply: string; info?: RenderInfo }> {
+  const path = join(request.outputDir, "result.json"), video = join(request.outputDir, "video.mp4");
+  await regular(path, 2 * 1024 * 1024);
+  const raw: unknown = JSON.parse(await readFile(path, "utf8"));
+  const text = question.safeParse(raw);
+  if (text.success) return text.data;
+  const { reply, ...data } = track.parse(raw);
+  await regular(video, 256 * 1024 * 1024);
+  const media = await promisify(execFile)("ffprobe", ["-v", "error", "-protocol_whitelist", "file",
+    "-f", "mov", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration",
+    "-of", "json", video], { timeout: 15000, maxBuffer: 32768 });
+  const actual = z.object({ streams: z.array(z.object({width:z.number(),height:z.number()})).min(1),
+    format:z.object({duration:z.coerce.number().positive()}) }).parse(JSON.parse(media.stdout));
+  if (actual.streams[0].width !== data.width || actual.streams[0].height !== data.height ||
+    Math.abs(actual.format.duration * 1000 - data.durationMs) > 500) throw new Error("视频与时间线不匹配");
+  for (const parts of [data.clips, data.subtitles]) {
+    const ids = new Set<string>();
+    for (const part of parts) {
+      if (ids.has(part.id) || part.startMs >= part.endMs || part.endMs > data.durationMs + 100)
+        throw new Error("时间线片段无效");
+      ids.add(part.id);
+    }
+  }
+  for (const clip of data.clips) {
+    if (!request.assets.some(/** 引用必须来自本次提交的授权输入。 */ asset => asset.id === clip.assetId))
+      throw new Error("未知素材");
+  }
+  if (request.baseDir && await fingerprint(video) === await fingerprint(join(request.baseDir, "video.mp4")))
+    return { reply: "这次生成的成片与上一版相同，已保留原版。可以换个说法继续修改。" };
+  const snapshot = join(request.outputDir, "snapshot.json");
+  const editable = await regular(snapshot, 16 * 1024 * 1024)
+    .then(/** 已有快照，可以继续创作。 */ () => true, /** 缺快照的历史成片仍允许导出。 */ () => false);
+  return { reply: reply || "短片已经生成，请查看预览。", info: { ...data, editable } };
+}
