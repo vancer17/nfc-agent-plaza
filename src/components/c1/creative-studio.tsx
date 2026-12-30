@@ -4,12 +4,12 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   ArrowLeft, ArrowUp, Check, ChevronDown, ChevronRight, CircleCheck, History, Play, Clapperboard, Download, Film, FolderOpen, Import, LoaderCircle,
-  PanelLeft, Plus, Scissors, Sparkles, Square, Upload, X,
+  AudioLines, PanelLeft, Plus, Scissors, Sparkles, Square, Upload, X,
 } from "lucide-react";
 import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type ReactElement } from "react";
 import { uploadStudioFiles } from "@/components/a2/studio-media";
 import type { A2Asset } from "@/domain/a2/model";
-import { studioAssetLimit, studioPromptLimit, type StudioGenerated, type StudioReference, type StudioState } from "@/domain/c1/studio";
+import { studioAssetLimit, studioPromptLimit, type StudioAction, type StudioGenerated, type StudioReference, type StudioState } from "@/domain/c1/studio";
 import { workspace } from "./navigation";
 import { useStudioResource } from "./use-studio-resource";
 import { useStudioSession } from "./use-studio-session";
@@ -21,6 +21,7 @@ import { StudioPlayer } from "./studio-player";
 import { StudioReply } from "./studio-reply";
 import { PublicationDialog } from "./studio-publication";
 import { StudioLines } from "./studio-lines";
+import { StudioSoundPanel } from "./studio-sound";
 import s from "./creative-studio.module.css";
 
 /** 由经营入口筛选出的本店点位和可选的原片、作品。 */
@@ -63,7 +64,7 @@ function LoadStudio(props: Entry & {cardId: string}): ReactElement {
 /** 预览不会改变本轮授权。只有点击发送，才将输入框的选择提交给创作助手。 */
 function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: string; initial: StudioState}): ReactElement {
   const router = useRouter();
-  const {state, pending, issue, sending, submit} = useStudioSession(cardId, initial);
+  const {state, pending, issue, sending, submit, addMusic} = useStudioSession(cardId, initial);
   const {session, sources, ready} = state;
   const [selected, setSelected] = useState(/** 只有出片入口明确带入的原片会自动勾选。 */ () => initialSelection(initial, jobId));
   const [files, setFiles] = useState<A2Asset[]>([]);
@@ -85,7 +86,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   const exporting = useRef<HTMLDialogElement>(null);
   const playback = useRef<() => number | undefined>(null);
   const [publishing, setPublishing] = useState<{version:number; atMs?:number}>();
-  const [tool, setTool] = useState<"lines">();
+  const [tool, setTool] = useState<"lines" | "sound">();
   const library = useRef<HTMLElement>(null);
   const assets = studioMedia(state, files);
   const byId = new Map(assets.map(/** 按选择顺序而非素材入库顺序显示引用。 */ item => [item.id, item]));
@@ -151,6 +152,18 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   function prepare(number: number): void {
     const atMs = playback.current?.();
     setPublishing({version:number, atMs:!active && !generated && version?.version === number ? atMs : undefined});
+  }
+  /** 显式编辑不带入对话框中尚未发送的附件。识别保留在工具内，实际改稿后返回助手。 */
+  async function applyEdit(edit: Pick<Extract<StudioAction,{action:"create"}>,"speech"|"sound">, text:string): Promise<void> {
+    if (!version || !session) return;
+    const identify = edit.speech?.action === "transcribe";
+    const accepted = await submit({action:"create", baseVersion:session.baseVersion, previewVersion:version.version,
+      assetIds:[], ...edit, prompt:text, readOnly:identify || undefined});
+    if (accepted && !identify) {
+      setTool(undefined);
+      setWatch(/** 不打断用户主动切换的其他版本。 */ current => current === watch ? undefined : current);
+      setQuotation(undefined);
+    }
   }
   /** 查看、从旧稿继续与采用分别独立，不通过切换预览隐式写入。 */
   async function change(action: "branch" | "adopt"): Promise<void> {
@@ -283,7 +296,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
           </div>
           {history ? <StudioVersions session={session} current={active ? undefined : version?.version} view={view}/>
           : <StudioMaterials assets={assets} selected={selected} current={active?.id} sources={sources} version={version}
-            shopPhotos={state.shopPhotos} upload={choose}
+            shopPhotos={state.shopPhotos} music={session?.music} upload={choose}
             loading={uploading} locked={sending || !!gate} toggle={toggle} preview={/** 预览原片不自动添加引用。 */ id => {
               setTool(undefined); setPreview({source:id}); dismissDrawer();
             }}>
@@ -298,8 +311,12 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
             setPreview(null);
           }}/>
           : media ? <StudioPlayer key={media.url} capture={playback} quote={quote} reference={reference} media={media} position={watch} zoomed={zoom} zoom={/** 放大只影响工作台内部。 */ () => setZoom(!zoom)}
-          tools={<button aria-pressed={tool === "lines"} disabled={!!gate}
-            onClick={/** 打开字幕轨或转写入口。 */ () => setTool(tool === "lines" ? undefined : "lines")}><Scissors/>按句剪辑</button>}
+          tools={<>
+            <button aria-pressed={tool === "lines"} disabled={locked}
+              onClick={/** 打开字幕轨或转写入口。 */ () => setTool(tool === "lines" ? undefined : "lines")}><Scissors/>按句剪辑</button>
+            <button aria-pressed={tool === "sound"} disabled={locked}
+              onClick={/** 独立调节原声和配乐。 */ () => setTool(tool === "sound" ? undefined : "sound")}><AudioLines/>声音</button>
+          </>}
           header={<>
             {active ? <strong><Clapperboard/>原片预览</strong> : version && <>
               <button className={s.watch} title="切换版本" onClick={/** 打开历史版本入口。 */ () => {
@@ -328,15 +345,14 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
           close={/** 不提交草稿，返回助手。 */ () => setTool(undefined)}
           seek={/** 回看语句定位到对应的成片画面。 */ atMs => setWatch({version:version.version,atMs})}
           branch={/** 明确选择旧稿为编辑基础。 */ () => void change("branch")}
-          run={/** 识别只附加转写，确认编辑后才退出工具查看新稿。 */ async (speech,text) => {
-            const accepted = await submit({action:"create", baseVersion:session.baseVersion,previewVersion:version.version,
-              assetIds:[], speech, prompt:text, readOnly:speech.action === "transcribe" || undefined});
-            if (accepted && speech.action === "edit") {
-              setTool(undefined);
-              setWatch(/** 不打断用户主动切换的其他版本。 */ current => current === watch ? undefined : current);
-              setQuotation(undefined);
-            }
-          }}/> : <>
+          run={/** 只提交相应的语音任务。 */ (speech,text) => void applyEdit({speech},text)}/>
+          : tool === "sound" && version && session ? <StudioSoundPanel key={version.version} version={version}
+            music={session.music ?? []} card={cardId} session={session.id} added={addMusic}
+            ready={ready} locked={locked} different={different} issue={issue}
+            close={/** 结束试听并保留作品中的配乐。 */ () => setTool(undefined)}
+            pause={/** 试听配乐时停止视频。 */ () => playback.current?.()}
+            branch={/** 明确选择旧稿为混音基础。 */ () => void change("branch")}
+            apply={/** 服务器根据本版所有独立轨道混音。 */ sound => void applyEdit({sound},"按选定的声音设置生成试听版，保留画面和字幕。")}/> : <>
         <div className={s.agentHead}><Sparkles/>创作助手<span className={s.spacer}/><StudioHistory state={state} card={cardId} locked={locked}/></div>
         <div className={s.dialog} ref={messages} role="log" aria-label="创作对话"
           onScroll={/** 记录用户是否停留在最新一条消息。 */ event => {

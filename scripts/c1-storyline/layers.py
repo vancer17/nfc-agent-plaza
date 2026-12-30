@@ -41,6 +41,8 @@ def layer_assets(job: Data) -> Data:
     for item in job.get("assets") or []:
         if item.get("logo"):
             assets[item["id"]] = {**item, "kind": "decoration"}
+    for music in job.get("music") or []:
+        assets[music["id"]] = {**music, "kind": "music"}
     for item in job.get("generated") or []:
         source = Path(item["path"])
         if not source.is_absolute() or source.is_symlink() or not source.is_file() or item["id"] in assets:

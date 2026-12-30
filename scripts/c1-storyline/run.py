@@ -136,6 +136,9 @@ def main() -> None:
         if job.get("speech"):
             from speech import speech_request
             result, snapshot, video = asyncio.run(speech_request(cfg, job, sources, ROOT / "c1-asr"))
+        elif job.get("sound"):
+            from sound import sound_request
+            result, snapshot, video = asyncio.run(sound_request(cfg, job, sources))
         else:
             result, snapshot, video = asyncio.run(create(cfg, job, sources))
         if generated:

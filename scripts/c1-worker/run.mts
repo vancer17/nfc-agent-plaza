@@ -58,7 +58,7 @@ async function prepare(job: Job, outputDir: string): Promise<Creation> {
     const brief = !photo && !asset.id.startsWith("usr_") ? originalBrief(db,shops,job,asset.id) : undefined;
     assets.push({ id: asset.id, name: asset.name, path, brief, logo: asset.logo });
   }
-  const { prompt, assetIds, readOnly, publish, speech } = turnInput(job);
+  const { prompt, assetIds, readOnly, publish, speech, sound, onlySelected } = turnInput(job);
   const { base, previous, reference, generated: records, preview } = revisionContext(db, job);
   const film = preview && {version: preview.version, durationMs:preview.durationMs, path: join(folder, preview.id, "video.mp4")};
   if (film && !(await lstat(film.path)).isFile()) throw new Error("预览成片不可用");
@@ -73,6 +73,24 @@ async function prepare(job: Job, outputDir: string): Promise<Creation> {
       if (line.id !== replacement.id) throw new Error("字幕引用失效");
       return {...line,text:replacement.text,deleted:replacement.deleted};
     })};
+  }
+  const music: Creation["music"] = [];
+  if (!onlySelected && !readOnly) {
+    const original = base && db.prepare("SELECT result->>'$.sound.musicId' AS music FROM c1_turns WHERE id=?").get(base.id);
+    const musicId = sound ? sound.musicId : original?.music;
+    // 面板操作仅加载目标轨。对话中可比较同一作品已授权的候选曲目。
+    const candidates = db.prepare("SELECT * FROM c1_music WHERE session=? ORDER BY rowid DESC").all(job.session);
+    if (musicId && !candidates.some(/** 续改时当前的背景轨必须仍在本作品中。 */ item => item.id === musicId))
+      throw new Error("配乐已失效");
+    for (const item of candidates) {
+      if ((sound || speech) && item.id !== musicId) continue;
+      const id = String(item.id);
+      if (!/^music_[0-9a-f-]{36}$/.test(id)) throw new Error("配乐编号无效");
+      const path = join(folder,"music",job.session,id+".m4a");
+      const file = await lstat(path);
+      if (!file.isFile() || file.size !== item.bytes) throw new Error("授权音频缺失");
+      music.push({id,path,name:String(item.name),durationMs:Number(item.durationMs)});
+    }
   }
   const generated: NonNullable<Creation["generated"]> = [];
   for (const item of records) {
@@ -91,7 +109,7 @@ async function prepare(job: Job, outputDir: string): Promise<Creation> {
   }
   return {
     outputDir, prompt, assets: publish || speech?.action === "transcribe" ? [] : assets, generated,
-    readOnly, publish, preview: film, speech:edit, selectedAssetIds:assetIds, history:speech ? [] : jobHistory(db,job),
+    readOnly, publish, music, sound, preview: film, speech:edit, selectedAssetIds:assetIds, history:speech ? [] : jobHistory(db,job),
     reference, versionRefs, baseVersion: base?.version, baseDir: base ? join(folder, base.id) : undefined,
   };
 }

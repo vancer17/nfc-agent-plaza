@@ -14,6 +14,7 @@ from open_storyline.storage.agent_memory import ArtifactMeta, ArtifactStore
 from open_storyline.utils.register import NODE_REGISTRY
 from effects import Effect, edit_effects
 from layers import Decoration, Voice, edit_layers, layer_assets
+from sound import Sound, edit_sound
 
 Data = dict[str, Any]
 
@@ -49,6 +50,7 @@ class ReviseInput(BaseModel):
     effects: list[Effect] | None = Field(default=None, max_length=1000, description=(
         "整份特效列表，省略继承，[] 撤掉全部。镜头可同时有一种缩放和一种转场。局部修改时保留其他效果"
     ))
+    sound: Sound | None = Field(default=None, description="声音设置。只传调整项，省略继承。配乐仅选 music 图层。")
     voiceover: list[Voice] | None = Field(default=None, max_length=50, description=(
         "完整画外音轨，用已生成 voice 的 id，不接收音频文件名。省略继承，[] 清空"
     ))
@@ -134,6 +136,8 @@ class RevisionNode(BaseNode):
             if not 0 <= window["start"] < window["end"] <= length:
                 raise ValueError(f"字幕需在成片范围内，当前总时长为 {length} ms")
         tracks["effects"] = edit_effects(patch.effects, inputs.get("basis") or {}, tracks)
+        if patch.sound is not None:
+            edit_sound(tracks, patch.sound, inputs["layerInfo"])
         edit_layers(tracks, patch.voiceover, patch.decorations, inputs["layerInfo"], length)
         node_state.node_summary.info_for_llm(
             f"时间线共 {length} ms，{len(tracks['video'])} 个镜头，{len(tracks['subtitles'])} 条字幕，"
@@ -198,6 +202,7 @@ class StudioStore(ArtifactStore):
         texts = [[item["text"], item["timeline_window"]["start"], item["timeline_window"]["end"]]
                  for item in tracks["subtitles"]]
         self.context[f"第{version}版"] = {
+            "声音设置": tracks.get("sound"),
             "镜头": outline, "字幕": texts, "特效": tracks.get("effects", []),
             "配音": [{
                 "assetId": item["assetId"], "startMs": item["timeline_window"]["start"],

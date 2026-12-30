@@ -25,3 +25,16 @@
   .sentence textarea { font-size:16px; padding:6px; }
   .panel .body { gap:8px; }
 }
+
+/* 声音调节与单曲授权只占用右侧工具区。 */
+.choice, .tracks, .authorization { padding: 10px; background: var(--bar); border-radius: 8px; font-size: 13px; }
+.choice { display: flex; gap: 10px; align-items: center; justify-content: space-between; cursor: pointer; }
+.panel input[type=checkbox], .panel input[type=range] { accent-color: var(--aqua); cursor: pointer; }
+.panel input[type=checkbox] { flex: none; width: 16px; height: 16px; }
+.body :is(select,audio,input[type=range]) { width: 100%; min-width: 0; flex:none; }
+.body audio { height: 42px; }
+.tracks { text-overflow: ellipsis; }
+.authorization, .level { display: flex; flex-direction: column; gap: 9px; }
+.authorization label { display: flex; align-items: center; gap: 7px; }
+.authorization span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.authorization button.stamp { color:var(--aqua); background:#203b3c; }

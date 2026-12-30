@@ -1,6 +1,6 @@
 /** C1 任务提交和状态同步。一次只同步一个会话，切换页面取消旧的读取与通知。 */
 import { useEffect, useRef, useState } from "react";
-import type { StudioAction, StudioState, StudioTurn } from "@/domain/c1/studio";
+import type { StudioAction, StudioMusic, StudioState, StudioTurn } from "@/domain/c1/studio";
 import { readStudioJson } from "@/components/a2/studio-media";
 import { createAnonymousId } from "@/lib/anonymous-id";
 import { studioHref, studioUrl } from "./studio-view";
@@ -11,6 +11,7 @@ type Prompt = Omit<Extract<StudioAction, { action: "create" }>, "requestId">;
 /** 一个已加载的工作台在会话切换后整体重建。 */
 export function useStudioSession(card: string, initial: StudioState): {
   state: StudioState; pending?: StudioTurn; sending: boolean; issue: string;
+  addMusic: (music: StudioMusic) => void;
   submit: (input: Prompt | Exclude<StudioAction, {action: "create"}>) => Promise<boolean>;
 } {
   const [state, setState] = useState(initial);
@@ -90,5 +91,13 @@ export function useStudioSession(card: string, initial: StudioState): {
       if (!controller.signal.aborted) setSending(false);
     }
   }
-  return {state, pending, sending, issue, submit};
+  /** 配乐上传的服务器回执也属于当前作品，返回对话再打开时仍可使用。 */
+  function addMusic(music: StudioMusic): void {
+    setState(/** 已归档的配乐不重复加入列表。 */ current => {
+      const session = current.session;
+      if (!session || session.music?.some(/** 以归档标识去重。 */ item => item.id === music.id)) return current;
+      return {...current, session:{...session,music:[music,...(session.music ?? [])]}};
+    });
+  }
+  return {state, pending, sending, issue, submit, addMusic};
 }

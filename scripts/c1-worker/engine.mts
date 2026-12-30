@@ -6,7 +6,7 @@ import { lstat, readFile, readlink, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { generatedKind, publicationSchema } from "../../src/domain/c1/studio.ts";
+import { generatedKind, publicationSchema, soundSchema, type StudioSound } from "../../src/domain/c1/studio.ts";
 import { proposalSchema, type Authorization } from "../../src/server/c1/charges.ts";
 import { generatedMedia, type GeneratedItem, type RenderInfo, type TurnExtras } from "../../src/server/c1/storage.ts";
 
@@ -24,6 +24,8 @@ export interface Creation {
   readOnly?: boolean;
   preview?: {path: string; version: number; durationMs: number};
   publish?: boolean;
+  sound?: StudioSound;
+  music?: {id:string; path:string; name:string; durationMs:number}[];
   speech?: {action:"transcribe"} | {action:"edit";lines:(RenderInfo["subtitles"][number] & {deleted?:boolean})[]};
   selectedAssetIds: string[];
   shop?: { name: string; address: string; hours: string; description: string };
@@ -45,6 +47,7 @@ const generatedFile = z.object({
   durationMs: z.number().int().positive().optional(),
 }).strict();
 const track = z.object({
+  sound: soundSchema.optional(),
   logoId: z.string().regex(/^photo_[a-f0-9-]{36}$/).optional(),
   generated: z.array(generatedFile).max(1).optional(),
   reply: z.string().max(16000),
@@ -71,6 +74,7 @@ async function isolate(runtime: Runtime, request?: Creation): Promise<string[]> 
   if (link && !resolve(dirname(python), link).startsWith("/usr/"))
     dirs.add(dirname(dirname(resolve(dirname(python), link))));
   if (request?.speech?.action === "transcribe") dirs.add(join(runtime.home, "c1-asr"));
+  for (const track of request?.music ?? []) dirs.add(track.path);
   if (request?.preview) dirs.add(request.preview.path);
   if (request?.baseDir) dirs.add(join(request.baseDir, "snapshot.json"));
   for (const ref of request?.versionRefs ?? []) dirs.add(join(ref.dir, "snapshot.json"));
@@ -80,7 +84,7 @@ async function isolate(runtime: Runtime, request?: Creation): Promise<string[]> 
     "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
     "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64"];
   for (const path of dirs) args.push("--ro-bind", path, path);
-  if (request?.speech) args.push("--unshare-net");
+  if (request?.speech || request?.sound) args.push("--unshare-net");
   if (request) args.push("--bind", request.outputDir, request.outputDir);
   args.push("--chdir", "/tmp", "--", python,
     join(runtime.scripts, "run.py"), request ? join(request.outputDir, "request.json") : "--check");
@@ -117,7 +121,7 @@ export async function runEngine(runtime: Runtime, request: Creation, signal: Abo
   const args = await isolate(runtime, request);
   signal.throwIfAborted();
   await new Promise<void>(/** 等待沙箱进程完全退出，之后才能删除工作目录。 */ (accept, reject) => {
-    const env = request.speech ? {...runtime.environment,C1_MODEL_API_KEY:""} : runtime.environment;
+    const env = request.speech || request.sound ? {...runtime.environment,C1_MODEL_API_KEY:""} : runtime.environment;
     const child = spawn("bwrap", args, { env, stdio: ["ignore", "pipe", "ignore"], detached: true });
     let pending = "";
     child.stdout.setEncoding("utf8");
@@ -192,6 +196,7 @@ export async function inspectOutput(request: Creation): Promise<{ reply: string;
     if (text.success) return text.data;
   }
   const { reply, ...data } = track.parse(raw);
+  if (data.sound?.musicId && !request.music?.some(/** 仅接受本次提供的授权音轨。 */ item => item.id === data.sound?.musicId)) throw new Error("配乐未获授权");
   if (data.logoId && !request.assets.some(/** 标志只能来自本轮授权原件。 */ a => a.logo && a.id === data.logoId))
     throw new Error("门店标志不在授权范围");
   const added = data.generated?.[0];

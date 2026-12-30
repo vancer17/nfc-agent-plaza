@@ -373,6 +373,7 @@
   .issue { max-height: 40px; }
 }
 @container editing (max-width: 350px) {
+  .tools button[aria-pressed] svg, .tools strong svg { display: none; }
   .bar { gap: 1px; padding-inline: 4px; }
   .bar :is(a,button) { padding-inline: 4px; }
   .bar select { max-width: 16%; }
@@ -390,8 +391,10 @@
   .subtitles { height: 19px; }
 }
 
-@media (max-height: 650px) and (max-width: 640px) {
-  .frame { min-height: 620px; }
+@media (max-height: 650px) and (max-width: 646px) {
+  .desk { grid-template-rows: minmax(0,49%) minmax(0,1fr); }
+  .quick { margin-bottom: 4px; }
+  .compose { margin-top: 0; }
 }
 
 /* 旧稿回看独立于采用状态，编辑基础变更须明确点击。 */

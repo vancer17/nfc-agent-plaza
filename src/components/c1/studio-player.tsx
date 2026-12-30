@@ -1,6 +1,6 @@
 /** 内容工作台的单一预览区。播放位置和时间线只来自当前原片或真实渲染版本。 */
 import Image from "next/image";
-import { useEffect, useImperativeHandle, useRef, useState, type ChangeEvent, type ReactElement, type ReactNode, type Ref } from "react";
+import { useEffect, useImperativeHandle, useRef, useState, useSyncExternalStore, type ChangeEvent, type ReactElement, type ReactNode, type Ref } from "react";
 import {
   ChevronDown, ChevronUp, Download, GalleryHorizontalEnd, Maximize, MessageSquarePlus, Minimize, Pause, Play, SkipBack, Sparkles,
   SkipForward, Type, Volume2, VolumeX,
@@ -9,6 +9,19 @@ import type { A2Asset } from "@/domain/a2/model";
 import type { StudioReference, StudioVersion } from "@/domain/c1/studio";
 import { aspect, clock, durationMs, effectLabel } from "./studio-view";
 import s from "./creative-studio.module.css";
+
+/** 手机竖屏优先看清成片，可显式展开时间线。 */
+const compact = "(max-width: 646px)";
+/** 横竖屏切换仅改变默认布局，保留用户的折叠选择。 */
+function observeCompact(update: () => void): () => void {
+  const media = window.matchMedia?.(compact);
+  media?.addEventListener("change", update);
+  return /** 卸载时解除窗口监听。 */ () => media?.removeEventListener("change", update);
+}
+/** 服务端与没有视口信息的测试环境沿用桌面布局。 */
+function isCompact(): boolean {
+  return typeof window !== "undefined" && !!window.matchMedia?.(compact).matches;
+}
 
 /** 复用一个视频解码器，按真实镜头的入点顺序提取缩略图，避免每个镜头单独加载整部成片。 */
 function Filmstrip({version}: {version: StudioVersion}): ReactElement {
@@ -71,7 +84,9 @@ export function StudioPlayer({media, capture, header, tools, zoomed, zoom, refer
   const [time, setTime] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [muted, setMuted] = useState(false);
-  const [folded, setFolded] = useState(false);
+  const [fold, setFolded] = useState<boolean>();
+  const narrow = useSyncExternalStore(observeCompact, isCompact, isCompact);
+  const folded = fold ?? narrow;
   const [failed, setFailed] = useState(false);
   const version = "version" in media ? media : undefined;
   const image = "kind" in media && media.kind === "image";
