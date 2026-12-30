@@ -1,0 +1,39 @@
+# 门店局域网入口单独编排。地址变更只替换 Caddy，Web、执行器与监控继续运行。
+name: plaza-lan
+services:
+  caddy:
+    # 官方 Caddy 2.11.2 Alpine，多架构索引固定到验收版本。
+    image: caddy:2.11.2-alpine@sha256:834468128c7696cec0ceea6172f7d692daf645ae51983ca76e39da54a97c570d
+    network_mode: host  # 直接访问回环上游，保留设备真实源地址，监听范围由 Caddyfile 限制。
+    restart: unless-stopped
+    read_only: true
+    labels:
+      plaza.lan.config: ${PLAZA_LAN_CONFIG_SHA:-manual}
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]  # 只需要绑定 80、443。
+    security_opt: [no-new-privileges:true]
+    environment:
+      PLAZA_LAN_IP: ${PLAZA_LAN_IP:?缺少本机私网 IPv4}
+      PLAZA_LAN_CIDR: ${PLAZA_LAN_CIDR:?缺少允许的直连网段}
+      PLAZA_LAN_ADMINS: ${PLAZA_LAN_ADMINS:?缺少管理设备地址}
+    volumes:
+      - ./config/Caddyfile.edge:/etc/caddy/Caddyfile:ro
+      - certificates:/data  # 仅网关持有本站 CA，换 IP 后不重新生成根证书。
+    tmpfs:
+      - /config:rw,nosuid,noexec,nodev,size=8m
+      - /tmp:rw,nosuid,noexec,nodev,size=16m
+    healthcheck:
+      # 固定的回环探测不访问商户、点位或用户资料。
+      test: ["CMD", "wget", "-q", "--no-check-certificate", "-O", "/dev/null", "https://127.0.0.1/_gateway/ready"]
+      interval: 15s
+      start_interval: 2s
+      timeout: 4s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+volumes:
+  certificates:

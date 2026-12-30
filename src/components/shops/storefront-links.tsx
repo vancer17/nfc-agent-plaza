@@ -43,6 +43,20 @@ function isLocalAddress(url: string): boolean {
     host === "[::1]" || host === "[::]" || host === "0.0.0.0" || /^\[::ffff:7f[\da-f]{2}:/u.test(host);
 }
 
+/** 仅记住本浏览器上一次看到的门店站点，点位或服务路径变化不影响地址判断。 */
+function originChanged(shopId: string, url: string): boolean {
+  const key = "storefront:origin:" + shopId;
+  const origin = new URL(url).origin;
+  try {
+    const previous = localStorage.getItem(key);
+    if (previous !== origin) localStorage.setItem(key, origin);
+    return !!previous && previous !== origin;
+  } catch {
+    // 浏览器禁用本地存储时，复制和扫码仍然可用。
+    return false;
+  }
+}
+
 /** 校验服务端响应中的分享目标，防止错误页面被当作可复制的顾客链接。 */
 async function loadShare(endpoint: string, signal: AbortSignal): Promise<CustomerShare> {
   // 跳过同一轮渲染中已经关闭的面板，包括开发模式的挂载检查。
@@ -61,8 +75,10 @@ async function loadShare(endpoint: string, signal: AbortSignal): Promise<Custome
 }
 
 /** 加载单个公开目标，目标切换时父级按接口地址重建本组件，避免错用上一条链接。 */
-function CustomerShareActions({ endpoint, destination }: { endpoint: string; destination: string }): ReactElement {
-  const [share, setShare] = useState<CustomerShare | null>(null);
+function CustomerShareActions({ shopId, endpoint, destination }: {
+  shopId: string; endpoint: string; destination: string;
+}): ReactElement {
+  const [share, setShare] = useState<(CustomerShare & { changed: boolean }) | null>(null);
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
   const [message, setMessage] = useState("");
@@ -74,13 +90,15 @@ function CustomerShareActions({ endpoint, destination }: { endpoint: string; des
     const timeout = AbortSignal.timeout(15_000);
     const signal = AbortSignal.any([controller.signal, timeout]);
     loadShare(endpoint, signal)
-      .then(/** 仅展示仍在查看的目的地。 */ data => { if (!signal.aborted) setShare(data); })
+      .then(/** 只记住成功展示的顾客站点，取消请求或切换门店时不触碰上次记录。 */ (data: CustomerShare): void => {
+        if (!signal.aborted) setShare({ ...data, changed: originChanged(shopId, data.url) });
+      })
       .catch(/** 区分主动取消与加载失败。 */ (cause: unknown) => {
         if (controller.signal.aborted) return;
         setError(timeout.aborted ? "读取链接超时。" : cause instanceof Error ? cause.message : "暂时无法读取顾客链接。");
       });
     return /** 卸载时不保留请求。 */ () => controller.abort();
-  }, [endpoint, attempt]);
+  }, [shopId, endpoint, attempt]);
 
   /** 重试时重新解析服务端公开域名，同时清空失效的二维码和提示。 */
   function retry(): void {
@@ -107,12 +125,16 @@ function CustomerShareActions({ endpoint, destination }: { endpoint: string; des
   if (error) return <p role="alert" className={styles.error}>{error} <button type="button"
     className={styles.textAction} onClick={retry}>重试</button></p>;
   if (!share) return <p role="status" className={layout.note}>正在读取顾客链接…</p>;
+  const local = isLocalAddress(share.url);
   return <div className={layout.share}>
     {qrFailed ? <p role="alert" className={styles.error}>二维码加载失败。 <button type="button"
       className={styles.textAction} onClick={retry}>重试</button></p> :
       <Image width={180} height={180} unoptimized className={layout.qr} src={share.qrUrl} alt="顾客页面二维码"
         onError={/** 二维码失败时仍保留公开链接操作。 */ () => setQrFailed(true)} />}
-    {isLocalAddress(share.url) && <p role="alert" className={layout.warning}>此链接指向本机，其他设备无法扫码访问。请使用局域网或公网地址。</p>}
+    {local && <p role="alert" className={layout.warning}>此链接指向本机，其他设备无法扫码访问。请使用局域网或公网地址。</p>}
+    {share.changed && !local && <p role="alert" className={layout.warning}>
+      顾客入口地址已变化。请重新分享链接，并检查已张贴的二维码和 NFC 卡。
+    </p>}
     <div className={layout.copyLine}>
       <input className={layout.address} ref={urlField} aria-label="顾客链接" readOnly value={share.url}
         onFocus={/** 选中完整链接，便于在窄屏复制。 */ event => event.currentTarget.select()} />
@@ -144,7 +166,7 @@ function ShareDrawer({ saved, card, onDismiss }: ShareProps & { onDismiss: () =>
       </select>
     </label>
     <p className={styles.hint}>访问来源 · {card ? "实体点位「" + card.pointLabel + "」" : "线上门店"} · 仅使用已保存配置</p>
-    <CustomerShareActions key={endpoint} endpoint={endpoint} destination={destination?.name ?? "门店首页"} />
+    <CustomerShareActions key={endpoint} shopId={id} endpoint={endpoint} destination={destination?.name ?? "门店首页"} />
     <div className={layout.experience}>
       <WorkspaceExperienceLink href={experience} />
       <small className={layout.note}>体验会记录访问和实际操作。</small>

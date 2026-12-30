@@ -1,0 +1,53 @@
+/* 顾客选店与未开放状态。手机上整行可点，长店名和地址自然换行。 */
+.page {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  place-items: center;
+  min-height: 100dvh;
+  padding: max(24px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom));
+  background: linear-gradient(180deg, #edf3ff, var(--canvas) 65%);
+}
+.panel {
+  width: min(100%, 480px);
+  padding: 30px clamp(18px, 5vw, 32px);
+  text-align: center;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 24px;
+  box-shadow: 0 14px 50px #223c7110;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--accent-deep);
+  font-size: 16px;
+  font-weight: 700;
+}
+.panel h1 { margin-top: 10px; font-size: 26px; font-weight: 730; }
+.panel > p { margin-top: 10px; color: var(--muted); font-size: 14px; line-height: 1.7; }
+.list { display: grid; gap: 12px; margin-top: 24px; text-align: left; }
+.list a {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr) 20px;
+  align-items: center;
+  gap: 12px;
+  padding: 15px 12px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+}
+.list a:hover, .list a:focus-visible, .list a:active { background: #f6f8ff; border-color: #b5c7ff; }
+.list a > svg { color: var(--muted); }
+.icon {
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  color: var(--accent);
+  background: #edf3ff;
+  border-radius: 12px;
+}
+.details { display: grid; gap: 4px; overflow-wrap: anywhere; }
+.details strong { font-size: 17px; font-weight: 650; line-height: 1.4; }
+.details span { color: var(--muted); font-size: 14px; line-height: 1.5; }

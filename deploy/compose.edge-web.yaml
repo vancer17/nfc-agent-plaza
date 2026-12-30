@@ -1,0 +1,12 @@
+# 可选的 Web 叠加配置。由入口服务更新单行地址，只挂载公开地址目录，隔离证书与主机配置。
+services:
+  web:
+    environment:
+      CUSTOMER_ORIGIN_FILE: /run/plaza-lan/origin
+    volumes:
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}/lan/public
+        target: /run/plaza-lan
+        read_only: true
+        bind:
+          create_host_path: false

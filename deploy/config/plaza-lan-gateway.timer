@@ -1,0 +1,11 @@
+# DHCP 续租、重启或切换网卡后自动更新门店入口。
+[Unit]
+Description=Check Agent Plaza LAN address periodically
+
+[Timer]
+OnBootSec=15s
+OnUnitInactiveSec=30s
+AccuracySec=3s
+
+[Install]
+WantedBy=timers.target

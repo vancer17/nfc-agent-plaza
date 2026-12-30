@@ -129,3 +129,18 @@ it("挂载配置同时约束页面接收方标识和实际执行地址，本地�
     expect(getB1WorkerConfig().processorId).not.toBe(processor?.id);
   },
 );
+
+it("顾客入口地址文件仅允许显式挂载的绝对路径，不影响局域网开户配置",
+  /** 运行时只固定文件位置，未部署网关的站点仍然沿用请求域名。 */
+  (): void => {
+    configFile("{}");
+    vi.stubEnv("CUSTOMER_ORIGIN_FILE", "");
+    expect(getServerRuntimeConfig().identity.customerOriginFile).toBe("");
+    vi.stubEnv("CUSTOMER_ORIGIN_FILE", "origin");
+    expect(() => getServerRuntimeConfig()).toThrow("CUSTOMER_ORIGIN_FILE");
+    vi.stubEnv("CUSTOMER_ORIGIN_FILE", "/run/plaza-lan/origin");
+    expect(getServerRuntimeConfig().identity).toMatchObject({
+      customerOriginFile: "/run/plaza-lan/origin", customerPublicOrigin: "",
+    });
+  },
+);

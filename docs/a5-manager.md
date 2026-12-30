@@ -28,24 +28,8 @@
 
 ## 局域网 HTTPS 试用
 
-同机安装 Caddy 2 的预编译程序为 `/usr/local/libexec/plaza-caddy`，确认 TCP 443 可用、上游 Web 监听 `127.0.0.1:3189`。在 `/etc/nfc-agent-plaza/lan-https.env` 逐行填写固定内网地址与允许直连的子网，例如
+按[门店局域网入口](../deploy/README.md#门店局域网入口)安装 Caddy，并在受控测试设备上核对、信任本站根证书。旧版 `plaza-lan-https.service` 与新网关不能同时运行。
 
-```dotenv
-PLAZA_LAN_IP=192.168.50.20
-PLAZA_LAN_CIDR=192.168.50.0/24
-```
-
-在项目根目录执行下列命令。该单元独立于 Web 和其他容器，仅允许内网与回环访问。不要再接公网转发。
-
-```sh
-sudo install -m 644 deploy/config/Caddyfile.lan /etc/nfc-agent-plaza/
-sudo install -m 644 deploy/config/plaza-lan-https.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now plaza-lan-https.service
-sudo cat /var/lib/plaza-lan-https/caddy/pki/authorities/local/root.crt > Plaza-LAN-CA.crt
-openssl x509 -in Plaza-LAN-CA.crt -noout -fingerprint -sha256
-```
-
-只传输根证书 `Plaza-LAN-CA.crt`，私钥留在服务机上。核对指纹后仅在受控测试设备手动信任。手机连接同一内网，用浏览器打开 `https://192.168.50.20/agents/tap-manager`（替换为实际地址），选择「预览接待」并允许麦克风。宿主电脑可用 `https://localhost/agents/tap-manager`。如需分享给手机，在内网地址下生成链接或二维码，避免分享 localhost。保留 HTTP 时，普通内网 HTTP 链接仍仅支持打字，已签发的卡片链接须改用 HTTPS。
-
-Caddy 会续期站点证书。调整网段后修改环境文件并重启该单元。停止试用时执行 `sudo systemctl disable --now plaza-lan-https.service`，在每台测试设备移除该信任。面向普通顾客上线时使用可验证的域名与受信任证书，保持工作台和内部接口的访问限制。
+- 顾客从门店默认分享的 HTTP 链接进入时可以打字。内网 HTTP 通常无法使用麦克风，打字内容也以明文传输。
+- 试用语音时，手机连上门店 Wi-Fi，用浏览器打开 `https://<门店IP>/s/{storeId}/manager` 或 `https://<门店IP>/t/{cardId}/manager`，按提示允许麦克风。原有 HTTP 链接不会自动跳转，测试时可保留原路径并将协议改为 HTTPS。体验已发布的接待无需添加管理权限。
+- 预览草稿时，从边缘设备打开 `https://localhost/agents/tap-manager`，或从获准的管理设备打开 `https://<门店IP>/agents/tap-manager`，登录后选择「预览接待」。普通顾客设备无法打开工作台。
