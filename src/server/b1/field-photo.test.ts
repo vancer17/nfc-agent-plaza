@@ -18,7 +18,7 @@ it("已有照片副本只按原会话历史引用回看，删除会话后失效"
   async (): Promise<void> => {
     const { shop, close } = fieldShop();
     try {
-      const { job, id } = await fieldUpload(shop, new File(["原件"], "入口.png"), "selectedFiles");
+      const { job, id } = await fieldUpload(shop, new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]), "原件"], "入口.png"), "selectedFiles");
       finishField(job);
       /** 按页面原有链接访问当前门店已归档的图片。 */
       function get(sessionId: string): Promise<Response> {

@@ -1,8 +1,9 @@
 /** B1 资料原件只读预览。报告按版本隔离，Office 文件只显示受限的纯文本和单元格。 */
-import AdmZip from "adm-zip";
-import ExcelJS from "exceljs";
 import { parse } from "csv-parse/sync";
-import type { WorkspaceItem } from "@/domain/b1/workspace";
+import { extractDocument } from "./document-text";
+import { parseDatasets } from "./dataset";
+import { decodeMaterial } from "./dataset-encoding";
+import { isWorkspaceTable, type WorkspaceItem } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
 import { imageMimeFromBytes } from "./image-mime";
 import { reportCsp, responsiveReport, staticReportCsp } from "./report-render";
@@ -38,47 +39,29 @@ export async function previewWorkspace(item: WorkspaceItem, bytes: Buffer, legac
   if(item.mime==="application/pdf")return new Response(new Uint8Array(bytes),{headers});
   try {
     if(item.mime==="text/csv"){
-      const rows: string[][] = parse(bytes, { bom: true, relax_column_count: true, skip_empty_lines: true, to: 31, max_record_size: 131072 });
+      const rows: string[][] = parse(decodeMaterial(bytes), { bom: true, relax_column_count: true, skip_empty_lines: true, to: 31, max_record_size: 131072 });
       return document(item.title,'<p>预览前 31 行、前 40 列</p>'+table(rows));
     }
-    if(item.title.toLowerCase().endsWith(".xlsx")||item.title.toLowerCase().endsWith(".docx")){
-      const zip = new AdmZip(bytes);
-      let size = 0;
-      if (zip.getEntryCount() > 2000) throw new ShopError(413, "原件内容项较多，请下载原件查看。");
-      for (const entry of zip.getEntries()) {
-        size += entry.header.size;
-        if (size > 48 * 1024 * 1024) throw new ShopError(413, "展开后内容较大，请下载原件查看。");
-      }
-      if (item.title.toLowerCase().endsWith(".docx")) {
-        const entry = zip.getEntry("word/document.xml");
-        if (!entry) throw new ShopError(422, "原件缺少文档内容，请下载原件查看。");
-        let html = "";
-        for (const paragraph of zip.readAsText(entry).split(/<\/w:p>/, 120)) {
-          let text = "";
-          for (const match of paragraph.matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/g)) {
-            text += match[1].replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"')
-              .replaceAll("&apos;", "'").replaceAll("&amp;", "&");
-          }
-          html += "<p>" + escape(text) + "</p>";
-        }
-        return document(item.title, html);
-      }
-      const book = new ExcelJS.Workbook();
-      await book.xlsx.load(new Uint8Array(bytes).buffer);
+    const signal = AbortSignal.timeout(25000);
+    if (isWorkspaceTable(item.mime)) {
+      const sheets = await parseDatasets(item.title, bytes, signal, true);
       const blocks: string[] = [];
-      for (const sheet of book.worksheets.slice(0, 20)) {
-        const rows: string[][] = [];
-        for (let n = 1; n <= Math.min(sheet.rowCount, 31); n++) {
-          const row = sheet.getRow(n), cells: string[] = [];
-          for (let c = 1; c <= Math.min(row.cellCount, 40); c++) cells.push(row.getCell(c).text);
-          rows.push(cells);
+      for (const page of sheets.slice(0, 20)) {
+        const rows: unknown[][] = [];
+        if (page.payload) {
+          for (const row of page.payload.toString().trimEnd().split("\n")) rows.push(JSON.parse(row));
         }
-        blocks.push("<h2>" + escape(sheet.name) + "</h2>" + table(rows));
+        blocks.push("<h2>" + escape(page.sheet) + "</h2>" + (page.issue ? escape(page.issue) : table(rows)));
       }
-      return document(item.title,"<p>预览前 20 张工作表，每表前 31 行、40 列</p>"+blocks.join(""));
+      return document(item.title, "<p>预览前 20 张工作表，每表前 31 行、40 列</p>" + blocks.join(""));
+    }
+    if (/\.(docx?|pptx?)$/i.test(item.title)) {
+      const { text, limitations, truncated } = await extractDocument(item.mime, bytes, signal);
+      if (truncated) limitations.push("仅预览部分文字，请下载原件查看。");
+      return document(item.title, "<pre>" + escape(text) + "</pre><p>" + escape(limitations.join(" ")) + "</p>");
     }
     if(item.mime.startsWith("text/")||item.mime==="application/json")
-      return new Response(bytes.toString("utf8"),{headers:{...headers,"Content-Type":"text/plain; charset=utf-8"}});
+      return new Response(decodeMaterial(bytes),{headers:{...headers,"Content-Type":"text/plain; charset=utf-8"}});
     throw new ShopError(415,"此格式请下载原件查看。");
   }catch(error){
     if(error instanceof ShopError) throw error;

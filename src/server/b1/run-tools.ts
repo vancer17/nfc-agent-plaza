@@ -5,7 +5,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { businessTimestamp, diagnosisWindows, type B1Window } from "@/domain/b1/evidence";
 import { executionLimits } from "@/domain/b1/execution";
-import { workspaceMimes } from "@/domain/b1/workspace";
+import { isWorkspaceTable } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
 import { withShopDb } from "@/server/shops/store";
 import { calculateMetrics, calculationSchema } from "./calculate-metrics";
@@ -165,8 +165,8 @@ async function compute(token: string, run: Run, tool: RunTool, signal: AbortSign
     return (db: DatabaseSync, current: Run): string => saveResult(db, current, kind, name, args, material);
   }
   const file = kind === "reviews" ? readOriginal(token, tool.input.id) : undefined;
-  if (file && file.item.mime !== workspaceMimes[".csv"] && file.item.mime !== workspaceMimes[".xlsx"]) {
-    throw new ShopError(415, "请使用 CSV 或 XLSX 评价表。");
+  if (file && !isWorkspaceTable(file.item.mime)) {
+    throw new ShopError(415, "请使用 CSV、XLS 或 XLSX 评价表。");
   }
   const { evidence, ...result } = await runField(run, tool, signal, token, file);
   const files = file ? [{ fileId: file.item.id, version: file.item.version }] : [];

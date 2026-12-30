@@ -141,7 +141,7 @@ export async function POST(request: Request): Promise<Response> {
     (input: z.infer<typeof searchSchema>, extra: ToolMetadata): Promise<CallToolResult> =>
       reply(extra, { kind: "search", name: "资料目录", input }));
     server.registerTool("open_workspace_file", {
-      description: "按版本编号读取资料。CSV、XLSX 返回页签、行列与 datasetId，不返回表格正文。文本、PDF、DOCX 返回有限片段和提取缺口。图片随问题直接附上，此工具仅核对图块位置，评价样本由专用工具读取。",
+      description: "按版本编号读取资料。CSV、XLS、XLSX 返回页签、行列与 datasetId，不返回表格正文。文本、PDF、Word、PowerPoint 返回片段、字符总数和缺口，可按 offset 续读。图片随问题直接附上，此工具仅核对图块位置，评价样本由专用工具读取。",
       inputSchema: openSchema, annotations: { readOnlyHint: true },
     },
     /** 模型不能指定路径或工作区。 */

@@ -9,6 +9,7 @@ import { ShopError } from "@/server/shops/http";
 import { requireOwnedShop, withShopDb } from "@/server/shops/store";
 import { chatSchema } from "./chat-store";
 import { transaction } from "./history-store";
+import { validateWorkspaceFormat } from "./workspace-format";
 import { discardUnreferencedBlobs } from "./workspace-purge";
 import { hasWorkspaceSession, insertWorkspaceItem, workspaceStorageSchema } from "./workspace-storage";
 export { insertWorkspaceItem, insertWorkspaceNote } from "./workspace-storage";
@@ -183,6 +184,7 @@ export async function saveWorkspaceUpload(
   if (!mime || !title || title.length>240 || /[\p{Cc}]/u.test(title)) throw new ShopError(422,"不支持该文件名或资料类型。");
   if (!file.size || file.size>workspaceFileLimit) throw new ShopError(413,"请选择非空且不超过 16 MiB 的文件。");
   const bytes=Buffer.from(await file.arrayBuffer());
+  validateWorkspaceFormat(extname(title).toLowerCase(), bytes);
   return withShopDb(
     /** 读完请求体后再获取写锁，避免上传期间阻塞其他资料操作。 */
     (db: DatabaseSync): WorkspaceItem => {
