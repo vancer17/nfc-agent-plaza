@@ -165,10 +165,6 @@
 .fileInfo { margin:.35rem .9rem; color:#2c5589; font-size:.8rem; background:#edf4fb; border-radius:.4rem; padding:.35rem .48rem; max-width:calc(100% - 1.8rem); }
 .fileInfo span { min-width:0; overflow-wrap:anywhere; } .fileInfo button { flex-shrink:0; }
 .scopeHint { margin:.55rem .85rem .1rem; color:#496481; font-size:.8rem; }
-.imageRecipient { grid-area:2 / 2; min-width:0; font-size:12px; line-height:1.4; color:#606e83; overflow-wrap:anywhere; }
-/* 旧追问可能有两个文字按钮，提示独占一行以免挤压操作。 */
-.composer:has(.continue):has(.imageRecipient) { grid-template-areas:"text text text" "notice notice notice" "add . send"; grid-template-rows:minmax(0,1fr) auto auto; }
-.composer:has(.continue) .imageRecipient { grid-area:notice; margin-inline:10px; }
 .answerGroup legend { margin-bottom:.3rem; color:#354f73; font-size:.85rem; line-height:1.45; overflow-wrap:anywhere; }
 
 @container (width < 740px) {

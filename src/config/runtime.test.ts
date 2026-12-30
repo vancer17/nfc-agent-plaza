@@ -103,7 +103,7 @@ it("经营诊断执行服务只读取专用凭证，拒绝携带凭据的地址�
   },
 );
 
-it("挂载配置同时约束页面公开信息和实际执行地址，本地开发变量不能覆盖已挂载的处理方",
+it("挂载配置同时约束页面接收方标识和实际执行地址，本地开发变量不能覆盖已挂载的处理方",
   /** 模拟工作台的 YAML 和独立执行进程的专用文件，核对接收方变更与密钥轮换的影响。 */
   (): void => {
     const execution = { baseUrl: "https://model.example.test/tenant/v1/", model: "shop-model" };
@@ -118,7 +118,7 @@ it("挂载配置同时约束页面公开信息和实际执行地址，本地开�
     vi.stubEnv("B1_RESPONSES_MODEL", "other-model");
     vi.stubEnv("B1_RESPONSES_API_KEY", undefined);
     const processor = getServerRuntimeConfig().b1.processor;
-    expect(processor?.label).toBe("shop-model · model.example.test");
+    expect(processor).toEqual({ id: expect.stringMatching(/^[a-f0-9]{64}$/) });
     vi.stubEnv("B1_RESPONSES_API_KEY", "fixture");
     expect(getB1WorkerConfig()).toMatchObject({
       baseUrl: "https://model.example.test/tenant/v1", model: "shop-model", processorId: processor?.id,
