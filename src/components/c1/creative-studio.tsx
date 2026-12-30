@@ -148,6 +148,12 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
     setPrompt(text);
     composer.current?.focus({preventScroll:true});
   }
+  /** 沿用刚才点评的对象，用户已手动改选的片段和附件优先。 */
+  function applySuggestion(turn: StudioTurn): void {
+    if (!reference && turn.reference?.version === version?.version) setQuotation(turn.reference);
+    if (!selected.length) setSelected(turn.assetIds.filter(/** 不恢复已撤权的附件。 */ id => byId.has(id)));
+    suggest("按刚才的建议改一版。", false);
+  }
   /** 封面只能使用打开时正在观看的同一版画面，不能带入原片或其他版本的播放位置。 */
   function prepare(number: number): void {
     const atMs = playback.current?.();
@@ -402,8 +408,8 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
                   if (turn.previewVersion) prepare(turn.previewVersion);
                 }}>查看第 {turn.previewVersion} 版发布建议</button>}
                 {turn === latest && turn.readOnly && !turn.publish && !turn.speech && turn.status === "completed" && turn.previewVersion === version?.version &&
-                  version?.editable && !different && !prompt && <button className={s.revise}
-                    onClick={/** 用户仍可在发送前限定要应用的建议。 */ () => suggest("按刚才的建议改一版。只改上次我问的范围，其他部分保持不变。如果要剪短，请删掉多余部分，接上原片中该范围之后的全部画面，保持原速。", false)}>
+                  version?.editable && !different && !prompt && !onlySelected && !uploading && <button className={s.revise}
+                    onClick={/** 用户仍可在发送前限定要应用的建议。 */ () => applySuggestion(turn)}>
                     按建议改一版</button>}
                 {turn.version === version?.version && version?.generated?.map(/** 窄屏不必展开素材栏也能试听或查看。 */ item =>
                   <button key={item.id} title={item.name} onClick={/** 切换当前播放器。 */ () => playGenerated(item)}>

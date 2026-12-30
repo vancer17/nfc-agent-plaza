@@ -97,14 +97,26 @@ export function failJob(db: DatabaseSync, job: Job, message: string): void {
   db.prepare("UPDATE c1_turns SET status='failed',reply=? WHERE id=? AND status='running'").run(message, job.id);
 }
 
+/** 从对应版本的已交付记录还原选区，当前要求和历史点评使用相同的时间坐标。 */
+function resolvedPart(info: RenderInfo | null | undefined, ref: ReturnType<typeof turnInput>["reference"]) {
+  if (!ref || !info) return;
+  const items = ref.kind === "generated" ? info.generated ?? [] : ref.kind === "clip" ? info.clips : info.subtitles;
+  const part = items.find(/** 稳定编号来自服务端记录。 */ item => item.id === ref.id);
+  if (part) return { ...part, kind:ref.kind, version:ref.version };
+}
+
 /** 截取已完成的对话，失败、停止与当前任务都不构成模型已做的修改。 */
-export function jobHistory(db: DatabaseSync, job: Job): { prompt: string; reply: string }[] {
+export function jobHistory(db: DatabaseSync, job: Job) {
   if (turnInput(job).onlySelected) return [];
-  return readTurns(db, job.session)
-    .filter(/** 只保留实际返回的历史轮次。 */ row => row.status === "completed")
-    .slice(-12).map(/** 给模型当前对话的自然语言上下文。 */ row => ({
-      prompt: turnInput(row).prompt, reply: row.version ? "第 " + row.version + " 版 · " + row.reply : row.reply,
-    }));
+  const turns = readTurns(db,job.session).filter(/** 只保留实际返回的历史轮次。 */ row => row.status === "completed");
+  const versions = new Map(turns.map(/** 按成片版本定位，避免跨版本串用同名片段。 */ row => [row.version,row]));
+  return turns.slice(-10).map(/** 历史选区仅供理解对话，不会变成本轮素材授权。 */ row => {
+    const input = turnInput(row);
+    const target = input.reference && versions.get(input.reference.version);
+    const context = {baseVersion:input.onlySelected ? null : input.baseVersion, previewVersion:input.previewVersion,
+      assetIds:input.assetIds, onlySelected:input.onlySelected, reference:resolvedPart(target && renderInfo(target), input.reference)};
+    return {prompt:input.prompt, reply:row.version ? "第 " + row.version + " 版 · " + row.reply : row.reply, context};
+  });
 }
 
 /** 工作进程按同一会话内的稳定编号读取改稿上下文，外部指令不能指定路径。 */
@@ -129,9 +141,7 @@ export function revisionContext(db: DatabaseSync, job: Job): {
       ? Math.min(info.durationMs,info.clips.at(-1)?.endMs ?? info.durationMs) : info.durationMs};
     const ref = input.reference;
     if (ref?.version === row.version) {
-      const items = ref.kind === "generated" ? info.generated ?? [] : ref.kind === "clip" ? info.clips : info.subtitles;
-      const part = items.find(/** 稳定编号来自服务端记录。 */ item => item.id === ref.id);
-      if (part) reference = JSON.stringify({ ...part, kind: ref.kind, version: ref.version });
+      reference = JSON.stringify(resolvedPart(info,ref));
     }
     if (!info.editable || input.readOnly) continue;
     if (row.version !== input.baseVersion) previous.push(version);

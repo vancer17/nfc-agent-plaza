@@ -291,3 +291,30 @@ it("生成画面与配音只在当前稿中可见，试听不发送，修改按�
   fireEvent.click(screen.getByRole("button", {name:"素材"}));
   expect(screen.queryByLabelText("预览AI 配音 片尾介绍")).toBeNull();
 });
+
+it("按建议改稿时还原点评对象，允许发送前查看引用", /** 验证不会注入示例剪法或直接提交。 */ async () => {
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(/** 测试环境没有解码器。 */ () => {});
+  const actions: StudioAction[] = [];
+  const reference = {version:1,kind:"subtitle" as const,id:"label"};
+  const state: StudioState = {...initial,session:{
+    id:"job",title:"新书预告",updatedAt:"2026-12-30",assets:[sources[0].asset],adoptedVersion:null,baseVersion:1,
+    versions:[{version:1,parentVersion:null,createdAt:"2026-12-30",url:"/v",downloadUrl:"/d",width:720,height:1280,
+      durationMs:5000,clips:[],subtitles:[{id:"label",text:"新书",startMs:100,endMs:900}],editable:true}],
+    turns:[{requestId:"review",createdAt:"2026-12-30",status:"completed",assetIds:["film0"],version:null,baseVersion:1,
+      previewVersion:1,readOnly:true,prompt:"这句合适吗",reply:"建议改为新书上架",reference}],
+  }};
+  vi.stubGlobal("fetch", /** 模拟先前的点评。 */ async (_url:string, init?:RequestInit): Promise<Response> => {
+    if (init?.method === "POST") actions.push(studioActionSchema.parse(JSON.parse(String(init.body))));
+    return Response.json(state);
+  });
+  render(<CreativeStudio shops={shops} cardId="BOOKS" sessionId="job"/>);
+  fireEvent.click(await screen.findByText("按建议改一版"));
+  expect(screen.getByLabelText("清除片段引用")).toBeVisible();
+  expect(screen.getByLabelText("移除引用 门口")).toBeVisible();
+  expect(actions).toEqual([]);
+  fireEvent.click(screen.getByLabelText("发送"));
+  await waitFor(/** 引用和请求各自传递。 */ () => expect(actions[0]).toMatchObject({
+    action:"create",prompt:"按刚才的建议改一版。",reference,assetIds:["film0"],previewVersion:1,baseVersion:1,
+  }));
+});

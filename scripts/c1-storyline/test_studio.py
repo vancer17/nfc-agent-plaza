@@ -214,6 +214,19 @@ class StudioTests(unittest.TestCase):
             self.assertFalse(current_render(store))
             self.assertFalse(await render_pending(messages, store, context))
 
+            # 原片仅有一个镜头且无字幕，剪去其中一段也必须保留后面的画面和原速。
+            store = StudioStore(Path.cwd() / "local-cut", SESSION, {}, sources)
+            await invoke("load_media")
+            await invoke("revise_timeline", video=[{"source": "m1.mp4", "endMs": 12000}])
+            await invoke("revise_timeline", deleteRanges=[{"startMs": 1000, "endMs": 3000}])
+            await invoke("render_video", output_max_dimension_px=360)
+            excerpt, draft, _ = delivery(latest(store, "render_video"), "", sources)
+            self.assertEqual([(v["sourceStartMs"], v["sourceEndMs"]) for v in excerpt["clips"]],
+                             [(0, 1000), (3000, 12000)])
+            self.assertAlmostEqual(excerpt["durationMs"], 10000, delta=60)
+            self.assertEqual([v["playback_rate"] for v in draft["tracks"]["video"]], [1, 1])
+            self.assertEqual(excerpt["subtitles"], [])
+
             # 未授权时仅允许报价，不会触发生成或渲染。
             store = StudioStore(Path.cwd() / "quote", SESSION, {}, sources)
             await invoke("load_media")
@@ -262,6 +275,38 @@ class StudioTests(unittest.TestCase):
                     self.assertGreater(frame[120, 120, 2], 200)
                 with av.open(str(output)) as movie:
                     self.assertGreater(max(abs(f.to_ndarray()).max() for f in movie.decode(audio=0)), 0.005)
+
+            # 通过真正的 MCP 工具删去图片及配音中间一段，再重开局部改字和等时替换。
+            await invoke("revise_timeline", deleteRanges=[{"startMs": 200, "endMs": 300}])
+            await invoke("render_video")
+            cut, saved, cut_path = delivery(latest(store, "render_video"), "", sources)
+            self.assertAlmostEqual(cut["durationMs"], 900, delta=60)
+            self.assertEqual([clip["assetId"] for clip in cut["clips"]], ["g-page", "g-page", "g-transition"])
+            self.assertEqual(cut["subtitles"][0]["endMs"], 600)
+            self.assertEqual(cut["effects"][0]["targetId"], "shot-3")
+            self.assertEqual([part["source_window"] for part in saved["tracks"]["voiceover"]],
+                             [{"start": 0, "end": 100}, {"start": 200, "end": 400}])
+            self.assertEqual(saved["tracks"]["decorations"][0]["timeline_window"]["end"], 900)
+            self.assertNotIn(str(Path.cwd()), json.dumps(saved))
+            with av.open(str(cut_path)) as movie:
+                self.assertTrue(movie.streams.audio)
+                self.assertTrue(movie.streams.video)
+            sixth = Path.cwd() / "sixth"
+            save_json(sixth / "snapshot.json", saved)
+            store = StudioStore(Path.cwd() / "seventh", SESSION, {**job, "baseDir": str(sixth), "baseVersion": 6}, sources)
+            await invoke("load_media")
+            await invoke("revise_timeline", updateSubtitles=[{"id": "text-1", "text": "只改一句"}],
+                         replaceShots=[{"id": "shot-3", "source": "m1.mp4", "startMs": 500}])
+            await invoke("render_video")
+            changed, restored, _ = delivery(latest(store, "render_video"), "", sources)
+            self.assertEqual(changed["clips"][:2], cut["clips"][:2])
+            self.assertEqual(changed["clips"][2]["sourceStartMs"], 500)
+            self.assertEqual(changed["clips"][2]["sourceEndMs"], 1000)
+            self.assertEqual(changed["clips"][2]["assetId"], "a0")
+            self.assertEqual(changed["subtitles"], [{**cut["subtitles"][0], "text": "只改一句"}])
+            for key in ("voiceover", "decorations", "effects"):
+                self.assertEqual(restored["tracks"][key], saved["tracks"][key])
+            self.assertEqual(json.loads((sixth / "snapshot.json").read_text()), saved)
 
 
 if __name__ == "__main__":
