@@ -158,6 +158,9 @@ def run() -> None:
         else:
             subprocess.run(["docker", "logs", "--tail", "15", cid])
             raise RuntimeError("临时 Caddy 未完成签发，检查模板和镜像")
+        # 就绪探针用镜像自带的 wget，只依赖回环入口，业务站点仍未启动。
+        subprocess.run(["docker", "exec", cid, "wget", "--no-check-certificate", "-O", "/dev/null",
+                        "https://127.0.0.1/_gateway/ready"], check=True, timeout=5)
         subprocess.run([*docker, "--rm", "-i", "--network=container:" + cid,
                         "--mount", f"type=bind,src={script},dst=/verify.py,readonly",
                         args.python, "python", "-I", "/verify.py", "--inside"], input=cert.stdout, check=True)
