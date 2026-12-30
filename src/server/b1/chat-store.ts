@@ -263,7 +263,7 @@ export function finish(db: DatabaseSync, run: Run, outcome: Outcome): void {
     db.prepare(`INSERT INTO b1_session_context(session,run,files)
       SELECT session,id,(SELECT json_group_array(json_object('id',file,'version',version))
         FROM b1_run_context_files WHERE run=r.id)
-      FROM b1_runs r WHERE id=? AND json_extract(input,'$.images') IS NULL
+      FROM b1_runs r WHERE id=? AND (json_extract(input,'$.images') IS NULL OR json_extract(input,'$.imageScope')='session')
         AND json_extract(input,'$.location') IS NULL AND json_extract(input,'$.replyTo') IS NULL
         AND json_extract(input,'$.captureText') IS NULL
         AND NOT EXISTS(SELECT 1 FROM b1_run_results WHERE run=r.id AND operation='supplement'

@@ -296,6 +296,7 @@ export function Conversation(props:Props):ReactElement {
       ...(shopId ? {
         draftId: submission.draftId, confirmedGoal: input.confirmedGoal,
         workspaceFileIds: input.workspaceFileIds, imageFileIds: input.imageFileIds,
+        imageScope: input.imageFileIds?.length && !input.clarificationId && !input.location && !input.captureText ? "session" : undefined,
         attachmentsOnly: input.attachmentsOnly, location: input.location,
         captureText: input.captureText,
       } : {}),

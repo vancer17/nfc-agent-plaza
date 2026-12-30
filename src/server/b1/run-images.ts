@@ -11,7 +11,7 @@ import { ShopError } from "@/server/shops/http";
 import { contextSchema, previewStatus } from "./chat-input";
 import { digest, readSource, publish, readRun, writeChat, type Run } from "./chat-store";
 import { currentScope } from "./group-scope";
-import { imageMimeFromBytes } from "./image-mime";
+import { imageMimeFromBytes, staticPng } from "./image-mime";
 import { pendingModel, reserveTransfer } from "./run-resources";
 import { runFiles, workspaceBytesIn, workspaceImageIn } from "./workspace-store";
 
@@ -106,19 +106,6 @@ function authorizeRead(db: DatabaseSync, command: ImageRequest): { run: Run; gra
   return { run, grant };
 }
 
-/** PNG 解码器会只返回动图的首帧。首个图像数据块前若有动画控制块，拒绝将局部画面当成静态原件。 */
-function staticPng(bytes: Buffer): boolean {
-  let offset = 8;
-  // 每一步跳过整块数据及其长度、类型与校验值，避免扫描像素内容或无界处理畸形分块。
-  for (let index = 0; index < 4096 && offset + 12 <= bytes.length; index++) {
-    const type = bytes.toString("latin1", offset + 4, offset + 8);
-    if (type === "acTL") return false;
-    if (type === "IDAT") return true;
-    offset += 12 + bytes.readUInt32BE(offset);
-  }
-  return false;
-}
-
 /** 只解码已核实的静态原件。异步校正方向并去除元数据，按编码后预算限制每份图块。 */
 async function normalizeImage(bytes: Buffer, mime: string): Promise<ImageResponse["content"]> {
   if (imageMimeFromBytes(bytes) !== mime || (mime === "image/png" && !staticPng(bytes))) return;
@@ -196,6 +183,19 @@ export function recordPacket(db: DatabaseSync, run: Run, event: Extract<RunRepor
   if (event.kind === "sending") {
     const last = db.prepare("SELECT sequence,received FROM b1_run_packets WHERE run=? AND attempt=? ORDER BY sequence DESC LIMIT 1")
       .get(run.id, run.attempt);
+    if (event.priorImages?.length) {
+      // 历史只认可相同会话、线程、接收方、版本与摘要，临时请求的成功投递不会升级成连续授权。
+      const allowed = db.prepare(`SELECT 1 FROM b1_run_images i JOIN b1_runs r ON r.id=i.run AND r.attempt=i.attempt
+        JOIN json_each(r.input,'$.images') j ON json_extract(j.value,'$.position')=i.position
+        JOIN b1_run_context_files f ON f.run=? AND f.file=json_extract(j.value,'$.id') AND f.version=json_extract(j.value,'$.version')
+        WHERE r.session=? AND r.thread=? AND r.owner=? AND r.scope=? AND r.status='done'
+          AND json_extract(r.input,'$.imageScope')='session'
+          AND json_extract(r.input,'$.processorId')=json_extract(?,'$.processorId') AND i.digest=? AND i.bytes=?`);
+      for (const ref of event.priorImages) {
+        if (!allowed.get(run.id, run.session, run.thread, run.owner, run.scope, run.input, ref.digest, ref.bytes)) throw invalid;
+        bytes += ref.bytes;
+      }
+    }
     // 续聊和压缩可带回当前原生线程的历史图块。只有本次或同一线程已成功提交的计算可供核对。
     if (event.views?.length) {
       const allowed = db.prepare(`SELECT 1 FROM b1_run_computations c JOIN b1_runs r ON r.id=c.run

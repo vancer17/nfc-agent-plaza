@@ -27,6 +27,8 @@ export const submissionSchema = z.strictObject({
   confirmedGoal: z.string().trim().min(1).max(chatMessageLimit).optional(),
   skip: z.boolean().optional(), location: location.optional(), draftId: z.uuid().optional(),
   attachmentsOnly: z.boolean().optional(), workspaceFileIds: z.array(z.uuid()).max(workspaceAttachmentLimit).optional(),
+  /** 新页面直接发送的图片可随当前会话继续分析。未声明的旧请求仍限一次。 */
+  imageScope: z.literal("session").optional(),
   /** 本次明确同意发送的图片，按最终文件顺序列出，不从上一问继承。 */
   imageFileIds: z.array(z.uuid()).min(1).max(workspaceAttachmentLimit).optional(),
   /** 经营者确认把本次清单里的全部图片发给指定主模型，不能和逐张授权混用。 */
@@ -40,6 +42,8 @@ export type Submission = z.infer<typeof submissionSchema>;
 /** 持久化输入是执行范围的依据，浏览器投影不参与工具授权。 */
 export const contextSchema = z.strictObject({
   message: z.string(), evidenceScope: evidenceScopeSchema, files: z.array(z.uuid()), skip: z.boolean(),
+  /** 仅绑定已核对的具体版本，不会将未选择的图片一同授权。 */
+  imageScope: submissionSchema.shape.imageScope,
   /** 授权原件的内容摘要只保留在 Web 侧。 */
   images: z.array(imageRefSchema.extend({ digest: imageDigestSchema })).min(1).max(workspaceAttachmentLimit).optional(),
   // 仅历史输入可缺少接收方。领取时必须具有主模型的明确绑定。
@@ -97,6 +101,9 @@ export function effectiveInput(
   db: DatabaseSync, session: string, scope: string, input: Submission, pending: Clarification | null,
 ): Context {
   const files = new Set(input.workspaceFileIds);
+  if (input.imageScope && (!input.imageFileIds || input.clarificationId || input.location || input.captureText)) {
+    throw new ShopError(422, "只有当前会话直接附上的图片可用于连续分析。");
+  }
   if (input.imageConsent && input.imageFileIds) throw new ShopError(422, "整批授权和逐张授权只能选择一种。");
   if ((input.imageFileIds || input.imageConsent) && !files.size) throw new ShopError(422, "请在本次文件清单中明确选择允许分析的图片。");
   if (files.size !== (input.workspaceFileIds?.length ?? 0)) throw new ShopError(422, "不能重复选择同一文件版本。");
@@ -149,7 +156,7 @@ export function effectiveInput(
     (reply: NonNullable<Context["responses"]>[number]): boolean => reply.text === input.message,
   )) throw new ShopError(422, "请只提交本次确认的目标或手填答复。");
   return {
-    captureText: input.captureText, attachmentsOnly: input.attachmentsOnly, processorId: input.processorId,
+    imageScope: input.imageScope, captureText: input.captureText, attachmentsOnly: input.attachmentsOnly, processorId: input.processorId,
     message: input.message, evidenceScope, files: [...files], skip: Boolean(input.skip),
     location: input.location,
     replyTo, clarificationId: valid?.id, original: input.confirmedGoal ?? keep?.original ?? keep?.message,
@@ -203,7 +210,7 @@ export function executionInput(db: DatabaseSync, run: Run): Pick<z.infer<typeof 
     "店主在对话里补充数字或回答上次的问题时，按所述口径接着分析。更正以最新说法为准，用工具重算。区分自述、估算和已核实的记录。聊天补充不会自动写入经营记录，除非店主询问保存方式，否则不用解释存储规则。",
     "前文只作对话背景，不能沿用旧授权和结果编号。店主质疑时重新判断，门店记录重新查证，账单重新打开再算。超出统计截止时提示换到新的统计范围。",
     ...(!isGroupScope(run.scope) ? [
-      "读取原件用 files[0] 等真实路径。需要核对版式、图表或扫描件时，自行选页、渲染或裁剪，通过 view_image 查看原图，标明看不清的部分。",
+      "读取原件用 files[0] 等真实路径。PDF 文字层仅供预览，可能只有页码。需要核对版式、图表或扫描件时，自行选页、渲染或裁剪，通过 view_image 查看原图，标明看不清的部分。",
       "店主要导出、作图或修改文件时，按工具说明生成新版本。成功后界面自动提供下载。",
     ] : []),
     "仅分析实际收到的图片。只有预览时说明本轮看不到画面，不推断图片内容，按现有信息继续作答。",

@@ -2032,3 +2032,33 @@ it("同店的新会话没有原会话记忆，孤立、已替换和已删除的�
     expect(readdirSync(root)).toEqual([]);
   },
 );
+
+it("直接附图可在当前会话续聊，历史图块逐包验摘要，旧授权只在临时副本使用",
+  /** 从真实草稿到派发、图片处理与连续三轮投递，核验错误图块不能冒充上一轮原件。 */
+  async (): Promise<void> => {
+    const draftId = randomUUID(), id = await uploadPicture(draftId, "green");
+    const { sessionId } = await accept({ draftId, message: "核对颜色", workspaceFileIds: [id], imageFileIds: [id], imageScope: "session" });
+    const first = await claim();
+    const { runId, attempt, ticket } = first;
+    const packet = await imagePacket({ op: "image", runId, attempt, ticket, image: { id, version: 1, position: 1 } });
+    await report(first, 1, started);
+    await report(first, 2, packet);
+    await report(first, 3, { kind: "received", sequence: 1 });
+    await report(first, 4, { kind: "settled", sequence: 1, responseBytes: 100 });
+    await report(first, 5, done);
+    await accept({ sessionId, message: "再说一次" });
+    const next = await claim();
+    expect(next.native?.resume?.key).toBe(first.native?.key);
+    expect(next.images).toBeUndefined();
+    const ref = { digest: packet.images[0].digest, bytes: packet.imageBytes };
+    await report(next, 1, started);
+    await report(next, 2, { ...packet, images: [], priorImages: [{ ...ref, digest: "0".repeat(64) }] }, 409);
+    await report(next, 2, { ...packet, images: [], priorImages: [ref] });
+    await report(next, 3, { kind: "received", sequence: 1 });
+    await report(next, 4, { kind: "settled", sequence: 1, responseBytes: 100 });
+    await report(next, 5, done);
+    await accept({ sessionId, message: "单次附图", workspaceFileIds: [id], imageFileIds: [id] });
+    const last = await claim();
+    expect(last.native).toMatchObject({ temporary: true, resume: { key: next.native?.key } });
+  },
+);

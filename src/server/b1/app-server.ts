@@ -83,7 +83,7 @@ const requestSchema = z.object({
 
 // 原生压缩可替换整段对话和工具记录。验证协议和能力边界，不在代理中重建或截取历史。
 const nativeMessage = z.strictObject({
-  type: z.literal("message"), role: z.enum(["developer", "user"]), id: z.string().optional(), content: z.array(text),
+  type: z.literal("message"), role: z.enum(["developer", "user"]), id: z.string().optional(), content: z.array(z.union([text, image])),
 });
 const nativeRequest = requestSchema.extend({
   input: z.array(z.union([nativeMessage, continuation])).nonempty(),
@@ -93,6 +93,7 @@ const nativeRequest = requestSchema.extend({
 /** 仅开放本地计算、读取执行结果及查看本地画面。实际参数契约从固定版本的原生目录取得。 */
 const runtimeTools = new Set(["exec_command", "write_stdin", "view_image"]);
 
+type PriorImages = NonNullable<Extract<RunReport, { kind: "sending" }>["priorImages"]>;
 type Views = NonNullable<Extract<RunReport, { kind: "sending" }>["views"]>;
 
 /** 只允许受信沙箱工具的图像回执，按真实编码字节数登记。授权和原件版本由 Web 在出站前再次验证。 */
@@ -126,7 +127,27 @@ function toolViews(input: z.infer<typeof nativeRequest>["input"], options: AppSe
 /** 仅将本轮许可且已注册的业务工具暴露给模型。原生压缩没有工具，沿用空目录。 */
 function nativeBody(raw: unknown, options: AppServerTurn): ReturnType<typeof providerBody> {
   const packet = nativeRequest.safeParse(raw);
-  if (!packet.success || packet.data.model !== options.model || options.images?.length) throw new ProviderError("context_changed");
+  if (!packet.success || packet.data.model !== options.model) throw new ProviderError("context_changed");
+  // 原生压缩可以丢弃历史图块。实际仍出现的图块逐个交给 Web 复核，最后一批必须与本轮读取完全一致。
+  const pictures: string[] = [];
+  let pictureBytes = 0;
+  for (const entry of packet.data.input) {
+    if (entry.type !== "message" || entry.role === "assistant") continue;
+    for (const block of entry.content) {
+      if (block.type !== "input_image") continue;
+      if (entry.role !== "user" || !/^data:image\/(?:jpeg|png);base64,[A-Za-z0-9+/]+={0,2}$/.test(block.image_url)) throw new ImageInputError();
+      pictures.push(block.image_url);
+      pictureBytes += Buffer.byteLength(block.image_url);
+    }
+  }
+  const current = options.images ?? [], priorImages: PriorImages = [];
+  for (const [index, url] of current.entries()) {
+    if (pictures[pictures.length - current.length + index] !== url) throw new ImageInputError();
+  }
+  for (const url of pictures.slice(0, pictures.length - current.length)) {
+    if (!options.native?.resume) throw new ImageInputError();
+    priorImages.push({ digest: createHash("sha256").update(url).digest("hex"), bytes: Buffer.byteLength(url) });
+  }
   const registered = new Set<string>();
   for (const item of packet.data.tools) if (item.type === "function" && item.name) registered.add(item.name);
   const tools = [];
@@ -147,14 +168,14 @@ function nativeBody(raw: unknown, options: AppServerTurn): ReturnType<typeof pro
   const body = JSON.stringify({ ...packet.data, tools, max_output_tokens: executionLimits.maxOutputTokens });
   const bodyBytes = Buffer.byteLength(body);
   const { views, bytes } = toolViews(packet.data.input, options);
-  if (bytes > executionLimits.imageBytes || bodyBytes - bytes > executionLimits.requestBytes) throw new ProviderError("payload_too_large");
-  return { body, bodyBytes, imageBytes: bytes, views, completed: new Map<string, string>() };
+  if (bytes + pictureBytes > executionLimits.imageBytes || bodyBytes - bytes - pictureBytes > executionLimits.requestBytes) throw new ProviderError("payload_too_large");
+  return { body, bodyBytes, imageBytes: bytes + pictureBytes, priorImages: priorImages.length ? priorImages : undefined, views, completed: new Map<string, string>() };
 }
 
 /** 逐包核对受信的图文清单及续答工具，剔除本地元数据后按实际序列化结果计量。 */
 export function providerBody(
   raw: unknown, options: AppServerTurn, previous?: ReadonlyMap<string, string>,
-): { body: string; imageBytes: number; bodyBytes: number; views?: Views; completed: ReadonlyMap<string, string> } {
+): { body: string; imageBytes: number; bodyBytes: number; priorImages?: PriorImages; views?: Views; completed: ReadonlyMap<string, string> } {
   if (options.native || options.workspace) return nativeBody(raw, options);
   const parsed = requestSchema.safeParse(raw);
   const expected = options.images ?? [];
@@ -369,8 +390,8 @@ function launch(binary: string, socket: string, home?: string, workspace?: AppSe
 }
 
 /** 只复制上次已提交的完整原生状态。独占新目录，崩溃或失租的写入永远不能污染已提交副本。 */
-async function threadHome(target: NonNullable<AppServerTurn["native"]>): Promise<string> {
-  const home = join(target.root, z.uuid().parse(target.key));
+async function threadHome(target: NonNullable<AppServerTurn["native"]>, scratch: string): Promise<string> {
+  const home = join(target.temporary ? scratch : target.root, z.uuid().parse(target.key));
   try {
     await mkdir(target.root, { recursive: true, mode: 0o700 });
     await mkdir(home, { mode: 0o700 });
@@ -409,7 +430,7 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
   /** 只转发到执行进程指定的 Responses 地址，禁止沿用沙箱请求头、跨站重定向或后台重试。 */
   async function forward(request: IncomingMessage, response: ServerResponse, sequence: number): Promise<void> {
     const raw = await readPacket(request, budget);
-    const { body, bodyBytes, imageBytes, views, completed } = providerBody(raw, options, previous);
+    const { body, bodyBytes, imageBytes, priorImages, views, completed } = providerBody(raw, options, previous);
     await ready.promise;
     signal.throwIfAborted();
     if (response.destroyed) return;
@@ -418,7 +439,7 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
       /** 沙箱主动断开时立即取消尚未结束的上游调用。 */
       (): void => disconnected.abort(),
     );
-    await options.beforeSend({ sequence, bodyBytes, imageBytes, views });
+    await options.beforeSend({ sequence, bodyBytes, imageBytes, priorImages, views });
     // 持久线程可能一次生成完整计算程序，仍在 120 秒进度保护前收回。临时调用沿用原有时限。
     const timeout = AbortSignal.timeout(options.native ? 105000 : executionLimits.upstreamMs);
     const upstreamSignal = AbortSignal.any([disconnected.signal, signal, timeout]);
@@ -486,7 +507,7 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
   try {
     await once(server.listen(socket), "listening", { signal });
     signal.throwIfAborted();
-    child = launch(binary, socket, options.native && await threadHome(options.native), options.workspace);
+    child = launch(binary, socket, options.native && await threadHome(options.native, dir), options.workspace);
     /** 启动错误、管道错误和写入已关闭连接统一终止当前运行。 */
     function brokenPipe(): void {
       stop.abort(new Error("经营分析进程连接失败"));
