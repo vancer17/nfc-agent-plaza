@@ -14,21 +14,27 @@
 ## 运行环境
 
 1. 按[独立 Baserow 配置](app-factory-baserow.md)创建专用工作区。配置不完整的站点不显示工厂入口，原有广场可继续运行。
-2. 选择可运行隔离 App Server 的 Linux Node.js 24 主机。安装 `bubblewrap` 和包含 `systemd-socket-activate`、`systemd-socket-proxyd` 的系统工具，确保当前普通用户能创建非特权用户命名空间。使用与 B1 执行环境兼容的原生 Codex 二进制，不能填写 npm 包装脚本。现有 Web 镜像未提供这些工具。不要为运行工厂放宽共用容器权限。
-3. 在同一私有环境文件加入下列设置。首次识别和对话修改需要模型，内置模板搭建和已启用工单的日常读写只需数据服务。工厂不会自动读取其他 Agent 的模型凭据。
+2. 在工厂私有环境文件中添加模型配置。内置模板和已启用应用的日常读写只需数据服务。工厂不会自动读取其他 Agent 的凭据。
 
 ```dotenv
-FACTORY_CODEX_BINARY=/opt/codex/codex
 FACTORY_RESPONSES_API_KEY=替换为支持视觉和工具的模型密钥
 FACTORY_RESPONSES_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 FACTORY_RESPONSES_MODEL=qwen3.5-plus
 ```
 
-4. 在已按锁文件安装并构建完成的独立检出中，用受保护的进程环境启动广场。首次试用应另设 `SHOP_DATA_DIR` 和 `A2_DATA_DIR` 指向专用持久目录，使用新端口，避免连接共用业务库。下例仅供本机验收。
+3. 共用 Web 容器使用专用执行进程。按部署文档预置 B1 执行镜像的 AppArmor 和 seccomp 策略。使用同一提交构建的 Web 和执行镜像，后者含固定版本的原生程序和工厂入口。执行以下命令时将镜像引用、策略路径和运行目录换成实际值。
 
 ```sh
-node --env-file="$HOME/.plaza-private/app-factory.env" node_modules/next/dist/bin/next start -H 127.0.0.1 -p 18971
+export FACTORY_WORKER_IMAGE=镜像仓库/plaza-b1-worker:提交编号
+export FACTORY_SECCOMP=/etc/plaza/b1-worker-seccomp.json
+export FACTORY_RUN_DIR=/var/lib/nfc-agent-plaza/app-factory/run
+install -d -m 0700 -o 1000 -g 1000 "$FACTORY_RUN_DIR"
+docker compose -f deploy/app-factory/sandbox.yaml up -d --wait
 ```
+
+4. 仅给目标 Web 加两处绑定挂载。将上述目录读写挂到 `/run/factory`，将工厂私有文件只读挂到 `/run/secrets/app-factory.env`。在文件内设置 `FACTORY_SANDBOX_DIR=/run/factory`，在 Web 的 Node 命令中紧跟 `node` 增加 `--env-file=/run/secrets/app-factory.env`，保留原有预加载参数。Web 通过套接字收发原生协议并逐次校验模型请求。执行容器无外网、门店库和服务凭据，勿将上述私有文件传给它。更新时只需重新创建工厂执行容器与 Web，保留 Baserow 持久卷。回退时同时恢复原镜像与原挂载清单。
+
+直接运行 Node.js 24 时，可在支持非特权用户命名空间且安装 bubblewrap、systemd-socket-activate、systemd-socket-proxyd 的 Linux 主机配置 `FACTORY_CODEX_BINARY` 为原生 Codex 绝对路径。此方式无需设置套接字目录。配置了目录时，断连会终止当轮调用，不会改用本机程序。
 
 ## 实现和运维
 
