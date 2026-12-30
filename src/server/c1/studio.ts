@@ -314,7 +314,8 @@ function details(db: DatabaseSync, scope: Scope): StudioSession {
     const id = input.resumeAssetId ?? receipts.get(row.id);
     if (id && (row.status === "failed" || row.status === "stopped")) {
       const entry = generationReceipt(db,session.id,id);
-      reply = generationMessage(entry) ?? row.reply;
+      const saved = generationMessage(entry);
+      reply = extras.failure && saved ? row.reply + saved : saved ?? row.reply;
       if (entry?.resumable && !entry.recovered) {
         const url = "/api/c1/studio/media?"+new URLSearchParams({cardId:scope.card,sessionId:session.id,receipt:id});
         recovery = {id, asset: entry.asset && {...entry.asset,url}};

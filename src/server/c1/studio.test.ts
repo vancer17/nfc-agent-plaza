@@ -916,3 +916,37 @@ it("显式保存的风格只属于同店，跨作品复用时重新选择 Logo�
   expect((await read(send({action:"deleteBrand",target:{...ref,revision:3}},id))).brands).toEqual([]);
   expect((await read(send(undefined,id))).session?.versions).toHaveLength(1);
 });
+
+it("同一创作诉求中，纯文字、剪辑失败和保留部分候选的结果分别入库并影响后续上下文",
+  /** 模拟 Python 结果文件，实际执行交付检查、SQLite 写入和下一轮读取。 */ async () => {
+    const id = (await read(send({...prompt(),readOnly:true}))).session!.id;
+    const first = withLibrary(claimJob)!;
+    withLibrary(db => finishJob(db,first,"方向一和方向二"));
+    for (const partial of [false,true]) {
+      await read(send({...prompt(),prompt:partial ? "继续" : "用第二个方向吧"},id));
+      const job = withLibrary(claimJob)!;
+      const outputDir = join(root,"c1",job.id);
+      const input:Creation = {outputDir,outputLimit:4,prompt:"继续",assets:[],selectedAssetIds:[],history:[]};
+      const item = {id:"c-"+randomUUID(),kind:"decoration",width:32,height:32,name:"角标"};
+      mkdirSync(join(outputDir,"generated"),{recursive:true});
+      if (partial) await sharp({create:{width:32,height:32,channels:4,background:"red"}}).png()
+        .toFile(join(outputDir,"generated",item.id+".png"));
+      const failure = {stage:"render_video",reason:"sequence"};
+      const result = join(outputDir,"result.json");
+      writeFileSync(result,JSON.stringify({failure:{...failure,reason:"secret"}}));
+      await expect(inspectOutput(input)).rejects.toThrow();
+      writeFileSync(result,JSON.stringify({failure,candidates:partial ? [item] : undefined}));
+      const {reply,info,extras} = await inspectOutput(input);
+      expect(reply).toContain("时间线");
+      expect(info).toBeUndefined();
+      withLibrary(db => finishJob(db,job,reply,info,extras));
+      const state = (await read(send(undefined,id))).session!;
+      expect(state.turns[0].status).toBe("completed");
+      expect(state.turns.at(-1)).toMatchObject({status:"failed",version:null});
+      expect(state.versions).toHaveLength(0);
+      if (partial) {
+        expect(state.turns.at(-1)?.candidates?.[0].id).toBe(item.id);
+        expect(withLibrary(db => jobHistory(db,job)).at(-1)?.context).toMatchObject({status:"failed",failure});
+      }
+    }
+  });

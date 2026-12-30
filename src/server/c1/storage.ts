@@ -1,4 +1,5 @@
 /** C1 持久化契约。由 Web 和独立 Node 进程共用，不依赖 Next、模型或客户端。 */
+import { z } from "zod";
 import type { DatabaseSync } from "node:sqlite";
 import type { VariantRequest, BrandSettings } from "../../domain/c1/variants.ts";
 import type { StudioCapabilities, StudioSubtitle, StudioPublication, StudioAction, StudioTurn, StudioVersion, StudioGenerated } from "../../domain/c1/studio.ts";
@@ -12,8 +13,13 @@ export type CreateTurn = Extract<StudioAction, { action: "create" }> & {
 export type GeneratedItem = Omit<StudioGenerated, "url">;
 /** 生成素材通过报价关联到唯一的原始任务，后续版本无需重复拷贝。 */
 export type RenderInfo = Pick<StudioVersion, "durationMs" | "width" | "height" | "clips" | "subtitles" | "editable" | "effects" | "logoId" | "sound" | "hasForeground"> & { generated?: GeneratedItem[] };
-/** 只读助手产物随原请求返回，不会替换商户主动保存的发布草稿。 */
-export interface TurnExtras { mix?: boolean; publication?: StudioPublication; transcript?: StudioSubtitle[]; candidates?: GeneratedItem[] }
+/** 只接受工作进程预定义的失败类别，不接收上游原始文本、参数或堆栈。 */
+export const creationFailure = z.object({
+  stage:z.enum(["plan_timeline_pro","revise_timeline","render_video","assistant"]),
+  reason:z.enum(["parameters","sequence","execution","incomplete","limit","unchanged"]),
+}).strict();
+/** 未出片任务的业务结果独立于进程退出状态，允许失败时保留已经验收的候选。 */
+export interface TurnExtras { failure?: z.infer<typeof creationFailure>; mix?: boolean; publication?: StudioPublication; transcript?: StudioSubtitle[]; candidates?: GeneratedItem[] }
 /** 未渲染的产物只在相应类型的轮次中解包。 */
 export function turnExtras(row: TurnRow): TurnExtras {
   return row.result && !row.version ? JSON.parse(row.result) as TurnExtras : {};
@@ -163,7 +169,7 @@ export function generationMessage(entry: ReturnType<typeof generationReceipt>): 
 /** 同作品内的计算候选按交付顺序读取。只使用已成功提交的原始轮次，不从版本反推来源。 */
 export function computedItems(db:DatabaseSync, session:string): {turn:string; asset:GeneratedItem; inputs:string[]}[] {
   return db.prepare(`SELECT c.turn,c.asset,c.inputs FROM c1_computed c JOIN c1_turns t ON t.id=c.turn
-    WHERE t.session=? AND t.status='completed' ORDER BY c.rowid`).all(session)
+    WHERE t.session=? AND t.status IN ('completed','failed') ORDER BY c.rowid`).all(session)
     .map(/** 只有宿主可写入素材信息和输入授权。 */ row => ({
       turn:String(row.turn), asset:JSON.parse(String(row.asset)) as GeneratedItem,
       inputs:JSON.parse(String(row.inputs)) as string[],
@@ -177,7 +183,7 @@ export const computationLimit = 24;
 export function originTask(db: DatabaseSync, session: string, asset: string): string | undefined {
   if (/^c-[0-9a-f-]{36}$/.test(asset)) {
     const source = db.prepare(`SELECT t.id FROM c1_computed c JOIN c1_turns t ON t.id=c.turn
-      WHERE c.id=? AND t.session=? AND t.status='completed'`).get(asset,session);
+      WHERE c.id=? AND t.session=? AND t.status IN ('completed','failed')`).get(asset,session);
     return source && String(source.id);
   }
   if (!/^g-[0-9a-f-]{36}$/.test(asset)) return;

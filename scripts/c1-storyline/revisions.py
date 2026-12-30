@@ -404,6 +404,7 @@ class StudioStore(ArtifactStore):
         self.edit_lock = asyncio.Lock()
         self.revision = 0
         self.edit_attempt = 0
+        self.repairing = False
         self.render_receipt: tuple[str, str] | None = None
         self.candidates: list[Data] = []
         self.generated = layer_assets(job)
