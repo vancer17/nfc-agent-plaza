@@ -7,13 +7,16 @@ import { z } from "zod";
 import { createShop, getShop, saveShop, withShopDb } from "@/server/shops/store";
 import { fieldOwner, fieldShop, fieldUpload, finishField, lastEvidence, startField } from "@/test/run-field";
 import { controlRun } from "./chat-execution";
+import { digest } from "./chat-store";
 import { readB1Evidence } from "./evidence";
 import { removeB1Location, saveB1Input } from "./private-inputs";
 import { groupPageScope } from "./group-scope";
 import { historyDetail } from "./history";
 import { stopChatRun } from "./chat-runs";
+import { runAnalysis } from "./run-analysis";
 import { areaSchema, discoverSchema, locateSchema, type FieldTool } from "./run-field";
 import { runTool } from "./run-tools";
+import { getWorkspaceAttachments } from "./workspace-store";
 
 vi.mock("@/server/merchant-context",
   /** 模拟登录，单店和跨店归属由门店数据库核实。 */
@@ -183,7 +186,42 @@ it("单一起点核对到店路线，模型读取距离和耗时，历史另保�
   },
 );
 
-it("只核对门店入口不产生周边搜索范围、样本或点位数，也不把定位传给下一轮",
+/** 通过真实文件校验和成果登记判断当前授权是否允许交付。 */
+async function deliverInventory(access: string): Promise<string> {
+  const title = "库存核对.txt", payload = JSON.stringify({ outputName: title });
+  const reply = await runAnalysis(access, {
+    callId: randomUUID(), fileIds: [], digest: digest(payload), bytes: Buffer.byteLength(payload),
+    action: { op: "deliver", title },
+  }, undefined, Buffer.from("库存 12 件"));
+  return z.uuid().parse((await reply.json()).data.artifacts[0].id);
+}
+
+it.each(["首次查询", "命中缓存"])("门店没有地址和坐标时，定位%s仍可交付文件和续聊",
+  /** 未向地图供应商请求数据，也未取得本地位置，重复查询同一缺口不应中断库存分析。 */
+  async (mode: string): Promise<void> => {
+    const external = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", external);
+    const config = getShop(shop)!;
+    saveShop(fieldOwner, shop, { ...config, merchant: { ...config.merchant, address: "", mapPin: null } });
+    const job = startField(shop, { message: "库存 12 件，帮我核对。" });
+    const locate: FieldTool = { kind: "locate", input: {} };
+    const first = await invoke(job.access, locate);
+    expect(JSON.parse(first)).toMatchObject({ data: {
+      status: "needs_input", locationIssue: { code: "missing_address", address: "" },
+    } });
+    if (mode === "命中缓存") expect(await invoke(job.access, locate)).toBe(first);
+    expect(external).not.toHaveBeenCalled();
+    const id = await deliverInventory(job.access);
+    finishField(job);
+    const ctx = { sessionId: job.sessionId };
+    expect(getWorkspaceAttachments(fieldOwner, shop, ctx, [id])[0].bytes.toString()).toBe("库存 12 件");
+    const next = startField(shop, ctx);
+    expect(next.native?.resume).toMatchObject({ key: job.native?.key });
+    finishField(next);
+  },
+);
+
+it("只核对门店入口不产生周边搜索范围、样本或点位数，已读坐标不能导出或传给下一轮",
   /** 即使检索服务已配置，读取已有入口也仅登记定位依据。 */
   async (): Promise<void> => {
     const external = vi.fn();
@@ -195,12 +233,15 @@ it("只核对门店入口不产生周边搜索范围、样本或点位数，也�
     });
     expect(pin).not.toMatch(/keyword|radiusMeters|places|totalPlaces|returnedPlaces|门店周边调查/);
     expect(external).not.toHaveBeenCalled();
+    await expect(deliverInventory(job.access)).rejects.toMatchObject({ status: 403 });
     finishField(job);
     expect(historyDetail(fieldOwner, shop, job.sessionId).turns[0].fieldEvidence).toMatchObject([
       { kind: "map", label: "门店位置核对", radiusMeters: 0, center: { name: "正式南门" } },
     ]);
     const next = startField(shop, { sessionId: job.sessionId });
+    expect(next.native?.resume).toBeUndefined();
     expect(next.prompt).not.toMatch(/上次提问|上次回答|正式南门/);
+    finishField(next);
   },
 );
 

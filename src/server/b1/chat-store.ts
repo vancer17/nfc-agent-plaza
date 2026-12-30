@@ -243,6 +243,19 @@ export function publish(db: DatabaseSync, run: Run, event: Extract<ChatEvent, { 
   }
 }
 
+/** 只豁免未取得位置、未发出请求且明确缺地址的空回执。在途、失败或来源不明时仍按临时地图资料处理。 */
+export function hasTemporaryMapData(db: DatabaseSync, run: Run): boolean {
+  return Boolean(db.prepare(`SELECT 1 FROM b1_run_locations WHERE run=:run
+    UNION ALL SELECT 1 FROM b1_run_transfers WHERE run=:run AND operation GLOB 'map:*'
+    UNION ALL SELECT 1 FROM b1_run_computations c
+      LEFT JOIN b1_run_tools t ON t.run=c.run AND t.call_id=c.call_id
+      WHERE c.run=:run AND c.operation IN ('locate','area','place','walk')
+        AND (c.operation NOT IN ('locate','area') OR c.ended_ms IS NULL OR
+          json_extract(nullif(t.result,''),'$.data.status') IS NOT 'needs_input' OR
+          json_extract(nullif(t.result,''),'$.data.locationIssue.code') IS NOT 'missing_address')
+    LIMIT 1`).get({ run: run.id }));
+}
+
 /** 新运行只能提交回答、失败或停止，历史追问只读。 */
 type Outcome =
   | { status: "done"; text: string }
@@ -292,7 +305,7 @@ export function finish(db: DatabaseSync, run: Run, outcome: Outcome): void {
         AND json_extract(input,'$.captureText') IS NULL
         AND NOT EXISTS(SELECT 1 FROM b1_run_results WHERE run=r.id AND operation='supplement'
           AND json_extract(parameters,'$.saveToShop') IS NOT 1)
-        AND NOT EXISTS(SELECT 1 FROM b1_run_computations WHERE run=r.id AND operation IN ('locate','area','place','walk'))`).run(run.id);
+        AND NOT ?`).run(run.id, Number(hasTemporaryMapData(db, run)));
   }
   db.prepare("DELETE FROM b1_run_locations WHERE run=?").run(run.id);
   db.prepare("DELETE FROM b1_run_context_files WHERE run=?").run(run.id);

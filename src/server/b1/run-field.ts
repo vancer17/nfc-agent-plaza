@@ -88,7 +88,7 @@ async function investigate(
         origins.push("name" in origin ? origin : findPlace(origin));
       }
       const request = mapForShop(tool.kind === "area" ? tool.input : { address, city }, location);
-      if (validateNames(names) || request.shopName) {
+      if (validateNames(names) || (request.shopName && (request.center || request.address))) {
         db.prepare("INSERT OR IGNORE INTO b1_run_locations(run,version) VALUES(?,?)").run(run.id, location.version);
       }
       return { request, origins: tool.kind === "walk" ? origins : undefined };
