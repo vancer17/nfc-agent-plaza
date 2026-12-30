@@ -1,6 +1,6 @@
 /** 实体点位的分享信息与二维码共用公开站点地址。 */
 import { isShopAppOpen, SHOP_APPLICATIONS, shopAppSchema } from "@/domain/shops";
-import { customerOrigin } from "@/server/customer-site";
+import { customerOrigin, customerOriginUnavailable } from "@/server/customer-site";
 import { getShopByCard } from "@/server/shops/store";
 export const dynamic = "force-dynamic";
 
@@ -14,7 +14,8 @@ export async function GET(request: Request, { params }: { params: Promise<{ card
   }
   const homePath = "/t/" + cardId;
   const suffix = destination.data ? SHOP_APPLICATIONS[destination.data].path : "";
-  const origin = customerOrigin(request);
+  const origin = await customerOrigin(request);
+  if (!origin) return customerOriginUnavailable();
   return Response.json({ url: new URL(homePath + suffix, origin).href, homeUrl: new URL(homePath, origin).href,
     qrUrl: "/api/stores/entry/" + cardId + "/qr" + (destination.data ? "?app=" + destination.data : "") },
     { headers: { "Cache-Control": "no-store" } });

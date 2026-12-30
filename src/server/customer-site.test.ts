@@ -1,5 +1,8 @@
 // @vitest-environment node
 /** 域名配置应统一影响复制链接、二维码和页面分享信息。 */
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 vi.mock("next/headers", () => ({ headers: async () => new Headers({ host: "localhost:3000" }) }));
 import { customerOrigin, customerPageMetadata } from "./customer-site";
@@ -7,24 +10,58 @@ import { customerOrigin, customerPageMetadata } from "./customer-site";
 afterEach(() => vi.unstubAllEnvs());
 
 describe("customer public origin", () => {
-  it("明确配置优先于后台地址，规范化末尾斜线", () => {
+  it("明确配置优先于网关文件和后台地址，规范化末尾斜线", /** 已有域名部署不依赖网关。 */ async (): Promise<void> => {
+    vi.stubEnv("CUSTOMER_ORIGIN_FILE", "/missing/lan-origin");
     vi.stubEnv("CUSTOMER_PUBLIC_ORIGIN", "https://stores.example.com/");
-    expect(customerOrigin(new Request("http://localhost:3000/api", { headers: { host: "127.0.0.1:3000" } })))
+    expect(await customerOrigin(new Request("http://localhost:3000/api", { headers: { host: "127.0.0.1:3000" } })))
       .toBe("https://stores.example.com");
   });
-  it("未配置时保留局域网请求Host和代理HTTPS", () => {
+  it("未配置时采用代理的实际主机和端口", /** 标准端口不继承后端端口，显式非标准端口应保留。 */ async (): Promise<void> => {
     vi.stubEnv("CUSTOMER_PUBLIC_ORIGIN", "");
-    expect(customerOrigin(new Request("http://localhost:3000/api", { headers: { host: "192.168.1.16:3000" } })))
+    expect(await customerOrigin(new Request("http://localhost:3000/api", { headers: { host: "192.168.1.16:3000" } })))
       .toBe("http://192.168.1.16:3000");
-    expect(customerOrigin(new Request("http://127.0.0.1/api", { headers: { host: "store.example.com", "x-forwarded-proto": "https" } })))
-      .toBe("https://store.example.com");
-  });
-  it("拒绝不能作为站点origin的配置，避免复制出错误链接", () => {
-    for (const value of ["javascript:alert(1)", "https://user:pass@example.com", "https://example.com/s/demo", "https://example.com/?preview=1"]) {
-      vi.stubEnv("CUSTOMER_PUBLIC_ORIGIN", value);
-      expect(() => customerOrigin(new Request("http://localhost"))).toThrow();
+    for (const host of ["store.example.com", "localhost", "192.168.1.16", "192.168.1.16:8443"]) {
+      expect(await customerOrigin(new Request("http://127.0.0.1:3189/api", {
+        headers: { host, "x-forwarded-proto": "https" },
+      }))).toBe("https://" + host);
     }
   });
+  it("拒绝不能作为站点origin的配置，避免复制出错误链接", /** 错误配置不能退回管理页。 */ async (): Promise<void> => {
+    for (const value of ["javascript:alert(1)", "https://user:pass@example.com", "https://example.com/s/demo", "https://example.com/?preview=1"]) {
+      vi.stubEnv("CUSTOMER_PUBLIC_ORIGIN", value);
+      expect(await customerOrigin(new Request("http://localhost"))).toBeNull();
+    }
+  });
+  it("运行期间重新读取网关地址，缺失、损坏或非私网时不分享后台地址",
+    /** 真实文件依次模拟首次启动、地址切换和网关下线。 */
+    async (): Promise<void> => {
+      const dir = await mkdtemp(join(tmpdir(), "customer-origin-"));
+      const file = join(dir, "origin");
+      const request = new Request("http://localhost:3189/api");
+      vi.stubEnv("CUSTOMER_ORIGIN_FILE", file);
+      vi.stubEnv("CUSTOMER_PUBLIC_ORIGIN", "");
+      try {
+        expect(await customerOrigin(request)).toBeNull();
+        for (const address of ["http://192.168.0.101", "https://10.23.1.1", "http://172.22.0.2"]) {
+          await writeFile(file, address + "\n");
+          expect(await customerOrigin(request)).toBe(address);
+        }
+        for (const invalid of ["", "http://localhost", "http://127.0.0.1", "http://172.32.0.1", "https://example.com",
+          "http://10.1.1.256", "http://10.1.1.1:3189", "http://10.1.1.1/path", "http://10.1.1.1\nhttp://10.1.1.2"]) {
+          await writeFile(file, invalid);
+          expect(await customerOrigin(request)).toBeNull();
+        }
+        const metadata = await customerPageMetadata({ status: "active", merchant: {
+          id: "shop", name: "测试", category: "other", categoryLabel: "其他",
+          description: "", address: "", businessHours: "", reviewTargets: [],
+        }, photos: [] }, "/s/shop", "门店首页");
+        expect(metadata.title).toBe("测试 · 门店首页");
+        expect(metadata.alternates).toBeUndefined();
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
   it("草稿与暂停状态不向metadata泄露店名或照片", async () => {
     for (const status of ["draft", "paused"] as const) {
       const data = await customerPageMetadata({ status, merchant: {

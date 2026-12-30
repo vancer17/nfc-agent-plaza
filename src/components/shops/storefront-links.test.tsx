@@ -15,6 +15,7 @@ beforeEach(/** jsdom 仅模拟对话框可见性，真实焦点还原由浏览�
 });
 afterEach(/** 先关闭所有面板，再还原浏览器接口。 */ () => {
   cleanup();
+  localStorage.clear();
   Object.assign(HTMLDialogElement.prototype, { showModal, close });
   vi.unstubAllGlobals();
 });
@@ -108,6 +109,31 @@ describe("已保存的顾客分享与商家体验", /** 检查访问来源、真
       expect(point.getByRole("img")).toHaveProperty("src", new URL(endpoint + "/qr" + suffix, location.href).href);
     }
   });
+
+  it("首次打开或切换分享对象不提醒，重开面板发现网关变更时展示新地址并提醒更换旧卡",
+    /** 同一门店的线上和实体入口共享站点地址，二维码始终按来源加载。 */
+    async (): Promise<void> => {
+      const point = "/api/stores/entry/TABLE1/qr";
+      const url = "http://192.168.0.101/t/TABLE1";
+      vi.stubGlobal("fetch", vi.fn()
+        .mockResolvedValueOnce(Response.json({ url: "http://192.168.10.39/s/shop-one", qrUrl: "/api/stores/shop-one/qr" }))
+        .mockResolvedValueOnce(Response.json({ url: "http://192.168.10.39/t/TABLE1", qrUrl: point }))
+        .mockResolvedValueOnce(Response.json({ url, qrUrl: point })));
+      render(<Form changed={vi.fn()} />);
+      for (const label of ["分享门店主页", "分享点位 · 一号桌"]) {
+        click(label);
+        await screen.findByLabelText("顾客链接");
+        expect(screen.queryByText(/顾客入口地址已变化/)).toBeNull();
+        click("关闭");
+      }
+      click("分享点位 · 一号桌");
+      expect(await screen.findByRole("alert")).toHaveTextContent("顾客入口地址已变化");
+      expect(screen.getByLabelText("顾客链接")).toHaveValue(url);
+      expect(screen.getByRole("img", { name: "顾客页面二维码" })).toHaveProperty("src", new URL(point, location.href).href);
+      click("复制链接");
+      expect(copyText).toHaveBeenCalledWith(url);
+    },
+  );
 
   it("分享失败可继续体验，重试后提示本机地址，复制失败可手动复制", /** 不用工作台地址替代分享链接。 */ async () => {
     const url = "http://127.0.0.1:3100/t/TABLE1";

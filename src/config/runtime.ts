@@ -277,6 +277,10 @@ export function getServerRuntimeConfig() {
   const b1VisionModel = env("B1_VISION_MODEL") ?? file.ai.b1Vision.model ?? "qwen3-vl-plus";
   const b2Base = env("B2_LLM_BASE_URL") ?? file.ai.b2.baseUrl ?? env("A1_LLM_BASE_URL") ?? file.ai.a1.baseUrl ?? a1Base;
   const b2Model = env("B2_LLM_MODEL") ?? file.ai.b2.model ?? env("A1_LLM_MODEL") ?? file.ai.a1.model ?? a1Model;
+  const customerOriginFile = env("CUSTOMER_ORIGIN_FILE") ?? "";
+  if (customerOriginFile && !isAbsolute(customerOriginFile)) {
+    throw new Error("CUSTOMER_ORIGIN_FILE 必须使用绝对路径");
+  }
   const shopDataDir = absolutePath(env("SHOP_DATA_DIR") ?? file.storage.shopDataDir, ".shop-data");
   const monitorConfigPath = absolutePath(
     env("PLAZA_MONITOR_CONFIG") ?? file.monitor.privateConfigPath,
@@ -375,6 +379,8 @@ export function getServerRuntimeConfig() {
         1,
         168,
       ),
+      // 文件路径固定，顾客入口的地址随局域网变化，分享时再读当前值。
+      customerOriginFile,
       customerPublicOrigin: env("CUSTOMER_PUBLIC_ORIGIN") ?? file.security.customerPublicOrigin ?? "",
       // 仅由 Web 部署显式启用，缺失或无效时继续只允许回环初始化。
       lanSetupCidr: z.cidrv4().safeParse(env("PLAZA_LAN_SETUP_CIDR")).data,
