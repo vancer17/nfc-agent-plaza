@@ -12,6 +12,14 @@ import { finishB2Run, getB2GenerationContext } from "./repository";
 /** 队列扫描和在途撤权检查共用轮询间隔，单位为毫秒。 */
 export const B2_POLL_MS = 1500;
 
+/** 仅合法拒稿可携带核实信号。失败写入在原事务内重新检查本轮实际使用的资料。 */
+export class B2RunWarning extends B2GenerationError {
+  /** 不传递候选正文和模型说明，复核函数限本次写入使用。 */
+  constructor(readonly verifyStore: ReturnType<typeof getB2GenerationContext>["verifyStore"]) {
+    super("review_rejected", true);
+  }
+}
+
 /** 详情传入请求取消信号，后台另记录本次到期可领取后的等待时长。 */
 interface RunOptions {
   signal?: AbortSignal;
@@ -37,11 +45,13 @@ export async function runB2Reply(
   const calls: B2ModelCall[] = [];
   const controller = new AbortController();
   let guard: NodeJS.Timeout | undefined;
+  let verify: B2RunWarning["verifyStore"] | undefined;
   let outcome = "delivered";
   let requiresVerification: boolean | undefined;
   let frames: string[] | undefined;
   try {
     const { verifyStore, ...context } = getB2GenerationContext(owner, task);
+    verify = verifyStore;
     guard = setInterval(
       /** 请求等待期间复核人工接管、设置更新、取消和到期。 */
       (): void => {
@@ -67,6 +77,8 @@ export async function runB2Reply(
     if (outcome === "internal_error" || outcome === "model_unavailable" || outcome === "instructions_unavailable") {
       frames = b2FailureFrames(error);
     }
+    if (error instanceof B2GenerationError && error.code === "review_rejected" && error.needsHuman &&
+        verify && !signal?.aborted && !controller.signal.aborted) throw new B2RunWarning(verify);
     throw error;
   } finally {
     clearInterval(guard);

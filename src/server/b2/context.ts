@@ -5,7 +5,7 @@
 import "server-only";
 import { z } from "zod";
 import {
-  b2MerchantMessages, b2PlatformSchema, b2RequestMessage, b2StoreFieldsSchema, type B2Message, type B2Request,
+  b2PlatformSchema, b2RequestMessage, b2StoreFieldsSchema, type B2Request,
   type B2Review, type B2Shortcut, type B2Task,
 } from "@/domain/b2/schema";
 import { RequestError } from "@/server/request";
@@ -18,10 +18,8 @@ export const B2_STORE_ITEM_LIMIT = 12;
 export const B2_FEEDBACK_WINDOW = 30;
 /** 每条命中的原文只取有限片段，按 SQLite 字符位置计算。 */
 export const B2_FEEDBACK_EXCERPT = 120;
-/** 预留原评、原稿、商家输入和各项事实的完整空间，长对话只使用剩余字节。 */
+/** 预留原评、原稿、商家输入和各项事实的完整空间。 */
 const MATERIAL_BYTES = 96 * 1024;
-/** 与已有讨论上限一致，本轮输入也计入。 */
-const MESSAGE_LIMIT = 24;
 /** 门店项目与同店反馈共用短词范围，反馈另要求至少一词。 */
 const terms = z.array(z.string().trim().min(1).max(40)).max(5);
 
@@ -81,7 +79,6 @@ export interface B2ReplyMaterials {
   handlingRecord: { status: B2Task["handlingStatus"]; note?: string };
   merchantConversation: {
     action: B2Request["action"];
-    history: string[];
     currentInput?: string;
     shortcut?: B2Shortcut;
   };
@@ -119,30 +116,22 @@ export function replyMaterials(
     throw new RequestError(422, "只可为本店真实的内部反馈或平台评价起草回复。");
   }
   const current = b2RequestMessage(task);
-  const messages = b2MerchantMessages(task);
-  const end = current ? messages.indexOf(current) : messages.length;
-  if (request && "messageId" in request && (!current || end < 0)) {
+  // 记录只供回看。精准重试和改写均只读取当前请求绑定的原话，避免重放已取消或被更正的要求。
+  if (request && "messageId" in request && !current) {
     throw new RequestError(409, "找不到本次改写的商家输入，请重新提交。");
   }
-  const history: string[] = [];
   const materials: B2ReplyMaterials = {
     review: { sourceKind, sourceLabel, text, score, itemName, contentKind },
     facts: { verifiedFacts: task.facts.verifiedFacts || undefined, completedActions: task.facts.completedActions || undefined },
     handlingRecord: { status: task.handlingStatus, note: task.handlingNote || undefined },
     merchantConversation: {
-      action: request?.action ?? "draft", currentInput: current?.content, history,
+      action: request?.action ?? "draft", currentInput: current?.content,
       shortcut: request && "shortcut" in request ? request.shortcut : undefined,
     },
     originalDraft: task.draft || undefined, voice: preferences.voice, hasMerchantExamples: preferences.hasMerchantExamples,
   };
-  let available = MATERIAL_BYTES - Buffer.byteLength(JSON.stringify(materials));
-  if (available < 0) throw new RequestError(422, "本次资料过长，已保留原稿和补充，请精简后再生成。");
-  const start = Math.max(0, end - MESSAGE_LIMIT + Number(!!current));
-  for (let index = end - 1; index >= start; index--) {
-    const entry: B2Message = messages[index];
-    available -= Buffer.byteLength(JSON.stringify(entry.content)) + Number(history.length > 0);
-    if (available < 0) break;
-    history.unshift(entry.content);
+  if (Buffer.byteLength(JSON.stringify(materials)) > MATERIAL_BYTES) {
+    throw new RequestError(422, "本次资料过长，已保留原稿和补充，请精简后再生成。");
   }
   return materials;
 }

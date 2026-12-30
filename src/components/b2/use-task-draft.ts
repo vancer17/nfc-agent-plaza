@@ -13,7 +13,7 @@ const bufferSchema = z.object({
 /** 保存暂停的原因决定下一步可以读、核对或明确重试，均禁止自动补写。 */
 type Pause = "reading" | "offline" | "conflict" | "retry";
 /** 保存回执可推进本地基线，外部更新须重新核对，生成结果可撤销。 */
-type Origin = "save" | "generated" | "read" | "parent";
+type Origin = "save" | "read" | "parent" | { generatedFrom: B2Task };
 /** 本地编辑与正式任务分开保存，保留发生冲突之前的正文与版本。 */
 interface DraftState {
   task: B2Task;
@@ -64,9 +64,12 @@ function matches(task: B2Task, next?: B2Task): next is B2Task {
 function reconcile(state: DraftState, task: B2Task, origin?: Origin): DraftState {
   const { edit, previous } = state;
   if (!edit || edit.value.trim() === task.draft) {
-    const changed = task.draft !== state.task.draft;
-    const undo = changed && (origin === "generated" || state.task.run) && !edit ? state.task.draft : undefined;
-    return { task, edit: null, previous: changed ? undo || undefined : previous };
+    // 轮询可能先读到交付或另一窗口的编辑。仅本次成功 POST 能将提交前手稿与交付绑定。
+    const base = typeof origin === "object" ? origin.generatedFrom : undefined;
+    const undo = base && !edit && !task.decision && !task.manuallyRepliedAt && task.revision > base.revision &&
+      task.draftVersion > base.draftVersion && task.draft !== base.draft ? base.draft : undefined;
+    const sameDraft = state.task.draftVersion === task.draftVersion && state.task.draft === task.draft;
+    return { task, edit: null, previous: undo || (sameDraft ? previous : undefined) };
   }
   if (task.decision || task.manuallyRepliedAt) return { task, edit, pause: "conflict" };
   if (origin === "save") return { task, edit: { base: task.draft, revision: task.revision, value: edit.value } };
@@ -92,7 +95,7 @@ export function useTaskDraft(task: B2Task, onTask: (next: B2Task) => void, block
       try {
         if (next.edit) sessionStorage.setItem(key, JSON.stringify({ ...next.edit, paused: Boolean(next.pause) }));
         else sessionStorage.removeItem(key);
-      } catch { /* 存储受限时仍保留抽屉内的编辑。 */ }
+      } catch { /* 存储受限时仍保留当前详情中的编辑。 */ }
     }, [key]);
 
   const accept = useCallback<DraftSync["accept"]>(/** 过滤迟到回执，向列表同步正式任务。 */

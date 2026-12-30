@@ -57,7 +57,7 @@ describe("评价回复的直接生成与本地编辑", () => {
     expect(screen.queryByText("请先确认是否允许道歉？")).toBeNull();
     expect(screen.queryByText(/未添加任何未经核实/)).toBeNull();
     expect(screen.queryByLabelText("允许采取的措施")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "复制回复" }));
+    fireEvent.click(screen.getByRole("button", { name: "仅复制回复" }));
     await waitFor(() => expect(copied).toHaveBeenCalledWith(initial.draft));
     expect(await screen.findByText("已复制回复")).toBeInTheDocument();
     await waitFor(() => expect(requests).toEqual(["copied"]));
@@ -74,7 +74,7 @@ describe("评价回复的直接生成与本地编辑", () => {
     expect(screen.queryByText(/未添加任何未经核实/)).toBeNull();
     view.rerender(<TaskEditor task={{ ...initial, revision: 2, replyNote: "" }} onTask={onTask} />);
     expect(screen.queryByText(initial.replyNote!)).toBeNull();
-    expect(screen.getByRole("button", { name: "复制回复" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "仅复制回复" })).toBeEnabled();
   });
 
   it("复制当前编辑快照先于慢保存，保存失败仍保留正文与已复制反馈", async () => {
@@ -90,14 +90,14 @@ describe("评价回复的直接生成与本地编辑", () => {
     render(<StatefulEditor initial={initial} />);
     const editor = screen.getByRole("textbox", { name: "回复草稿" });
     fireEvent.change(editor, { target: { value: "这是刚刚手动写下的回复。" } });
-    fireEvent.click(screen.getByRole("button", { name: "复制回复" }));
+    fireEvent.click(screen.getByRole("button", { name: "仅复制回复" }));
     expect(copied).toHaveBeenCalledWith("这是刚刚手动写下的回复。");
     expect(await screen.findByText("已复制回复")).toBeInTheDocument();
     expect(editor).toBeEnabled();
     await act(async () => { saving.resolve(Response.json({ error: "服务暂时不可用。" }, { status: 503 })); });
     expect(editor).toHaveValue("这是刚刚手动写下的回复。");
     expect(screen.getByText("已复制回复，保存记录暂未同步。")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "复制回复" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "仅复制回复" })).toBeEnabled();
     expect(calls).toEqual(["save_draft"]);
   });
 
@@ -265,7 +265,7 @@ describe("评价回复的直接生成与本地编辑", () => {
     await act(/** 重新打开已经停止的无稿任务。 */ async (): Promise<void> => {
       render(<StatefulEditor initial={{ ...initial, revision: 3 }} autoGenerate />);
     });
-    expect(screen.getByRole("button", { name: "生成回复" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "起草回复" })).toBeEnabled();
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
@@ -305,6 +305,68 @@ describe("评价回复的直接生成与本地编辑", () => {
     expect(sent[1]).toEqual({ action: "save_draft", revision: 3, draft: fixture().draft });
   });
 
+  it.each(["poll", "post", "external"] as const)("改写前先保存手稿，撤销只认本次回执（%s）",
+    /** 模拟轮询和请求乱序以及另一窗口先保存了更新的草稿。 */
+    async (first: "poll" | "post" | "external"): Promise<void> => {
+      vi.useFakeTimers();
+      const hand = fixture({ revision: 2, draftVersion: 2, draft: "这次上菜慢了，是我们没安排好。" });
+      const generated = fixture({ revision: 4, draftVersion: 3, draft: "上菜慢了，很抱歉。" });
+      const external = fixture({ revision: 5, draftVersion: 4, draft: "另一标签页的新稿。" });
+      const response = deferred<Response>(), sent: unknown[] = [];
+      vi.stubGlobal("fetch", vi.fn<typeof fetch>(/** 轮询直接返回结果，并未观察到中间的运行凭证。 */
+        async (_url: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+          if (init?.body) sent.push(JSON.parse(String(init.body)));
+          if (init?.method === "PATCH") return Response.json({ task: hand });
+          if (init?.method === "POST") return response.promise;
+          return Response.json({ task: first === "external" ? external : generated });
+        }));
+      render(<StatefulEditor initial={fixture()} />);
+      const editor = screen.getByLabelText("回复草稿");
+      fireEvent.change(editor, { target: { value: hand.draft } });
+      fireEvent.click(screen.getByRole("button", { name: "简短一些" }));
+      await act(/** 等待先保存再发起改写。 */ async (): Promise<void> => { await vi.advanceTimersByTimeAsync(0); });
+      expect(sent).toEqual([
+        { action: "save_draft", revision: 1, draft: hand.draft },
+        { action: "revise", revision: 2, shortcut: "shorten" },
+      ]);
+      if (first !== "post") {
+        await act(/** 不依靠运行中的临时状态绑定改写。 */ async (): Promise<void> => { await vi.advanceTimersByTimeAsync(700); });
+        expect(editor).toHaveValue(first === "external" ? external.draft : generated.draft);
+      }
+      await act(/** 仅处理对应本次改写的成功回执。 */ async (): Promise<void> => { response.resolve(Response.json({ task: generated })); });
+      if (first === "external") {
+        expect(editor).toHaveValue(external.draft);
+      } else {
+        expect(editor).toHaveValue(generated.draft);
+        fireEvent.click(screen.getByRole("button", { name: "撤销改写" }));
+        expect(editor).toHaveValue(hand.draft);
+      }
+      expect(screen.queryByRole("button", { name: "撤销改写" })).toBeNull();
+    });
+
+  it("有原评地址才显示来源链接，查看不复制、不登记，无稿也提示核实",
+    /** 原评的核实提醒与回复正文独立。 */ (): void => {
+      const originalUrl = "https://www.dianping.com/review/123456";
+      const initial = fixture({ draft: "", draftVersion: 0, review: {
+        ...fixture().review, sourceKind: "platform_review", platform: "dianping", sourceLabel: "大众点评",
+        originalUrl, text: "环境很好，但我被扣了两笔钱。", score: 5,
+      } });
+      const copied = clipboard(), fetchMock = vi.fn<typeof fetch>();
+      vi.stubGlobal("fetch", fetchMock);
+      const { rerender } = render(<TaskEditor task={initial} onTask={vi.fn()} />);
+      expect(screen.getByText(/核对订单/u)).toBeVisible();
+      expect(screen.getByLabelText("回复草稿")).toHaveValue("");
+      const link = screen.getByRole("link", { name: "查看原评价" });
+      expect(link).toHaveAttribute("href", originalUrl);
+      link.addEventListener("click", /** 测试仅阻止外部导航。 */ (event: MouseEvent): void => event.preventDefault());
+      fireEvent.click(link);
+      expect(copied).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+      rerender(<TaskEditor task={{ ...initial, id: "other", review: { ...initial.review, originalUrl: undefined } }} onTask={vi.fn()} />);
+      expect(screen.queryByRole("link")).toBeNull();
+      expect(screen.getByText("大众点评")).toBeVisible();
+    });
+
   it("剪贴板授权延迟期间的新输入已保存时，不为复制旧快照回写旧稿", async () => {
     vi.useFakeTimers();
     let serverTask = fixture();
@@ -321,7 +383,7 @@ describe("评价回复的直接生成与本地编辑", () => {
     render(<StatefulEditor initial={serverTask} />);
     const editor = screen.getByRole("textbox", { name: "回复草稿" });
     fireEvent.change(editor, { target: { value: "点击复制时的内容。" } });
-    fireEvent.click(screen.getByRole("button", { name: "复制回复" }));
+    fireEvent.click(screen.getByRole("button", { name: "仅复制回复" }));
     fireEvent.change(editor, { target: { value: "等待剪贴板授权时继续编辑的新内容。" } });
     await act(async () => { await vi.advanceTimersByTimeAsync(650); });
     await act(async () => { pendingClipboard.resolve(); });
@@ -344,7 +406,7 @@ describe("评价回复的直接生成与本地编辑", () => {
       vi.stubGlobal("fetch", transport);
       clipboard();
       render(<StatefulEditor initial={initial} />);
-      fireEvent.click(screen.getByRole("button", { name: "复制回复" }));
+      fireEvent.click(screen.getByRole("button", { name: "仅复制回复" }));
       await waitFor(/** 确认复制登记正在等待响应。 */ (): void => { expect(transport).toHaveBeenCalledOnce(); });
       fireEvent.click(screen.getByRole("button", { name: "登记已人工回复" }));
       await act(/** 同文复制可成功，不同正文则需要回读。 */ async (): Promise<void> => {
@@ -370,7 +432,7 @@ describe("评价回复的直接生成与本地编辑", () => {
       return Response.json({ task: serverTask });
     }));
     render(<StatefulEditor initial={initial} />);
-    fireEvent.click(screen.getByRole("button", { name: "复制回复" }));
+    fireEvent.click(screen.getByRole("button", { name: "仅复制回复" }));
     await waitFor(() => expect(calls).toEqual(["patch:1", "get", "patch:2"]));
     expect(serverTask.run).not.toBeNull();
     expect(screen.getByText("已复制回复")).toBeInTheDocument();
@@ -389,7 +451,7 @@ describe("评价回复的直接生成与本地编辑", () => {
     }));
     render(<StatefulEditor initial={serverTask} />);
     expect(screen.getByRole("textbox", { name: "回复草稿" })).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "复制回复" }));
+    fireEvent.click(screen.getByRole("button", { name: "仅复制回复" }));
     await waitFor(() => expect(actions).toEqual(["copied"]));
     expect(copied).toHaveBeenCalledWith(serverTask.draft);
     expect(serverTask.run).not.toBeNull();
@@ -460,7 +522,7 @@ describe("评价回复的直接生成与本地编辑", () => {
     fireEvent.click(screen.getByRole("button", { name: "换个说法" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("服务暂时不可用");
     expect(screen.getByRole("textbox", { name: "回复草稿" })).toHaveValue(initial.draft);
-    fireEvent.click(screen.getByRole("button", { name: "复制回复" }));
+    fireEvent.click(screen.getByRole("button", { name: "仅复制回复" }));
     await waitFor(() => expect(copied).toHaveBeenCalledWith(initial.draft));
   });
 });
