@@ -10,8 +10,18 @@ const permissions = z.object({
   }),
 });
 
-/** 分页读取已授权清单，接口默认的可授权型号不能用来开放付费入口。 */
-export async function authorizedModels(workspace:string, key:string, stop:AbortSignal):Promise<Set<string>> {
+/** 默认空间的授权接口可能返回空集。运维根据控制台核实开通状态后，按业务空间绑定具体型号。 */
+function confirmedModels(workspace:string, setting:string): Set<string> {
+  const [id, names, ...extra] = setting.trim().split(":");
+  if (id !== workspace || !names || extra.length) return new Set();
+  const selected = names.split(",").map(/** 忽略逗号两边的空白。 */ name => name.trim());
+  if (selected.length > 6 || selected.some(/** 禁止通配符与非型号参数。 */ name => !/^[a-z0-9.-]{1,64}$/.test(name)))
+    return new Set();
+  return new Set(selected);
+}
+
+/** 分页读取推理授权。默认空间只补入人工确认的确切型号，接口异常不能误作空清单。 */
+export async function authorizedModels(workspace:string, key:string, stop:AbortSignal, defaults = ""):Promise<Set<string>> {
   if (!/^[a-z0-9][a-z0-9-]{2,61}[a-z0-9]$/.test(workspace)) throw new Error("业务空间 ID 无效");
   const allowed = new Set<string>();
   const base = "https://" + workspace + ".cn-beijing.maas.aliyuncs.com/api/v1/models/permissions";
@@ -23,7 +33,10 @@ export async function authorizedModels(workspace:string, key:string, stop:AbortS
     if (!response.ok) throw new Error("百炼权限查询失败");
     const {output} = permissions.parse(await response.json());
     for (const item of output.permissions) if (item.permissions.inference) allowed.add(item.model);
-    if (page*200 >= output.total) return allowed;
+    if (page*200 >= output.total) {
+      for (const name of confirmedModels(workspace,defaults)) allowed.add(name);
+      return allowed;
+    }
   }
   throw new Error("权限清单过长");
 }
