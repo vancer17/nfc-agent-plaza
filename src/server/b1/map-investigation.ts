@@ -1,7 +1,7 @@
 /** B1 会话地图调查。每次只查询当前问题需要的证据，不从地点密度推导销量或客流。 */
 import "server-only";
 import { z } from "zod";
-import type { B1MapPoint, B1MapRequest, B1MapResult } from "@/domain/b1/map-investigation";
+import { baiduMapSource, type B1MapPlace, type B1MapPoint, type B1MapRequest, type B1MapResult, type MapReference } from "@/domain/b1/map-investigation";
 import { wgs84ToGcj02 } from "../../../third-party/site-selection/geo";
 import { createDomesticProvider } from "./maps/domestic";
 import { baiduMapProvider } from "./maps/baidu";
@@ -23,6 +23,7 @@ export const mapRequestSchema = z
     origin: z.string().trim().max(200).optional(),
     radiusMeters: z.number().int().min(10).max(5000).optional(),
     shopName: z.string().trim().max(120).optional(),
+    baiduPoiId: z.string().trim().min(1).max(128).optional(),
     center: z
       .object({
         lat: z.number().min(-90).max(90),
@@ -173,14 +174,20 @@ export async function investigateMap(raw: B1MapRequest, signal?: AbortSignal): P
       const records = retrieved
         .flatMap((x) => x.places)
         .filter((p) => (p.distanceMeters ?? Infinity) <= radiusMeters);
+      const byId = !!input.baiduPoiId && used.has(baiduMapSource);
       const own = records.filter(
-        (p) => !!input.shopName && p.name === input.shopName && (p.distanceMeters ?? Infinity) <= 15,
+        /** 百度已保存入口按原始编号核对，避免店名标点差异或相邻同名分店造成误判。 */
+        (p: B1MapPlace): boolean => byId ? p.references.some(
+          /** 只使用同一地图来源的原始编号。 */
+          (ref: MapReference): boolean => ref.source === baiduMapSource && ref.id === input.baiduPoiId,
+        ) : !!input.shopName && p.name === input.shopName && (p.distanceMeters ?? Infinity) <= 15,
       );
-      // 同名门店也可能在同一商场。仅一条候选时排除门店自身；多条保留待核。
-      const usable = own.length === 1 ? records.filter((p) => p !== own[0]) : records;
-      if (own.length === 1) {
+      const matched = byId ? own.length > 0 : own.length === 1;
+      const usable = matched ? records.filter((p) => !own.includes(p)) : records;
+      if (matched) {
         result.matchedStore = own[0];
-        result.notes.push("与本店名称一致且坐标相邻的候选记录另列，可按原始 ID 核查本店详情。");
+        result.notes.push(byId ? "与已保存门店入口编号一致的地点另列，不计入周边点位。"
+          : "与本店名称一致且坐标相邻的候选记录另列，可按原始 ID 核查本店详情。");
       }
       const reconciliation = await reconcilePlaces(usable, signal);
       result.places = reconciliation.places;

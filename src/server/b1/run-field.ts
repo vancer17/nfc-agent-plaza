@@ -104,10 +104,11 @@ function mapResult(kind: MapTool["kind"], result: B1MapResult): FieldResult {
   const { notes, route, places, keyword, radiusMeters, ...facts } = result;
   const observedAt = businessTimestamp(result.observedAt);
   const limitations = [...notes];
-  // 为中心点、来源、限制和引用保留空间。按实际字节装入距离从近到远的地点。
+  // 工具按来源和原始编号引用地点。精确坐标和绘图 ID 留在商户证据里，避免挤掉较远地点。
   let remaining = executionLimits.receiptBytes / 2;
   const sample = [];
-  for (const place of places) {
+  for (const { name, address, category, floor, distanceMeters, references, needsReview } of places) {
+    const place = { name, address, category, floor, distanceMeters, references, needsReview };
     remaining -= Buffer.byteLength(JSON.stringify(place)) + 1;
     if (remaining < 0) break;
     sample.push(place);

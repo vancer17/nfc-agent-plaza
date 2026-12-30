@@ -7,6 +7,8 @@ export const baiduMapSource = "百度地图";
 export interface B1MapRequest {
   address?: string;
   shopName?: string;
+  /** 正式门店入口的百度地点编号，只供服务端核对本店。 */
+  baiduPoiId?: string;
   city?: string;
   /** 仅周边概览工具设置，未指定类别时也实际查询地图。 */
   discover?: true;

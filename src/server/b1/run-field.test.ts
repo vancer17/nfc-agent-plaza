@@ -44,10 +44,16 @@ it("百度周边沿用本店入口，按同轮地点引用查路线，记录中�
   /** 核验真实租约下的检索范围、引用传递、同轮复用和步行路网。 */
   async (): Promise<void> => {
     vi.stubEnv("B1_BAIDU_SERVER_AK", "private-baidu-key");
+    const config = getShop(shop)!;
+    const providerPoiId = "012abcdef123456789012345";
+    const entrance = { lat: 30.1, lng: 120.1, crs: "gcj02", label: "南门", source: "baidu", providerPoiId } as const;
+    saveShop(fieldOwner, shop, { ...config, merchant: { ...config.merchant, mapPin: entrance, name: "晨光文具" } });
     const ref = { source: "百度地图", id: "adc321aed123456789012345" };
     const nearby = { uid: ref.id, name: "少年宫", point: { x: 120.101, y: 30.101 } };
     const external = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(Response.json({ status: 0, result: { pois: [
+        { uid: providerPoiId, name: "晨光·文具", point: { x: 120.1, y: 30.1 } },
+        { uid: "abc321aed123456789012349", name: "晨光文具", point: { x: 120.10003, y: 30.1 } },
         nearby, { uid: "def321aed123456789012346", name: "远处公园", point: { x: 120.2, y: 30.2 } },
       ] } }))
       .mockResolvedValueOnce(Response.json({ status: 0, result: { routes: [
@@ -57,7 +63,12 @@ it("百度周边沿用本店入口，按同轮地点引用查路线，记录中�
     const job = startField(shop, { message: "看看周边和到店路线" });
     const overview: FieldTool = { kind: "area", input: { discover: true } };
     const reply = await invoke(job.access, overview);
-    expect(JSON.parse(reply)).toMatchObject({ data: { places: [{ references: [ref] }] } });
+    expect(JSON.parse(reply)).toMatchObject({ data: {
+      matchedStore: { name: "晨光·文具" }, places: [{ name: "晨光文具" }, { references: [ref] }],
+    } });
+    expect(JSON.parse(reply).data.places[1]).not.toHaveProperty("lng");
+    expect(lastEvidence(job)).toMatchObject({ places: [{ name: "晨光文具" }, { lng: 120.101 }] });
+    expect(discoverSchema.safeParse({ baiduPoiId: providerPoiId }).success).toBe(false);
     expect(await invoke(job.access, overview)).toBe(reply);
     const walk = await invoke(job.access, { kind: "walk", input: { origins: [ref] } });
     expect(JSON.parse(walk)).toMatchObject({ data: { route: { distanceMeters: 325, durationSeconds: 260 } } });
@@ -65,6 +76,7 @@ it("百度周边沿用本店入口，按同轮地点引用查路线，记录中�
     const search = new URL(String(external.mock.calls[0][0])).searchParams;
     const path = new URL(String(external.mock.calls[1][0])).searchParams;
     expect(search.get("location")).toBe("30.1,120.1");
+    expect(search.toString()).not.toContain(providerPoiId);
     expect(path.get("origin")).toBe("30.101,120.101");
     expect(path.get("destination")).toBe(search.get("location"));
     finishField(job);
@@ -195,11 +207,12 @@ it("只核对门店入口不产生周边搜索范围、样本或点位数，也�
 it("周边概览按回执字节预算提供地点，短记录全部送达，长记录截断不影响完整证据",
   /** 对照相同数量、不同长度的点位，验证模型样本和经营者可回查的地点清单。 */
   async (): Promise<void> => {
+    const count = 60;
     let address = "西街";
     vi.stubGlobal("fetch",
       /** 供应商返回的类别与检索意图相互独立。 */
       async (): Promise<Response> => Response.json({ status: 0, result: {
-        pois: Array.from({ length: 18 },
+        pois: Array.from({ length: count },
           /** 为每个地点生成不同的供应商编号与位置。 */
           (_: unknown, index: number): { id: string; title: string; location: {lat: number; lng: number}; category: string; address: string } => ({
             id: String(index), title: "示例点位" + index, location: { lat: 30.1 + index * 0.0001, lng: 120.1 },
@@ -210,17 +223,17 @@ it("周边概览按回执字节预算提供地点，短记录全部送达，长�
     );
     const job = startField(shop, { message: "附近有哪些地方？" });
     const all = await invoke(job.access, { kind: "area", input: { discover: true } });
-    expect(JSON.parse(all)).toMatchObject({ truncated: false, coverage: { totalPlaces: 18, returnedPlaces: 18 } });
+    expect(JSON.parse(all)).toMatchObject({ truncated: false, coverage: { totalPlaces: count, returnedPlaces: count } });
     address = "示例地址".repeat(60);
     const subset = z.object({
       truncated: z.boolean(), coverage: z.object({ totalPlaces: z.number(), returnedPlaces: z.number() }),
       data: z.object({ places: z.array(z.unknown()) }),
     }).parse(JSON.parse(await invoke(job.access, { kind: "area", input: { discover: true, radiusMeters: 900 } })));
     expect(subset.truncated).toBe(true);
-    expect(subset.coverage.totalPlaces).toBe(18);
-    expect(subset.coverage.returnedPlaces).toBeLessThan(18);
+    expect(subset.coverage.totalPlaces).toBe(count);
+    expect(subset.coverage.returnedPlaces).toBeLessThan(count);
     expect(subset.coverage.returnedPlaces).toBe(subset.data.places.length);
-    expect(lastEvidence(job)).toMatchObject({ places: { length: 18 } });
+    expect(lastEvidence(job)).toMatchObject({ places: { length: count } });
   },
 );
 
