@@ -3,7 +3,7 @@ name: 工程验证
 
 on:
   pull_request:
-    branches: [main, codex/import-base, codex/merchant-monitor-analytics]
+    branches: [main, codex/import-base, codex/merchant-monitor-analytics, codex/ai-app-factory]
   push:
     branches: [main]
 
