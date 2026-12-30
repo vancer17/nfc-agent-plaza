@@ -165,16 +165,10 @@
 .fileInfo { margin:.35rem .9rem; color:#2c5589; font-size:.8rem; background:#edf4fb; border-radius:.4rem; padding:.35rem .48rem; max-width:calc(100% - 1.8rem); }
 .fileInfo span { min-width:0; overflow-wrap:anywhere; } .fileInfo button { flex-shrink:0; }
 .scopeHint { margin:.55rem .85rem .1rem; color:#496481; font-size:.8rem; }
-.imagePicker { margin:.45rem .75rem .1rem; padding:.35rem .65rem .5rem; min-width:0; color:#435e7e; background:#f7faff; border:1px solid #dbe6f5; border-radius:.65rem; font-size:.8rem; line-height:1.45; }
-.imagePicker legend { float:left; width:100%; padding:0; color:#294d7e; font-weight:550; overflow-wrap:anywhere; }
-.imageChoices { clear:left; }
-.imageChoices,.imageActions { display:flex; align-items:center; flex-wrap:wrap; gap:.25rem .55rem; }
-.imageChoices label { display:inline-flex; align-items:center; gap:.35rem; min-width:0; min-height:1.8rem; cursor:pointer; overflow-wrap:anywhere; }
-.imageChoices input { flex:none; accent-color:#3769b7; }
-.imageChoices label:has(input:checked) { color:#254e88; font-weight:550; }
-.imageActions button { color:#315d99; padding:.3rem .45rem; border:1px solid #cedcf0; background:#fff; border-radius:.42rem; font-size:.77rem; }
-.imageActions button:hover,.imageActions button:focus-visible { border-color:#8eafd7; }
-.imagePicker p { margin:.3rem 0 0; font-size:.77rem; }
+.imageRecipient { grid-area:2 / 2; min-width:0; font-size:12px; line-height:1.4; color:#606e83; overflow-wrap:anywhere; }
+/* 旧追问可能有两个文字按钮，提示独占一行以免挤压操作。 */
+.composer:has(.continue):has(.imageRecipient) { grid-template-areas:"text text text" "notice notice notice" "add . send"; grid-template-rows:minmax(0,1fr) auto auto; }
+.composer:has(.continue) .imageRecipient { grid-area:notice; margin-inline:10px; }
 .answerGroup legend { margin-bottom:.3rem; color:#354f73; font-size:.85rem; line-height:1.45; overflow-wrap:anywhere; }
 
 @container (width < 740px) {
@@ -217,7 +211,7 @@
   .foot,.stage[data-empty=true] .foot { max-height:calc(100% - 40px); padding-block:3px 5px; }
   .composer { padding:4px; gap:3px; }
   .transcript { padding-block:0 7px; }
-  /* 横屏下附件与输入框共享一行，图片授权和历史追问保留独立滚动。 */
+  /* 横屏下附件与输入框共享一行，历史追问保留独立滚动。 */
   @container (width >= 540px) {
     .composerFields:has(> [role=group] + .message) {
       display:grid;

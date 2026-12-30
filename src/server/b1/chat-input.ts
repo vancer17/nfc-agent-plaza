@@ -13,7 +13,7 @@ import type { Run } from "./chat-store";
 import { runFiles } from "./workspace-store";
 
 /** 模型和资料工具只收到实际授权状态，操作入口说明只放在经营者可见的来源摘要中。 */
-export const previewStatus = "仅供预览，本问未授权发送画面。";
+export const previewStatus = "仅供预览，本问未发送画面。";
 
 const location = z.strictObject({
   label: z.string().trim().min(1).max(160), latitude: z.number().min(-90).max(90), longitude: z.number().min(-180).max(180),

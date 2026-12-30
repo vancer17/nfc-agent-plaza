@@ -38,12 +38,12 @@ export function currentImages(db: DatabaseSync, run: Run): Grant[] {
   }
   if (!images) return [];
   const files = runFiles(db, run.owner, run.scope, run.session, run.turn_id);
-  if (files.length !== selected.length) throw new ShopError(410, "本问资料范围已变更，请重新选择并授权。");
+  if (files.length !== selected.length) throw new ShopError(410, "本问资料范围已变更，请重新选择后发送。");
   for (const image of images) {
     const file = files[image.position - 1];
     if (file?.id !== image.id || file.version !== image.version ||
         workspaceImageIn(db, run.owner, run.scope, run.session, image.id).digest !== image.digest) {
-      throw new ShopError(410, "图片版本已变更，请重新选择并授权。");
+      throw new ShopError(410, "图片版本已变更，请重新选择后发送。");
     }
   }
   return images;

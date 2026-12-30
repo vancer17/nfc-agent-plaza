@@ -4,6 +4,7 @@ import {act,fireEvent,render,screen,waitFor,within} from "@testing-library/react
 import {ReplyComposer,type UserInput} from "./chat-composer";
 
 const props={shopId:"store",shopName:"演示店",storageKey:"draft-A",hasThread:false,getLocation:()=>({draftId:"A"}),onSend:vi.fn(async()=>true)};
+const processor = { id: "a".repeat(64), label: "图文模型甲" };
 const question = { id: "问1", questionIds: ["first"], questions: ["客流如何？"], choices: [[]],
   choiceIds: [[]], multiSelect: [false], expiresAt: "2027-01-01T00:00:00.000Z" };
 const photo=()=>new File(["picture"],"门头.png",{type:"image/png"});
@@ -14,42 +15,55 @@ function paste(input:HTMLElement,files:File[],text=""){
 }
 afterEach(()=>{sessionStorage.clear();vi.unstubAllGlobals();props.onSend.mockClear();});
 
-it("追问重新确认图片后可以继续，许可不随草稿刷新或处理方变化而恢复",
-  /** 同名不同版本分别选择，最终按清单序号发送，文档不得进入图片集合。 */
+it("恢复草稿与更新处理方不会触发发送，提交时只附上可见清单中的图片",
+  /** 同名不同版本按清单序号发送，文档不得进入图片集合。 */
   async (): Promise<void> => {
     const files = [
       { id: "front", title: "现场.jpg", version: 1, mime: "image/jpeg" },
       { id: "table", title: "数据.csv", version: 1, mime: "text/csv" },
-      { id: "side", title: "现场.jpg", version: 2, mime: "image/jpeg" },
+      { id: "side", title: "现场.jpg", version: 2 },
     ];
-    const inherited = { inheritedFiles: files, inheritedIds: ["front", "table", "side"] };
-    const processor = { id: "a".repeat(64), label: "图文模型甲" };
-    const view = <ReplyComposer {...props} {...inherited} question={question} processor={processor} inheritedScope="selectedFiles"/>;
-    const page = render(view);
-    expect(screen.getByRole("button", { name: "提交补充信息" })).toBeDisabled();
-    expect(screen.getAllByRole("checkbox")).toHaveLength(2);
-    fireEvent.click(screen.getByRole("checkbox", { name: /3. 现场.jpg · v2/ }));
-    expect(screen.getByRole("button", { name: "提交补充信息" })).toBeEnabled();
-    fireEvent.change(screen.getByRole("textbox"), { target: { value: "请继续" } });
-    page.unmount();
-    const restored = render(view);
-    expect(screen.getByRole("textbox")).toHaveValue("请继续");
-    expect(screen.getByRole("checkbox", { name: /v2/ })).not.toBeChecked();
-    fireEvent.click(screen.getByRole("checkbox", { name: /v2/ }));
-    restored.rerender(<ReplyComposer {...props} {...inherited} question={question} inheritedScope="selectedFiles"
-      processor={{ id: "b".repeat(64), label: "图文模型乙" }}/>);
-    expect(screen.getByRole("checkbox", { name: /v2/ })).not.toBeChecked();
-    fireEvent.click(screen.getByRole("checkbox", { name: /v2/ }));
-    fireEvent.click(screen.getByRole("checkbox", { name: /v1/ }));
-    fireEvent.click(screen.getByRole("button", { name: "提交补充信息" }));
+    sessionStorage.setItem(props.storageKey, JSON.stringify({
+      text: "对比两个入口", includeStore: true, references: files,
+    }));
+    const restored = render(<ReplyComposer {...props} processor={processor}/>);
+    expect(screen.getByRole("textbox")).toHaveValue("对比两个入口");
+    expect(screen.getAllByRole("button", { name: "预览 现场.jpg" })).toHaveLength(2);
+    expect(screen.getByText(/图文模型甲/)).toBeVisible();
+    restored.rerender(<ReplyComposer {...props} processor={{ id: "b".repeat(64), label: "图文模型乙" }}/>);
+    expect(screen.queryByText(/图文模型甲/)).toBeNull();
+    expect(screen.getByText(/图文模型乙/)).toBeVisible();
+    expect(screen.queryByRole("checkbox")).toBeNull();
+    expect(props.onSend).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "发送经营问题" }));
     await waitFor(
-      /** 点击顺序与清单顺序相反，提交仍应遵从清单。 */
-      (): void => {
-        expect(props.onSend).toHaveBeenCalledWith(expect.objectContaining({
-          imageFileIds: ["front", "side"], workspaceFileIds: inherited.inheritedIds, evidenceScope: "selectedFiles",
-        }));
-      },
+      /** 清单中的表格保留原序号，图片单独按可见顺序提交。 */
+      (): void => expect(props.onSend).toHaveBeenCalledWith(expect.objectContaining({
+        imageFileIds: ["front", "side"], workspaceFileIds: ["front", "table", "side"], evidenceScope: "store",
+      })),
     );
+  },
+);
+
+it("处理方不可用时，键盘和推荐问题都不能带图发送，移除图片后可发文字",
+  /** 避免一边显示图片一边悄悄退回只分析文字。 */
+  async (): Promise<void> => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValueOnce(received("门头.png")));
+    render(<>
+      <ReplyComposer {...props} formId="compose"/>
+      <button type="submit" form="compose" name="prompt" value="怎么改善？">推荐问题</button>
+    </>);
+    const box = screen.getByRole("textbox");
+    paste(box, [photo()], "门头如何？");
+    const remove = await screen.findByRole("button", { name: "移除 门头.png" });
+    expect(screen.getByRole("button", { name: "发送经营问题" })).toBeDisabled();
+    fireEvent.keyDown(box, { key: "Enter" });
+    fireEvent.click(screen.getByRole("button", { name: "推荐问题" }));
+    expect(props.onSend).not.toHaveBeenCalled();
+    fireEvent.click(remove);
+    fireEvent.click(screen.getByRole("button", { name: "发送经营问题" }));
+    expect(props.onSend).toHaveBeenCalledWith(expect.objectContaining({ message: "门头如何？" }));
+    expect(JSON.stringify(props.onSend.mock.calls)).not.toMatch(/imageFileIds|workspaceFileIds|门头.png/);
   },
 );
 
@@ -58,7 +72,7 @@ it("普通粘贴保留原生文本，图文混合替换选区，重复的剪贴�
   async (): Promise<void> => {
   let finish!:(response:Response)=>void;
   const request=vi.fn<typeof fetch>().mockReturnValue(new Promise(resolve=>{finish=resolve;}));
-  vi.stubGlobal("fetch",request);render(<ReplyComposer {...props}/>);
+  vi.stubGlobal("fetch",request);render(<ReplyComposer {...props} processor={processor}/>);
   const box=screen.getByRole("textbox") as HTMLTextAreaElement;
   expect(paste(box,[],"文本")).toBe(true);
   fireEvent.change(box,{target:{value:"原说明"}});box.setSelectionRange(1,2);
@@ -70,16 +84,38 @@ it("普通粘贴保留原生文本，图文混合替换选区，重复的剪贴�
   await waitFor(()=>expect(request).toHaveBeenCalledTimes(1));
   const data=request.mock.calls[0][1]?.body as FormData;
   expect(data.get("draftId")).toBe("A");expect(data.get("scope")).toBe("session");
-  finish(received("门头.png"));await screen.findByRole("button",{name:"预览 门头.png"});
+  finish(received("门头.png"));await screen.findByRole("button",{name:"移除 门头.png"});
   fireEvent.click(screen.getByRole("button",{name:"发送经营问题"}));
   await waitFor(
-    /** 粘贴图片和文字沿用本店数据，文件引用不代表图片发送许可。 */
+    /** 粘贴的图文沿用本店数据，图片随提交一起发出。 */
     (): void => expect(props.onSend).toHaveBeenCalledWith(expect.objectContaining({
-      message: "原有图明", workspaceFileIds: ["ref-门头.png"], evidenceScope: "store",
+      message: "原有图明", workspaceFileIds: ["ref-门头.png"], imageFileIds: ["ref-门头.png"], evidenceScope: "store",
     })),
   );
-  expect(JSON.stringify(props.onSend.mock.calls)).not.toContain("imageFileIds");
 });
+
+it("图片上传失败不会误发，重试完成后可直接发送单张图片",
+  /** 从相册添加的图片使用重试后返回的文件编号，只在经营者主动提交时交给模型。 */
+  async (): Promise<void> => {
+    const request = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ error: "上传失败" }, { status: 503 }))
+      .mockResolvedValueOnce(received("门头.png"));
+    vi.stubGlobal("fetch", request);
+    render(<ReplyComposer {...props} processor={processor}/>);
+    expect(screen.getByLabelText("选择门店照片文件")).toHaveAttribute("multiple");
+    fireEvent.change(screen.getByLabelText("选择门店照片文件"), { target: { files: [photo()] } });
+    const retry = await screen.findByRole("button", { name: "重试上传 门头.png" });
+    expect(screen.getByRole("button", { name: "发送经营问题" })).toBeDisabled();
+    fireEvent.click(retry);
+    await screen.findByRole("button", { name: "移除 门头.png" });
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(props.onSend).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "发送经营问题" }));
+    expect(props.onSend).toHaveBeenCalledWith(expect.objectContaining({
+      attachmentsOnly: true, workspaceFileIds: ["ref-门头.png"], imageFileIds: ["ref-门头.png"],
+    }));
+  },
+);
 
 it("澄清附件失败逐项重试，切换草稿不会串入迟到回执，同一原件沿用上传标识",
   /** 上传失败重试和草稿恢复使用同一业务编号，旧回执不串入其它问题。 */
@@ -134,19 +170,20 @@ it("两份附件并发逆序返回时，提交仍沿用店主原来的选取顺�
   async (): Promise<void> => {
   const pending:Array<(r:Response)=>void>=[];
   vi.stubGlobal("fetch",vi.fn(()=>new Promise<Response>(resolve=>pending.push(resolve))));
-  render(<ReplyComposer {...props}/>);
+  render(<ReplyComposer {...props} processor={processor}/>);
   paste(screen.getByRole("textbox"),[photo(),pdf()]);
   await waitFor(()=>expect(pending).toHaveLength(2));
   pending[1](received("账单.pdf"));await screen.findByRole("button",{name:"移除 账单.pdf"});
   const tray=screen.getByRole("group",{name:"本轮所选资料"});
   expect(within(tray).getByRole("button",{name:"取消上传 门头.png"}).compareDocumentPosition(
     within(tray).getByRole("link",{name:"账单.pdf"}))&Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  pending[0](received("门头.png"));await screen.findByRole("button",{name:"预览 门头.png"});
+  pending[0](received("门头.png"));await screen.findByRole("button",{name:"移除 门头.png"});
   fireEvent.click(screen.getByRole("button",{name:"发送经营问题"}));
   await waitFor(
     /** 仅上传附件也沿用默认范围，仍按用户选择顺序传递版本编号。 */
     (): void => expect(props.onSend).toHaveBeenCalledWith(expect.objectContaining({
       message:"请查看本次所附资料。", attachmentsOnly:true, evidenceScope:"store", workspaceFileIds:["ref-门头.png","ref-账单.pdf"],
+      imageFileIds:["ref-门头.png"],
     })),
   );
 });
@@ -242,8 +279,8 @@ it("入口仅在本次答复的位置字段传递，刷新不恢复临时授权"
   },
 );
 
-it("从设备添加文件保留本轮入口和原话，画面需要重新确认",
-  /** 图片许可绑定附件清单，入口与原话授权独立于附件。 */
+it("从设备依次添加图片和文件保留本轮入口、原话和图片",
+  /** 追加文档不会让之前上传的图片从分析清单中丢失。 */
   async (): Promise<void> => {
     const pin = { lat: 30, lng: 110, label: "东侧入口", source: "manual" as const, crs: "wgs84" as const };
     const captureText = "东门施工";
@@ -252,21 +289,19 @@ it("从设备添加文件保留本轮入口和原话，画面需要重新确认"
       .mockResolvedValueOnce(received("门头.png"))
       .mockResolvedValueOnce(received("账单.pdf")));
     render(<ReplyComposer {...props} sessionId="orders" onSend={send} rejected={{ pin, captureText }}
-      processor={{ id: "a".repeat(64), label: "图文模型甲" }}/>);
+      processor={processor}/>);
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "东门施工期间客流如何？" } });
     fireEvent.change(screen.getByLabelText("选择本机资料文件"), { target: { files: [photo()] } });
-    fireEvent.click(await screen.findByRole("checkbox", { name: /门头.png/ }));
-    expect(screen.getByRole("checkbox", { name: /门头.png/ })).toBeChecked();
+    await screen.findByRole("button", { name: "移除 门头.png" });
     fireEvent.change(screen.getByLabelText("选择本机资料文件"), { target: { files: [pdf()] } });
     await screen.findByRole("button", { name: "移除 账单.pdf" });
-    expect(screen.getByRole("checkbox", { name: /门头.png/ })).not.toBeChecked();
+    expect(screen.queryByRole("checkbox")).toBeNull();
     expect(screen.queryByRole("radio")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "发送经营问题" }));
     expect(send).toHaveBeenCalledWith(expect.objectContaining({
       message: "东门施工期间客流如何？", workspaceFileIds: ["ref-门头.png", "ref-账单.pdf"], evidenceScope: "store", captureText,
-      location: { label: pin.label, latitude: 30, longitude: 110 },
+      location: { label: pin.label, latitude: 30, longitude: 110 }, imageFileIds: ["ref-门头.png"],
     }));
-    expect(send.mock.calls[0][0].imageFileIds).toBeUndefined();
   },
 );
 

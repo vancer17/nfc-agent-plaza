@@ -595,7 +595,7 @@ export function Conversation(props:Props):ReactElement {
               <InputFiles shopId={shopId} location={thread.sessionId ? { sessionId: thread.sessionId } : {}}
                 ids={turn.workspaceFileIds} files={turn.workspaceFiles} active={running}
                 onReselect={enabled && processor && !busy && !unconfirmed && mode !== "running" && !awaitingFiles && !navigating ?
-                  /** 只向当前输入框追加图片，用户逐张重新授权后再发起新的运行。 */
+                  /** 只向当前输入框追加图片，等待店主主动发送。 */
                   (files: FileRef[]): void => reselectRef.current?.(files) : undefined}
                 resolveFailure={continueRestricted && turn === last}
                 onResolved={(question && turn === completed) || (continueRestricted && turn === last && !running) ? resolveFiles : undefined}/>)}
@@ -635,7 +635,7 @@ export function Conversation(props:Props):ReactElement {
     {connectionNotice&&<p className={styles.statusNote} role="status">{connectionNotice}</p>}
     {recoveryFailed && mode==="running"&&!busy && <p className={styles.statusNote}>暂时无法确认诊断进度。<button type="button" onClick={onReload}>刷新进度</button></p>}
     {!enabled?<InactiveComposer allShops={!shopId}/>:(unconfirmed || busy)?<div className={styles.runningBar}>
-      {!!activeRun?.imageFileIds?.length && <small>停止诊断会撤回本问图片授权，已发送的内容无法追回。</small>}
+      {!!activeRun?.imageFileIds?.length && <small>停止后不再发送图片，已发送的画面无法撤回。</small>}
       {unconfirmed && <button type="button" disabled={navigating || stopping} onClick={
         /** 继续已确认的运行，携带页面最后实际应用的序号。 */
         ():void=>void execute(undefined,unconfirmed.submission,undefined,unconfirmed.after)
