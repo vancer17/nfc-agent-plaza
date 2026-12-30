@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -18,10 +19,21 @@ import httpx
 from PIL import Image, ImageDraw
 
 sys.dont_write_bytecode = True
-from run import stage_files, workspace
+from run import main, save_json, stage_files, workspace
 
 Data = dict[str, Any]
 BUCKET = "dashscope-result-bj.oss-cn-beijing.aliyuncs.com"
+
+
+def run_stage(output: Path, job: Data) -> None:
+    """模拟父进程交给入口的独立任务目录，使用测试凭据和内存传输。"""
+    output.mkdir()
+    path = output / "request.json"
+    save_json(path, {**job, "outputDir": str(output)})
+    with patch.object(sys, "argv", ["run.py", str(path)]), patch.dict(os.environ, {
+        "C1_MODEL_API_KEY": "unused", "C1_MODEL_BASE_URL": "https://dashscope.aliyuncs.com",
+    }):
+        main()
 
 
 def sample_voice() -> bytes:
@@ -169,6 +181,88 @@ class GenerationTests(unittest.TestCase):
                             self.assertEqual(image.getpixel((40, 40))[-1], 255)
                     if kind == "voice":
                         self.assertEqual(result["durationMs"], 1000)
+
+    def test_recover_and_edit(self) -> None:
+        """首次生成中断后只查询原任务。素材先独立交付，再以同一文件进行编排及失败重试。"""
+        with workspace():
+            from generation import MediaRequest, quote
+
+            folder = Path.cwd()
+            first, recovered = folder / "first", folder / "recovered"
+            video = sample_video()
+            source = {"id": "a", "name": "a", "path": str(folder / "sample.mp4")}
+            approved = {**quote(MediaRequest(kind="transition", prompt="柔和过渡", before="a", after="a")),
+                        "assetId": "g-" + str(uuid4())}
+            job = {"generateOnly": True, "approved": approved, "assets": [source]}
+            calls: list[str] = []
+            notices = StringIO()
+
+            def simulate(call: httpx.Request) -> httpx.Response:
+                """中断发生在供应商接单后，首次轮询时必须已交接任务编号。"""
+                calls.append(call.method)
+                if call.method == "POST":
+                    return httpx.Response(200, json={"output": {"task_id": "paid-1", "task_status": "PENDING"}})
+                if call.url.host == BUCKET:
+                    return httpx.Response(200, content=video)
+                self.assertEqual(call.url.path, "/api/v1/tasks/paid-1")
+                self.assertEqual(json.loads((first / "provider.json").read_text()), {"taskId": "paid-1"})
+                self.assertEqual(notices.getvalue().splitlines().count("provider_task"), 1)
+                if len(calls) == 2:
+                    raise httpx.ReadTimeout("模拟查询中断")
+                return httpx.Response(200, json={"output": {"task_id": "paid-1", "task_status": "SUCCEEDED",
+                                                             "video_url": f"https://{BUCKET}/result"}})
+
+            transport = httpx.MockTransport(simulate)
+            clients = [httpx.AsyncClient(transport=transport) for _ in range(2)]
+            with patch.object(sys, "__stdout__", notices), patch("httpx.AsyncClient", side_effect=clients), \
+                    patch("studio.create") as create, patch("asyncio.sleep"):
+                with self.assertRaises(RuntimeError):
+                    run_stage(first, job)
+                self.assertFalse((first / "result.json").exists())
+                with patch("generation.generation_payload") as payload:
+                    run_stage(recovered, {**job, "providerTaskId": "paid-1"})
+                    payload.assert_not_called()
+                create.assert_not_called()
+            self.assertEqual(calls, ["POST", "GET", "GET", "GET"])
+            receipt = json.loads((recovered / "result.json").read_text())
+            self.assertEqual(set(receipt), {"generated"})
+            [item] = receipt["generated"]
+            self.assertEqual(item["id"], approved["assetId"])
+            self.assertNotIn("path", item)
+            path = recovered / "generated" / (item["id"] + ".mp4")
+            self.assertEqual(path.read_bytes(), video)
+            self.assertFalse((recovered / "video.mp4").exists())
+            asset = {**item, "path": str(path)}
+            edit = {"approved": approved, "assets": [source, asset], "generated": [asset]}
+            with patch("generation.generate_approved") as generate, patch("studio.create") as create:
+                with self.assertRaises(ValueError):
+                    run_stage(folder / "missing", {**edit, "generated": []})
+                create.return_value = ({"reply": "未完成"}, None, None)
+                with self.assertRaises(RuntimeError):
+                    run_stage(folder / "failed", edit)
+                create.return_value = ({"reply": "完成"}, {"tracks": {}}, path)
+                run_stage(folder / "edited", edit)
+                generate.assert_not_called()
+            self.assertEqual(path.read_bytes(), video)
+            self.assertEqual((folder / "edited/video.mp4").read_bytes(), video)
+            self.assertEqual(json.loads((folder / "edited/result.json").read_text()), {"reply": "完成"})
+
+    def test_invalid_resume_never_submits(self) -> None:
+        """拒绝错误任务标识、同步操作冒充恢复及未获授权的生成，绝不降级为新的付费生成。"""
+        with workspace():
+            from generation import MediaRequest, quote
+
+            with patch("generation.request_once") as post, patch("generation.video_result") as poll:
+                for i, (kind, task) in enumerate([("transition", "../abc"), ("transition", ""), ("voice", "valid-id")]):
+                    request = MediaRequest(kind=kind, prompt="文案", before="a", after="a")
+                    approved = {**quote(request), "assetId": "g-" + str(uuid4())}
+                    with self.assertRaises(ValueError):
+                        run_stage(Path.cwd() / str(i), {"generateOnly": True, "providerTaskId": task,
+                                                        "assets": [], "approved": approved})
+                with self.assertRaises(ValueError):
+                    run_stage(Path.cwd() / "no-approval", {"generateOnly": True, "assets": []})
+                post.assert_not_called()
+                poll.assert_not_called()
 
     def test_rejected_or_uncertain(self) -> None:
         """模型拒绝、超时、异常链接不得重发生成请求，也不能提交无效素材。"""

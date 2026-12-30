@@ -13,7 +13,7 @@ import { RequestError } from "@/server/request";
 import { timedLines } from "./jobs";
 import { listStudioSources } from "./projects";
 import { decideQuote, pendingQuote, releaseQuotes } from "./charges";
-import { turnExtras, generatedMedia, originTask, initializeStudio, readTurns, renderInfo, turnInput, workerReady, type CreateTurn,
+import { generationReceipt, turnExtras, generatedMedia, originTask, initializeStudio, readTurns, renderInfo, turnInput, workerReady, type CreateTurn,
   type SessionRow, type TurnRow } from "./storage";
 
 /** 每次请求重新核验门店身份。传入任何卡都不能改变账号。 */
@@ -146,6 +146,14 @@ function update(db: DatabaseSync, scope: Scope, action: StudioAction, sources: S
     return session.id;
   }
   if (action.baseVersion !== session.base) throw new RequestError(409, "创作基础版已在其他页面更改，请刷新后再发。");
+  if (action.resumeAssetId) {
+    const entry = generationReceipt(db,session.id,action.resumeAssetId);
+    if (!entry || (!entry.asset && !entry.providerTask)) throw new RequestError(404,"本作品没有可恢复的素材。");
+    if (action.speech || action.sound || action.publish || action.readOnly ||
+      !!action.onlySelected !== !!entry.original.onlySelected ||
+      JSON.stringify(action.assetIds) !== JSON.stringify(entry.original.assetIds))
+      throw new RequestError(422,"请使用生成时选定的素材继续剪辑。");
+  }
   if (action.publish && (!action.previewVersion || !action.readOnly || action.assetIds.length || action.reference))
     throw new RequestError(422, "发布准备只使用指定版本的成片。");
   if (action.previewVersion !== undefined) checkedVersion(db, session.id, action.previewVersion);
@@ -196,6 +204,9 @@ function details(db: DatabaseSync, scope: Scope): StudioSession {
     WHERE m.session=? AND a.owner=? ORDER BY m.rowid`).all(session.id, scope.owner) as unknown as AssetRow[];
   const turns: StudioTurn[] = [], versions: StudioVersion[] = [];
   const pending = pendingQuote(db, session.id);
+  const receipts = new Map(db.prepare(`SELECT q.turn,q.id FROM c1_charges q JOIN c1_turns t ON t.id=q.turn
+    JOIN c1_generations r ON r.charge=q.id WHERE t.session=? AND q.state='used'`).all(session.id)
+    .map(/** 首次生成与后续续作共享同一份回执。 */ item => [String(item.turn),"g-"+item.id]));
   for (const row of readTurns(db, session.id)) {
     const input = turnInput(row);
     const quote = pending?.request === row.request ? pending.quote : undefined;
@@ -204,7 +215,16 @@ function details(db: DatabaseSync, scope: Scope): StudioSession {
       const target = versions.find(/** 识别回执只属于被识别的成片。 */ v => v.version === input.previewVersion);
       if (target) target.transcript = extras.transcript;
     }
-    turns.push({ publication:extras.publication, speech:input.speech?.action, publish:input.publish, requestId: row.request, prompt: input.prompt, reply: row.reply, createdAt: row.created,
+    let recovery: StudioTurn["recovery"];
+    const id = input.resumeAssetId ?? receipts.get(row.id);
+    if (id && (row.status === "failed" || row.status === "stopped")) {
+      const entry = generationReceipt(db,session.id,id);
+      if (entry?.asset || entry?.providerTask) {
+        const url = "/api/c1/studio/media?"+new URLSearchParams({cardId:scope.card,sessionId:session.id,receipt:id});
+        recovery = {id, asset: entry.asset && {...entry.asset,url}};
+      }
+    }
+    turns.push({ recovery, publication:extras.publication, speech:input.speech?.action, publish:input.publish, requestId: row.request, prompt: input.prompt, reply: row.reply, createdAt: row.created,
       status: quote ? "confirming" : row.status, quote, version: row.version, baseVersion: input.baseVersion,
       onlySelected: input.onlySelected, reference: input.reference, assetIds: input.assetIds, previewVersion: input.previewVersion, readOnly: input.readOnly });
     const result = renderInfo(row);
@@ -296,6 +316,22 @@ export function studioCaptions(request: Request): Response {
 
 /** 禁止客户端传入文件名或任务路径，所有读取以已交付任务为准。 */
 export function studioVideo(request: Request): {file:string; headers:Headers} {
+  const params = new URL(request.url).searchParams;
+  if (params.has("receipt")) {
+    const scope = scopeOf(request);
+    const id = params.get("receipt") ?? "";
+    if (params.getAll("receipt").length !== 1 || params.has("asset") || params.has("version"))
+      throw new RequestError(400,"请指定一份生成素材。");
+    return withGenerationLibrary(/** 失败轮次没有成片版本，独立验证作品和授权。 */ db => {
+      initializeStudio(db);
+      const session = requireSession(db,scope);
+      const item = generationReceipt(db,session.id,id)?.asset;
+      if (!item) throw new RequestError(404,"找不到已保存素材。");
+      const {suffix,type} = generatedMedia(item.kind);
+      return { file:join(dataRoot(),"c1","receipts",session.id,id.slice(2),"generated",id+suffix),
+        headers:new Headers({"Content-Type":type}) };
+    });
+  }
   return withPreview(request, /** 按受控任务编号定位对应版本文件。 */ (db,row,version,params) => {
     const asset = params.get("asset");
     if (asset !== null) {
@@ -331,6 +367,8 @@ export async function deleteStudioSession(request: Request): Promise<void> {
       return turns.map(/** 只清理服务端的本轮输出。 */ row => row.id);
     });
   });
+  if (scope.session) await rm(join(dataRoot(),"c1","receipts",scope.session),{recursive:true,force:true})
+    .catch(/** 已解除作品和素材的引用。 */ () => console.error("[C1] 生成目录待清理",scope.session));
   if (scope.session) await rm(join(dataRoot(),"c1","music",scope.session),{recursive:true,force:true})
     .catch(/** 业务记录已删除，不再允许通过路由读取。 */ () => console.error("[C1] 配乐目录待清理",scope.session));
   for (const id of jobs) {
