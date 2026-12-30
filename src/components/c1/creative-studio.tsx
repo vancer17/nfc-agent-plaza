@@ -69,6 +69,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   const [error, setError] = useState("");
   const [prompt, setPrompt] = useState("");
   const [readOnly, setReadOnly] = useState(false);
+  const [onlySelected, setOnlySelected] = useState(false);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [panel, setPanel] = useState<"open" | "closed" | "auto">("auto");
   const [history, setHistory] = useState(false);
@@ -88,7 +89,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   // 新稿到达后仍保持用户等待期间主动切换的版本。
   const chosenVersion = watch?.version ?? session?.baseVersion;
   const version = session?.versions.find(/** 恢复上次继续创作的版本。 */ item => item.version === chosenVersion) ?? newest;
-  const reference = version && quotation?.version === version.version ? quotation : undefined;
+  const reference = !onlySelected && version && quotation?.version === version.version ? quotation : undefined;
   const effect = reference && effectLabel(version, reference.id);
   const different = !!version && version.version !== session?.baseVersion;
   const locked = !!pending || sending;
@@ -102,7 +103,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   const used = new Set([...(session?.assets ?? []).map(/** 会话中已有的素材只计一次。 */ asset => asset.id), ...selected]);
   const latest = session?.turns.at(-1);
   const noSource = !!jobId && !session && !selected.length && !sources.some(/** 不将失效的原片替换为其他成片。 */ source => source.jobId === jobId);
-  const canSend = !!prompt.trim() && !locked && !uploading && ready && (readOnly ||
+  const canSend = !!prompt.trim() && !locked && !uploading && ready && (readOnly || (onlySelected && attachments.length > 0) ||
     (!noSource && (!version || (version.editable && !different))));
 
   useEffect(/** 新消息或状态变化时显示最近回复，普通轮询不打断翻阅。 */ () => {
@@ -149,6 +150,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   }
   /** 点击成片片段后直接在右侧输入框内描述修改。 */
   function quote(item: StudioReference): void {
+    setOnlySelected(false);
     setQuotation(item);
     composer.current?.focus({preventScroll:true});
   }
@@ -176,6 +178,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
       return;
     }
     setError("");
+    if (selected.length === 1 && selected[0] === id) setOnlySelected(false);
     setSelected(selected.includes(id) ? selected.filter(/** 从本轮移除。 */ item => item !== id) : [...selected, id]);
   }
 
@@ -207,9 +210,11 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   async function send(): Promise<void> {
     if (!canSend) return;
     if (await submit({action: "create", prompt: prompt.trim(), assetIds: selected, reference,
-      readOnly: readOnly || undefined, previewVersion: version?.version, baseVersion: session?.baseVersion ?? null})) {
+      readOnly: readOnly || undefined, onlySelected: onlySelected || undefined,
+      previewVersion: onlySelected ? undefined : version?.version, baseVersion: session?.baseVersion ?? null})) {
       setPrompt("");
       setReadOnly(false);
+      setOnlySelected(false);
       setError("");
       setSelected([]);
       if (!readOnly) setWatch(/** 提交时若已切到另一版，保留该选择。 */ current => current === watch ? undefined : current);
@@ -259,7 +264,8 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
             <button aria-label="收起素材区" onClick={/** 折叠素材区。 */ () => setPanel("closed")}><X/></button>
           </div>
           {history ? <StudioVersions session={session} current={active ? undefined : version?.version} view={view}/>
-          : <StudioMaterials assets={assets} selected={selected} current={active?.id} sources={sources} upload={choose}
+          : <StudioMaterials assets={assets} selected={selected} current={active?.id} sources={sources} version={version}
+            shopPhotos={state.shopPhotos} upload={choose}
             loading={uploading} locked={sending || !!gate} toggle={toggle} preview={/** 预览原片不自动添加引用。 */ id => {
               setPreview({source:id}); dismissDrawer();
             }}>
@@ -310,6 +316,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
             <div key={turn.requestId} className={s.turn}>
               <p className={s.ask}>
                 {turn.readOnly && <small>{turn.previewVersion ? "只讨论 · 第 " + turn.previewVersion + " 版" : "只讨论"}</small>}
+                {turn.onlySelected && <small>仅本轮素材</small>}
                 {turn.assetIds.length > 0 && <small>{turn.assetIds.map(/** 与助手收到的顺序保持一致。 */ id =>
                   byId.get(id)?.name ?? "已移除的素材").join(" · ")}</small>}
                 {turn.reference && <small>{referenceName(turn.reference, session.versions)}</small>}
@@ -342,7 +349,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
             {!prompt && !readOnly && !locked && <div className={s.quick}>
               <button onClick={/** 不指定素材也可讨论拍法。 */ () => suggest("我想给门店拍一条短片，先帮我想两个方向。")}>先聊创意</button>
               {(version || selected.length > 0) && <button onClick={/** 指向当前工作稿或用户明确选中的原片。 */ () =>
-                suggest(version ? "看看这版哪里可以改进，先别剪。" : "看看选中的素材，给我一些改进建议，先别剪。")}>只点评</button>}
+                suggest(version && !onlySelected ? "看看这版哪里可以改进，先别剪。" : "看看选中的素材，给我一些改进建议，先别剪。")}>只点评</button>}
             </div>}
             <div className={s.box}>
             {(attachments.length > 0 || reference || readOnly) && <div className={s.chips}>
@@ -355,13 +362,19 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
               {attachments.map(/** 每个附件都能单独移除。 */ item =>
                 <button key={item.id} title={item.name} aria-label={"移除引用 " + item.name} disabled={uploading || sending}
                   onClick={/** 只改变本轮引用。 */ () => toggle(item.id)}><Film/><span>{item.name}</span><X/></button>)}
+              {attachments.length > 0 && !!session?.assets.length && <button aria-pressed={onlySelected} disabled={sending}
+                onClick={/** 只用本轮附件时清除对历史成片的片段引用。 */ () => {
+                  setOnlySelected(!onlySelected);
+                  setQuotation(undefined);
+                }}>{onlySelected && <Check/>}只用所选</button>}
             </div>}
             <textarea ref={composer} rows={2} value={prompt} maxLength={studioPromptLimit} disabled={sending} onKeyDown={key}
               aria-label="向创作助手描述要求" placeholder={readOnly ? "想讨论什么？" : effect ? "可以直接说“去掉动效”或描述想改的地方" : reference ? "想把这里改成什么样？" : version ? "想怎么改？直接告诉我" : "聊聊你的想法，或描述想要的视频"}
               onChange={/** 保留尚未提交的想法。 */ event => setPrompt(event.target.value)}/>
             <div className={s.actions}>
               <button disabled={uploading || sending} onClick={choose} aria-label="添加本地照片或视频" title="添加本地照片或视频"><Plus/></button>
-              {uploading ? <span>正在导入…</span> : !version ? <span>已选 {selected.length} 份素材</span>
+              {uploading ? <span>正在导入…</span> : onlySelected ? <span>仅本轮素材</span>
+                : !version ? <span>已选 {selected.length} 份素材</span>
                 : readOnly ? <span>讨论第 {version.version} 版</span>
                 : !version.editable ? <span>这版可点评或导出</span>
                 : different ? <button className={s.branch} disabled={locked}

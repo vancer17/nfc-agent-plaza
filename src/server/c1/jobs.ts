@@ -5,7 +5,7 @@ import { readTurns, renderInfo, turnInput, type GeneratedItem, type RenderInfo, 
 /** 工作进程获得的最小授权上下文。 */
 export interface Job extends TurnRow { shop: string }
 /** 独立程序可以访问的媒体，文件路径仅由可信的工作进程生成。 */
-export interface Material { id: string; name: string; kind: string; bytes: number }
+export interface Material { id: string; name: string; kind: string; bytes: number; logo?: boolean }
 
 /** 进程排他锁由服务入口持有，异常退出留下的运行任务不自动重复调用付费模型。 */
 export function recoverInterrupted(db: DatabaseSync): void {
@@ -42,15 +42,27 @@ export function authorizedShop(shops: DatabaseSync, job: Job): boolean {
 }
 
 /** 所有输入都必须仍存在于本人的内容库。素材删除时停止本轮，不能偷偷换片。 */
-export function jobMaterials(db: DatabaseSync, job: Job): Material[] {
+export function jobMaterials(db: DatabaseSync, job: Job, shops?: DatabaseSync): Material[] {
   const rows = db.prepare(`SELECT m.asset AS id,a.name,a.kind,a.bytes FROM c1_materials m
     LEFT JOIN assets a ON a.id=m.asset AND a.owner=? WHERE m.session=? ORDER BY m.rowid`).all(job.owner, job.session);
   const inputs: Material[] = [];
+  const action = turnInput(job);
   for (const row of rows) {
+    const id = String(row.id);
+    if (action.onlySelected && !action.assetIds.includes(id)) continue;
+    if (/^photo_[a-f0-9-]{36}$/.test(id)) {
+      const photo = shops && authorizedPhoto(shops,job,id);
+      if (!photo) throw new Error("门店照片已撤回");
+      inputs.push({ id, name: String(photo.name || (photo.logo ? "门店标识" : "本店照片")),
+        kind:"image", bytes:0, logo:!!photo.logo });
+      continue;
+    }
     if (!row.name || !["image","video"].includes(String(row.kind)) || !/^[a-zA-Z0-9_-]+$/.test(String(row.id)))
       throw new Error("原始素材不可用");
     inputs.push({ id: String(row.id), name: String(row.name), kind: String(row.kind), bytes: Number(row.bytes) });
   }
+  if (action.assetIds.some(/** 任何已指定文件丢失都不能静默替换。 */ id => !inputs.some(
+    /** 匹配当前素材。 */ material => material.id === id))) throw new Error("所选资料缺失");
   return inputs;
 }
 
@@ -87,6 +99,7 @@ export function failJob(db: DatabaseSync, job: Job, message: string): void {
 
 /** 截取已完成的对话，失败、停止与当前任务都不构成模型已做的修改。 */
 export function jobHistory(db: DatabaseSync, job: Job): { prompt: string; reply: string }[] {
+  if (turnInput(job).onlySelected) return [];
   return readTurns(db, job.session)
     .filter(/** 只保留实际返回的历史轮次。 */ row => row.status === "completed")
     .slice(-12).map(/** 给模型当前对话的自然语言上下文。 */ row => ({
@@ -103,6 +116,7 @@ export function revisionContext(db: DatabaseSync, job: Job): {
   const input = turnInput(job);
   const previous: {version: number; id: string}[] = [];
   const generated: GeneratedItem[] = [];
+  if (input.onlySelected) return { previous, generated };
   const parts = readTurns(db, job.session).reverse();
   let preview: {version: number; id: string} | undefined;
   let base: {version: number; id: string} | undefined, reference: string | undefined;
@@ -129,4 +143,32 @@ export function revisionContext(db: DatabaseSync, job: Job): {
   if (input.previewVersion && !preview) throw new Error("预览版本不可用");
   if (!input.readOnly && input.baseVersion !== null && !base) throw new Error("不能读取续改版本");
   return { base, preview, previous, reference, generated };
+}
+
+/** 独立进程对照门店当前的出片授权重新解析素材角色，不信任浏览器传入的图层类型。 */
+function authorizedPhoto(shops: DatabaseSync, job: Job, id: string) {
+  return shops.prepare(`SELECT p.value->>'$.caption' AS name,
+    (p.value->>'$.a2Role')='logo' AS logo
+    FROM shops s, json_each(s.config,'$.photos') p WHERE s.id=?
+    AND p.value->>'$.id'=? AND p.value->>'$.a2Enabled'=1`).get(job.shop, id);
+}
+
+/** 只投影当前门店的创作资料，以配置版本识别执行期间的撤权或修改。 */
+export function shopContext(shops: DatabaseSync, job: Job) {
+  const row = shops.prepare(`SELECT config->>'$.version' AS revision, config->>'$.merchant.name' AS name,
+    config->>'$.merchant.address' AS address, config->>'$.merchant.businessHours' AS hours,
+    config->>'$.merchant.description' AS description FROM shops WHERE id=?`).get(job.shop);
+  if (!row) throw new Error("找不到当前门店");
+  return { revision: Number(row.revision), name: String(row.name ?? ""), address: String(row.address ?? ""),
+    hours: String(row.hours ?? ""), description: String(row.description ?? "") };
+}
+
+/** 只读取本人已选成片对应的创作信息，按当前门店的历史点位复核。没有分镜时仍允许看片。 */
+export function originalBrief(db: DatabaseSync, shops: DatabaseSync, job: Job, id: string) {
+  const row = db.prepare(`SELECT card,substr(payload->>'$.intent',1,800) AS intent,substr(plan,1,4000) AS plan
+    FROM a2_generations WHERE owner=? AND status='succeeded' AND work IS NOT NULL
+    AND CASE WHEN json_valid(asset) THEN asset->>'$.id' END=? ORDER BY created DESC LIMIT 1`).get(job.owner,id);
+  if (!row || !shops.prepare("SELECT 1 FROM shop_points WHERE shop_id=? AND card=?").get(job.shop,row.card))
+    throw new Error("碰卡出片归属已变化");
+  return { intent:String(row.intent ?? ""), plan:String(row.plan ?? "") };
 }

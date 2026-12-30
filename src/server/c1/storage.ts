@@ -7,7 +7,7 @@ export type CreateTurn = Extract<StudioAction, { action: "create" }>;
 /** 只持久化工程和视频元数据。可访问的链接按请求身份生成。 */
 export type GeneratedItem = Omit<StudioGenerated, "url">;
 /** 生成素材通过报价关联到唯一的原始任务，后续版本无需重复拷贝。 */
-export type RenderInfo = Pick<StudioVersion, "durationMs" | "width" | "height" | "clips" | "subtitles" | "editable" | "effects"> & { generated?: GeneratedItem[] };
+export type RenderInfo = Pick<StudioVersion, "durationMs" | "width" | "height" | "clips" | "subtitles" | "editable" | "effects" | "logoId"> & { generated?: GeneratedItem[] };
 /** 会话绑定内容归属和门店，不绑定可能停用的单个点位。 */
 export interface SessionRow {
   id: string; owner: string; shop: string; title: string; updated: string;

@@ -7,7 +7,7 @@ import { studioAssetLimit, type StudioAction, type StudioSession, type StudioSou
   type StudioState, type StudioTurn, type StudioVersion } from "@/domain/c1/studio";
 import { currentA2Entry, requireContentCard } from "@/server/a2/entry-scope";
 import { assetView, dataRoot, transaction, type AssetRow } from "@/server/a2/library";
-import { withGenerationLibrary } from "@/server/a2/generation-store";
+import { generationGallery, withGenerationLibrary } from "@/server/a2/generation-store";
 import { resolveMerchantContext } from "@/server/merchant-context";
 import { RequestError } from "@/server/request";
 import { listStudioSources } from "./projects";
@@ -16,7 +16,7 @@ import { generatedMedia, originTask, initializeStudio, readTurns, renderInfo, tu
   type SessionRow, type TurnRow } from "./storage";
 
 /** 每次请求重新核验门店身份。传入任何卡都不能改变账号。 */
-interface Scope { owner: string; shop: string; card: string; session: string | null }
+interface Scope { photos: NonNullable<StudioState["shopPhotos"]>; owner: string; shop: string; card: string; session: string | null }
 
 /** 含重复标识的请求不参与作用域选择。 */
 function scopeOf(request: Request): Scope {
@@ -29,7 +29,12 @@ function scopeOf(request: Request): Scope {
     throw new RequestError(400, "请从当前门店重新打开创作工作台。");
   }
   requireContentCard(card, merchant.owner);
-  return { owner: merchant.contentOwner, shop: currentA2Entry(card).shop.merchant.id, card, session };
+  const { merchantPhotos, logos } = generationGallery(card);
+  const photos = [...merchantPhotos, ...logos].map(/** 相册仅列出经营者明确授权出片使用的原件。 */ p => ({
+    id: p.id, name: p.name, logo: p.logo, url: p.url.split("?")[0], kind:"image" as const,
+    durationFrames:null, width:0, height:0,
+  }));
+  return { owner: merchant.contentOwner, shop: currentA2Entry(card).shop.merchant.id, photos, card, session };
 }
 
 /** 带会话编号的操作必须属于本店、本账号。 */
@@ -44,10 +49,13 @@ function requireSession(db: DatabaseSync, scope: Scope): SessionRow {
 function selectMaterials(db: DatabaseSync, scope: Scope, action: CreateTurn, sources: StudioSource[]): void {
   const allowed = new Set<string>();
   for (const item of sources) allowed.add(item.asset.id);
+  const photos = new Set(scope.photos.map(/** 只接受授权图库的标识。 */ photo => photo.id));
+  if (action.onlySelected && (!action.assetIds.length || action.previewVersion || action.reference))
+    throw new RequestError(422, "仅使用所选素材时请移除历史稿引用，并选择需要的素材。");
   const lookup = db.prepare("SELECT 1 FROM assets WHERE id=? AND owner=?");
   const insert = db.prepare("INSERT OR IGNORE INTO c1_materials(session,asset) VALUES (?,?)");
   for (const id of action.assetIds) {
-    if ((!id.startsWith("usr_") && !allowed.has(id)) || !lookup.get(id, scope.owner)) {
+    if (!photos.has(id) && ((!id.startsWith("usr_") && !allowed.has(id)) || !lookup.get(id, scope.owner))) {
       throw new RequestError(404, "所选素材已移除或不属于当前门店。");
     }
     insert.run(scope.session, id);
@@ -56,7 +64,8 @@ function selectMaterials(db: DatabaseSync, scope: Scope, action: CreateTurn, sou
   if (rows.length > studioAssetLimit) throw new RequestError(422, `每个作品最多使用 ${studioAssetLimit} 份素材。`);
   for (const { asset } of rows) {
     const id = String(asset);
-    if (!id.startsWith("usr_") && !allowed.has(id)) throw new RequestError(409, "原片已不可用，请另建作品。");
+    if (!id.startsWith("usr_") && !allowed.has(id) && !photos.has(id))
+      throw new RequestError(409, "原片或本店资料已撤回，请新建作品以免误用。");
   }
 }
 
@@ -168,7 +177,7 @@ function details(db: DatabaseSync, scope: Scope): StudioSession {
     const quote = pending?.request === row.request ? pending.quote : undefined;
     turns.push({ requestId: row.request, prompt: input.prompt, reply: row.reply, createdAt: row.created,
       status: quote ? "confirming" : row.status, quote, version: row.version, baseVersion: input.baseVersion,
-      reference: input.reference, assetIds: input.assetIds, previewVersion: input.previewVersion, readOnly: input.readOnly });
+      onlySelected: input.onlySelected, reference: input.reference, assetIds: input.assetIds, previewVersion: input.previewVersion, readOnly: input.readOnly });
     const result = renderInfo(row);
     if (!result || !row.version) continue;
     const params = new URLSearchParams({ cardId: scope.card, sessionId: session.id, version: String(row.version) });
@@ -176,10 +185,13 @@ function details(db: DatabaseSync, scope: Scope): StudioSession {
     const generated = result.generated?.map(/** 只能通过当前门店和可见版本播放生成素材。 */ item => ({
       ...item, url: url + "&asset=" + encodeURIComponent(item.id),
     }));
-    versions.push({ ...result, generated, version: row.version, parentVersion: input.baseVersion,
+    versions.push({ ...result, generated, version: row.version, parentVersion: input.onlySelected ? null : input.baseVersion,
       createdAt: row.created, url, downloadUrl: url + "&download=1" });
   }
-  return { id: session.id, title: session.title, updatedAt: session.updated, assets: assets.map(assetView),
+  const ids = new Set(db.prepare("SELECT asset FROM c1_materials WHERE session=?").all(session.id)
+    .map(/** 已加入当前作品的素材。 */ row => String(row.asset)));
+  const photos = scope.photos.filter(/** 撤销授权后不再返回图像引用。 */ item => ids.has(item.id));
+  return { id: session.id, title: session.title, updatedAt: session.updated, assets: [...assets.map(assetView), ...photos],
     baseVersion: session.base, adoptedVersion: session.adopted, turns, versions };
 }
 
@@ -196,7 +208,7 @@ export function studioState(request: Request, action?: StudioAction): StudioStat
       const sessions = rows.map(/** 仅暴露选择会话需要的字段。 */ row => ({
         id: String(row.id), title: String(row.title), updatedAt: String(row.updated),
       }));
-      return { sessions, sources, ready: workerReady(db), session: id ? details(db, { ...scope, session: id }) : null };
+      return { sessions, sources, shopPhotos: scope.photos, ready: workerReady(db), session: id ? details(db, { ...scope, session: id }) : null };
     });
   });
 }

@@ -24,6 +24,7 @@ export const studioActionSchema = z.discriminatedUnion("action", [
     baseVersion: z.number().int().positive().nullable(),
     reference: referenceSchema.optional(),
     readOnly: z.boolean().optional(),
+    onlySelected: z.boolean().optional(),
     previewVersion: z.number().int().positive().optional(),
   }).strict(),
   z.object({action: z.literal("approve"), requestId: z.uuid(), quoteId: z.uuid()}).strict(),
@@ -63,6 +64,7 @@ export interface StudioEffect { kind: string; targetId: string; durationMs: numb
 export interface StudioVersion {
   version: number; parentVersion: number | null; createdAt: string;
   url: string; downloadUrl: string; durationMs: number; width: number; height: number;
+  logoId?: string;
   clips: StudioClip[]; subtitles: StudioSubtitle[]; editable: boolean; effects?: StudioEffect[]; generated?: StudioGenerated[];
 }
 /** 一次对话，失败、停止和仅回复时不分配版本。 */
@@ -72,7 +74,7 @@ export interface StudioTurn {
   status: "queued" | "running" | "confirming" | "stopped" | "failed" | "completed";
   version: number | null; baseVersion: number | null; assetIds: string[];
   reference?: StudioReference;
-  readOnly?: boolean; previewVersion?: number;
+  readOnly?: boolean; previewVersion?: number; onlySelected?: boolean;
 }
 /** 当前门店的项目入口。 */
 export interface StudioSummary { id: string; title: string; updatedAt: string }
@@ -83,6 +85,7 @@ export interface StudioSession extends StudioSummary {
 }
 /** 创作桌首次打开或读写一次操作后的完整视图。 */
 export interface StudioState {
+  shopPhotos?: (A2Asset & {logo: boolean})[];
   sources: StudioSource[]; sessions: StudioSummary[]; session: StudioSession | null;
   ready: boolean;
 }
