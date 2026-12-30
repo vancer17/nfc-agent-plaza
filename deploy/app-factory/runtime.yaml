@@ -1,0 +1,40 @@
+# AI 应用工厂的本机运行服务。仅与 Web 共享控制套接字，不挂入宿主 Docker 接口、模型配置或其他门店库。
+name: plaza-factory-sql
+services:
+  runtime:
+    image: ${FACTORY_SQL_IMAGE:?请指定与工厂协议配套的预构建运行镜像}
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    network_mode: none
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    cpus: 2
+    mem_limit: 768m
+    pids_limit: 128
+    stop_grace_period: 35s
+    volumes:
+      # 独占的 0700 目录。Web 仅只读挂载此目录，访问其中的 control.sock。
+      - type: bind
+        source: ${FACTORY_SQL_RUN_DIR:?请指定已创建的应用运行套接字目录}
+        target: /run/factory-sql
+        bind:
+          create_host_path: false
+      # 只有本服务挂载此目录，每个进程进一步限制为自身版本的工程与数据。
+      - type: bind
+        source: ${FACTORY_SQL_DATA_DIR:?请指定已创建的应用持久化目录}
+        target: /var/lib/factory-sql
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect('/run/factory-sql/control.sock'); s.close()"]
+      interval: 20s
+      timeout: 4s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"

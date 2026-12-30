@@ -7,6 +7,7 @@ import { lstatSync } from "node:fs";
 import { lstat, unlink } from "node:fs/promises";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
+import { sqlBuildMs } from "../../src/config/factory-sql-budget.ts";
 import { checkSandboxDirectory, launchAppServer } from "../../src/server/b1/app-server.ts";
 
 /** 异常退出会遗留控制套接字。只移除当前用户拥有、确定没有监听者的旧套接字。 */
@@ -58,8 +59,8 @@ function bridge(socket: Socket, root: string, slots: Set<Socket>): void {
     if (!file.isSocket() || file.uid !== process.getuid?.()) throw new Error("模型套接字不可用");
     if (socket.destroyed) return;
     clearTimeout(timer);
-    // 略晚于工厂两分钟的业务超时，给原生中断协议留出收尾时间。
-    timer = setTimeout(stop, 125_000);
+    // 略晚于工厂最长开发回合的业务超时，给原生中断协议留出收尾时间。
+    timer = setTimeout(stop, sqlBuildMs + 5000);
     child = launchAppServer("/opt/codex/codex", provider);
     child.once("close",
       /** 包含启动失败的终态。清理连接并归还执行槽。 */
