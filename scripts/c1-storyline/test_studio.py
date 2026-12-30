@@ -56,7 +56,7 @@ class StudioTests(unittest.TestCase):
         from langchain_core.messages import AIMessage, ToolMessage
         from generation import proposal_for
         from revisions import StudioStore
-        from studio import SESSION, connect, delivery, latest, private_server, render_pending
+        from studio import SESSION, connect, current_render, delivery, latest, private_server, render_pending
 
         for model in (cfg.llm, cfg.vlm):
             model.api_key = "unused"
@@ -72,7 +72,7 @@ class StudioTests(unittest.TestCase):
         async with private_server(cfg):
             _, context = await connect(cfg, store)
 
-            async def invoke(name: str, **kwargs: Any) -> None:
+            async def invoke(name: str, *, succeeds: bool = True, **kwargs: Any) -> None:
                 """直接驱动已注册工具。输入仍需经过生产参数校验与依赖注入。"""
                 runtime = ToolRuntime(state={}, context=context, config={}, stream_writer=print,
                                       tool_call_id=name, store=store)
@@ -80,7 +80,7 @@ class StudioTests(unittest.TestCase):
                 prior = store.get_latest_meta(session_id=SESSION, node_id=name)
                 result = await tool.arun({"runtime": runtime, **kwargs})
                 current = store.get_latest_meta(session_id=SESSION, node_id=name)
-                self.assertTrue(current and current != prior, str(result)[:1200])
+                self.assertEqual(bool(current and current != prior), succeeds, str(result)[:1200])
 
             await invoke("load_media")
             await invoke("revise_timeline", video=[
@@ -94,6 +94,12 @@ class StudioTests(unittest.TestCase):
             self.assertNotIn(str(Path.cwd()), json.dumps(before))
             with av.open(str(src)) as movie:
                 original = next(movie.decode(video=0)).to_image().tobytes()
+            self.assertTrue(current_render(store))
+            store.save_result(SESSION, "group_clips", {
+                "artifact_id": store.generate_artifact_id("group_clips"),
+                "summary": "重新选镜", "tool_excute_result": {"groups": []},
+            })
+            self.assertFalse(current_render(store))
 
             store = StudioStore(Path.cwd() / "second", SESSION, {"baseDir": str(first), "baseVersion": 1}, sources)
             await invoke("load_media")
@@ -108,6 +114,11 @@ class StudioTests(unittest.TestCase):
             self.assertEqual(json.loads((first / "snapshot.json").read_text()), before)
             second = Path.cwd() / "second"
             save_json(second / "snapshot.json", after)
+            store.save_result(SESSION, "generate_script", {
+                "artifact_id": store.generate_artifact_id("generate_script"),
+                "summary": "重新编写文案", "tool_excute_result": {"texts": []},
+            })
+            self.assertFalse(current_render(store))
             store = StudioStore(Path.cwd() / "third", SESSION, {
                 "baseDir": str(second), "baseVersion": 2,
                 "versionRefs": [{"version": 1, "dir": str(first)}],
@@ -173,10 +184,34 @@ class StudioTests(unittest.TestCase):
                 ToolMessage(content="已更新", tool_call_id="revise_timeline"),
                 AIMessage(content="等待渲染"),
             ]
+            self.assertTrue(latest(store, "render_video"))
+            self.assertFalse(current_render(store))
             failed = [*messages, ToolMessage(content="未生效", status="error", tool_call_id="revise_timeline")]
             self.assertFalse(await render_pending(failed, store, context))
+            invalid = AIMessage(content="", invalid_tool_calls=[
+                {"name": "render_video", "args": "{", "id": "invalid", "error": "参数不完整"},
+            ])
+            self.assertFalse(await render_pending([*messages, invalid], store, context))
+            # 同轮先导出、再修改，旧成片不得交付。收尾必须真正渲染这次移除动效后的新稿。
+            cleaned = await render_pending(messages, store, context)
+            self.assertNotEqual(cleaned["output_path"], str(wipe))
+            self.assertEqual(cleaned["snapshot"]["tracks"]["effects"], [])
+            self.assertTrue(current_render(store))
+            self.assertFalse(current_render(store, messages))
+            await invoke("render_video", succeeds=False, change_settings=True, aspect_ratio="unsupported")
+            self.assertTrue(latest(store, "render_video"))
+            self.assertFalse(current_render(store))
+            self.assertFalse(await render_pending(messages, store, context))
+            await invoke("render_video")
+            exported = [
+                AIMessage(content="", tool_calls=[{"name": "render_video", "args": {}, "id": "render_video"}]),
+                ToolMessage(content="已导出", tool_call_id="render_video"),
+            ]
+            self.assertTrue(current_render(store, exported))
+            self.assertFalse(current_render(store, [*exported, invalid]))
             with self.assertRaises(ValueError):
                 await invoke("revise_timeline", unauthorized=True)
+            self.assertFalse(current_render(store))
             self.assertFalse(await render_pending(messages, store, context))
 
             # 未授权时仅允许报价，不会触发生成或渲染。

@@ -287,7 +287,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
           </section>}
       </div>
       <section className={s.copilot} aria-label="创作助手">
-        <div className={s.agentHead}><Sparkles/>创作助手<span className={s.spacer}/><StudioHistory state={state} card={cardId}/></div>
+        <div className={s.agentHead}><Sparkles/>创作助手<span className={s.spacer}/><StudioHistory state={state} card={cardId} locked={locked}/></div>
         <div className={s.dialog} ref={messages} role="log" aria-label="创作对话"
           onScroll={/** 记录用户是否停留在最新一条消息。 */ event => {
             const box = event.currentTarget;

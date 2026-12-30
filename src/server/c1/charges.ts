@@ -29,8 +29,11 @@ export function quoteJob(db: DatabaseSync, job: Job, proposal: z.infer<typeof pr
   const now = Date.now();
   db.exec("BEGIN IMMEDIATE");
   try {
-    const charged = db.prepare(`SELECT coalesce(sum(cost),0) AS total FROM c1_charges
-      WHERE owner=? AND state IN ('approved','used') AND authorized>=?`).get(job.owner,now - 86_400_000);
+    const since = now - 86_400_000;
+    db.prepare("DELETE FROM c1_past_cost WHERE authorized<?").run(since);
+    const charged = db.prepare(`SELECT coalesce(sum(cost),0) AS total FROM (
+      SELECT cost FROM c1_charges WHERE owner=? AND state IN ('approved','used') AND authorized>=?
+      UNION ALL SELECT cost FROM c1_past_cost WHERE owner=?)`).get(job.owner, since, job.owner);
     const automatic = Number(charged?.total) + proposal.costFen <= budgetFen;
     const changed = db.prepare(`UPDATE c1_turns SET status=?,reply=? WHERE id=? AND status='running'`)
       .run(automatic ? "queued" : "completed", automatic ? "已在额度内安排生成…" : "这项生成有额外费用，请确认后继续。", job.id);
@@ -64,4 +67,12 @@ export function consumeAuthorization(db: DatabaseSync, job: Job): Authorization 
     RETURNING proposal,id`).get(Date.now(),job.id,job.owner,job.id);
   if (!record) return undefined;
   return { ...proposalSchema.parse(JSON.parse(String(record.proposal))), assetId:"g-" + record.id };
+}
+
+/** 作品移除时只保留尚在额度窗口内的费用，不留媒体、授权内容或任务引用。 */
+export function releaseQuotes(db: DatabaseSync, session: string): void {
+  const turns = "SELECT id FROM c1_turns WHERE session=?";
+  db.prepare(`INSERT INTO c1_past_cost(owner,cost,authorized) SELECT owner,cost,authorized
+    FROM c1_charges WHERE state='used' AND authorized>=? AND turn IN (${turns})`).run(Date.now() - 86_400_000, session);
+  db.prepare(`DELETE FROM c1_charges WHERE turn IN (${turns})`).run(session);
 }

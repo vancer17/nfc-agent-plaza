@@ -412,10 +412,15 @@
 .answer button { display: flex; margin-top: 7px; padding: 5px 8px; border: 1px solid #50545d; color: var(--dim); font-size: 12px; }
 .answer button svg { margin: 0; color: inherit; }
 .actions .branch { width: auto; padding-inline: 7px; background: #204041; color: #60ece1; font-size: 12px; border-radius: 5px; }
-.modal .history { width: 100%; justify-content: space-between; gap: 12px; padding: 12px 7px; }
+.modal .history { flex: 1; min-width: 0; justify-content: space-between; gap: 12px; padding: 12px 7px; }
 .history span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .history small { color: var(--dim); }
 .history[aria-current="page"] { color: var(--aqua); background: #204041; }
+.modal .trash { color: var(--dim); }
+.modal .issue, .frame .modal .trash:hover:not(:disabled) { color: #ffbda9; }
+.modal .deleteActions { justify-content: flex-end; margin-top: 16px; }
+.deleteActions button:last-child { background: #bc3540; padding: 7px 12px; color: white; }
+.frame .deleteActions button:last-child:hover:not(:disabled) { background: #d23c48; }
 @container editing (max-width: 1070px) {
   .versions button { padding: 7px 5px; gap: 6px; }
   .versions .cover { width: 26px; }

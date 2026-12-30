@@ -41,6 +41,7 @@ export function initializeStudio(db: DatabaseSync): void {
       proposal TEXT NOT NULL, cost INTEGER NOT NULL CHECK(cost>0),
       state TEXT NOT NULL CHECK(state IN ('waiting','declined','approved','used')), authorized INTEGER);
     CREATE INDEX IF NOT EXISTS c1_cost ON c1_charges(owner,authorized);
+    CREATE TABLE IF NOT EXISTS c1_past_cost (owner TEXT NOT NULL, cost INTEGER NOT NULL, authorized INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS c1_worker (singleton INTEGER PRIMARY KEY CHECK(singleton=1), heartbeat INTEGER NOT NULL);
   `);
 }

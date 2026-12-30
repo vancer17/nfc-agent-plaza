@@ -162,6 +162,8 @@ class StudioStore(ArtifactStore):
         self.shots: Data = {}
         self.snapshot: Data = {}
         self.pending_render: str | None = None
+        self.edit_attempt = 0
+        self.render_receipt: tuple[str, str] | None = None
         self.generated = layer_assets(job)
         self.approved_id = (job.get("approved") or {}).get("assetId")
         self.layer_info = {
@@ -222,6 +224,12 @@ class StudioStore(ArtifactStore):
     def plan_time(self) -> float:
         """比较工具产物更新时间，避免修改文案后又把上一次时间线导出。"""
         return max((meta.created_at for meta in self.plans()), default=0.0)
+
+    def upstream_time(self) -> float:
+        """文案或选镜变化后，时间线和成片都必须基于最新输入重新生成。"""
+        changes = (self.get_latest_meta(session_id=self.session_id, node_id=name)
+                   for name in ("generate_script", "group_clips"))
+        return max((meta.created_at for meta in changes if meta), default=0.0)
 
     def plans(self) -> list[ArtifactMeta]:
         """同一时刻只取两类时间线中各自最新的产物。"""

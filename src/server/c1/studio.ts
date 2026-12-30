@@ -1,4 +1,5 @@
 /** 经营内容工作台。浏览器只能提交已获授权的素材和指令，路径、账号及版本号由服务端确定。 */
+import { rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -10,7 +11,7 @@ import { withGenerationLibrary } from "@/server/a2/generation-store";
 import { resolveMerchantContext } from "@/server/merchant-context";
 import { RequestError } from "@/server/request";
 import { listStudioSources } from "./projects";
-import { decideQuote, pendingQuote } from "./charges";
+import { decideQuote, pendingQuote, releaseQuotes } from "./charges";
 import { generatedMedia, originTask, initializeStudio, readTurns, renderInfo, turnInput, workerReady, type CreateTurn,
   type SessionRow, type TurnRow } from "./storage";
 
@@ -189,7 +190,7 @@ export function studioState(request: Request, action?: StudioAction): StudioStat
     initializeStudio(db);
     return transaction(db, /** 在提交后读取本次操作的确定状态。 */ () => {
       const id = action ? update(db, scope, action, sources) : scope.session;
-      const rows = db.prepare("SELECT id,title,updated FROM c1_sessions WHERE owner=? AND shop=? ORDER BY updated DESC,rowid DESC LIMIT 100")
+      const rows = db.prepare("SELECT id,title,updated FROM c1_sessions WHERE owner=? AND shop=? ORDER BY updated DESC,rowid DESC")
         .all(scope.owner, scope.shop);
       const sessions = rows.map(/** 仅暴露选择会话需要的字段。 */ row => ({
         id: String(row.id), title: String(row.title), updatedAt: String(row.updated),
@@ -224,4 +225,30 @@ export function studioVideo(request: Request): { file: string; headers: Headers 
     if (params.get("download") === "1") headers.set("Content-Disposition", 'attachment; filename="studio-v' + version + '.mp4"');
     return { file: join(dataRoot(), "c1", String(row.id), "video.mp4"), headers };
   });
+}
+
+/** 删除用户明确选定的本店作品。只回收该作品的渲染目录，公共素材和其他会话保持不变。 */
+export async function deleteStudioSession(request: Request): Promise<void> {
+  const scope = scopeOf(request);
+  const jobs = withGenerationLibrary(/** 回收引用与任务记录在同一事务中，避免并发接单。 */ db => {
+    initializeStudio(db);
+    return transaction(db, /** 先核验当前门店、任务状态，再取出仅由服务端签发的目录编号。 */ () => {
+      const session = requireSession(db, scope);
+      const turns = readTurns(db, session.id);
+      if (pendingQuote(db, session.id) || turns.some(/** 未结束的任务仍占用原片。 */ row =>
+        row.status === "running" || row.status === "queued"))
+        throw new RequestError(409, "请先停止创作或处理待确认的报价，再删除作品。");
+      releaseQuotes(db, session.id);
+      db.prepare("DELETE FROM c1_materials WHERE session=?").run(session.id);
+      db.prepare("DELETE FROM c1_turns WHERE session=?").run(session.id);
+      db.prepare("DELETE FROM c1_sessions WHERE id=?").run(session.id);
+      return turns.map(/** 只清理服务端的本轮输出。 */ row => row.id);
+    });
+  });
+  for (const id of jobs) {
+    if (/^[a-f0-9-]{36}$/.test(id)) {
+      await rm(join(dataRoot(), "c1", id), { recursive:true, force:true, maxRetries:2 })
+        .catch(/** 引用已解除，记录孤立文件供运维回收。 */ () => console.error("[C1] 作品目录待清理", id));
+    }
+  }
 }
