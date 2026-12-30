@@ -32,7 +32,10 @@ it.each([
     await screen.findByText("暂无资料");
     expect(requests[0]).toContain("draftId=d");
     if (sessionId) expect(requests[0]).toContain("sessionId=s");
-    if (mode === "pick") fireEvent.click(screen.getByRole("button", { name: "当前门店" }));
+    if (mode === "pick") {
+      fireEvent.click(screen.getByRole("button", { name: "筛选资料空间来源" }));
+      fireEvent.click(screen.getByRole("button", { name: "当前门店" }));
+    }
     fireEvent.change(screen.getByLabelText("选择上传的资料文件"), { target: { files: [new File(["a"], "预约.csv")] } });
     await screen.findByText(mode === "pick" ? "已暂存 1 份资料" : "已保存 1 份资料");
     expect(forms).toHaveLength(1);
@@ -176,5 +179,31 @@ it("整理状态控制轮询，只有提示文案不启动任务，未提供开�
     } finally {
       vi.useRealTimers();
     }
+  },
+);
+
+it("切换资料视图和检索条件不影响已选版本，确认前不更改消息",
+  /** 使用独立检索响应模拟同名文件按版本选择及移除。 */
+  async (): Promise<void> => {
+    const choose = vi.fn(), close = vi.fn();
+    const prior = { id: "prior", title: "收款.csv", mime: "text/csv", version: 1, kind: "upload", scope: "shop" };
+    const recent = { ...prior, id: "recent", version: 2, scope: "session" };
+    vi.stubGlobal("fetch",
+      /** 输入检索词时仅返回会话所见的新版本。 */
+      async (input: string): Promise<Response> =>
+        Response.json({ items: input.includes("q=") ? [recent] : [prior, recent] }),
+    );
+    render(<FileSpace endpoint="/shop" request={{ mode: "pick", selected: [prior], onChoose: choose }} onClose={close}/>);
+    const first = await screen.findByRole("button", { name: /收款.csv.*当前门店/ });
+    expect(first).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "网格视图" }));
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "收款" } });
+    fireEvent.click(await screen.findByRole("button", { name: /收款.csv.*本次会话/ }));
+    expect(choose).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "" } });
+    fireEvent.click(await screen.findByRole("button", { name: /收款.csv.*当前门店/ }));
+    fireEvent.click(screen.getByRole("button", { name: "添加到消息" }));
+    expect(choose).toHaveBeenCalledWith([expect.objectContaining({ id: "recent", version: 2 })]);
+    expect(close).toHaveBeenCalledOnce();
   },
 );

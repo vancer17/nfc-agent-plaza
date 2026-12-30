@@ -38,7 +38,7 @@ afterAll(
 /** 从输入框的加号菜单打开资料空间。 */
 function chooseFiles(): void {
   fireEvent.click(screen.getByRole("button", { name: "添加资料" }));
-  fireEvent.click(screen.getByRole("button", { name: "从资料空间选择" }));
+  fireEvent.click(screen.getByRole("button", { name: "添加资料空间文件" }));
 }
 
 /** 运行时已展开，历史或完成后通过同一分析过程入口核对来源。 */

@@ -44,3 +44,16 @@
   .detailBody { padding-bottom:max(1rem,env(safe-area-inset-bottom)); }
   .detailHeading button { width:2.75rem; height:2.75rem; }
 }
+
+/* 从输入框选文件时保持会话原宽，确认或取消后回到同一份草稿。 */
+.detailPane[data-picker] { background:var(--surface,#fff); border:0; box-shadow:0 12px 54px #14223f24; }
+.detailPane[data-picker=desktop] { inset:0; margin:auto; width:min(43rem,92vw); height:min(38rem,88dvh); border-radius:1.25rem; }
+.detailPane[data-picker] .detailHeading { border:0; padding:1rem 1.25rem .3rem; }
+.detailPane[data-picker] .detailHeading h2 { font-size:1.12rem; }
+.detailPane[data-picker] .detailHeading button { border-radius:50%; color:var(--ink); }
+.detailPane[data-picker] .detailBody { overflow:hidden; padding:.5rem 1.25rem 1rem; }
+.detailPane[data-picker=compact] { inset:var(--b1-visible-top,0) 0 auto; width:100vw; height:var(--b1-visible-height,100dvh); border-radius:0; }
+.detailPane[data-picker=compact] .detailHeading { padding:max(.45rem,env(safe-area-inset-top)) .65rem .25rem; }
+.detailPane[data-picker=compact] .detailHeading button { order:-1; width:2.75rem; height:2.75rem; }
+.detailPane[data-picker=compact] .detailHeading h2 { text-align:center; margin-right:3.2rem; font-size:1.08rem; }
+.detailPane[data-picker=compact] .detailBody { padding:.25rem 1rem max(.7rem,env(safe-area-inset-bottom)); }

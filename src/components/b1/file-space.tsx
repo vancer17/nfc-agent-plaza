@@ -2,7 +2,7 @@
 "use client";
 
 import {useCallback,useEffect,useRef,useState,type ChangeEvent,type ReactElement} from "react";
-import {ArrowLeft,Check,ChevronRight,Download,FileChartColumn,FileSpreadsheet,FileText,FolderOpen,ImageIcon,NotebookPen,Paperclip,Search,Upload} from "lucide-react";
+import {ArrowLeft,Check,ChevronRight,Download,FileChartColumn,FileSpreadsheet,FileText,FolderOpen,ImageIcon,LayoutGrid,List,SlidersHorizontal,NotebookPen,Paperclip,Search,Upload} from "lucide-react";
 import { CaptureSetting } from "./operating-note";
 import type { NoteSource, OperatingNote as Note } from "@/domain/b1/operating-note";
 import {workspaceAttachmentLimit,type WorkspaceItem,type WorkspaceScope} from "@/domain/b1/workspace";
@@ -41,13 +41,18 @@ function ItemIcon({item,size}:{item:WorkspaceItem;size:number}){
   if(/\.(csv|xlsx)$/i.test(item.title))return <FileSpreadsheet size={size}/>;
   return item.kind==="result"?<FileChartColumn size={size}/>:<FileText size={size}/>;
 }
-function FileRow({item,onClick,checked}:{item:WorkspaceItem;onClick:()=>void;checked?:boolean}){
+/** 选择器显示文件版本，资料管理行则进入详情。 */
+function FileRow({item,onClick,checked}:{item:WorkspaceItem;onClick:()=>void;checked?:boolean}): ReactElement {
   return <button type="button" className={styles.row} onClick={onClick} aria-pressed={checked} data-picked={checked}>
     <span className={styles.icon} data-kind={item.kind}>
       {/* eslint-disable-next-line @next/next/no-img-element */}
       {item.mime.startsWith("image/")?<img src={item.url} alt="" loading="lazy"/>:<ItemIcon item={item} size={21}/>}
     </span>
-    <span className={styles.rowText}><strong>{item.title}</strong><small>{labels[item.kind]} · {item.scope==="shop"?"当前门店":"本次会话"} · {modified(item.updatedAt)}</small></span>
+    <span className={styles.rowText}><strong title={item.title}>{item.title}</strong>
+      <small>{labels[item.kind]} · {item.scope==="shop"?"当前门店":"本次会话"}{checked !== undefined && " · v" + item.version}
+        <span>{modified(item.updatedAt)}</span>
+      </small>
+    </span>
     {checked===undefined?<ChevronRight size={15}/>:<span className={styles.check} aria-hidden>{checked&&<Check size={13}/>}</span>}
   </button>;
 }
@@ -176,10 +181,13 @@ function NoteEditor({endpoint,request,noteId,onDone,onBack}:{endpoint:string;req
   </section>;
 }
 /** 当前门店的文件浏览、选入与笔记维护，按服务端回执更新状态。 */
-export function FileSpace({endpoint,request,onClose,attach}:{
-  endpoint:string;request:SpaceRequest;onClose:()=>void;attach?:Choice;
+export function FileSpace({endpoint,request,onClose,attach,compact=false}:{
+  endpoint:string;request:SpaceRequest;onClose:()=>void;attach?:Choice;compact?:boolean;
 }):ReactElement{
   const picking=request.mode==="pick",sources=request.mode==="sources";
+  const [filtering,setFiltering] = useState(false);
+  const [gridChoice,setGridChoice] = useState<boolean>();
+  const grid = gridChoice ?? compact;
   const [scope,setScope]=useState<Scope>("all"),[category,setCategory]=useState<Category|"all">("all");
   const [query,setQuery]=useState(""),[items,setItems]=useState<WorkspaceItem[]>([]);
   const [selected,setSelected]=useState<FileRef[]>(request.selected||[]),[detail,setDetail]=useState<WorkspaceItem|null>(null);
@@ -188,6 +196,7 @@ export function FileSpace({endpoint,request,onClose,attach}:{
   const [loading,setLoading]=useState(true),[revision,setRevision]=useState(0);
   const [retryAction,setRetryAction]=useState<(()=>void)|null>(null);
   const input = useRef<HTMLInputElement>(null);
+  const results = useRef<HTMLDivElement>(null);
   const activeUpload = useRef<AbortController | null>(null);
   useEffect(
     /** 离开该资料范围时停止未完成的传输和后续排队上传。 */
@@ -338,26 +347,45 @@ export function FileSpace({endpoint,request,onClose,attach}:{
   if (sources) return <div className={styles.space}>
     <FieldEvidenceList items={request.fieldEvidence ?? []}/>
   </div>;
-  const visible=items.filter(item=>category==="all"?item.kind!=="process"||!!query:item.kind===category);
-  const hiddenProcess=category==="all"&&!query?items.filter(item=>item.kind==="process"):[];
-  return <div className={styles.space}>
-    <div className={styles.scopes} aria-label="资料范围">{([["all","最近"],["session","本次会话"],["shop","当前门店"]] as const).map(
-      /** 各目录入口显示当前范围，保存中禁止改变上传目的地。 */
-      ([value,label]: readonly [Scope, string]): ReactElement =>
+  const visible = items.filter(
+    /** 默认折叠过程文件，检索或明确选中分类后直接展示。 */
+    (item: WorkspaceItem): boolean => category === "all" ? item.kind !== "process" || Boolean(query.trim()) : item.kind === category,
+  );
+  const hiddenProcess = category === "all" && !query.trim() ? items.filter(
+    /** 折叠项与主列表使用同一份已授权的结果。 */
+    (item: WorkspaceItem): boolean => item.kind === "process",
+  ) : [];
+  const scopes = <div className={styles.scopes} role="group" aria-label="资料范围">{([["all","最近"],["session","本次会话"],["shop","当前门店"]] as const).map(
+    /** 各目录入口显示当前范围，保存中禁止改变上传目的地。 */
+    ([value,label]: readonly [Scope, string]): ReactElement =>
       <button type="button" key={value} aria-pressed={scope===value} disabled={!!busy} onClick={
         /** 主动切换范围不沿用前一范围未确认的写入。 */
         (): void => {
           if (scope !== value) { setScope(value); setLoading(true); setError(""); setNotice(""); setRetryAction(null); }
         }
-      }>{label}</button>)}</div>
-    <label className={styles.search}><Search size={16}/><input type="search" aria-label="搜索资料空间" value={query} onChange={e=>setQuery(e.target.value)} placeholder="搜索资料空间"/></label>
-    <div className={styles.buttons}><button type="button" disabled={!!busy} className={styles.upload} onClick={
+      }>{label}</button>,
+  )}</div>;
+  const search = <label className={styles.search}><Search size={17}/>
+    <input type="search" aria-label="搜索资料空间" value={query} placeholder={picking && compact ? "资料空间内搜索" : "搜索资料空间"}
+      onChange={
+        /** 等待当前检索结果时隐藏上一关键词的可选项。 */
+        (event: ChangeEvent<HTMLInputElement>): void => {
+          if (results.current) results.current.scrollTop = 0;
+          setQuery(event.target.value);
+          setLoading(true);
+          if (!retryAction) setError("");
+        }
+      }/>
+  </label>;
+  const uploads = <div className={styles.buttons}>
+    <button type="button" disabled={!!busy} className={styles.upload} onClick={
       /** 显式选择本地文件，不更改当前入口的保留方式。 */
       (): void => input.current?.click()
-    }><Upload size={16}/>
-      {picking ? "上传并选中" : scope === "shop" ? "上传并保存到门店" : "上传并保留在会话"}</button>
-      {!picking&&<button type="button" className={styles.secondary} onClick={()=>setNoteEdit(null)}><NotebookPen size={15}/>新建笔记</button>}
-    </div>
+    }><Upload size={17}/>{picking ? "上传文件" : scope === "shop" ? "上传并保存到门店" : "上传并保留在会话"}</button>
+    {!picking && <button type="button" className={styles.secondary} onClick={
+      /** 只有资料管理入口可以新建笔记。 */
+      (): void => setNoteEdit(null)
+    }><NotebookPen size={15}/>新建笔记</button>}
     <input type="file" hidden multiple ref={input} accept={acceptedFiles} aria-label="选择上传的资料文件" onChange={
       /** 只有浏览模式显式选择保存到门店时才创建共享件。 */
       (event: ChangeEvent<HTMLInputElement>): void => {
@@ -369,17 +397,70 @@ export function FileSpace({endpoint,request,onClose,attach}:{
         void upload(files, !picking && scope === "shop" ? "shop" : "session");
       }
     }/>
-    <div className={styles.filters} aria-label="文件用途">{(["all","upload","note","result","process"] as const).map(k=>
-      <button key={k} type="button" aria-pressed={category===k} onClick={()=>{setCategory(k);setNotice("");}}>{k==="all"?"全部":labels[k]}</button>)}</div>
-    {category==="note" && request.sessionId && !picking &&
-      <CaptureSetting endpoint={endpoint} sessionId={request.sessionId} onSettled={refresh}/>}
+  </div>;
+  const filters = <div className={styles.filters} role="group" aria-label="文件用途">{(["all","upload","note","result","process"] as const).map(
+    /** 分类只筛选当前可访问的文件。 */
+    (key: Category | "all"): ReactElement =>
+      <button key={key} type="button" aria-pressed={category===key} onClick={
+        /** 切换分类不清空跨分类选中的文件。 */
+        (): void => { setCategory(key); setNotice(""); }
+      }>{key === "all" ? "全部" : picking && key === "upload" ? "已上传" : labels[key]}</button>,
+  )}</div>;
+  /** 列表与网格的勾选状态都绑定已选版本。 */
+  function row(item: WorkspaceItem): ReactElement {
+    return <FileRow key={item.id} item={item} checked={picking ? selected.some(
+      /** 同名文件可分别引用。 */
+      (file: FileRef): boolean => file.id === item.id,
+    ) : undefined} onClick={
+      /** 选择器只修改待确认的清单，浏览模式则查看详情。 */
+      (): void => picking ? toggle(item) : setDetail(item)
+    }/>;
+  }
+  const listing = <>
     {status}
-    {loading?<p className={styles.empty} role="status">正在读取资料…</p>:visible.length?
-      <div className={styles.list}>{visible.map(item=><FileRow key={item.id} item={item} checked={picking?selected.some(x=>x.id===item.id):undefined}
-        onClick={()=>picking?toggle(item):setDetail(item)}/>)}</div>:!error&&!hiddenProcess.length&&<div className={styles.empty}><FolderOpen size={30}/><strong>{query?"没有匹配的资料":"暂无"+(category==="all"?"资料":labels[category])}</strong></div>}
-    {!loading&&hiddenProcess.length>0&&<details className={styles.process}><summary>过程文件（{hiddenProcess.length}）</summary>{hiddenProcess.map(item=>
-      <FileRow key={item.id} item={item} checked={picking?selected.some(x=>x.id===item.id):undefined} onClick={()=>picking?toggle(item):setDetail(item)}/>)}</details>}
-    {picking&&<footer className={styles.footer}><span>已选 {selected.length}/{workspaceAttachmentLimit}</span><button type="button" disabled={!!busy} className={styles.primary}
-      onClick={()=>{request.onChoose?.(selected);onClose();}}><Check size={15}/>添加到消息</button></footer>}
+    {loading ? <p className={styles.empty} role="status">正在读取资料…</p> : visible.length ?
+      <div className={styles.list}>{visible.map(row)}</div> : !error && !hiddenProcess.length &&
+      <div className={styles.empty}><FolderOpen size={30}/><strong>{query ? "没有匹配的资料" : "暂无"+(category==="all"?"资料":labels[category])}</strong></div>}
+    {!loading && hiddenProcess.length > 0 && <details className={styles.process}>
+      <summary>过程文件（{hiddenProcess.length}）</summary><div className={styles.list}>{hiddenProcess.map(row)}</div>
+    </details>}
+  </>;
+  if (!picking) return <div className={styles.space}>
+    {scopes}{search}{uploads}{filters}
+    {category === "note" && request.sessionId && <CaptureSetting endpoint={endpoint} sessionId={request.sessionId} onSettled={refresh}/>}
+    {listing}
+  </div>;
+  const source = scope === "all" ? "最近" : scope === "session" ? "本次会话" : "当前门店";
+  return <div className={styles.picker} data-compact={compact} data-grid={grid}>
+    <div className={styles.toolbar}>
+      {search}
+      <button type="button" aria-label={grid ? "列表视图" : "网格视图"} onClick={
+        /** 保留筛选条件和跨页选择，只改变文件排列。 */
+        (): void => setGridChoice(!grid)
+      }>{grid ? <List size={19}/> : <LayoutGrid size={19}/>}</button>
+      <button type="button" aria-label="筛选资料空间来源" aria-expanded={filtering}
+        data-active={scope !== "all" || category !== "all"} onClick={
+          /** 用户主动展开会话、门店和用途筛选。 */
+          (): void => {
+            if (results.current) results.current.scrollTop = 0;
+            setFiltering(!filtering);
+          }
+        }><SlidersHorizontal size={19}/></button>
+    </div>
+    <div className={styles.results} ref={results}>
+      {filtering && <div className={styles.options}>{scopes}{filters}</div>}
+      <div className={styles.pickerHead}>
+        <h3>{query ? "搜索结果" : source}{category !== "all" && " · " + labels[category]}</h3>
+        {uploads}
+      </div>
+      {listing}
+    </div>
+    {(selected.length > 0 || Boolean(request.selected?.length)) && <footer className={styles.footer}>
+      <span>已选 {selected.length}/{workspaceAttachmentLimit}</span>
+      <button type="button" disabled={!!busy} className={styles.primary} onClick={
+        /** 关闭或取消时不改草稿，只有确认后才提交最新选择。 */
+        (): void => { request.onChoose?.(selected); onClose(); }
+      }><Check size={15}/>{selected.length ? "添加到消息" : "移除已选附件"}</button>
+    </footer>}
   </div>;
 }

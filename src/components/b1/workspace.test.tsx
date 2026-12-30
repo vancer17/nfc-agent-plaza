@@ -281,3 +281,30 @@ it("会话开关之外还须手填本轮长期授权原话，发送前可以移�
     expect(post).toHaveBeenCalledOnce();
   },
 );
+
+it.each([true, false])("从加号打开资料空间并取消，保留问题和已有资料范围，触屏为 %s",
+  /** 手机从文件页上传，桌面同时保留本机上传快捷操作。 */
+  async (compact: boolean): Promise<void> => {
+    const media = { matches: compact, addEventListener: vi.fn(), removeEventListener: vi.fn() };
+    vi.stubGlobal("matchMedia",
+      /** 模拟浏览器主指针和视口条件。 */
+      (): typeof media => media,
+    );
+    render(<B1Workspace {...props} chatEnabled/>);
+    const input = await screen.findByRole("textbox", { name: "想分析的经营问题" });
+    fireEvent.change(input, { target: { value: "昨天实收多少？" } });
+    fireEvent.click(screen.getByRole("button", { name: "添加资料" }));
+    expect(Boolean(screen.queryByRole("button", { name: "从设备上传文件" }))).toBe(!compact);
+    fireEvent.click(screen.getByRole("button", { name: compact ? "文件" : "添加资料空间文件" }));
+    const panel = within(await screen.findByRole("dialog", { name: compact ? "添加文件" : "从资料空间添加" }));
+    expect(panel.getByRole("button", { name: "上传文件" })).toBeEnabled();
+    expect(panel.getByRole("searchbox", { name: "搜索资料空间" })).toBeVisible();
+    expect(panel.getByRole("button", { name: compact ? "列表视图" : "网格视图" })).toBeVisible();
+    expect(panel.queryByRole("button", { name: "添加到消息" })).toBeNull();
+    fireEvent.click(panel.getByRole("button", { name: "关闭资料面板" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(input).toHaveValue("昨天实收多少？");
+    expect(screen.queryByRole("radio", { name: "仅用选中文件" })).toBeNull();
+    expect(requests).toHaveLength(0);
+  },
+);

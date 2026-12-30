@@ -114,6 +114,7 @@ test("广场导航和诊断历史独立开合，跨越桌面断点保留两组�
     await page.goto("/agents/operation-diagnosis?" + new URLSearchParams({ shop }));
     const navigation = page.getByRole("navigation", { name: "工作台导航" });
     const history = page.getByRole("navigation", { name: "本店会话" });
+    const workbook = page.getByRole("button", { name: "分析报表", exact: true });
     const menu = page.getByRole("button", { name: "打开工作台导航" });
     const toggle = page.getByRole("button", { name: "会话列表", exact: true });
     const drawer = page.getByRole("dialog", { name: "本店会话" });
@@ -124,9 +125,11 @@ test("广场导航和诊断历史独立开合，跨越桌面断点保留两组�
     }
     if (desktop) {
       await expect(history).toBeVisible();
+      await expect(workbook).toHaveCount(0);
       await verifyNavigation();
       await history.getByRole("button", { name: "收起会话列表" }).click();
       await expect(history).toBeHidden();
+      await expect(workbook).toHaveCount(0);
       await verifyNavigation();
       await toggle.click();
       await expect(history).toBeVisible();
@@ -137,6 +140,8 @@ test("广场导航和诊断历史独立开合，跨越桌面断点保留两组�
     await expect(toggle).toBeVisible();
     await toggle.click();
     await expect(drawer).toBeVisible();
+    await expect(drawer.getByRole("button", { name: "资料空间", exact: true })).toBeVisible();
+    await expect(workbook).toHaveCount(0);
     await expect(page.locator("dialog[open]")).toHaveCount(1);
     await page.keyboard.press("Escape");
     await expect(drawer).toBeHidden();

@@ -512,11 +512,13 @@ function DraftComposer({
         /** 在移动端允许从相册挑选，不主动调用摄像头。 */
         (): void => album.current?.click()
       }><ImagePlus/>从相册选择</button>
-      <button type="button" onClick={
+      {!space?.compact && <button type="button" onClick={
         /** 本机文件复用当前草稿的上传队列。 */
         (): void => localFiles.current?.click()
-      }><Upload/>从设备上传文件</button>
-      {space && <button type="button" onClick={pickFiles}><FolderOpen/>从资料空间选择</button>}
+      }><Upload/>从设备上传文件</button>}
+      {space && <button type="button" onClick={pickFiles} aria-haspopup="dialog">
+        {space.compact ? <><Paperclip/>文件</> : <><FolderOpen/>添加资料空间文件</>}
+      </button>}
       {maySupplement && <button type="button" aria-haspopup="dialog" onClick={
         /** 仅在单店、门店资料范围内开放补录。 */
         (): void => setEditor("supplement")
