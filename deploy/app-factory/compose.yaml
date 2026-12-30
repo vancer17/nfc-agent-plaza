@@ -1,0 +1,38 @@
+# AI 应用工厂独立存储，仅供同主机广场服务访问。与主编排分开启停和备份。
+name: plaza-factory
+networks:
+  default:
+    # WSL 镜像网络可能与 Docker 默认 /16 网段冲突，给单实例使用独立小网段。
+    ipam:
+      config:
+        - subnet: 172.30.243.0/28
+services:
+  baserow:
+    # 固定带原生 MCP 的 3.0.2 镜像，升级前先复测接口和字段约束。
+    image: baserow/baserow:3.0.2@sha256:0e69c80d50a508ad39b12837523b02ed86c95fd707ab757c9defcadf04411977
+    restart: unless-stopped
+    environment:
+      # 全部访问都在本机，禁止将编辑器、数据源或发布域名反代给用户。
+      BASEROW_PUBLIC_URL: http://127.0.0.1:18965
+      BASEROW_CADDY_ADDRESSES: ":80"
+      # 仅服务工单，关闭启动时同步模板，合并后台任务进程，限制并发。
+      BASEROW_TRIGGER_SYNC_TEMPLATES_AFTER_MIGRATION: "false"
+      BASEROW_AMOUNT_OF_GUNICORN_WORKERS: "2"
+      BASEROW_AMOUNT_OF_WORKERS: "1"
+      BASEROW_RUN_MINIMAL: "true"
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:18965:80"
+    volumes:
+      - data:/baserow/data
+    # 首次启动会迁移内置 PostgreSQL，保留官方镜像的健康探针并给予迁移时间。
+    healthcheck:
+      start_period: 10m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+volumes:
+  # 此卷持久化 Baserow 表、工作区和访问凭据，不能随更新删除。
+  data:
