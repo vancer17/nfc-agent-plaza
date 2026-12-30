@@ -12,6 +12,8 @@ export interface ToolReply {
   success: boolean;
   text: string;
   resourceHint?: string;
+  /** 仅通用计算沙箱可返回重新编码的本地图像，不接受外部 URL。 */
+  images?: readonly string[];
 }
 
 /** 本次运行的图文、临时工具清单及已绑定业务租约的回调。 */
@@ -285,7 +287,15 @@ export async function runTurn(
         if (!receipt || signal.aborted) continue;
         const bytes = Buffer.byteLength(receipt.text);
         if (bytes > executionLimits.receiptBytes) throw new Error("经营工具回执超过本轮上限");
-        const contentItems = [{ type: "inputText", text: receipt.text }];
+        const contentItems: ({ type: "inputText"; text: string } | { type: "inputImage"; imageUrl: string })[] = [
+          { type: "inputText", text: receipt.text },
+        ];
+        for (const imageUrl of receipt.images ?? []) {
+          if (call.tool !== "analyze_files" || !receipt.success || !imageUrl.startsWith("data:image/jpeg;base64,")) {
+            throw new ProviderError("context_changed");
+          }
+          contentItems.push({ type: "inputImage", imageUrl });
+        }
         if (receipt.resourceHint && bytes + Buffer.byteLength(receipt.resourceHint) <= executionLimits.receiptBytes) {
           contentItems.push({ type: "inputText", text: receipt.resourceHint });
         }

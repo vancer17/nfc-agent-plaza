@@ -264,6 +264,31 @@ function packet(turn: AppServerTurn, images: string[], history: object[] = []): 
   };
 }
 
+it("派生页面必须来自已开放的通用计算，按真实图块计量并拒绝远程图片",
+  /** 将已授权的工具结果和伪装回执送到同一代理边界，测试跨轮及同轮出站。 */
+  (): void => {
+    const turn = turnOptions(new AbortController(), []);
+    turn.native = { root: tmpdir(), key: crypto.randomUUID() };
+    turn.tools[0].name = "analyze_files";
+    const url = "data:image/jpeg;base64,/9j/2Q==";
+    const call = { type: "function_call", call_id: "view1", name: "analyze_files", arguments: "{}" };
+    const block = { type: "input_image", image_url: url, detail: "high" };
+    const result = { type: "function_call_output", call_id: "view1", output: [block] };
+    const body = providerBody(packet(turn, [], [call, result]), turn);
+    expect(body.views).toEqual([{ callId: "view1", bytes: url.length }]);
+    expect(body.imageBytes).toBe(url.length);
+    for (const history of [
+      [result], [{ ...call, name: "get_records" }, result],
+      [call, { ...result, output: [{ ...block, image_url: "https://example.org/example.jpg" }] }],
+    ]) {
+      expect(
+        /** 未经计算沙箱确认的图块在出站前被拒绝。 */
+        (): unknown => providerBody(packet(turn, [], history), turn),
+      ).toThrow(ImageInputError);
+    }
+  },
+);
+
 it.each(["ask_clarification", "request_user_input"])("交互工具 %s 仅允许原生拒绝回执参与续答",
   /** 已禁用的工具不会执行。验证原生回执能正常续答，无法夹带用户答复、错配编号或重放。 */
   (name: string): void => {

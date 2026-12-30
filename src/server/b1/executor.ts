@@ -202,11 +202,16 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
       if (!description) throw new Error("经营工具缺少说明");
       tools.push({ name, description, inputSchema });
     }
-    const canAnalyze = tools.some(
-      /** 只有具备单店原件读取能力的会话才展示离线计算工具。 */
+    const canRead = tools.some(
+      /** 沿用业务目录授予的原件读取权限。 */
       (tool: { name: string }): boolean => tool.name === "open_workspace_file",
     );
-    if (canAnalyze) tools.push(analysisTool);
+    // 跨店范围可以复算已授权的分店指标，不能因此读取文件或提交成果。
+    const computeOnly = z.strictObject({ code: z.string().min(1) });
+    tools.push(canRead ? analysisTool : {
+      name: analysisTool.name, description: "离线运行 Python 3，分店核对已取得的经营数据。用 print 打印汇总，不读取原件、不导出文件。",
+      inputSchema: z.toJSONSchema(computeOnly, { target: "draft-7" }),
+    });
     const text = await runAppServer({
       binary: config.binary, model: config.model, baseUrl: config.baseUrl, apiKey: config.apiKey,
       native: job.native && { ...job.native, root: config.threadDir },
@@ -237,8 +242,10 @@ export async function executeJob(config: WorkerConfig, job: Job, shutdown: Abort
       call: async (callId: string, name: string, args: unknown): Promise<ToolReply> => {
         const input = z.record(z.string(), z.unknown()).safeParse(args);
         if (!input.success) return { success: false, text: "请使用对象形式的工具参数。" };
-        if (canAnalyze && name === analysisTool.name) {
-          return { ...await analyzeFiles(config, job.access, callId, input.data, signal), resourceHint: control.resourceHint };
+        if (name === analysisTool.name) {
+          if (!canRead && !computeOnly.safeParse(input.data).success) return { success: false, text: "跨店计算只接受程序正文。" };
+          const program = canRead ? input.data : { code: input.data.code, fileIds: [] };
+          return { ...await analyzeFiles(config, job.access, callId, program, signal), resourceHint: control.resourceHint };
         }
         let receipt: z.infer<typeof CallToolResultSchema>;
         try {
