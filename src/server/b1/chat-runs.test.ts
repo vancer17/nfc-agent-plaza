@@ -2051,6 +2051,53 @@ it("升级前在途任务可先续租再读取原件，无须先打开资料空�
   },
 );
 
+it.each(["正常续问", "资料换版", "停止排队", "派发后失租"])("连续排队超时后%s，按原生状态与现有授权决定是否续聊",
+  /** 连续两次未领取的失败保留已提交目录。超时请求仍可回看，不能擅自重放给模型。 */
+  async (scenario: string): Promise<void> => {
+    const root = join(dir, "b1-threads");
+    const note = { noteId: randomUUID(), title: "销售记录", revision: 1, markdown: "零售收入 100 元" };
+    const file = seedNote(note);
+    const { sessionId } = await accept({ message: "核对销售记录" });
+    const first = await claim();
+    if (!first.native) throw new Error("未签发原生状态键");
+    mkdirSync(join(root, first.native.key), { recursive: true });
+    await report(first, 1, started);
+    expect(await tool(first.access, "open_workspace_file", { id: file.id })).toContain("零售收入");
+    await report(first, 2, done);
+
+    for (const message of ["增加毛利率", "改为税后口径"]) {
+      const pending = await accept({ sessionId, message });
+      withShopDb(
+        /** 只令待领取的请求到期，保留调度、收尾和清理过程。 */
+        (db: DatabaseSync): void => { db.prepare("UPDATE b1_runs SET deadline_ms=1 WHERE id=?").run(pending.runId); },
+      );
+      expect(claimJob()).toBeNull();
+      expect(historyDetail(owner, shop, sessionId).turns.at(-1)).toMatchObject({ question: message, errorCode: "queue_timeout" });
+      expect((await accept({ sessionId, message }, pending.requestId)).status).toBe("failed");
+      await cleanupSnapshots();
+      expect(readdirSync(root)).toEqual([first.native.key]);
+    }
+
+    if (scenario === "资料换版") seedNote({ ...note, revision: 2, markdown: "零售收入 110 元" });
+    if (scenario === "停止排队") {
+      const pending = await accept({ sessionId, message: "停止本次修改" });
+      expect((await DELETE(req("/", "DELETE"), params(pending.runId))).status).toBe(200);
+    }
+    if (scenario === "派发后失租") {
+      await accept({ sessionId, message: "再做一次" });
+      const lost = await claim();
+      await report(lost, 1, started);
+      lose(lost);
+      expect(claimJob()).toBeNull();
+    }
+    await accept({ sessionId, message: "继续" });
+    const next = await claim();
+    expect(next.prompt).not.toMatch(/毛利率|税后口径/);
+    if (scenario === "正常续问") expect(next.native?.resume).toEqual({ threadId: started.thread, key: first.native.key });
+    else expect(next.native?.resume).toBeUndefined();
+  },
+);
+
 it("同店的新会话没有原会话记忆，孤立、已替换和已删除的状态目录由轮询回收",
   /** 不读取任何 Codex 内部文件。用真实会话授权和目录键验证切换、停止复用和物理清理的顺序。 */
   async (): Promise<void> => {

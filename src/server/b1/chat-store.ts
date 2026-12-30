@@ -278,8 +278,10 @@ export function finish(db: DatabaseSync, run: Run, outcome: Outcome): void {
   db.prepare("UPDATE b1_sessions SET status=?,updated_at=?,pending=NULL WHERE id=?").run(
     outcome.status === "done" ? "done" : "interrupted", now.toISOString(), run.session,
   );
-  // 无法从正文剥离一次性材料或地图明细。失败、中断和不可续轮次同样替换上一轮，避免跳回更早的回答。
-  db.prepare("DELETE FROM b1_session_context WHERE session=?").run(run.session);
+  // 从未领取的排队超时没有接触原生线程，保留上一份成功状态和目录。停止、撤权及执行失败仍切断延续。
+  const unclaimedTimeout = outcome.status === "failed" && outcome.code === "queue_timeout" &&
+    run.status === "accepted" && run.attempt === 0 && run.thread === null && run.native_turn === null;
+  if (!unclaimedTimeout) db.prepare("DELETE FROM b1_session_context WHERE session=?").run(run.session);
   if (outcome.status === "done") {
     requestTitle(db, run.session, run.id, now.getTime());
     db.prepare(`INSERT INTO b1_session_context(session,run,files)
