@@ -48,6 +48,84 @@ def sample_tracks() -> tuple[Data, list[Data]]:
 class SpeechTests(unittest.TestCase):
     """字幕改字、真实删段、无声素材和授权边界。"""
 
+    def test_local_cuts(self) -> None:
+        """局部删段以成片为准，可跨变速镜头并截断字幕。无字幕时不要求先转写。"""
+        with workspace():
+            from revisions import ReviseInput, edit_parts
+
+            tracks, _ = sample_tracks()
+            original = copy.deepcopy(tracks)
+            # 输入故意不按时间排序。后一次删段触及两镜头，保留区间需分别按不同倍速回算。
+            edit_parts(tracks, ReviseInput.model_validate({
+                "deleteRanges": [{"startMs": 1300, "endMs": 2000}, {"startMs": 200, "endMs": 700}],
+                "updateSubtitles": [{"id": "text-5", "text": "修订"}],
+            }), {}, {})
+            self.assertEqual([v["playback_rate"] for v in tracks["video"]], [2, 2, .5, 2])
+            self.assertEqual([(v["source_window"]["start"], v["source_window"]["end"]) for v in tracks["video"]],
+                             [(1000, 1400), (2400, 3600), (950, 1700), (1000, 4000)])
+            self.assertEqual(tracks["video"][-1]["timeline_window"]["end"], 3800)
+            self.assertEqual([v["source_window"] for v in tracks["voiceover"]], [
+                {"start": 400, "end": 500}, {"start": 1000, "end": 1600}, {"start": 2300, "end": 3300},
+            ])
+            self.assertEqual(tracks["subtitles"][0]["timeline_window"], {"start": 0, "end": 200})
+            self.assertEqual(tracks["subtitles"][1]["timeline_window"], {"start": 200, "end": 800})
+            self.assertEqual(tracks["subtitles"][3], {"text": "修订", "timeline_window": {"start": 900, "end": 2900}})
+            self.assertEqual(tracks["decorations"][0]["timeline_window"], {"start": 200, "end": 3400})
+            self.assertEqual(tracks["sound"], original["sound"])
+            self.assertEqual([(fx["kind"], fx["targetId"]) for fx in tracks["effects"]], [
+                ("zoom_in", "shot-1"), ("zoom_in", "shot-2"), ("dissolve", "shot-3"),
+                ("fade_out", "shot-4"), ("text_rise", "text-4"),
+            ])
+
+            # 无字幕、同一素材整段重复，两段之间只删指定的中间镜头。
+            original.update(subtitles=[], effects=[{"kind": "dissolve", "targetId": "shot-2", "durationMs": 300}])
+            edit_parts(original, ReviseInput.model_validate({
+                "deleteRanges": [{"startMs": 1500, "endMs": 3500}],
+            }), {}, {})
+            self.assertEqual([v["source"] for v in original["video"]], ["m1.mp4", "m1.mp4"])
+            self.assertEqual(original["video"][-1]["timeline_window"]["end"], 3000)
+            self.assertEqual(original["subtitles"], [])
+            self.assertEqual(original["effects"], [])
+
+    def test_local_targets(self) -> None:
+        """重复文字与重复镜头按当前编号定位，拒绝歧义、重叠、无授权、越界或隐式变速。"""
+        with workspace():
+            from revisions import ReviseInput, edit_parts
+
+            tracks, _ = sample_tracks()
+            before = copy.deepcopy(tracks)
+            files = {"m2.mp4": {"media_type": "video", "metadata": {"duration": 5000, "width": 180, "height": 320}}}
+            edit_parts(tracks, ReviseInput.model_validate({
+                "replaceShots": [{"id": "shot-3", "source": "m2.mp4", "startMs": 500}],
+                "updateSubtitles": [{"id": "text-2", "text": "只改第二句"}],
+            }), {}, files)
+            self.assertEqual(tracks["video"][:2], before["video"][:2])
+            self.assertEqual(tracks["video"][2]["timeline_window"], before["video"][2]["timeline_window"])
+            self.assertEqual(tracks["video"][2]["source_window"], {"start": 500, "end": 2000, "duration": 1500})
+            self.assertEqual(tracks["video"][2]["playback_rate"], 1)
+            before["subtitles"][1]["text"] = "只改第二句"
+            for key in ("voiceover", "decorations", "subtitles", "effects", "sound"):
+                self.assertEqual(tracks[key], before[key])
+            change = {"id": "text-2", "text": "简短一点"}
+            shot = {"id": "shot-1", "source": "m2.mp4"}
+            cut = {"startMs": 100, "endMs": 300}
+            for action in (
+                {"deleteRanges": [cut, {"startMs": 200, "endMs": 320}]},
+                {"deleteRanges": [{"startMs": 1000, "endMs": 5001}]},
+                {"deleteRanges": [{"startMs": 2000, "endMs": 1000}]},
+                {"deleteRanges": [{"startMs": 0, "endMs": 5000}]},
+                {"deleteRanges": [cut], "video": [{"source": "m2.mp4"}]},
+                {"deleteRanges": [cut], "updateSubtitles": [change]},
+                {"replaceShots": [shot, shot]},
+                {"replaceShots": [{**shot, "source": "m9.mp4"}]},
+                {"replaceShots": [{**shot, "startMs": 4700}]},
+                {"replaceShots": [{**shot, "endMs": 1000}]},
+                {"updateSubtitles": [change, change]},
+                {"updateSubtitles": [{**change, "id": "text-7"}]},
+            ):
+                with self.subTest(action=action), self.assertRaises(ValueError):
+                    edit_parts(copy.deepcopy(before), ReviseInput.model_validate(action), {}, files)
+
     def test_cut_ranges(self) -> None:
         """精确映射镜头与语音源偏移。效果以原位置绑定，不能按重复文本或文件名猜测。"""
         with workspace():

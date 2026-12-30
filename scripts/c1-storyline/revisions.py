@@ -12,7 +12,7 @@ from open_storyline.nodes.core_nodes.base_node import BaseNode, NodeMeta
 from open_storyline.nodes.node_state import NodeState
 from open_storyline.storage.agent_memory import ArtifactMeta, ArtifactStore
 from open_storyline.utils.register import NODE_REGISTRY
-from effects import Effect, edit_effects
+from effects import Effect, edit_effects, retarget
 from layers import Decoration, Voice, edit_layers, layer_assets
 from sound import Sound, edit_sound
 
@@ -38,11 +38,46 @@ class Caption(BaseModel):
     endMs: int = Field(gt=0)
 
 
+class CutRange(BaseModel):
+    """按编辑前成片的时间删段。同一次调用的各区间同时生效。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    startMs: int = Field(ge=0, description="成片中开始删除的毫秒数，包含此刻")
+    endMs: int = Field(gt=0, le=600000, description="成片中停止删除的毫秒数，此刻起保留")
+
+
+class ChangeCaption(BaseModel):
+    """仅替换指定字幕的显示文字，保留位置和动画。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    id: str = Field(pattern=r"^text-[1-9][0-9]{0,2}$", description="当前独立字幕编号，从 text-1 开始")
+    text: str = Field(min_length=1, max_length=500, description="新的完整一句字幕")
+
+
+class ReplaceShot(BaseModel):
+    """保留目标镜头的时间位置和时长，替换来源。新视频按原速播放，图片显示至镜头结束。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    id: str = Field(pattern=r"^shot-[1-9][0-9]{0,2}$", description="当前成片中的镜头编号，从 shot-1 开始")
+    source: str = Field(min_length=1, description="授权素材别名或历史镜头编号，例如 m2.mp4 或 v1-2")
+    startMs: int | None = Field(default=None, ge=0, description="原片取样起点，默认从素材或历史镜头开头取")
+    endMs: int | None = Field(default=None, gt=0, description="默认按目标长度截取。显式区间须等长")
+
+
 class ReviseInput(BaseModel):
     """任何一条轨道均可省略，避免模型在只修改文字时重写底片。"""
 
+    deleteRanges: list[CutRange] | None = Field(default=None, min_length=1, max_length=500, description=(
+        "只列要删的成片区间。使用操作前的成片毫秒，不得重叠或删除全片。其余内容自动保留并同步前移"
+    ))
+    updateSubtitles: list[ChangeCaption] | None = Field(default=None, min_length=1, max_length=500, description=(
+        "仅列需要改字的字幕，使用本次修改前的 text-N。不改变其他字幕及原声"
+    ))
+    replaceShots: list[ReplaceShot] | None = Field(default=None, min_length=1, max_length=500, description=(
+        "等时替换指定 shot-N，使用操作前的镜头编号。保留其他镜头和图层"
+    ))
     video: list[Shot] | None = Field(default=None, min_length=1, max_length=500, description=(
-        "完整新视频轨，会替换整轨。局部裁剪也必须列出要保留的前后部分，原样保留的镜头传历史编号即可"
+        "新建或整轨重排时传完整列表。局部删段用 deleteRanges，等时换镜头用 replaceShots"
     ))
     subtitles: list[Caption] | None = Field(default=None, max_length=500, description=(
         "只有修改字幕文案或显示时间时才传。[] 清空，仅文字动效请省略此字段"
@@ -95,6 +130,136 @@ def revision_shots(items: list[Shot], old: Data, files: Data) -> list[Data]:
     return clips
 
 
+def split_track(items: list[Data], keep: list[tuple[int, int]], video: bool) -> tuple[list[Data], dict[int, list[int]]]:
+    """按剩余成片区间求交，通过各段自身的速度反算原片时间。同一素材多次出现时各自映射。"""
+    result: list[Data] = []
+    targets: dict[int, list[int]] = {}
+    for index, item in enumerate(items, 1):
+        window, source = item["timeline_window"], item["source_window"]
+        rate = item.get("playback_rate") or (source["end"] - source["start"]) / (window["end"] - window["start"])
+        cursor = 0
+        for left, right in keep:
+            start, end = max(left, window["start"]), min(right, window["end"])
+            if start < end:
+                a = source["start"] + round((start - window["start"]) * rate)
+                b = (source["end"] if end == window["end"] else
+                     min(source["end"], source["start"] + round((end - window["start"]) * rate)))
+                if b <= a:
+                    raise ValueError("剩余片段短于原片可定位范围")
+                part = {**item, "timeline_window": {"start": cursor + start - left, "end": cursor + end - left},
+                        "source_window": {"start": a, "end": b}}
+                if video:
+                    part["clip_id"] = f"clip_{len(result) + 1:04}"
+                    part["playback_rate"] = rate
+                    part["timeline_window"]["duration"] = end - start
+                    part["source_window"]["duration"] = b - a
+                    targets.setdefault(index, []).append(len(result) + 1)
+                result.append(part)
+            cursor += right - left
+    return result, targets
+
+
+def delete_ranges(tracks: Data, deleted: list[tuple[int, int]]) -> None:
+    """在本次编辑副本上一次性裁剪多段。所有位置都取自原成片，不受其他删段引起的时移影响。"""
+    length = tracks["video"][-1]["timeline_window"]["end"]
+    keep: list[tuple[int, int]] = []
+    cursor = 0
+    for start, end in sorted(deleted):
+        if not 0 <= start < end <= length:
+            raise ValueError(f"删段必须位于成片 0–{length} ms 内，且终点晚于起点")
+        if start < cursor:
+            raise ValueError("删除区间存在重叠")
+        if cursor < start:
+            keep.append((cursor, start))
+        cursor = end
+    if cursor < length:
+        keep.append((cursor, length))
+    if not keep:
+        raise ValueError("不能剪掉整部作品")
+
+    def shift(position: int) -> int:
+        """把原时刻投影到剪辑后的成片，落入删段的边界贴到切点。"""
+        return sum(max(0, min(position, right) - left) for left, right in keep)
+
+    tracks["video"], shots = split_track(tracks["video"], keep, True)
+    if not 1 <= len(tracks["video"]) <= 500:
+        raise ValueError("剪辑后镜头数量超出范围")
+    tracks["voiceover"], _ = split_track(tracks.get("voiceover", []), keep, False)
+    texts: dict[int, list[int]] = {}
+    # 跨越切点的静态层仅缩短时长。完全落入删段的字幕、贴纸和动效一并移除。
+    for key in ("subtitles", "decorations"):
+        kept: list[Data] = []
+        for ordinal, layer in enumerate(tracks.get(key, []), 1):
+            window = layer["timeline_window"]
+            start, end = shift(window["start"]), shift(window["end"])
+            if end > start:
+                kept.append({**layer, "timeline_window": {"start": start, "end": end}})
+                if key == "subtitles":
+                    texts[ordinal] = [len(kept)]
+        tracks[key] = kept
+    tracks["effects"] = retarget(tracks.get("effects", []), shots, texts, tracks)
+
+
+def replace_shot(old: Data, change: ReplaceShot, history: Data, files: Data) -> Data:
+    """按原位置等时取样。沿用完整历史镜头时保留原速率，绝不自动变速来填补时长。"""
+    duration = old["timeline_window"]["duration"]
+    prior = history.get(change.source, {})
+    media = files.get(prior.get("source", change.source))
+    if media is None:
+        raise ValueError("替换来源必须是已授权的素材或历史镜头")
+    if media["media_type"] == "image":
+        if change.startMs is not None or change.endMs is not None:
+            raise ValueError("图片替换不需要取样范围")
+        spec = Shot(source=change.source, durationMs=duration)
+    elif prior and change.startMs is None and change.endMs is None and prior["timeline_window"]["duration"] == duration:
+        spec = Shot(source=change.source)
+    else:
+        window = prior.get("source_window", {})
+        start = change.startMs if change.startMs is not None else window.get("start", 0)
+        end = change.endMs if change.endMs is not None else start + duration
+        if end - start != duration:
+            raise ValueError(f"等时替换需要 {duration} ms 的原片，变速请用完整视频轨")
+        if prior and (start < window["start"] or end > window["end"]):
+            raise ValueError("取样超出所选历史镜头的范围")
+        spec = Shot(source=change.source, startMs=start, endMs=end)
+    shot = revision_shots([spec], history, files)[0]
+    return {**shot, "clip_id": old["clip_id"], "timeline_window": old["timeline_window"]}
+
+
+def edit_parts(tracks: Data, patch: ReviseInput, history: Data, files: Data) -> None:
+    """通过本次提交前的序号定位，重复使用同一原片或相同文字也只影响指定位置。"""
+    if not tracks["video"]:
+        raise ValueError("请先选择一份可编辑的时间线")
+    if any(value is not None for value in (
+        patch.video, patch.subtitles, patch.effects, patch.voiceover, patch.decorations
+    )):
+        raise ValueError("请分开提交局部修改和整轨重排")
+    deleted = [(item.startMs, item.endMs) for item in patch.deleteRanges or []]
+    seen: set[str] = set()
+
+    def locate(items: list[Data], target: str) -> int:
+        """拒绝过期、重复或同时被删段触及的目标，避免应用顺序影响结果。"""
+        index = int(target.split("-")[1]) - 1
+        if target in seen or index >= len(items):
+            raise ValueError(f"{target} 不存在或重复指定")
+        seen.add(target)
+        window = items[index]["timeline_window"]
+        if any(start < window["end"] and window["start"] < end for start, end in deleted):
+            raise ValueError(f"{target} 与删段重叠，请分开提交修改")
+        return index
+
+    for caption in patch.updateSubtitles or []:
+        position = locate(tracks["subtitles"], caption.id)
+        if not caption.text.strip():
+            raise ValueError("字幕不可为空")
+        tracks["subtitles"][position]["text"] = caption.text
+    for replacement in patch.replaceShots or []:
+        position = locate(tracks["video"], replacement.id)
+        tracks["video"][position] = replace_shot(tracks["video"][position], replacement, history, files)
+    if deleted:
+        delete_ranges(tracks, deleted)
+
+
 @NODE_REGISTRY.register()
 class RevisionNode(BaseNode):
     """作为原生 plan_timeline 的另一种输入，面向明确修改和跨版本引用。"""
@@ -102,7 +267,8 @@ class RevisionNode(BaseNode):
     meta = NodeMeta(
         name="revise_timeline", node_id="revise_timeline", node_kind="plan_timeline", priority=1,
         description=(
-            "精确修改或新建时间线。改字、加减特效、指定片段时长、替换或复用旧镜头时优先用此工具，"
+            "精确修改或新建时间线。局部删段、改字、等时换镜头用 deleteRanges、updateSubtitles、replaceShots。"
+            "可同时提交不相交的局部修改，不可与整轨操作混用。其余片段、图层及原速自动保留。"
             "不变的轨道必须省略，只改特效只传 effects，不要重写 video、subtitles。"
             "转场指向进入的镜头，例如第一、二镜头间叠化用 kind=dissolve、targetId=shot-2。"
             "无需重新生成文案或分组。先 load_media，本工具成功后必须调用 render_video 导出。"
@@ -120,8 +286,11 @@ class RevisionNode(BaseNode):
         """编辑原生轨道副本，旧稿与未涉及轨道保持独立。"""
         patch = ReviseInput.model_validate(inputs)
         tracks = copy.deepcopy(inputs.get("basis")) or {"video": [], "subtitles": [], "voiceover": [], "bgm": []}
-        if patch.video is not None:
-            files = {Path(item["path"]).name: item for item in inputs["load_media"]["media"]}
+        local = bool(patch.deleteRanges or patch.updateSubtitles or patch.replaceShots)
+        files = {Path(item["path"]).name: item for item in inputs["load_media"]["media"]}
+        if local:
+            edit_parts(tracks, patch, inputs["historyShots"], files)
+        elif patch.video is not None:
             tracks["video"] = revision_shots(patch.video, inputs["historyShots"], files)
         if not tracks["video"]:
             raise ValueError("请先安排镜头")
@@ -135,7 +304,11 @@ class RevisionNode(BaseNode):
             window = item["timeline_window"]
             if not 0 <= window["start"] < window["end"] <= length:
                 raise ValueError(f"字幕需在成片范围内，当前总时长为 {length} ms")
-        tracks["effects"] = edit_effects(patch.effects, inputs.get("basis") or {}, tracks)
+        if local:
+            # 局部编辑已按旧序号精确重定位，禁止按文字或原片相似度再次匹配。
+            tracks.setdefault("effects", [])
+        else:
+            tracks["effects"] = edit_effects(patch.effects, inputs.get("basis") or {}, tracks)
         if patch.sound is not None:
             edit_sound(tracks, patch.sound, inputs["layerInfo"])
         edit_layers(tracks, patch.voiceover, patch.decorations, inputs["layerInfo"], length)
@@ -201,6 +374,10 @@ class StudioStore(ArtifactStore):
                             item["source_window"]["end"], item["timeline_window"]["duration"]])
         texts = [[item["text"], item["timeline_window"]["start"], item["timeline_window"]["end"]]
                  for item in tracks["subtitles"]]
+        self.context["索引说明"] = (
+            "镜头各列为历史编号、素材别名、原片起止毫秒、成片时长毫秒。字幕各列为文字、成片起止毫秒。"
+            "当前稿镜头按顺序为 shot-1、shot-2 等，字幕按顺序为 text-1、text-2 等。"
+        )
         self.context[f"第{version}版"] = {
             "声音设置": tracks.get("sound"),
             "镜头": outline, "字幕": texts, "特效": tracks.get("effects", []),

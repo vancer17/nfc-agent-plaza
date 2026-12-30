@@ -8,9 +8,8 @@ import subprocess
 import sys
 from typing import Any, TYPE_CHECKING
 
-from effects import Effect, edit_effects
 from layers import layer_assets
-from revisions import read_snapshot
+from revisions import delete_ranges, read_snapshot
 
 if TYPE_CHECKING:
     from open_storyline.config import Settings
@@ -79,52 +78,6 @@ def transcribe(path: Path, model_dir: Path, duration: int) -> list[Data]:
     return lines
 
 
-def split_track(items: list[Data], keep: list[tuple[int, int]], video: bool) -> tuple[list[Data], dict[int, list[int]]]:
-    """按剩余成片区间求交，通过各段自身的速度反算原片时间。同一素材多次出现时各自映射。"""
-    result: list[Data] = []
-    targets: dict[int, list[int]] = {}
-    for index, item in enumerate(items, 1):
-        window, source = item["timeline_window"], item["source_window"]
-        rate = item.get("playback_rate") or (source["end"] - source["start"]) / (window["end"] - window["start"])
-        cursor = 0
-        for left, right in keep:
-            start, end = max(left, window["start"]), min(right, window["end"])
-            if start < end:
-                a = source["start"] + round((start - window["start"]) * rate)
-                b = min(source["end"], source["start"] + round((end - window["start"]) * rate))
-                if b <= a:
-                    raise ValueError("剩余片段短于原片可定位范围")
-                part = {**item, "timeline_window": {"start": cursor + start - left, "end": cursor + end - left},
-                        "source_window": {"start": a, "end": b}}
-                if video:
-                    part["clip_id"] = f"clip_{len(result) + 1:04}"
-                    part["playback_rate"] = rate
-                    part["timeline_window"]["duration"] = end - start
-                    part["source_window"]["duration"] = b - a
-                    targets.setdefault(index, []).append(len(result) + 1)
-                result.append(part)
-            cursor += right - left
-    return result, targets
-
-
-def retarget(items: list[Data], shots: dict[int, list[int]], texts: dict[int, list[int]], tracks: Data) -> list[Data]:
-    """首尾效果跟随成片，文字动效跟随原句，缩放覆盖保留的镜头，转场仅保留一次。"""
-    updated: list[Effect] = []
-    for item in items:
-        effect = Effect.model_validate(item)
-        prefix, ordinal = effect.targetId.split("-")
-        targets = (texts if prefix == "text" else shots).get(int(ordinal), [])
-        if effect.kind == "fade_in":
-            targets = [1]
-        elif effect.kind == "fade_out":
-            targets = [len(tracks["video"])]
-        elif effect.kind in ("dissolve", "wipe_left", "wipe_right"):
-            targets = targets[:1] if targets and targets[0] > 1 else []
-        for target in targets:
-            updated.append(effect.model_copy(update={"targetId": f"{prefix}-{target}"}))
-    return edit_effects(updated, {}, tracks)
-
-
 def edit_lines(original: Data, lines: list[Data]) -> Data:
     """对服务端还原的逐句文字执行确认操作。仅修字时不重排镜头和声音，删除时保留停顿和无声画面。"""
     tracks = copy.deepcopy(original)
@@ -135,6 +88,7 @@ def edit_lines(original: Data, lines: list[Data]) -> Data:
     if captions and len(captions) != len(lines):
         raise ValueError("字幕与当前版本不符")
     deleted: list[tuple[int, int]] = []
+    tracks["subtitles"] = []
     for index, line in enumerate(lines, 1):
         start, end = line["startMs"], line["endMs"]
         if not 0 <= start < end <= length or not line["text"].strip():
@@ -145,52 +99,18 @@ def edit_lines(original: Data, lines: list[Data]) -> Data:
                 raise ValueError("字幕位置已变更")
         elif line["id"] != f"speech-{index}":
             raise ValueError("未找到这句口播")
+        row = captions[index - 1] if captions else {}
+        tracks["subtitles"].append({**row, "text": line["text"], "timeline_window": {"start": start, "end": end}})
         if line.get("deleted"):
             deleted.append((start, end))
-
-    keep: list[tuple[int, int]] = []
-    cursor = 0
-    for start, end in sorted(deleted):
-        if start < cursor:
-            raise ValueError("删除区间存在重叠")
-        if cursor < start:
-            keep.append((cursor, start))
-        cursor = end
-    if cursor < length:
-        keep.append((cursor, length))
-    if not keep or len(deleted) == len(lines):
+    if len(deleted) == len(lines):
         raise ValueError("请至少保留一句")
-
-    def shift(position: int) -> int:
-        """把任意位置投影到删除后时间线，落在删段内的边界自动贴到切点。"""
-        return sum(max(0, min(position, right) - left) for left, right in keep)
-
-    texts: dict[int, list[int]] = {}
-    tracks["subtitles"] = []
-    for index, line in enumerate(lines, 1):
-        if line.get("deleted"):
-            continue
-        row = captions[index - 1] if captions else {}
-        start, end = shift(line["startMs"]), shift(line["endMs"])
-        if end - start != line["endMs"] - line["startMs"]:
-            raise ValueError("要保留的字幕和删段重叠，未修改原片")
-        tracks["subtitles"].append({**row, "text": line["text"], "timeline_window": {"start": start, "end": end}})
-        texts[index] = [len(tracks["subtitles"])]
-    if not deleted:
-        return tracks
-
-    tracks["video"], shots = split_track(tracks["video"], keep, True)
-    tracks["voiceover"], _ = split_track(tracks.get("voiceover", []), keep, False)
-    if not 1 <= len(tracks["video"]) <= 500:
-        raise ValueError("剪辑后镜头数量超出范围")
-    decorations = []
-    for layer in tracks.get("decorations", []):
-        window = layer["timeline_window"]
-        start, end = shift(window["start"]), shift(window["end"])
-        if end > start:
-            decorations.append({**layer, "timeline_window": {"start": start, "end": end}})
-    tracks["decorations"] = decorations
-    tracks["effects"] = retarget(tracks.get("effects", []), shots, texts, tracks)
+    if deleted:
+        # 面板按句确认，用户未勾选的相邻句不得被顺带裁去。
+        for line in lines:
+            if not line.get("deleted") and any(a < line["endMs"] and line["startMs"] < b for a, b in deleted):
+                raise ValueError("要保留的字幕和删段重叠，未修改原片")
+        delete_ranges(tracks, deleted)
     return tracks
 
 
