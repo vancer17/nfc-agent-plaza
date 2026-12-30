@@ -200,7 +200,7 @@ export function GenerationStudio({ surface, cardId, merchantId, merchantName, in
     }
     void refreshHistory();
     return () => {controller.abort(); clearTimeout(timeout);};
-  }, [ready, tab, cardId, selectedId, onFinish, sessionEnded]);
+  }, [ready, tab, cardId, selectedId, onFinish, sessionEnded, contentFetch]);
 
   function show(id: string | null) {
     setRetryJob(!id && active?.status === "failed" ? active : undefined);

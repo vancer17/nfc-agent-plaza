@@ -1,0 +1,123 @@
+/** 在独立 SQLite 库中验证经营授权、队列幂等与受控媒体接口。 */
+import { randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { GET, POST } from "@/app/api/c1/studio/route";
+import { GET as media } from "@/app/api/c1/studio/media/route";
+import type { StudioState } from "@/domain/c1/studio";
+import { insertAsset, withLibrary } from "@/server/a2/library";
+import { register } from "@/server/auth/accounts";
+import { SESSION_COOKIE } from "@/server/merchant-context";
+import { createShop, saveShop, withShopDb } from "@/server/shops/store";
+import { authorizedShop, claimJob, finishJob, heartbeat, jobMaterials, recoverInterrupted } from "./jobs";
+import { initializeStudio, type RenderInfo } from "./storage";
+
+let root: string, card: string, cookie: string;
+const origin = "http://127.0.0.1";
+const headers = new Headers({host:"127.0.0.1", "x-plaza-local-peer":"1"});
+const output: RenderInfo = { durationMs: 1200, width: 180, height: 320, editable: true,
+  clips: [{ id:"clip1", assetId:"usr_first", startMs:0, endMs:1200, sourceStartMs:0, sourceEndMs:1200, label:"外景" }],
+  subtitles: [{id:"label", text:"欢迎进店", startMs:100, endMs:900}] };
+
+/** 创建不同经营点位，测试同一账号的门店隔离。 */
+function createStore(name: string): string {
+  const draft = createShop("owner", { name, category: "restaurant" });
+  return saveShop("owner", draft.merchant.id, { ...draft, status: "active", enabledApps: ["a2"] }).cards[0].cardId;
+}
+
+/** 通过真实请求路径和登录会话发出指令。 */
+function send(data?: object, id?: string, point = card, token = cookie): Promise<Response> {
+  const params = new URLSearchParams({cardId: point});
+  if (id) params.set("sessionId", id);
+  const request = new Request(origin + "/api/c1/studio?" + params, {
+    method: data ? "POST" : "GET", headers: {cookie: token}, body: data ? JSON.stringify(data) : undefined,
+  });
+  return data ? POST(request) : GET(request);
+}
+
+/** 按真实账号授权素材，不依赖演示站点。 */
+beforeEach(async () => {
+  root = mkdtempSync(join(tmpdir(), "c1-desk-"));
+  vi.stubEnv("SHOP_DATA_DIR", join(root, "shops"));
+  vi.stubEnv("A2_DATA_DIR", root);
+  vi.stubEnv("DEMO_MERCHANT_OWNER", "owner");
+  vi.stubEnv("DEMO_CONTENT_OWNER", "content");
+  card = createStore("体验店");
+  const account = await register(headers, { username:"store-a",password:"test-only-secret",displayName:"经营者" });
+  cookie = SESSION_COOKIE + "=" + account.token;
+  insertAsset("content",{id:"usr_first",name:"外景",width:180,height:320,frames:36,kind:"video",bytes:16});
+  withLibrary(/** 声明工作进程在线，供提交测试使用。 */ db => { initializeStudio(db); heartbeat(db); });
+});
+
+/** 每例独立数据库，测试结束清理文件与配置。 */
+afterEach(() => { vi.unstubAllEnvs(); rmSync(root, {recursive:true,force:true}); });
+
+/** 相同请求回执丢失后重新发送，不能重复计入队列。 */
+function prompt() {
+  return {action:"create", requestId:randomUUID(), prompt:"做个门店短片", assetIds:["usr_first"], baseVersion:null};
+}
+
+/** 在路由层验证用户看到的状态，不从测试直接操作 UI 数据。 */
+async function read(response: Promise<Response>): Promise<StudioState> {
+  const res = await response;
+  expect(res.status).toBe(200);
+  return res.json();
+}
+
+it("禁止匿名或跨店读写，无法猜测素材编号，离线时不接受收费任务", async () => {
+  expect((await send(undefined,undefined,card,"")).status).toBe(401);
+  expect((await send({...prompt(),assetIds:["usr_missing"]})).status).toBe(404);
+  expect((await send({...prompt(),assetIds:[]})).status).toBe(422);
+  expect((await read(send())).sessions).toEqual([]);
+  const session = (await read(send(prompt()))).session!;
+  const another = createStore("其他门店");
+  expect((await send(undefined, session.id, another)).status).toBe(404);
+  expect((await send(prompt(),session.id,another)).status).toBe(404);
+  withLibrary(/** 模拟心跳过期。 */ db => db.exec("UPDATE c1_worker SET heartbeat=1"));
+  expect((await send(prompt())).status).toBe(503);
+  expect((await read(send())).ready).toBe(false);
+});
+
+it("请求只入库一次，跨端刷新读同一份产物，下载、拖动和预览均检查归属", async () => {
+  const action = prompt();
+  const session = (await read(send(action))).session!;
+  expect((await read(send(action))).session?.id).toBe(session.id);
+  expect((await send({...action,prompt:"另一项任务"})).status).toBe(409);
+  expect(session.assets[0].url).toContain("contentScope=merchant");
+  expect((await send(prompt(),session.id)).status).toBe(409);
+  const job = withLibrary(claimJob)!;
+  expect(withShopDb(/** 独立工作进程核验当前商户。 */ db => authorizedShop(db,job))).toBe(true);
+  expect(withLibrary(/** 任务只取得选中素材。 */ db => jobMaterials(db,job))).toHaveLength(1);
+  expect(withLibrary(claimJob)).toBeNull();
+  const directory = join(root, "c1", job.id);
+  mkdirSync(directory, {recursive:true});
+  writeFileSync(join(directory,"video.mp4"), Buffer.from("12345678"));
+  expect(withLibrary(/** 回写生成结果。 */ db => finishJob(db,job,"已完成",output))).toBe(true);
+  const current = (await read(send(undefined,session.id))).session!;
+  expect(current).toMatchObject({baseVersion:1,adoptedVersion:null});
+  const version = current.versions[0];
+  const video = await media(new Request(origin+version.downloadUrl,{headers:{cookie,range:"bytes=2-5"}}));
+  expect(video.status).toBe(206);
+  expect(video.headers.get("content-disposition")).toContain("v1.mp4");
+  expect(await video.text()).toBe("3456");
+  expect((await media(new Request(origin+version.url))).status).toBe(401);
+  const wrong = new URL(version.url, origin);
+  wrong.searchParams.set("cardId",createStore("分店"));
+  expect((await media(new Request(wrong,{headers:{cookie}}))).status).toBe(404);
+});
+
+it("停止与交付并发时保留停止结果，进程异常重启不重复发往模型", async () => {
+  const action = prompt(), id = (await read(send(action))).session!.id;
+  const job = withLibrary(claimJob)!;
+  await read(send({action:"stop",requestId:action.requestId},id));
+  expect(withLibrary(/** 不能复活停止的任务。 */ db => finishJob(db, job, "完成", output))).toBe(false);
+  await read(send(prompt(),id));
+  withLibrary(claimJob);
+  withLibrary(recoverInterrupted);
+  const state = await read(send(undefined,id));
+  expect(state.session?.turns).toMatchObject([{status:"stopped"},{status:"failed"}]);
+  expect(state.session?.versions).toEqual([]);
+  expect(withLibrary(claimJob)).toBeNull();
+});

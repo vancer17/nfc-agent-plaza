@@ -1,0 +1,283 @@
+"""C1 对接 FireRed 原生 Agent、MCP 节点和渲染管线。所有运行态仅存活于单次任务。"""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from dataclasses import replace
+import json
+from pathlib import Path
+import re
+import sys
+from typing import Any, AsyncIterator
+
+import av
+import httpx
+import uvicorn
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_mcp_adapters.interceptors import MCPToolCallRequest
+from mcp.server.fastmcp import FastMCP
+from open_storyline.agent import ClientContext, build_agent
+from open_storyline.config import Settings
+from open_storyline.mcp.hooks.node_interceptors import ToolInterceptor
+from open_storyline.mcp.server import create_server
+from open_storyline.nodes.core_nodes.filter_clips import FilterClipsNode
+from open_storyline.nodes.core_nodes.generate_script import GenerateScriptNode
+from open_storyline.nodes.core_nodes.group_clips import GroupClipsNode
+from open_storyline.nodes.core_nodes.load_media import LoadMediaNode
+from open_storyline.nodes.core_nodes.plan_timeline_pro import PlanTimelineProNode
+from open_storyline.nodes.core_nodes.render_video import RenderVideoNode
+from open_storyline.nodes.core_nodes.split_shots import SplitShotsNode
+from open_storyline.nodes.core_nodes.understand_clips import UnderstandClipsNode
+from open_storyline.nodes.node_state import NodeState
+from open_storyline.storage.agent_memory import ArtifactStore
+from open_storyline.utils.media_handler import scan_media_dir
+from open_storyline.utils.prompts import get_prompt
+from open_storyline.utils.register import NODE_REGISTRY
+
+# 每次执行均使用进程隔离的媒体目录、MCP 套接字、会话与工作副本。
+SESSION = "draft"
+SOCKET = "storyline.sock"
+Data = dict[str, Any]
+Sources = dict[str, dict[str, str]]
+
+
+def latest(store: ArtifactStore, node: str) -> Data:
+    """读取本任务中最后一个已成功执行的原生节点结果。"""
+    meta = store.get_latest_meta(session_id=SESSION, node_id=node)
+    if not meta:
+        return {}
+    return store.load_result(meta.artifact_id)[1]["payload"]
+
+
+@NODE_REGISTRY.register()
+class StudioMedia(LoadMediaNode):
+    """让 Agent 能以素材别名对应真实的原生编号、音轨和时长，避免把无声原片说成有声音。"""
+
+    async def process(self, node_state: NodeState, inputs: Data) -> Data:
+        """仅把安全别名和媒体事实追加到原生回执，文件路径仍由工作区掌握。"""
+        result = await super().process(node_state, inputs)
+        for item in result["media"]:
+            meta = item["metadata"]
+            node_state.node_summary.info_for_llm(
+                f'{item["media_id"]} = {Path(item["path"]).name}, '
+                f'时长 {meta.get("duration", 0)} ms，含原声 {bool(meta.get("has_audio"))}'
+            )
+        return result
+
+
+@NODE_REGISTRY.register()
+class StudioPlan(PlanTimelineProNode):
+    """仅声明已开放的依赖，保留原生分组和时间线算法，把分片偏移还原到完整原片。"""
+
+    kinds = ["load_media", "split_shots", "group_clips", "generate_script"]
+    meta = replace(PlanTimelineProNode.meta, require_prior_kind=kinds, default_require_prior_kind=kinds)
+
+    def _parse_input(self, node_state: NodeState, inputs: Data) -> Data:
+        """保留原始媒体编号和毫秒起点，供轨道从分片切换回可长期引用的授权原片。"""
+        parsed = super()._parse_input(node_state, inputs)
+        by_id = {item["media_id"]: Path(item["path"]).name for item in inputs["load_media"]["media"]}
+        parsed["source_files"] = {
+            item["clip_id"]: by_id[item["source_ref"]["media_id"]] for item in inputs["split_shots"]["clips"]
+        }
+        return parsed
+
+    def _combine_tool_outputs(self, node_state: NodeState, outputs: Data) -> Data:
+        """消除临时转码路径依赖，让预览、快照与再次渲染使用完全一致的时间区间。"""
+        plan = super()._combine_tool_outputs(node_state, outputs)
+        values = outputs["timeline_source_data"]
+        for item, offset in zip(plan["tracks"]["video"], values["start_times"], strict=True):
+            item.pop("source_path")
+            item["source"] = values["source_files"][item["clip_id"]]
+            item["source_window"]["start"] += offset
+            item["source_window"]["end"] += offset
+        return plan
+
+
+@NODE_REGISTRY.register()
+class StudioRender(RenderVideoNode):
+    """只渲染本任务核验过的素材，绑定本机中文字体，保留原生的画幅、声音与渲染。"""
+
+    kinds = ["load_media", "plan_timeline"]
+    meta = replace(RenderVideoNode.meta, require_prior_kind=kinds, default_require_prior_kind=kinds)
+
+    async def process(self, node_state: NodeState, inputs: Data) -> Data:
+        """限制资源与画幅参数，把真正用于渲染的原生轨道和样式随成片一起返回。"""
+        style = self.input_schema.model_validate(inputs).model_dump(mode="json")
+        style["include_video_audio"] = inputs.get("include_video_audio", True)
+        if style["aspect_ratio"] not in {None, "9:16", "16:9", "3:4", "4:3", "1:1"}:
+            raise ValueError("画幅不受支持")
+        style["output_max_dimension_px"] = max(360, min(1280, style["output_max_dimension_px"] or 1080))
+        style["font_size"] = max(20, min(120, style["font_size"]))
+        style["stroke_width"] = max(0, min(8, style["stroke_width"]))
+        style["crf"] = max(10, min(30, style["crf"]))
+        files = {Path(item["path"]).name: item for item in inputs["load_media"]["media"]}
+        tracks = inputs["plan_timeline"]["tracks"]
+        if tracks.get("voiceover") or tracks.get("bgm") or not tracks["video"]:
+            raise ValueError("轨道不可用")
+        if not 0 < tracks["video"][-1]["timeline_window"]["end"] <= 600_000:
+            raise ValueError("时长超出范围")
+        video = []
+        for item in tracks["video"]:
+            media = files[item["source"]]
+            # FFmpeg 流拷贝的最后一个片段可能跨过源视频最后一帧，快照和渲染使用相同边界。
+            if media["media_type"] == "video":
+                window = item["source_window"]
+                window["end"] = min(window["end"], media["metadata"]["duration"])
+                window["duration"] = window["end"] - window["start"]
+                if window["duration"] <= 0:
+                    raise ValueError("原片区间无效")
+            video.append({**item, "source_path": media["path"], "fps": min(item.get("fps") or 25, 60)})
+        ready = {**tracks, "video": video}
+        output = await super().process(node_state, {
+            **style, "load_media": inputs["load_media"], "plan_timeline": {"tracks": ready},
+            "text_rec": [{"font_name": "Noto"}],
+        })
+        return {**output, "snapshot": {"tracks": tracks, "style": style}}
+
+
+# 明确列出允许模型使用的本地能力，禁止动态扫描第三方包和通用历史文件访问。
+NODES = (StudioMedia, SplitShotsNode, UnderstandClipsNode, FilterClipsNode,
+         GroupClipsNode, GenerateScriptNode, StudioPlan, StudioRender)
+
+
+async def server_for(cfg: Settings) -> FastMCP:
+    """仅注册剪辑节点，去掉上游桌面客户端专用的任意技能写入与文件历史工具。"""
+    cfg.local_mcp_server.available_node_pkgs = []
+    cfg.local_mcp_server.available_nodes = [node.__name__ for node in NODES]
+    server = create_server(cfg)
+    permitted = {node.meta.name for node in NODES}
+    for tool in await server.list_tools():
+        if tool.name not in permitted:
+            server.remove_tool(tool.name)
+    return server
+
+
+async def check(cfg: Settings) -> None:
+    """安装就绪检查真实加载镜头识别权重、原生工具及中文字体，无需调用外部模型。"""
+    server = await server_for(cfg)
+    if {tool.name for tool in await server.list_tools()} != {node.meta.name for node in NODES}:
+        raise RuntimeError("原生工具缺失")
+
+
+@asynccontextmanager
+async def private_server(cfg: Settings) -> AsyncIterator[None]:
+    """在权限为 0700 的临时目录里运行本任务的 MCP 服务，不监听任何网络端口。"""
+    server = await server_for(cfg)
+    runner = uvicorn.Server(uvicorn.Config(
+        server.streamable_http_app(), uds=SOCKET, log_config=None, access_log=False, timeout_graceful_shutdown=2,
+    ))
+    task = asyncio.create_task(runner.serve())
+    try:
+        async with asyncio.timeout(15):
+            while not runner.started:
+                if task.done():
+                    await task
+                    raise RuntimeError("MCP 未能启动")
+                await asyncio.sleep(0.02)
+        yield
+    finally:
+        runner.should_exit = True
+        await task
+
+
+def client(headers: dict[str, str] | None = None, timeout: httpx.Timeout | None = None,
+           auth: httpx.Auth | None = None) -> httpx.AsyncClient:
+    """将原生客户端固定到私有套接字，不读取代理设置。"""
+    return httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=SOCKET), headers=headers,
+                             timeout=timeout, auth=auth, trust_env=False)
+
+
+def validate_keys(value: Any) -> None:
+    """拒绝模型在可嵌套结构里注入上游保留的文件路径、二进制和依赖参数。"""
+    if isinstance(value, list):
+        for item in value:
+            validate_keys(item)
+    if isinstance(value, dict):
+        if value.keys() & {"path", "base64", "orig_path", "source_path", "artifact_id", "tool_call_type"}:
+            raise ValueError("工具参数无效")
+        for item in value.values():
+            validate_keys(item)
+
+
+async def restricted(request: MCPToolCallRequest, handler: Any) -> Any:
+    """先按公开 schema 过滤模型输入，随后让原生拦截器注入可信的依赖和文件。"""
+    node = next(node for node in NODES if node.meta.name == request.name)
+    schema = node.input_schema
+    if set(request.args) - set(schema.model_fields):
+        raise ValueError("不支持的工具参数")
+    validate_keys(request.args)
+    args = schema.model_validate(request.args).model_dump(exclude_unset=True)
+    print(request.name, file=sys.__stdout__, flush=True)
+    return await handler(request.override(args=args))
+
+
+def messages_for(job: Data, cfg: Settings, sources: Sources) -> list[BaseMessage]:
+    """沿用官方剪辑指令和默认工作流，补充商户已授权的输入、预览和输出边界。"""
+    status = {**scan_media_dir(cfg.project.media_dir), "Number of media carried in this message sent by the user": len(sources)}
+    messages: list[BaseMessage] = [
+        SystemMessage(content=get_prompt("instruction.system", lang="zh")),
+        SystemMessage(content="【User media upload status】" + json.dumps(status)),
+        SystemMessage(content=(
+            "这是商户自助创作工作台。用户发起剪辑即授权直接制作一份可预览的独立草稿，"
+            "已确认默认工作流，无需另行确认计划。素材只限本次提供的文件，可用工具以实际列表为准。"
+            "保留已有原声，除非明确要求静音。无声原片保持无声。不添加外部素材、音乐、配音，不杜撰门店经营信息。"
+            "只向商户简短说明结果，不要输出文件路径、链接或工具名。"
+        )),
+    ]
+    for item in (job.get("history") or [])[-10:]:
+        messages.extend([HumanMessage(content=item["prompt"]), AIMessage(content=item["reply"])])
+    names = {key: value["name"] for key, value in sources.items()}
+    messages.append(HumanMessage(content=json.dumps({
+        "素材名称": names, "引用": job.get("reference"), "本次要求": job["prompt"],
+    }, ensure_ascii=False)))
+    return messages
+
+
+def delivery(render: Data, reply: str, sources: Sources) -> tuple[Data, Data | None, Path | None]:
+    """解码真实成片首帧，将渲染所用轨道转换为界面时间线，禁止用文字回执代替视频。"""
+    if not render:
+        note = "本次未生成新视频。"
+        return {"reply": f"{note}\n{reply}" if reply else note}, None, None
+    video = Path(render["output_path"]).resolve()
+    if not video.is_relative_to(Path.cwd() / "cache") or not video.is_file():
+        raise ValueError("输出路径无效")
+    with av.open(str(video)) as media:
+        frame = next(media.decode(video=0))
+        duration = round(media.duration / 1000)
+    snapshot = render["snapshot"]
+    tracks = snapshot["tracks"]
+    clips = []
+    for index, item in enumerate(tracks["video"], 1):
+        source = sources[item["source"]]
+        item["assetId"] = source["id"]
+        item.pop("source")
+        clips.append({
+            "id": f"shot-{index}", "assetId": source["id"], "label": source["name"],
+            "startMs": item["timeline_window"]["start"], "endMs": item["timeline_window"]["end"],
+            "sourceStartMs": item["source_window"]["start"], "sourceEndMs": item["source_window"]["end"],
+        })
+    subtitles = [{
+        "id": f"text-{index}", "text": item["text"],
+        "startMs": item["timeline_window"]["start"], "endMs": item["timeline_window"]["end"],
+    } for index, item in enumerate(tracks["subtitles"], 1)]
+    result = {"reply": reply or "成片已生成。", "durationMs": duration, "width": frame.width,
+              "height": frame.height, "clips": clips, "subtitles": subtitles}
+    return result, snapshot, video
+
+
+async def create(cfg: Settings, job: Data, sources: Sources) -> tuple[Data, Data | None, Path | None]:
+    """运行单轮原生 Agent。服务端取消或关闭任务时由父进程终止整个独立进程组。"""
+    store = ArtifactStore(cfg.project.outputs_dir, session_id=SESSION)
+    hooks = [restricted, ToolInterceptor.inject_media_content_before, ToolInterceptor.save_media_content_after]
+    async with private_server(cfg):
+        agent, manager = await build_agent(cfg, SESSION, store, hooks, httpx_client_factory=client)
+        context = ClientContext(cfg=cfg, session_id=SESSION, media_dir=cfg.project.media_dir,
+                                bgm_dir=cfg.project.bgm_dir, outputs_dir=cfg.project.outputs_dir,
+                                node_manager=manager, chat_model_key=cfg.llm.model, vlm_model_key=cfg.vlm.model)
+        result = await agent.ainvoke({"messages": messages_for(job, cfg, sources)}, context=context,
+                                     config={"recursion_limit": 46})
+        final = result["messages"][-1]
+        reply = final.content if isinstance(final, AIMessage) and isinstance(final.content, str) else ""
+        reply = re.sub(r"\S*[/\\]\S*\.mp4", "", reply)[:1800].strip()
+        return delivery(latest(store, "render_video"), reply, sources)
