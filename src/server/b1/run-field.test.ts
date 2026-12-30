@@ -54,6 +54,7 @@ it("仅按请求调查门店，详情和步行比较必须核对本轮真实供�
         if (url.pathname.endsWith("/detail")) return Response.json({ status: 0, data: [
           { id: "station", title: "甲站", star_level: 4.5, avg_price: 20, opening_hours: "8:00-18:00" },
         ] });
+        if (url.pathname.endsWith("/walking/")) return Response.json({ status: 0, result: { routes: [] } });
         if (url.pathname.endsWith("/matrix")) return Response.json({ status: 0, result: {
           rows: [{ elements: [{ distance: 230, duration: 180 }] }],
         } });
@@ -91,6 +92,7 @@ it("仅按请求调查门店，详情和步行比较必须核对本轮真实供�
     expect(JSON.parse(walked)).toMatchObject({ data: { walks: [{ origin: "甲站", distanceMeters: 230, durationSeconds: 180 }] } });
     expect(calls[2].searchParams.get("from")).toBe("30.101000,120.101000");
     expect(calls[2].searchParams.get("to")).toBe("30.100000,120.100000");
+    expect(calls[3].pathname).toBe("/ws/distance/v1/matrix");
     finishField(job);
     withShopDb(
       /** 当轮可见的商业字段不能通过持久化工具结果或调用缓存进入历史。 */
@@ -109,7 +111,30 @@ it("仅按请求调查门店，详情和步行比较必须核对本轮真实供�
     const next = startField(shop, { sessionId: job.sessionId });
     expect(next.prompt).not.toMatch(/上次提问|上次回答|正式南门/);
     await expect(invoke(next.access, detail)).rejects.toMatchObject({ status: 422 });
-    expect(calls).toHaveLength(3);
+    expect(calls).toHaveLength(4);
+  },
+);
+
+it("单一起点核对到店路线，模型读取距离和耗时，历史另保留完整步行折线",
+  /** 通过真实工具和历史投影验证单条步行路线不会退化成仅有矩阵数值。 */
+  async (): Promise<void> => {
+    const external = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ status: 0, result: {
+        location: { lat: 30.101, lng: 120.101 }, level: 10, title: "甲站",
+      } }))
+      .mockResolvedValueOnce(Response.json({ status: 0, result: { routes: [
+        { distance: 230, duration: 3, polyline: [30.101, 120.101, -1000, -1000] },
+      ] } }));
+    vi.stubGlobal("fetch", external);
+    const job = startField(shop, { message: "甲站走到我们店要多久？" });
+    const text = await invoke(job.access, { kind: "walk", input: { origins: [{ name: "甲站" }] } });
+    expect(JSON.parse(text)).toMatchObject({ data: { route: { distanceMeters: 230, durationSeconds: 180 } } });
+    expect(text).not.toContain('"path"');
+    expect(external).toHaveBeenCalledTimes(2);
+    finishField(job);
+    expect(historyDetail(fieldOwner, shop, job.sessionId).turns[0].fieldEvidence).toMatchObject([{
+      label: "步行路线核对", route: { path: [[120.101, 30.101], [expect.closeTo(120.1), expect.closeTo(30.1)]] },
+    }]);
   },
 );
 

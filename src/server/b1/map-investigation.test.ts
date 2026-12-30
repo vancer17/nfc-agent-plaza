@@ -59,6 +59,18 @@ describe("门店周边调查", () => {
       });
     },
   );
+  it("逆地址解析超过高德范围时不缩小半径或冒充有效空结果",
+    /** 已设置国内服务时不将超范围的门店位置转交给公开地图。 */
+    async (): Promise<void> => {
+      vi.stubEnv("B1_AMAP_WEB_KEY", "fixture");
+      const external = vi.fn<typeof fetch>();
+      vi.stubGlobal("fetch", external);
+      const response = await investigateMap({ center, discover: true, radiusMeters: 3001 });
+      expect(response.status).toBe("unavailable");
+      expect(response.counts).toBeUndefined();
+      expect(external).not.toHaveBeenCalled();
+    },
+  );
   it("备用地图按指定的原生类别或地名检索，地点类别只取自实际响应",
     /** 类别选择由调用方决定。地名检索不能被内置词典改写。 */
     async (): Promise<void> => {

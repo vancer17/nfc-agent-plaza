@@ -137,6 +137,7 @@ export function createDomesticProvider(provider: "amap" | "tencent", key: string
       let limited = false;
       if (!keyword) {
         if (isAmap) {
+          if (radius > 3000) throw new Error("该范围超出高德逆地址解析支持的半径");
           const data = await query("/v3/geocode/regeo", {
             location: coord(center), radius: String(radius), extensions: "all",
           }, signal);
