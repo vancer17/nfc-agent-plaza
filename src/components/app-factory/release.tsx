@@ -43,7 +43,7 @@ export function Release({ app, page, select, back, library, openLive, run, busy,
   const laundry = app.spec.kind === "laundry";
   const changed = !app.active || app.changed;
   const cancel = <button type="button" disabled={busy} className={s.out} onClick={back}>返回预览</button>;
-  const directory = <button type="button" disabled={busy} className={s.out} onClick={library}>我的应用</button>;
+  const directory = <button type="button" disabled={busy} className={s.out} onClick={library}>应用管理</button>;
   const launch = <button type="button" disabled={busy} className={s.primary} onClick={openLive}>打开应用</button>;
   const publishing = page === "publish";
   const paused = page === "paused";

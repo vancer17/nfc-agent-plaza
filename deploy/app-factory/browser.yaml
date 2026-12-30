@@ -1,0 +1,35 @@
+# AI 应用工厂专用 Chromium。只挂载工作台能访问的控制套接字目录。
+# 不挂载源代码、环境密钥、应用库、浏览器配置或业务相关目录。
+name: plaza-factory-browser
+services:
+  browser:
+    image: ${FACTORY_WEB_IMAGE:?请指定与工厂配套的 Web 镜像}
+    entrypoint: ["/usr/bin/tini", "--", "node", "scripts/app-factory/browser.mts"]
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    network_mode: none
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: 2
+    mem_limit: 1g
+    pids_limit: 192
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+    volumes:
+      - type: bind
+        source: ${FACTORY_BROWSER_DIR:?请提供 0700、归属 1000 的工厂浏览器目录}
+        target: /run/factory-browser
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('node:net').connect('/run/factory-browser/control.sock').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"]
+      interval: 20s
+      timeout: 4s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
