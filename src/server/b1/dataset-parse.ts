@@ -10,6 +10,7 @@ import { readSheet, type SheetData } from "read-excel-file/node";
 import { SaxesParser, type SaxesTagNS } from "saxes";
 import { decodeMaterial } from "./dataset-encoding.ts";
 import ExcelJS from "exceljs";
+import { diagnosisTimeZone } from "../../domain/b1/evidence.ts";
 import type { SheetCell } from "../../domain/b1/workbook.ts";
 import { workspaceFileLimit } from "../../domain/b1/workspace.ts";
 import { DatasetError, datasetLimits } from "./dataset-schema.ts";
@@ -56,7 +57,7 @@ function valueOf(cell: ExcelJS.Cell): SheetCell {
     // Excel 数值零点既可能是日期，也可能是精确到秒的时间戳。忽略引号、转义字符和地区标记中的字面量。
     const format = (cell.numFmt ?? "").replace(/"[^"]*"|\\.|[_*].|\[(?![hms]+\])[^\]]*\]/gi, "");
     const hasClock = /[hs]|\[m+\]|am\/pm/i.test(format);
-    return !hasClock && iso.endsWith("T00:00:00.000Z") ? iso.slice(0, 10) : iso.slice(0, -1) + "+08:00";
+    return !hasClock && iso.endsWith("T00:00:00.000Z") ? iso.slice(0, 10) : iso.slice(0, -1) + diagnosisTimeZone.offset;
   }
   if (typeof value === "object") {
     if ("richText" in value || "hyperlink" in value) return cell.text;
@@ -152,7 +153,7 @@ function* compatibleRows(table: SheetData): Generator<SheetCell[]> {
       }
       if (value instanceof Date) {
         const iso = value.toISOString();
-        values.push(iso.endsWith("T00:00:00.000Z") ? iso.slice(0, 10) : iso.slice(0, -1) + "+08:00");
+        values.push(iso.endsWith("T00:00:00.000Z") ? iso.slice(0, 10) : iso.slice(0, -1) + diagnosisTimeZone.offset);
       } else values.push(value);
     }
     yield values;

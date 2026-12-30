@@ -11,29 +11,10 @@ import { ShopError } from "@/server/shops/http";
 const extraction = z.strictObject({
   text: z.string().max(500000), units: z.int().nonnegative(), inspected: z.int().nonnegative(),
   limitations: z.array(z.string()), truncated: z.boolean(),
-  emptyPages: z.array(z.int().positive().max(100)).optional(),
 });
 
 /** 文本按字节、演示和 PDF 按页、Word 按段统计原件覆盖范围。 */
-type DocumentText = Omit<z.infer<typeof extraction>, "emptyPages"> & { unit: "段" | "页" | "字节" };
-
-/** 文字层不足时在本地按页尝试 OCR。识别失败不能吞掉其余页面已经读到的内容。 */
-async function scannedPages(doc: DocumentText, pages: number[], bytes: Buffer, signal: AbortSignal): Promise<void> {
-  let count = 0;
-  try {
-    const result = await convertDocument("pdf", bytes, signal, pages);
-    const candidates = z.array(z.object({ page: z.int(), text: z.string().max(20000) })).max(4).parse(JSON.parse(result.toString()));
-    for (const candidate of candidates) {
-      if (!pages.includes(candidate.page)) continue;
-      const fragment = "第 " + candidate.page + " 页【本地 OCR，数字需核实】\n" + candidate.text + "\n";
-      if (doc.text.length + fragment.length > 500000) { doc.truncated = true; break; }
-      doc.text += fragment;
-      count++;
-    }
-  } catch { signal.throwIfAborted(); }
-  if (count) doc.limitations.push("扫描页由本地 OCR 识别，需对照原件核实关键数字。");
-  if (count < pages.length) doc.limitations.push("已检查页面中有 " + (pages.length - count) + " 页未取得文字。");
-}
+type DocumentText = z.infer<typeof extraction> & { unit: "段" | "页" | "字节" };
 
 /** 提取可核验正文。超时、解密失败和不支持的格式均不返回伪造的空文本。 */
 export async function extractDocument(mime: string, bytes: Buffer, signal: AbortSignal): Promise<DocumentText> {
@@ -64,10 +45,9 @@ export async function extractDocument(mime: string, bytes: Buffer, signal: Abort
   task.child.stdin?.end(bytes);
   try {
     const { stdout } = await task;
-    const { emptyPages, ...data } = extraction.parse(JSON.parse(stdout));
+    const data = extraction.parse(JSON.parse(stdout));
     const result: DocumentText = { ...data, unit: format === "docx" ? "段" : "页" };
     if (legacy) result.limitations.push("依据旧版 Office 原件的离线转换副本读取，未核对版式。");
-    if (emptyPages?.length) await scannedPages(result, emptyPages, bytes, signal);
     return result;
   } catch {
     signal.throwIfAborted();

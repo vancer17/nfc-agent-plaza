@@ -207,7 +207,8 @@ it("日粒度拒绝按小时折算，时刻按北京时间左闭右开纳入，�
     expect(sample.data.sample).toEqual([{ c1: "2026-12-01T00:00:00Z" }, { c1: "2026-12-01 08:45" }, { c1: "2026-12-01T09:00:00+08:00" }]);
     expect(await queryDataset("aggregate_dataset", args, times, windows, signal)).toMatchObject({
       status: "ready", metric: "金额（元）均值", data: { total: { rows: 2, value: 1.5 } },
-      coverage: { outside: 1, included: 2, current: { start: "2026-12-01T08:00:00.000+08:00", end: "2026-12-01T09:00:00.000+08:00" } },
+      coverage: { outside: 1, included: 2, timeZone: "Asia/Shanghai", timeZoneSource: "门店未配置时区，使用默认值",
+        current: { start: "2026-12-01T08:00:00.000+08:00", end: "2026-12-01T09:00:00.000+08:00" } },
     });
   }, 20000,
 );

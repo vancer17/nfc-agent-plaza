@@ -2,7 +2,7 @@
 "use client";
 
 import { useContext, useEffect, useRef, useState, type ReactElement } from "react";
-import { Download, ExternalLink, FileChartColumn, FileSpreadsheet, X } from "lucide-react";
+import { Download, ExternalLink, FileChartColumn, FileImage, FileSpreadsheet, FileText, Presentation, X } from "lucide-react";
 import { reportDownloads, reportSchema, type ChatReport, type ChatSource } from "@/domain/b1/chat";
 import { ReportPreviewContext } from "./detail-pane";
 import { diagnosisEndpoint } from "./diagnosis-scope";
@@ -121,11 +121,12 @@ export function AnalysisCards({ shopId, sessionId, sources }: {
     (source: ChatSource): ReactElement | null => {
       if (!source.generated || !source.fileId || !source.fileName) return null;
       const base = mediaEndpoint(shopId) + "?" + new URLSearchParams({ sessionId, id: source.fileId });
-      const Icon = source.fileName.endsWith(".xlsx") ? FileSpreadsheet : FileChartColumn;
+      const Icon = /\.(xlsx|csv)$/i.test(source.fileName) ? FileSpreadsheet : /\.pptx$/i.test(source.fileName)
+        ? Presentation : /\.(jpe?g|png)$/i.test(source.fileName) ? FileImage : FileText;
       return <article key={source.id} className={styles.card}>
         <a href={base + "&format=preview"} target="_blank" rel="noreferrer" className={styles.primary}>
           <span className={styles.fileIcon}><Icon size={20} aria-hidden/></span>
-          <span className={styles.fileLabel}><strong>{source.fileName}</strong><small>预览 · 版本 {source.version}</small></span>
+          <span className={styles.fileLabel}><strong title={source.fileName}>{source.fileName}</strong><small>预览 · 版本 {source.version}</small></span>
         </a>
         <a href={base + "&format=download"} download aria-label={"下载" + source.fileName} className={styles.exportButton}>
           <Download size={18} aria-hidden/>

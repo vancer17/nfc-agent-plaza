@@ -1,5 +1,6 @@
 // @vitest-environment node
 /** B1 真实路由与临时门店库联测。仅替换登录上下文，验证授权、受理、追问、失租及断线恢复。 */
+import { productHeader } from "@/domain/b1/analysis";
 import { fixtureProcessorId } from "@/test/b1-processor";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
@@ -33,6 +34,8 @@ import { shareWorkspaceItem, getWorkspaceAttachments, getWorkspaceItem, insertWo
 import { deleteHistory, historyDetail } from "./history";
 import { seedLegacyWaiting } from "./legacy-waiting.fixture";
 import { findRun } from "./chat-runs";
+import { readRun } from "./chat-store";
+import { storeExports } from "./analysis-export";
 import { claimJob } from "./chat-execution";
 import { diagnosisCapabilities } from "./capabilities";
 import type { Supplement } from "@/domain/b1/supplement";
@@ -223,7 +226,7 @@ it("紧邻回答中的建议和自然提问可以接话，忽略反问换题不�
 );
 
 it("店主直接回复缺少的数字即可接着计算，聊天内容不成为门店填报",
-  /** 用正文提出问题，核对下一轮派发上下文及真实 MCP 计算与门店记录的边界。 */
+  /** 核对续聊上下文，原生计算活动和对话中的数字均不得写入门店记录。 */
   async (): Promise<void> => {
     const question = "昨天成交额 12000 元，平均一单多少钱？";
     const { sessionId } = await accept({ message: question });
@@ -238,11 +241,8 @@ it("店主直接回复缺少的数字即可接着计算，聊天内容不成为�
     expect(JSON.parse(second.prompt)).toMatchObject({ 问题: message });
     expect(second.prompt).not.toContain(followup);
     await report(second, 1, started);
-    const computed = await tool(second.access, "calculate_metrics", {
-      unit: "元/单", calculation: { operation: "divide", numerator: 12000, denominator: 80 },
-    });
-    expect(JSON.parse(computed)).toMatchObject({ value: 150, unit: "元/单" });
-    await report(second, 2, { kind: "done", text: "按你给的数字，平均一单 150 元。" });
+    await report(second, 2, { kind: "activity", operation: "exec_command", callId: randomUUID() });
+    await report(second, 3, { kind: "done", text: "按你给的数字，平均一单 150 元。" });
     await accept({ message: "查店里登记的订单。" });
     const other = await claim();
     await report(other, 1, started);
@@ -1873,7 +1873,9 @@ it("隔离计算的每次取件和输出都受本轮授权、调用标识与文�
     expect((await invoke(finish)).status).toBe(409);
     const sending = { kind: "sending", images: [], imageBytes: 100, sequence: 1, bodyBytes: 200 } as const;
     await report(job, 2, { ...sending, images: [], views: [{ callId: randomUUID(), bytes: 100 }] }, 409);
-    await report(job, 2, { ...sending, images: [], views: [{ callId: command.callId, bytes: 100 }] });
+    const callId = randomUUID();
+    await report(job, 2, { kind: "activity", operation: "view_image", callId });
+    await report(job, 3, { ...sending, images: [], views: [{ callId, bytes: 100 }] });
     command.callId = randomUUID();
     expect((await invoke(start)).status).toBe(204);
     seedNote({ ...note, revision: 2, markdown: "新版" });
@@ -1943,23 +1945,38 @@ it("分析成果按版本归档，导出工作表可复读且依赖撤销后不�
     const job = await claim();
     await report(job, 1, started);
     const command = { callId: randomUUID(), fileIds: [file.id], bytes: 120, digest: "b".repeat(64) };
-    /** 生成数据只由已验权的计算请求提交。 */
-    function invoke(action: object): Promise<Response> {
+    /** 走同一工作台 API，二进制请求的元数据与原件授权解析分开。 */
+    function invoke(action: object, bytes?: Buffer): Promise<Response> {
+      const metadata = JSON.stringify({ ...command, action });
       return analysis(new Request(base + "/api/internal/b1/analysis", {
-        method: "POST", headers: { Authorization: "Bearer " + token, [storeToolHeader]: job.access },
-        body: JSON.stringify({ ...command, action }),
+        method: "POST", headers: { Authorization: "Bearer " + token, [storeToolHeader]: job.access,
+          ...bytes ? { [productHeader]: Buffer.from(metadata).toString("base64url") } : {} },
+        body: bytes ? new Uint8Array(bytes) : metadata,
       }));
     }
     const ids: string[] = [];
+    expect((await invoke({ op: "start" })).status).toBe(204);
+    expect((await invoke({ op: "read", index: 0 })).status).toBe(200);
+    expect((await invoke({ op: "finish", result: { ok: true, output: "已装载" } })).status).toBe(200);
+    command.fileIds = [];
     for (const version of [1, 2]) {
-      command.callId = randomUUID();
-      expect((await invoke({ op: "start" })).status).toBe(204);
-      const artifact = { name: "入库.png", rows: [["批次", "数量"], ["=1+1", 2], ["第二次", 12 + version]] };
-      const response = await invoke({ op: "finish", result: { ok: true, output: "已完成", artifact } });
-      expect(response.status).toBe(200);
-      const data = (await response.json()).data;
-      expect(data.artifacts).toMatchObject([{ title: "入库.png", version }, { title: "入库.xlsx", version }]);
-      ids.push(data.artifacts[0].id, data.artifacts[1].id);
+      const workbook = new ExcelJS.Workbook();
+      workbook.addWorksheet("明细").addRows([["批次", "数量"], ["=1+1", 2], ["第二次", 12 + version]]);
+      for (const [title, content] of [
+        ["入库.png", await sharp({ create: { width: 80, height: 70, channels: 3, background: "blue" } }).png().toBuffer()],
+        ["入库.xlsx", Buffer.from(await workbook.xlsx.writeBuffer())],
+      ] as const) {
+        command.callId = randomUUID();
+        expect((await invoke({ op: "start" })).status).toBe(204);
+        const action = { op: "deliver", title };
+        expect((await invoke(action, Buffer.from("invalid"))).status).toBe(422);
+        const response = await invoke(action, content);
+        expect(response.status).toBe(200);
+        const data = (await response.json()).data;
+        expect(data.artifacts).toMatchObject([{ title, version }]);
+        ids.push(data.artifacts[0].id);
+        expect((await invoke(action, content)).status).toBe(409);
+      }
     }
     const context = { sessionId: run.sessionId };
     expect(() => getWorkspaceItem(owner, shop, context, ids[0])).toThrow();
@@ -1973,6 +1990,44 @@ it("分析成果按版本归档，导出工作表可复读且依赖撤销后不�
     expect(() => getWorkspaceItem(owner, shop, {}, ids[0])).toThrow();
     seedNote({ ...note, revision: 2, markdown: "已修订" });
     expect(() => getWorkspaceAttachments(owner, shop, context, ids)).toThrow();
+  },
+);
+
+it.each(["stopped", "failed"])("分析文件登记后进入 %s，回收未交付的版本并保留其他资料引用的内容",
+  /** 使用同一会话重新生成同名文件，验证失败不会占用版本号或丢失已有原件。 */
+  async (state: string): Promise<void> => {
+    const note = seedNote({ noteId: randomUUID(), title: "库存", revision: 1, markdown: "库存十件" });
+    const { sessionId, runId } = await accept({ message: "导出库存" });
+    const job = await claim();
+    await report(job, 1, started);
+    expect(await tool(job.access, "open_workspace_file", { id: note.id })).toContain("库存十件");
+    const product = { title: "库存.txt", mime: "text/plain", bytes: Buffer.from("盘点完成") };
+    withShopDb(
+      /** 登记一份新内容和一份与现有笔记共用字节的成果。 */
+      (db: DatabaseSync): void => {
+        storeExports(db, readRun(db, runId), [product, { ...product, title: "备份.txt", bytes: Buffer.from("库存十件") }]);
+      },
+    );
+    if (state === "stopped") {
+      expect((await DELETE(req("/", "DELETE"), params(runId))).status).toBe(200);
+      await report(job, 2, done);
+    } else await report(job, 2, { kind: "failed", reason: "runtime" });
+    const [turn] = historyDetail(owner, shop, sessionId).turns;
+    expect(turn.sources).toMatchObject([{ fileId: note.id }]);
+    expect(getWorkspaceAttachments(owner, shop, {}, [note.id])[0].bytes.toString()).toBe("库存十件");
+    const next = await accept({ sessionId, message: "再导出一次" });
+    const retry = await claim();
+    await report(retry, 1, started);
+    withShopDb(
+      /** 独有字节和来源关联随未交付成果一同释放。 */
+      (db: DatabaseSync): void => {
+        expect(db.prepare("SELECT 1 FROM b1_workspace_blobs WHERE bytes=?").get(product.bytes)).toBeUndefined();
+        expect(db.prepare("SELECT 1 FROM b1_analysis_sources").get()).toBeUndefined();
+        expect(storeExports(db, readRun(db, next.runId), [product])).toMatchObject([{ version: 1 }]);
+      },
+    );
+    await report(retry, 2, done);
+    expect(historyDetail(owner, shop, sessionId).turns[1].sources).toMatchObject([{ generated: true, version: 1 }]);
   },
 );
 
@@ -2030,5 +2085,35 @@ it("同店的新会话没有原会话记忆，孤立、已替换和已删除的�
     await deleteHistory(owner, shop, first.sessionId);
     await cleanupSnapshots();
     expect(readdirSync(root)).toEqual([]);
+  },
+);
+
+it("直接附图可在当前会话续聊，历史图块逐包验摘要，旧授权只在临时副本使用",
+  /** 从真实草稿到派发、图片处理与连续三轮投递，核验错误图块不能冒充上一轮原件。 */
+  async (): Promise<void> => {
+    const draftId = randomUUID(), id = await uploadPicture(draftId, "green");
+    const { sessionId } = await accept({ draftId, message: "核对颜色", workspaceFileIds: [id], imageFileIds: [id], imageScope: "session" });
+    const first = await claim();
+    const { runId, attempt, ticket } = first;
+    const packet = await imagePacket({ op: "image", runId, attempt, ticket, image: { id, version: 1, position: 1 } });
+    await report(first, 1, started);
+    await report(first, 2, packet);
+    await report(first, 3, { kind: "received", sequence: 1 });
+    await report(first, 4, { kind: "settled", sequence: 1, responseBytes: 100 });
+    await report(first, 5, done);
+    await accept({ sessionId, message: "再说一次" });
+    const next = await claim();
+    expect(next.native?.resume?.key).toBe(first.native?.key);
+    expect(next.images).toBeUndefined();
+    const ref = { digest: packet.images[0].digest, bytes: packet.imageBytes };
+    await report(next, 1, started);
+    await report(next, 2, { ...packet, images: [], priorImages: [{ ...ref, digest: "0".repeat(64) }] }, 409);
+    await report(next, 2, { ...packet, images: [], priorImages: [ref] });
+    await report(next, 3, { kind: "received", sequence: 1 });
+    await report(next, 4, { kind: "settled", sequence: 1, responseBytes: 100 });
+    await report(next, 5, done);
+    await accept({ sessionId, message: "单次附图", workspaceFileIds: [id], imageFileIds: [id] });
+    const last = await claim();
+    expect(last.native).toMatchObject({ temporary: true, resume: { key: next.native?.key } });
   },
 );

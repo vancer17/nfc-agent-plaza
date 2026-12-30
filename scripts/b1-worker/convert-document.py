@@ -1,7 +1,6 @@
-"""B1 旧格式转换与扫描页识别。固定命令仅在新建的无网临时目录内处理一个原件，不接受用户路径。"""
+"""B1 Office 原件离线转换。固定命令仅在新建的无网临时目录内处理一个原件，不接受用户路径。"""
 import ctypes
 import errno
-import json
 import os
 from pathlib import Path
 import resource
@@ -28,7 +27,7 @@ def restrict() -> None:
         ("/usr", 13), ("/etc/fonts", 12), ("/etc/libreoffice", 12), ("/etc/ld.so.cache", 4),
         ("/var/cache/fontconfig", 12), ("/dev/null", 6), ("/dev/urandom", 4), (".", rights & ~0x841),
         # LibreOffice 将唯一配置对应的 UNIX 管道创建在 /tmp 根目录，需要创建和清除权限，无读取权限。
-        ("/tmp", (1 << 9) | (1 << 5)) if sys.argv[1] != "pdf" else (".", 4),
+        ("/tmp", (1 << 9) | (1 << 5)),
     ]:
         if not Path(path).exists():
             continue
@@ -86,28 +85,6 @@ def convert(extension: str, as_pdf: bool = False) -> None:
         raise ValueError("未生成可读副本")
 
 
-def recognize(numbers: list[str]) -> None:
-    """只渲染无文本层的有限页，按原件页码返回非空 OCR 候选，未识别的页面继续计为缺口。"""
-    output = []
-    for number in numbers[:4]:
-        if not 1 <= int(number) <= 100:
-            raise ValueError("页码超限")
-        try:
-            subprocess.run(["/usr/bin/pdftoppm", "-f", number, "-l", number, "-scale-to", "1800",
-                            "-singlefile", "-png", "source.pdf", "scan"], timeout=3, check=True)
-            result = subprocess.run(["/usr/bin/tesseract", "scan.png", "stdout", "-l", "chi_sim+eng"],
-                                    check=True, timeout=4, capture_output=True)
-            text = result.stdout.decode("utf8").strip()
-            if text:
-                output.append({"page": int(number), "text": text[:20000]})
-        except (subprocess.SubprocessError, UnicodeError):
-            continue
-    print(json.dumps(output, ensure_ascii=False))
-
-
 if __name__ == "__main__":
     restrict()
-    if sys.argv[1] == "pdf":
-        recognize(sys.argv[2:])
-    else:
-        convert(sys.argv[1], sys.argv[2:] == ["pdf"])
+    convert(sys.argv[1], sys.argv[2:] == ["pdf"])

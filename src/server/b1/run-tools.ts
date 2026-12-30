@@ -1,13 +1,12 @@
 /** B1 会话业务工具。凭证绑定单次运行，查询前、异步完成后及缓存命中时复查授权，禁止按问句推断权限。 */
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { businessTimestamp, diagnosisWindows, type B1Window } from "@/domain/b1/evidence";
+import { businessTimestamp, diagnosisTimeZone, diagnosisWindows, type B1Window } from "@/domain/b1/evidence";
 import { executionLimits } from "@/domain/b1/execution";
 import { isWorkspaceTable } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
 import { withShopDb } from "@/server/shops/store";
 import { readMethod, type methodSchema } from "./analysis-methods";
-import { calculateMetrics, calculationSchema } from "./calculate-metrics";
 import { contextSchema, hasSelectedTable } from "./chat-input";
 import { digest, finish, publish, writeChat, type Run } from "./chat-store";
 import { aggregateDatasetSchema, comparePeriodsSchema, describeDatasetSchema } from "./dataset";
@@ -59,7 +58,6 @@ export type RunTool = { name: string } & (
   | { kind: "describe_dataset"; input: z.infer<typeof describeDatasetSchema> }
   | { kind: "aggregate_dataset"; input: z.infer<typeof aggregateDatasetSchema> }
   | { kind: "compare_periods"; input: z.infer<typeof comparePeriodsSchema> }
-  | { kind: "calculate_metrics"; input: z.infer<typeof calculationSchema> }
   | { kind: "method"; input: z.infer<typeof methodSchema> }
   | { kind: "cite"; input: z.infer<typeof citeSchema> }
   | { kind: "proposal"; input: z.infer<typeof proposalSchema> }
@@ -81,7 +79,7 @@ function parameters(run: Run, tool: RunTool): object {
   function window(range: Pick<B1Window, "start" | "end">): Pick<B1Window, "start" | "end"> {
     return { start: new Date(range.start).toISOString(), end: new Date(range.end).toISOString() };
   }
-  const defaults = { ...datasetDefaults, timezone: "Asia/Shanghai" };
+  const defaults = { ...datasetDefaults, timezone: diagnosisTimeZone.iana };
   if (tool.kind === "aggregate_dataset") {
     const { window: range, ...fields } = tool.input;
     return { ...defaults, ...fields, window: range && window(range) };
@@ -116,10 +114,6 @@ async function compute(token: string, run: Run, tool: RunTool, signal: AbortSign
     /** 引用只记录实际已读来源，不触发读取。 */
     return (db: DatabaseSync, current: Run): string => citeSources(db, current, tool.input.ids);
   }
-  if (kind === "calculate_metrics") {
-    /** 纯算术使用本轮调用缓存和预算，不建立门店快照或可供报告引用的资料记录。 */
-    return (): string => calculateMetrics(tool.input);
-  }
   if (kind === "method") {
     /** 方法不冒充真实经营证据。 */
     return (): string => readMethod(tool.input);
@@ -127,13 +121,14 @@ async function compute(token: string, run: Run, tool: RunTool, signal: AbortSign
   if (kind === "search") {
     const ids = await searchMaterials(run, tool.input, signal);
     /** 只发布当前仍能访问的文件。 */
-    return (db: DatabaseSync, current: Run): string => searchResult(db, current, ids);
+    return (db: DatabaseSync, current: Run): string => searchResult(db, current, ids, tool.input.query);
   }
   if (kind === "store") {
     await prepareSnapshot(run, signal);
     signal.throwIfAborted();
     const result = storeResult.parse(JSON.parse(tool.execute()));
-    const coverage = { ...result.coverage, 时区: "北京时间", asOf: businessTimestamp(run.as_of) };
+    const coverage = { ...result.coverage, 时区: diagnosisTimeZone.label, 时区来源: diagnosisTimeZone.source,
+      asOf: businessTimestamp(run.as_of) };
     /** 原有经营快照回执补齐当前轮次的可核验结果编号。 */
     return (db: DatabaseSync, current: Run): string =>
       saveResult(db, current, tool.operation, name, args, { files: [], result: { ...result, coverage } });
@@ -245,7 +240,7 @@ export async function runTool(token: string, callId: unknown, tool: RunTool, sig
           );
           if (!card) throw new ShopError(410, "草案已失效。");
           text = JSON.stringify({ proposalId, status: card.status });
-        } else if (tool.kind !== "method" && tool.kind !== "calculate_metrics") checkReceipt(db, run, text);
+        } else if (tool.kind !== "method") checkReceipt(db, run, text);
         if (!prior) finishComputation(db, run, callId, "cached", text);
         return text;
       }

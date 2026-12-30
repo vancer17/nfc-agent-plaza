@@ -123,6 +123,12 @@ function applyReport(db: DatabaseSync, run: Run, event: RunReport): Control {
       finish(db, run, { status: "failed", code: "resource_exhausted", text: "本轮或今日可用的传输额度不足，已停止发送。请核对已有结果。" });
       return { state: "closed" };
     }
+    if (event.kind === "activity") {
+      const view = event.operation === "view_image";
+      db.prepare(`INSERT INTO b1_run_computations(run,attempt,call_id,operation,started_ms,input_bytes)
+        VALUES(?,?,?,?,?,0)`).run(run.id, run.attempt, event.callId, event.operation, Date.now());
+      publish(db, run, { type: "progress", kind: "tool", text: view ? "正在查看图像" : "正在运行分析程序" });
+    }
     if (event.kind === "settled") {
       settleModel(db, run, event);
       return { state: "running", resourceHint: resourceHint(db, run) };

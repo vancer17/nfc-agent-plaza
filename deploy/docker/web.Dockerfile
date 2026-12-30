@@ -16,7 +16,6 @@ RUN apt-get update \
     && apt-get install --no-install-recommends -y \
         ca-certificates chromium curl ffmpeg fonts-noto-cjk tini tzdata \
         libreoffice-writer-nogui libreoffice-impress-nogui libreoffice-calc-nogui python3-seccomp python3-olefile \
-        poppler-utils tesseract-ocr tesseract-ocr-chi-sim \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

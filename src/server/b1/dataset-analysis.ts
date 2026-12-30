@@ -3,7 +3,7 @@
  * 原始表头、维度值、状态文本和外部输入均不参与 SQL 生成。
  */
 import { z } from "zod";
-import { beijingOffsetMs, businessTimestamp, formatDiagnosisWindow, type B1Window } from "../../domain/b1/evidence.ts";
+import { beijingOffsetMs, businessTimestamp, diagnosisTimeZone, formatDiagnosisWindow, type B1Window } from "../../domain/b1/evidence.ts";
 import type { SheetCell } from "../../domain/b1/workbook.ts";
 import {
   aggregateDatasetSchema, comparePeriodsSchema, describeDatasetSchema, datasetDefaults, DatasetError, datasetLimits, datasetLines,
@@ -40,7 +40,7 @@ function instant(cell: SheetCell): { ms: number; dayOnly: boolean } | null {
   if (!date.safeParse(day).success) return null;
   if (!parts[4]) return { ms: Date.parse(day) - beijingOffsetMs, dayOnly: true };
   const clock = parts[4].length === 5 ? parts[4] + ":00" : parts[4];
-  const iso = day + "T" + clock + (parts[5] ?? "+08:00");
+  const iso = day + "T" + clock + (parts[5] ?? diagnosisTimeZone.offset);
   if (!timestamp.safeParse(iso).success || !Number.isFinite(Date.parse(iso))) return null;
   return { ms: Date.parse(iso), dayOnly: false };
 }
@@ -354,7 +354,7 @@ async function calculate(headers: string[], rows: SheetCell[][], query: Query, c
   const current = windows && display(windows.current), previous = windows?.previous && display(windows.previous);
   let summary = "完整记录 " + included + " 行。" + (ratio ? "比率单位为%，差值单位为百分点。" : "保留原始计量单位。");
   if (windows) {
-    summary += "按北京时间统计，";
+    summary += "默认按" + diagnosisTimeZone.label + "统计，";
     if (compare) summary += "对比期" + (previous ? formatDiagnosisWindow(previous) : "无完整时段") + "，";
     summary += (compare ? "本期" : "统计期") + (current ? formatDiagnosisWindow(current) : "无完整时段") + "。";
   }
@@ -363,7 +363,8 @@ async function calculate(headers: string[], rows: SheetCell[][], query: Query, c
     summary,
     data: { metric, groupBy, ...(includeTotals && { total: compare ? overall : total.current }), groups },
     coverage: { rows: rows.length, included, duplicates, missing, undated, outside, groupCount: groupBy.length ? ids.size : 0,
-      deduplicateBy: query.deduplicateBy, ...(windows && { periodField: query.periodField, timeZone: "Asia/Shanghai",
+      deduplicateBy: query.deduplicateBy, ...(windows && { periodField: query.periodField,
+        timeZone: diagnosisTimeZone.iana, timeZoneSource: diagnosisTimeZone.source,
         granularity: windows.dayOnly ? "date" : "datetime", current, previous }) },
     limitations, truncated: false, details, metric: formula,
   };

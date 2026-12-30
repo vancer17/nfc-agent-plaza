@@ -7,9 +7,9 @@ import { workspaceFileLimit } from "@/domain/b1/workspace";
 import { ShopError } from "@/server/shops/http";
 import { validateWorkspaceFormat } from "./workspace-format";
 
-/** 旧版 Office 可转现代格式，扫描页只返回 OCR 文字。需要核对版面时可将 Office 原件渲染成只读 PDF。 */
+/** 将旧版 Office 转为现代格式，或按需将 Office 原件渲染成只读 PDF 供核对版面。 */
 export async function convertDocument(
-  format: "xls" | "doc" | "ppt" | "pdf" | { asPdf: string }, bytes: Buffer, signal: AbortSignal, pages: number[] = [],
+  format: "xls" | "doc" | "ppt" | { asPdf: string }, bytes: Buffer, signal: AbortSignal,
 ): Promise<Buffer> {
   signal.throwIfAborted();
   if (!bytes.length || bytes.length > workspaceFileLimit) throw new ShopError(413, "原件为空或超过资料容量限制。");
@@ -20,7 +20,7 @@ export async function convertDocument(
     validateWorkspaceFormat(format.asPdf, bytes);
   }
   const extension = render ? format.asPdf.slice(1) : format;
-  const args = render ? ["pdf"] : pages.slice(0, 4).map(String);
+  const args = render ? ["pdf"] : [];
   const cwd = await mkdtemp(join(tmpdir(), "b1-office-"));
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(12000)]);
   try {
@@ -29,7 +29,7 @@ export async function convertDocument(
     deadline.throwIfAborted();
     const script = join(process.cwd(), "scripts/b1-worker/convert-document.py");
     const child = spawn("/usr/bin/python3", ["-I", script, extension, ...args], {
-      cwd, detached: true, stdio: ["ignore", "pipe", "ignore"],
+      cwd, detached: true, stdio: "ignore",
       env: { NODE_ENV: "production", HOME: cwd, TMPDIR: cwd, PATH: "/usr/bin:/bin", LANG: "C.UTF-8", OMP_THREAD_LIMIT: "1" },
     });
     /** 进程及渲染工具一起停止，避免取消后继续持有原件。 */
@@ -40,28 +40,17 @@ export async function convertDocument(
     }
     deadline.addEventListener("abort", stop, { once: true });
     try {
-      const output: Buffer[] = [];
-      let size = 0;
       await new Promise<void>(
-        /** 只接收有界的 OCR 输出，拒绝部分转换及非零退出。 */
+        /** 仅在隔离进程正常退出后读取转换副本。 */
         (resolve, reject): void => {
-          child.stdout.on("data",
-            /** 限制标准输出，控制扫描页文字总量。 */
-            (chunk: Buffer): void => {
-              size += chunk.length;
-              if (size > 512 * 1024) stop();
-              else output.push(chunk);
-            },
-          );
           child.on("error", reject);
           child.on("close",
-            /** 等待管道关闭后再清理目录。 */
+            /** 拒绝部分转换及非零退出。 */
             (code: number | null): void => code === 0 ? resolve() : reject(new Error("未能转换原件")),
           );
         },
       );
       deadline.throwIfAborted();
-      if (format === "pdf") return Buffer.concat(output);
       const result = await readFile(render ? join(cwd, "source.pdf") : source + "x", { signal: deadline });
       if (result.length > workspaceFileLimit || (render && result.toString("ascii", 0, 5) !== "%PDF-")) {
         throw new Error("转换副本超限或格式不符");

@@ -1541,6 +1541,9 @@ it("只有确认的用户停止才显示手动停止，停止请求本身不代�
     fetchMock.mockResolvedValueOnce(Response.json({ ok: true }));
     render(<DiagnosisChat {...props}/>);
     fireEvent.click(await screen.findByRole("button", { name: "最近实收有哪些变化？" }));
+    const fileId = crypto.randomUUID();
+    stream.send({ type: "source", source: { id: fileId, fileId, name: "分析成果", summary: "已登记",
+      fileName: "实收清单.txt", version: 1, generated: true } });
     await act(
       /** 发布可见的部分回答。 */
       async (): Promise<void> => stream.send({ type: "delta", text: "当前已有三条记录。" }),
@@ -1548,6 +1551,7 @@ it("只有确认的用户停止才显示手动停止，停止请求本身不代�
     fireEvent.click(screen.getByRole("button", { name: "停止诊断" }));
     expect(await screen.findByRole("button", { name: "正在停止诊断…" })).toBeDisabled();
     expect(screen.queryByText("已手动停止")).toBeNull();
+    expect(screen.queryByText("实收清单.txt")).toBeNull();
     expect(fetchMock.mock.calls[1][1]?.method).toBe("DELETE");
     await act(
       /** 服务端独立确认停止并保留部分结果。 */
@@ -1557,6 +1561,8 @@ it("只有确认的用户停止才显示手动停止，停止请求本身不代�
       },
     );
     expect(await screen.findByText("已手动停止")).toBeVisible();
+    expect(screen.queryByText("实收清单.txt")).toBeNull();
+    expect(screen.queryByLabelText("下载实收清单.txt")).toBeNull();
     expect(screen.getByText("当前已有三条记录。")).toBeVisible();
     expect(screen.getByRole("textbox", { name: "想分析的经营问题" })).toBeEnabled();
   },
@@ -1862,7 +1868,7 @@ it("桌面中文输入与换行不误发，回车只发送一次，复制不包�
       expect(screen.getByText("资料来源（1）")).not.toBeVisible();
       fireEvent.click(receipt);
       expect(screen.getByText("本期收款 10 笔")).toBeVisible();
-      expect(screen.getByText(/默认统计区间.*截止.*北京时间/)).toBeVisible();
+      expect(screen.getByText(/默认统计区间.*截止.*默认按北京时间/)).toBeVisible();
       fireEvent.click(screen.getByRole("button", { name: "复制回答" }));
       expect(await screen.findByText("已复制")).toBeVisible();
       expect(writeText).toHaveBeenCalledWith("合计 10 笔。");

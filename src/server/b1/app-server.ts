@@ -83,13 +83,17 @@ const requestSchema = z.object({
 
 // 原生压缩可替换整段对话和工具记录。验证协议和能力边界，不在代理中重建或截取历史。
 const nativeMessage = z.strictObject({
-  type: z.literal("message"), role: z.enum(["developer", "user"]), id: z.string().optional(), content: z.array(text),
+  type: z.literal("message"), role: z.enum(["developer", "user"]), id: z.string().optional(), content: z.array(z.union([text, image])),
 });
 const nativeRequest = requestSchema.extend({
   input: z.array(z.union([nativeMessage, continuation])).nonempty(),
   tools: z.array(z.object({ type: z.string(), name: z.string().optional() })),
 });
 
+/** 仅开放本地计算、读取执行结果及查看本地画面。实际参数契约从固定版本的原生目录取得。 */
+const runtimeTools = new Set(["exec_command", "write_stdin", "view_image"]);
+
+type PriorImages = NonNullable<Extract<RunReport, { kind: "sending" }>["priorImages"]>;
 type Views = NonNullable<Extract<RunReport, { kind: "sending" }>["views"]>;
 
 /** 只允许受信沙箱工具的图像回执，按真实编码字节数登记。授权和原件版本由 Web 在出站前再次验证。 */
@@ -97,12 +101,13 @@ function toolViews(input: z.infer<typeof nativeRequest>["input"], options: AppSe
   const calls = new Set<string>(), views: Views = [];
   let bytes = 0;
   for (const item of input) {
-    if (item.type === "function_call" && item.name === "analyze_files") calls.add(item.call_id);
+    if (item.type === "function_call" && options.workspace &&
+        (item.name === "view_image" || (options.native?.resume && item.name === "analyze_files"))) calls.add(item.call_id);
     if (item.type !== "function_call_output" || typeof item.output === "string") continue;
     let size = 0;
     for (const block of item.output) {
       if (block.type !== "input_image") continue;
-      if (!calls.has(item.call_id) || !/^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(block.image_url)) {
+      if (!calls.has(item.call_id) || !/^data:image\/(?:jpeg|png);base64,[A-Za-z0-9+/]+={0,2}$/.test(block.image_url)) {
         throw new ImageInputError();
       }
       size += Buffer.byteLength(block.image_url);
@@ -113,21 +118,45 @@ function toolViews(input: z.infer<typeof nativeRequest>["input"], options: AppSe
       bytes += size;
     }
   }
-  if (views.length && !options.tools.some(
-    /** 禁止不具备通用计算权限的其他应用、跨店范围或已停用的调用携带图像。 */
-    (tool: AppServerTurn["tools"][number]): boolean => tool.name === "analyze_files",
-  )) throw new ImageInputError();
   return { views: views.length ? views : undefined, bytes };
 }
 
 /** 仅将本轮许可且已注册的业务工具暴露给模型。原生压缩没有工具，沿用空目录。 */
 function nativeBody(raw: unknown, options: AppServerTurn): ReturnType<typeof providerBody> {
   const packet = nativeRequest.safeParse(raw);
-  if (!packet.success || packet.data.model !== options.model || options.images?.length) throw new ProviderError("context_changed");
+  if (!packet.success || packet.data.model !== options.model) throw new ProviderError("context_changed");
+  // 原生压缩可以丢弃历史图块。实际仍出现的图块逐个交给 Web 复核，最后一批必须与本轮读取完全一致。
+  const pictures: string[] = [];
+  let pictureBytes = 0;
+  for (const entry of packet.data.input) {
+    if (entry.type !== "message" || entry.role === "assistant") continue;
+    for (const block of entry.content) {
+      if (block.type !== "input_image") continue;
+      if (entry.role !== "user" || !/^data:image\/(?:jpeg|png);base64,[A-Za-z0-9+/]+={0,2}$/.test(block.image_url)) throw new ImageInputError();
+      pictures.push(block.image_url);
+      pictureBytes += Buffer.byteLength(block.image_url);
+    }
+  }
+  const current = options.images ?? [], priorImages: PriorImages = [];
+  for (const [index, url] of current.entries()) {
+    if (pictures[pictures.length - current.length + index] !== url) throw new ImageInputError();
+  }
+  for (const url of pictures.slice(0, pictures.length - current.length)) {
+    if (!options.native?.resume) throw new ImageInputError();
+    priorImages.push({ digest: createHash("sha256").update(url).digest("hex"), bytes: Buffer.byteLength(url) });
+  }
   const registered = new Set<string>();
   for (const item of packet.data.tools) if (item.type === "function" && item.name) registered.add(item.name);
   const tools = [];
   if (packet.data.tools.length) {
+    if (options.workspace) {
+      const schema = requestSchema.shape.tools.element;
+      for (const item of z.object({ tools: z.array(z.unknown()) }).parse(raw).tools) {
+        const tool = schema.safeParse(item).data;
+        if (tool && runtimeTools.has(tool.name)) tools.push(tool);
+      }
+      if (tools.length !== runtimeTools.size) throw new ProviderError("context_changed");
+    }
     for (const tool of options.tools) {
       if (!registered.has(tool.name)) throw new ProviderError("context_changed");
       tools.push({ type: "function", name: tool.name, description: tool.description, parameters: tool.inputSchema, strict: false });
@@ -136,15 +165,15 @@ function nativeBody(raw: unknown, options: AppServerTurn): ReturnType<typeof pro
   const body = JSON.stringify({ ...packet.data, tools, max_output_tokens: executionLimits.maxOutputTokens });
   const bodyBytes = Buffer.byteLength(body);
   const { views, bytes } = toolViews(packet.data.input, options);
-  if (bytes > executionLimits.imageBytes || bodyBytes - bytes > executionLimits.requestBytes) throw new ProviderError("payload_too_large");
-  return { body, bodyBytes, imageBytes: bytes, views, completed: new Map<string, string>() };
+  if (bytes + pictureBytes > executionLimits.imageBytes || bodyBytes - bytes - pictureBytes > executionLimits.requestBytes) throw new ProviderError("payload_too_large");
+  return { body, bodyBytes, imageBytes: bytes + pictureBytes, priorImages: priorImages.length ? priorImages : undefined, views, completed: new Map<string, string>() };
 }
 
 /** 逐包核对受信的图文清单及续答工具，剔除本地元数据后按实际序列化结果计量。 */
 export function providerBody(
   raw: unknown, options: AppServerTurn, previous?: ReadonlyMap<string, string>,
-): { body: string; imageBytes: number; bodyBytes: number; views?: Views; completed: ReadonlyMap<string, string> } {
-  if (options.native) return nativeBody(raw, options);
+): { body: string; imageBytes: number; bodyBytes: number; priorImages?: PriorImages; views?: Views; completed: ReadonlyMap<string, string> } {
+  if (options.native || options.workspace) return nativeBody(raw, options);
   const parsed = requestSchema.safeParse(raw);
   const expected = options.images ?? [];
   if (!parsed.success) {
@@ -327,21 +356,38 @@ export async function checkSandboxDirectory(directory: string): Promise<void> {
 }
 
 /** 在独立文件与网络命名空间启动唯一的 stdio 子进程，内部回环只连本轮 Unix 套接字。 */
-export function launchAppServer(binary: string, socket: string, home?: string): ChildProcessWithoutNullStreams {
+export function launchAppServer(binary: string, socket: string, home?: string, workspace?: AppServerTurn["workspace"]): ChildProcessWithoutNullStreams {
   return spawn("/usr/bin/bwrap", [
     "--unshare-all", "--die-with-parent", "--new-session",
-    // 原生程序只需通过 readlink 定位自身。沙箱仅提供固定路径，不挂载 procfs 或暴露父进程信息。
-    "--symlink", "/bin/codex", "/proc/self/exe", "--dev", "/dev", "--tmpfs", "/tmp",
+    // 只有计算轮需要嵌套沙箱。proc 属于新 PID 命名空间，宿主的进程和业务目录都不挂载。
+    ...(workspace ? [
+      "--proc", "/proc", "--ro-bind", "/usr/bin/bwrap", "/bin/bwrap", "--ro-bind", "/bin/bash", "/bin/bash",
+      "--ro-bind", "/usr/bin/python3", "/bin/python3", "--ro-bind", "/usr/share", "/usr/share",
+      "--ro-bind-try", "/etc/matplotlibrc", "/etc/matplotlibrc", "--ro-bind-try", "/usr/bin/fc-list", "/bin/fc-list",
+      "--ro-bind-try", "/etc/fonts", "/etc/fonts", "--ro-bind", "/etc/alternatives", "/etc/alternatives",
+      "--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache",
+      "--ro-bind", workspace.input, "/input", "--bind", workspace.work, "/work",
+      ...["ls", "cat", "mkdir", "head", "tail", "wc", "mv", "cp", "rm", "grep", "sed", "find"].flatMap(
+        /** 仅映射计算和本地文件操作所需命令。 */
+        (name: string): string[] => ["--ro-bind", "/usr/bin/" + name, "/bin/" + name],
+      ),
+    ] : ["--symlink", "/bin/codex", "/proc/self/exe", "--dir", "/work"]),
+    "--dev", "/dev", ...(workspace ? ["--size", "33554432"] : []), "--tmpfs", "/tmp",
     "--ro-bind", "/usr/lib", "/usr/lib", "--symlink", "usr/lib", "/lib",
     "--ro-bind-try", "/usr/lib64", "/usr/lib64", "--symlink", "usr/lib64", "/lib64",
     "--ro-bind", "/bin/sh", "/bin/sh", "--ro-bind", "/usr/bin/systemd-socket-activate", "/bin/listen",
     "--ro-bind", binary, "/bin/codex", "--ro-bind", socket, "/provider.sock",
-    ...(home ? ["--bind", home] : ["--dir"]), "/home/runner/.codex", "--dir", "/work", "--chdir", "/work",
+    ...(home ? ["--bind", home] : ["--dir"]), "/home/runner/.codex", "--chdir", "/work",
     "--", "/bin/sh", "-ec",
     '/bin/listen -l 127.0.0.1:8080 /usr/lib/systemd/systemd-socket-proxyd /provider.sock </dev/null >&2 & exec /bin/codex app-server --listen stdio:// "$@"',
     "b1", "-c", 'model_provider="plaza"',
     "-c", 'model_providers.plaza={name="plaza",base_url="http://127.0.0.1:8080/v1",wire_api="responses",request_max_retries=0,stream_max_retries=0}',
-    "-c", 'approval_policy="never"', "-c", 'sandbox_mode="read-only"',
+    "-c", 'approval_policy="never"', ...(workspace ? [
+      // workspace-write 的默认读取范围包含原生线程存储。显式收窄为运行库、只读原件和当前尝试的工作目录。
+      "-c", 'default_permissions="b1"', "-c", 'permissions.b1.network.enabled=false',
+      "-c", 'permissions.b1.filesystem={":minimal"="read","/bin"="read","/lib"="read","/lib64"="read","/usr/lib"="read","/usr/lib64"="read","/usr/share"="read","/etc/fonts"="read","/etc/matplotlibrc"="read","/etc/alternatives"="read","/etc/ld.so.cache"="read","/input"="read","/work"="write"}',
+      "-c", 'shell_environment_policy.set={HOME="/work",TMPDIR="/work",MPLCONFIGDIR="/work/.mpl",OPENBLAS_NUM_THREADS="1",OMP_NUM_THREADS="1",LANG="C.UTF-8",TZ="Asia/Shanghai"}',
+    ] : ["-c", 'sandbox_mode="read-only"']),
     ...(home ? ["-c", "model_auto_compact_token_limit=45000", "-c", "features.memories=false", "-c", "features.multi_agent=false"] : []),
     "-c", 'web_search="disabled"', "-c", "analytics.enabled=false", "-c", "check_for_update_on_startup=false",
   ], {
@@ -351,8 +397,8 @@ export function launchAppServer(binary: string, socket: string, home?: string): 
 }
 
 /** 只复制上次已提交的完整原生状态。独占新目录，崩溃或失租的写入永远不能污染已提交副本。 */
-async function threadHome(target: NonNullable<AppServerTurn["native"]>): Promise<string> {
-  const home = join(target.root, z.uuid().parse(target.key));
+async function threadHome(target: NonNullable<AppServerTurn["native"]>, scratch: string): Promise<string> {
+  const home = join(target.temporary ? scratch : target.root, z.uuid().parse(target.key));
   try {
     await mkdir(target.root, { recursive: true, mode: 0o700 });
     await mkdir(home, { mode: 0o700 });
@@ -372,10 +418,7 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
   for (const url of options.images ?? []) budget += Buffer.byteLength(url);
   if (budget > executionLimits.requestBytes + executionLimits.imageBytes) throw new ImageInputError();
   // 由调用方配置固定目标。专用沙箱只处理原生协议，不接收模型密钥和可执行文件路径。
-  if (options.tools.some(
-    /** 本地计算可返回额外图块，正文和全部图像仍在逐包解析后分别计量。 */
-    (tool: AppServerTurn["tools"][number]): boolean => tool.name === "analyze_files",
-  )) budget = executionLimits.requestBytes + executionLimits.imageBytes;
+  if (options.workspace) budget = executionLimits.requestBytes + executionLimits.imageBytes;
   const target = options.baseUrl + "/responses";
   const endpoint = "sandboxDir" in options ? options : { binary: await realpath(options.binary) };
   if ("sandboxDir" in endpoint) await checkSandboxDirectory(endpoint.sandboxDir);
@@ -384,7 +427,7 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
   const signal = AbortSignal.any([options.signal, stop.signal, AbortSignal.timeout(executionLimits.lifetimeMs)]);
   const ready = Promise.withResolvers<void>();
   const transfers = new Set<Promise<void>>();
-  const allowed = options.native ? new Set<string>() : undefined;
+  const allowed = options.native || options.workspace ? new Set<string>(options.workspace ? runtimeTools : []) : undefined;
   for (const tool of options.tools) allowed?.add(tool.name);
   let sequence = 0;
   let previous: ReadonlyMap<string, string> | undefined;
@@ -392,7 +435,7 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
   /** 只转发到执行进程指定的 Responses 地址，禁止沿用沙箱请求头、跨站重定向或后台重试。 */
   async function forward(request: IncomingMessage, response: ServerResponse, sequence: number): Promise<void> {
     const raw = await readPacket(request, budget);
-    const { body, bodyBytes, imageBytes, views, completed } = providerBody(raw, options, previous);
+    const { body, bodyBytes, imageBytes, priorImages, views, completed } = providerBody(raw, options, previous);
     await ready.promise;
     signal.throwIfAborted();
     if (response.destroyed) return;
@@ -401,7 +444,7 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
       /** 沙箱主动断开时立即取消尚未结束的上游调用。 */
       (): void => disconnected.abort(),
     );
-    await options.beforeSend({ sequence, bodyBytes, imageBytes, views });
+    await options.beforeSend({ sequence, bodyBytes, imageBytes, priorImages, views });
     // 持久线程可能一次生成完整计算程序，仍在 120 秒进度保护前收回。临时调用沿用原有时限。
     const timeout = AbortSignal.timeout(options.native ? 105000 : executionLimits.upstreamMs);
     const upstreamSignal = AbortSignal.any([disconnected.signal, signal, timeout]);
@@ -489,7 +532,7 @@ export async function runAppServer(options: AppServerOptions): Promise<string> {
       control.write(basename(dir));
       return await runTurn({ ...options, signal }, control, control, allowProvider);
     }
-    child = launchAppServer(endpoint.binary, socket, options.native && await threadHome(options.native));
+    child = launchAppServer(endpoint.binary, socket, options.native && await threadHome(options.native, dir), options.workspace);
     child.on("error", brokenPipe);
     child.stdin.on("error", brokenPipe);
     child.stdout.on("error", brokenPipe);
