@@ -6,12 +6,14 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { activeJob, authorizedShop, claimJob, failJob, finishJob, heartbeat, jobHistory,
   timedLines, previewMaterials, jobMaterials, originalBrief, shopContext, recoverInterrupted, reportJob, revisionContext, type Job } from "../../src/server/c1/jobs.ts";
+import { derivedAccess, independentPreview } from "../../src/server/c1/eligibility.ts";
 import { variantSettings } from "../../src/server/c1/variants.ts";
-import { quoteJob, consumeAuthorization, proposalSchema } from "../../src/server/c1/charges.ts";
+import { quoteJob, consumeAuthorization } from "../../src/server/c1/charges.ts";
 import { latestMix, computationLimit, computedItems, generationReceipt, generationMessage, generatedMedia, originTask, initializeStudio, turnInput } from "../../src/server/c1/storage.ts";
 import { authorizedModels, cloudOptions, PermissionQueryError } from "./bailian.mts";
 import type { StudioCapabilities } from "../../src/domain/c1/studio.ts";
 import { GenerationDenied, reconcileReceipts, supplyAsset, WaitingOnProvider } from "./receipts.mts";
+import { bindProgress, preserveProgress } from "./checkpoints.mts";
 import { checkEngine, inspectOutput, runEngine, type Creation, type Runtime } from "./engine.mts";
 
 /** 部署时单独配置创作模型和私有卷，不继承 Web 的其他凭据。 */
@@ -139,7 +141,10 @@ async function prepare(job: Job, outputDir: string): Promise<Creation> {
     }
   }
   const generated: NonNullable<Creation["generated"]> = [];
+  const originals = new Set(assets.map(/** 只信任本轮通过门店和文件校验的原件。 */ item => item.id));
+  const access = derivedAccess(db,job.session,originals);
   for (const item of records) {
+    if (!access.allowed(item.id)) throw new Error("派生素材已撤回");
     const task = originTask(db, job.session, item.id);
     if (!task || !/^[gc]-[0-9a-f-]{36}$/.test(item.id)) throw new Error("生成素材未授权");
     const path = join(folder, task, "generated", item.id + generatedMedia(item.kind).suffix);
@@ -171,7 +176,8 @@ async function execute(job: Job): Promise<void> {
   const timeout = AbortSignal.timeout(600_000);
   const signal = AbortSignal.any([controller.signal, timeout, shutdown.signal]);
   let retained = false, charge: string | undefined;
-  let revision: number | undefined;
+  let revision: number | undefined, currentInput: Creation | undefined;
+  let stage = "";
   /** 在创作期间复查授权，停止操作不必等待模型结束。 */
   function check(): void {
     try {
@@ -191,11 +197,10 @@ async function execute(job: Job): Promise<void> {
     revision = current;
     const resume = waiting ? "g-"+waiting.charge : turnInput(job).resumeAssetId;
     const ticket = resume ? generationReceipt(db,job.session,resume) : undefined;
-    const originalOrder = ticket && proposalSchema.parse(JSON.parse(ticket.proposal));
-    // 纯配乐试听只取原单，不因无关旧稿文件缺失而阻塞，也不加载任何门店素材。
-    const musicOnly = originalOrder?.kind === "music" && originalOrder.spec.previewOnly === true;
-    const input: Creation = musicOnly ? {outputDir,prompt:"",assets:[],selectedAssetIds:[],history:[]} : await prepare(job, outputDir);
-    if (!musicOnly && !turnInput(job).onlySelected) input.shop = shop;
+    // 独立的纯文生预览只取原单，不加载无关的旧稿或门店素材。
+    const independent = ticket && independentPreview(ticket.proposal);
+    const input: Creation = independent ? {outputDir,prompt:"",assets:[],selectedAssetIds:[],history:[]} : await prepare(job, outputDir);
+    if (!independent && !turnInput(job).onlySelected) input.shop = shop;
     check();
     signal.throwIfAborted();
     const order = resume ?? consumeAuthorization(db, job);
@@ -236,8 +241,11 @@ async function execute(job: Job): Promise<void> {
         return;
       }
     }
+    await bindProgress(db,folder,job,input,current);
+    currentInput = input;
     console.info("[C1] 开始创作", job.id, input.assets.length);
     await runEngine(runtime, input, signal, /** 仅传递预设的原生节点说明。 */ message => {
+      stage = message;
       reportJob(db, job, message);
       console.info("[C1] 创作进度", job.id, message);
     });
@@ -257,9 +265,14 @@ async function execute(job: Job): Promise<void> {
       return;
     }
     const previousMix = turnInput(job).soundPreview && latestMix(db,job.session);
-    retained = finishJob(db, job, reply, info, extras) && (!!info || !!extras?.candidates?.length);
+    const savedProgress = extras?.failure && await preserveProgress(input,!!extras.candidates?.length);
+    if (!savedProgress) await rm(join(outputDir,"checkpoint.json"),{force:true});
+    check();
+    signal.throwIfAborted();
+    retained = finishJob(db, job, savedProgress ? reply + " 发送“继续”可沿用已完成的分析。" : reply, info, extras)
+      && (!!info || !!extras?.candidates?.length || !!savedProgress);
     // 单实例顺序出片。新预览成功提交后再回收旧试听，失败时仍能对照上一份。
-    if (retained && previousMix && /^[0-9a-f-]{36}$/.test(previousMix.id)) {
+    if (retained && info && previousMix && /^[0-9a-f-]{36}$/.test(previousMix.id)) {
       await rm(join(folder,previousMix.id),{recursive:true,force:true}).catch(
         /** 回收失败不撤销已通过验片的试听。 */ () => console.warn("[C1] 旧试听未回收",previousMix.id));
     }
@@ -280,6 +293,14 @@ async function execute(job: Job): Promise<void> {
       if (available.delete(error.model)) publishCapabilities();
       failJob(db,job,error.message);
       return;
+    }
+    if (currentInput && !controller.signal.aborted && !charge && await preserveProgress(currentInput,false).catch(() => false)) {
+      check();
+      if (!controller.signal.aborted && !shutdown.signal.aborted) {
+        retained = finishJob(db,job,`${stage || "正在创作"}${timeout.aborted ? "等待超时" : "处理时中断"}。已保留分析结果，可以继续上次的剪辑。`,
+          undefined,{failure:{stage:"assistant",reason:timeout.aborted ? "limit" : "execution"}});
+        return;
+      }
     }
     const saved = charge && generationMessage(generationReceipt(db,job.session,charge));
     failJob(db, job, saved || (charge ? "生成未能交付，已发出的请求仍可能计费。请核对后再决定是否重新生成。"

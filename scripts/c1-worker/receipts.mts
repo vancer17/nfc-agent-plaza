@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { proposalSchema, type Authorization } from "../../src/server/c1/charges.ts";
+import { derivedAccess } from "../../src/server/c1/eligibility.ts";
 import { generatedMedia, generationReceipt, type GeneratedItem } from "../../src/server/c1/storage.ts";
 import { generatedFile, regular, runEngine, type Creation, type Runtime } from "./engine.mts";
 
@@ -133,6 +134,9 @@ export async function supplyAsset(db:DatabaseSync, folder:string, runtime:Runtim
   const fresh = typeof order !== "string";
   const id = fresh ? order.assetId : order;
   const dir = location(folder,session,id);
+  // 只以 prepare 已核权的真实原件为根，生成编号须递归检查，不能凭挂载路径本身授权。
+  const originals = new Set(input.assets.map(/** 原件由当前任务重新从库中装配。 */ item => item.id));
+  if (!derivedAccess(db,session,originals).allowed(id)) throw new Error("生成所需素材已撤回");
   if (fresh) db.prepare("INSERT INTO c1_generations(charge) VALUES(?)").run(id.slice(2));
   // 停止和重启期间可能落下最终回执。先核对磁盘，再决定是否可以查询及清理残缺下载。
   else await collectReceipt(db,folder,session,id);

@@ -423,7 +423,16 @@ async def execute_tool(request: MCPToolCallRequest, handler: Any) -> Any:
     print(request.name, file=sys.__stdout__, flush=True)
     edit = node in (StudioPlan, RevisionNode)
     before = store.plan_time() if edit else 0
-    after = partial(ToolInterceptor.save_media_content_after, handler=handler)
+
+    async def checked(call: MCPToolCallRequest) -> Any:
+        """上游在计算过程中被另一调用替换时，旧产物不能继续写入原生依赖。"""
+        inputs = store.dependencies(call.name)
+        output = await handler(call)
+        if inputs != store.dependencies(call.name):
+            raise ValueError("上游结果已变更，请按新结果重新执行本步骤。")
+        return output
+
+    after = partial(ToolInterceptor.save_media_content_after, handler=checked)
     response = await ToolInterceptor.inject_media_content_before(request.override(args=args), after)
     if edit and store.plan_time() > before:
         store.revision += 1
@@ -495,8 +504,13 @@ def messages_for(job: Data, sources: Sources, store: StudioStore) -> list[BaseMe
         if "music" in job.get("capabilities", []):
             instruction += "用户明确要生成原创配乐时，可用 propose_media 的 music 类型为一首纯音乐试听报价。"
     else:
+        instruction += "用户要求剪辑且素材足够时直接制作预览稿。按依赖逐个调用工具"
+        if store.restored:
+            instruction += ("。上次未交付，已恢复的节点为 " + "、".join(store.restored) +
+                            "。延续原任务时直接从下一步开始。本次改变方向时可重做任意步骤，其下游结果会失效。")
+        else:
+            instruction += "，先 load_media。"
         instruction += (
-            "用户要求剪辑且素材足够时直接制作预览稿。按依赖逐个调用工具，先 load_media。"
             "局部修改用 revise_timeline，只提交改动项，优先使用删段、改字、换镜头操作。"
             "按镜头构图调色用 updateShots，独立字幕排版和关键词强调用 updateSubtitles。"
             "可先用通用计算对照构图和配色，避免切掉或遮住商品、价格、标志。"
@@ -668,6 +682,8 @@ async def render_pending(messages: list[BaseMessage], store: StudioStore, contex
 async def create(cfg: Settings, job: Data, sources: Sources) -> tuple[Data, Data | None, Path | None]:
     """运行单轮原生 Agent。服务端取消或关闭任务时由父进程终止整个独立进程组。"""
     store = StudioStore(cfg.project.outputs_dir, SESSION, job, sources)
+    if store.restored:
+        print("resume_edit", file=sys.__stdout__, flush=True)
     result, snapshot, video = await create_turn(cfg, job, sources, store)
     if store.candidates:
         result["candidates"] = store.candidates

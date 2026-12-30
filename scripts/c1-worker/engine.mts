@@ -22,6 +22,9 @@ export interface Runtime {
 export interface Creation {
   outputDir: string;
   outputLimit?: number;
+  /** 仅由工作进程绑定的同授权输入及上轮只读结果。 */
+  checkpointKey?: string;
+  resumeCheckpoint?: string;
   capabilities?: string[];
   musicPreview?: boolean;
   transcribeCloud?: boolean;
@@ -93,6 +96,7 @@ async function isolate(runtime: Runtime, request?: Creation): Promise<string[]> 
   if (request?.speech?.action === "transcribe" && !request.transcribeCloud) dirs.add(join(runtime.home, "c1-asr"));
   for (const track of request?.music ?? []) dirs.add(track.path);
   if (request?.preview) dirs.add(request.preview.path);
+  if (request?.resumeCheckpoint) dirs.add(request.resumeCheckpoint);
   if (request?.baseDir) dirs.add(join(request.baseDir, "snapshot.json"));
   for (const ref of request?.versionRefs ?? []) dirs.add(join(ref.dir, "snapshot.json"));
   for (const asset of request?.assets ?? []) dirs.add(asset.path);
@@ -131,6 +135,7 @@ const progress = new Map<string, string>([
   ["generate_approved", "正在生成已授权的素材…"],
   ["provider_task", "正在等待云端生成结果…"],
   ["render_video", "正在渲染成片…"],
+  ["resume_edit", "已恢复上轮分析，正在继续剪辑…"],
   ["repair_edit", "正在按工具反馈修正剪辑…"],
 ]);
 

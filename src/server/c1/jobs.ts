@@ -65,6 +65,13 @@ export function activeJob(db: DatabaseSync, id: string): boolean {
   return !!db.prepare("SELECT 1 FROM c1_turns WHERE id=? AND status='running'").get(id);
 }
 
+/** 只考虑同一人同一作品紧邻本轮的任务，不跨越停止、另开话题或已经成功的版本。 */
+export function previousTurn(db:DatabaseSync, job:Job):TurnRow | undefined {
+  return db.prepare(`SELECT * FROM c1_turns WHERE session=? AND owner=? AND rowid <
+    (SELECT rowid FROM c1_turns WHERE id=?) ORDER BY rowid DESC LIMIT 1`)
+    .get(job.session,job.owner,job.id) as unknown as TurnRow | undefined;
+}
+
 /** 在排队结束后与交付前分别复查当前经营者和门店的实际开放状态。 */
 export function authorizedShop(shops: DatabaseSync, job: Job): boolean {
   return !!shops.prepare(`SELECT 1 FROM shops s JOIN users u ON u.owner_key=s.owner
