@@ -18,7 +18,7 @@ export const dynamic = "force-dynamic";
 
 interface PageQuery { shop?: string|string[]; scope?:string|string[]; period?: string; asOf?: string }
 
-/** 解析查询和经营者身份，在授权范围内渲染工作台并提供主模型公开信息。 */
+/** 解析查询和经营者身份，在授权范围内渲染工作台并提供提问所需的接收方标识。 */
 export default async function Page({searchParams}: {searchParams: Promise<PageQuery>}): Promise<ReactElement> {
   const query = await searchParams;
   const requestHeaders = await headers();

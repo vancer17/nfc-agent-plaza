@@ -53,7 +53,7 @@ async function openSources(count: number): Promise<void> {
 
 const fetchMock = vi.fn<typeof fetch>();
 const starterMock = vi.fn<typeof fetch>();
-const processor = { id: "9".repeat(64), label: "试用模型" };
+const processor = { id: "9".repeat(64) };
 const props = { shopId: "test-store", shopName: "问答验收店", period: "week" as const, asOf: "2026-12-08T04:00:00.000Z", location: null, enabled: true, processor };
 /** 构造带稳定编号的测试题目。 */
 function clarification(id: string, questions: string[], choices: string[][] = [], multiSelect: boolean[] = []): Clarification {
@@ -752,7 +752,7 @@ it("追问移除原件后只提交独立目标，受理前被拒仍可重试，�
   /** 原题、选项与未提交的手填答案均含已移除文件的数字，不能自动带入新目标。 */
   async (): Promise<void> => {
     const open = vi.fn<(request: SpaceRequest) => void>();
-    const processor = { id: "b".repeat(64), label: "模型服务甲" };
+    const processor = { id: "b".repeat(64) };
     const pending = clarification("limit", ["当日营业额 27193 元？"], [["确认 27193 元"]]);
     histories.set("s", {
       id: "s", title: "核对营业额", period: "week", asOf: props.asOf, updatedAt: props.asOf, status: "waiting", kind: "diagnosis",
@@ -803,7 +803,7 @@ it("跳过只续用已获准的内容，处理方沿用可见配置",
   /** 跳过不附带新选文件、图片和填写过的答复。 */
   async (): Promise<void> => {
     const open = vi.fn<(request: SpaceRequest) => void>();
-    const processor = { id: "c".repeat(64), label: "模型服务乙" };
+    const processor = { id: "c".repeat(64) };
     fetchMock.mockResolvedValueOnce(response({ type: "session", sessionId: "s" },
       { type: "clarification", text: "待补充", ...clarification("which", ["哪个渠道？"]) }))
       .mockResolvedValueOnce(response({ type: "session", sessionId: "s" }, { type: "done", text: "已按原问题回答。" }));
@@ -830,7 +830,7 @@ it("本店追问附上三张图片即可一并发送，重选后仅提交保留�
   /** 验证资料空间、编辑框、原消息和受理接口看到的是同一组图片。 */
   async (): Promise<void> => {
     const open = vi.fn<(request: SpaceRequest) => void>();
-    const processor = { id: "a".repeat(64), label: "图文模型甲" };
+    const processor = { id: "a".repeat(64) };
     const first = crypto.randomUUID(), second = crypto.randomUUID(), third = crypto.randomUUID();
     photos.set(first, "门头.jpg");
     photos.set(second, "过道.jpg");
@@ -861,7 +861,7 @@ it("本店追问附上三张图片即可一并发送，重选后仅提交保留�
     );
     expect(screen.queryByRole("checkbox")).toBeNull();
     expect(screen.queryByRole("button", { name: /允许本问分析|不发送图片继续/ })).toBeNull();
-    expect(screen.getByText(/图文模型甲/)).toBeVisible();
+    expect(screen.queryByText(/图片将发送给/)).toBeNull();
     expect(screen.getByRole("button", { name: "发送经营问题" })).toBeEnabled();
     expect(fetchMock).not.toHaveBeenCalled();
     const message = "店里有哪些可以改善的地方？";
@@ -1755,7 +1755,7 @@ it("旧文件范围的续问在刷新后仍受限，移除文件不能查店，�
   async (): Promise<void> => {
     const sessionId = "restricted";
     const question = "请核对预约数";
-    const processor = { id: "c".repeat(64), label: "测试处理方" };
+    const processor = { id: "c".repeat(64) };
     photos.set("photo", "入口.jpg");
     histories.set(sessionId, {
       id: sessionId, title: question, period: "week", status: "done", kind: "diagnosis", asOf: props.asOf,

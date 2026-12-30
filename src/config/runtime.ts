@@ -40,14 +40,11 @@ const executionSchema = z.strictObject({
   concurrency: z.number().int().min(1).max(b1MaxConcurrency).default(2),
 });
 
-/** 主模型的公开接收方。端点路径和模型共同绑定本次处理，页面只能看到主机和模型名称。 */
+/** 经营诊断用端点和模型共同生成接收方标识，供页面提交和执行服务核对。 */
 function processor(settings: z.infer<typeof executionSchema>): B1Processor {
   const { baseUrl, model } = settings;
   const target = baseUrl.replace(/\/+$/, "");
-  return {
-    id: createHash("sha256").update(JSON.stringify([target, model])).digest("hex"),
-    label: model + " · " + new URL(target).host,
-  };
+  return { id: createHash("sha256").update(JSON.stringify([target, model])).digest("hex") };
 }
 
 /** 本地 Web 与 Worker 共用同一套模型地址和名称，只有 Worker 读取实际调用密钥。 */

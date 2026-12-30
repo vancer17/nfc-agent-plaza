@@ -128,7 +128,7 @@ export function ReplyComposer(props:ComposerProps):ReactElement|null{
     /** 服务端没有本地草稿。 */
     (): boolean => false,
   );
-  // 处理方变更时重新挂载草稿，发送前展示当前接收方。
+  // 处理方变更时重新挂载草稿，避免沿用上次的发送状态。
   return ready?<DraftComposer key={props.processor?.id} {...props}/>:null;
 }
 /** 结合当前追问与已选择的文件组装提交，位置必须由经营者主动标注。 */
@@ -337,8 +337,8 @@ function DraftComposer({
   for (const file of draft.references) {
     if (draftPhoto(file) && !inheritedPreview(file, inheritedIds)) imageFileIds.push(file.id);
   }
-  const blocked = uploads.pending.length > 0 || unavailable || (filesOnly && !withFiles) ||
-    (imageFileIds.length > 0 && !processor);
+  const cannotAnalyzeImages = imageFileIds.length > 0 && !processor;
+  const blocked = uploads.pending.length > 0 || unavailable || (filesOnly && !withFiles) || cannotAnalyzeImages;
   const canSubmit = !blocked && Boolean(
     narrowed ? draft.confirmedGoal?.trim() : added || imageFileIds.length || pin ||
       (question ? answered : draft.text.trim() || (mayCapture && captureText)),
@@ -604,11 +604,9 @@ function DraftComposer({
       }
     }/>
     {camera&&<DesktopCamera onPhoto={file=>addFiles([file])} onChoose={()=>album.current?.click()} onClose={()=>setCamera(false)}/>}</>}
+    {cannotAnalyzeImages && <p className={styles.error} role="alert">暂时无法分析图片，请刷新页面或移除图片。</p>}
     {error&&<p className={styles.error} role="alert">{error}</p>}
     </div>
-    {imageFileIds.length > 0 && <small className={styles.imageRecipient} role="status">
-      {processor ? <>{imageFileIds.length} 张图片将发送给 <bdi>{processor.label}</bdi></> : "无法确认图片接收方，请刷新或移除图片。"}
-    </small>}
     <div className={styles.actions}>
       {question && !narrowed && <button type="button" className={styles.skip} disabled={!!uploads.pending.length || unavailable} onClick={
         /** 明确跳过仅沿用原问题范围，不提交未确认的回答、位置或新附件。 */

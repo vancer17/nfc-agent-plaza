@@ -4,7 +4,7 @@ import {act,fireEvent,render,screen,waitFor,within} from "@testing-library/react
 import {ReplyComposer,type UserInput} from "./chat-composer";
 
 const props={shopId:"store",shopName:"演示店",storageKey:"draft-A",hasThread:false,getLocation:()=>({draftId:"A"}),onSend:vi.fn(async()=>true)};
-const processor = { id: "a".repeat(64), label: "图文模型甲" };
+const processor = { id: "a".repeat(64) };
 const question = { id: "问1", questionIds: ["first"], questions: ["客流如何？"], choices: [[]],
   choiceIds: [[]], multiSelect: [false], expiresAt: "2027-01-01T00:00:00.000Z" };
 const photo=()=>new File(["picture"],"门头.png",{type:"image/png"});
@@ -29,10 +29,10 @@ it("恢复草稿与更新处理方不会触发发送，提交时只附上可见�
     const restored = render(<ReplyComposer {...props} processor={processor}/>);
     expect(screen.getByRole("textbox")).toHaveValue("对比两个入口");
     expect(screen.getAllByRole("button", { name: "预览 现场.jpg" })).toHaveLength(2);
-    expect(screen.getByText(/图文模型甲/)).toBeVisible();
-    restored.rerender(<ReplyComposer {...props} processor={{ id: "b".repeat(64), label: "图文模型乙" }}/>);
-    expect(screen.queryByText(/图文模型甲/)).toBeNull();
-    expect(screen.getByText(/图文模型乙/)).toBeVisible();
+    expect(restored.container.innerHTML).not.toMatch(/图片将发送给|a{64}/);
+    restored.rerender(<ReplyComposer {...props} processor={{ id: "b".repeat(64) }}/>);
+    expect(restored.container.innerHTML).not.toMatch(/图片将发送给|[ab]{64}/);
+    expect(screen.getAllByRole("button", { name: "预览 现场.jpg" })).toHaveLength(2);
     expect(screen.queryByRole("checkbox")).toBeNull();
     expect(props.onSend).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "发送经营问题" }));
@@ -56,11 +56,13 @@ it("处理方不可用时，键盘和推荐问题都不能带图发送，移除�
     const box = screen.getByRole("textbox");
     paste(box, [photo()], "门头如何？");
     const remove = await screen.findByRole("button", { name: "移除 门头.png" });
+    expect(screen.getByRole("alert")).toHaveTextContent("暂时无法分析图片，请刷新页面或移除图片。");
     expect(screen.getByRole("button", { name: "发送经营问题" })).toBeDisabled();
     fireEvent.keyDown(box, { key: "Enter" });
     fireEvent.click(screen.getByRole("button", { name: "推荐问题" }));
     expect(props.onSend).not.toHaveBeenCalled();
     fireEvent.click(remove);
+    expect(screen.queryByRole("alert")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "发送经营问题" }));
     expect(props.onSend).toHaveBeenCalledWith(expect.objectContaining({ message: "门头如何？" }));
     expect(JSON.stringify(props.onSend.mock.calls)).not.toMatch(/imageFileIds|workspaceFileIds|门头.png/);

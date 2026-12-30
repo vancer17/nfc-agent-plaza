@@ -39,7 +39,7 @@ it("执行身份和模型接收方都已配置才能开启单店与跨店问答"
   },
 );
 
-it("问答仅公开主模型的接收方标识和名称，其他服务密钥不开放额外操作",
+it("问答仅公开主模型的接收方标识，其他服务密钥不开放额外操作",
   /** 配置其他服务和主模型，核对目录、凭证与端点信息的公开范围。 */
   (): void => {
     vi.stubEnv("ALIBABA_API_KEY", "secret");
@@ -53,8 +53,8 @@ it("问答仅公开主模型的接收方标识和名称，其他服务密钥不�
     vi.stubEnv("B1_RESPONSES_MODEL", "main");
     const capability = diagnosisCapabilities();
     expect(capability).toEqual({ chatEnabled: true,
-      processor: { id: expect.stringMatching(/^[a-f0-9]{64}$/), label: "main · main.test" } });
-    expect(JSON.stringify(capability)).not.toMatch(/private|secret/);
+      processor: { id: expect.stringMatching(/^[a-f0-9]{64}$/) } });
+    expect(JSON.stringify(capability)).not.toMatch(/main|private|secret/);
     expect(groupPageScope("owner", [{ id: "shop" }]).processor).toEqual(capability.processor);
     vi.stubEnv("B1_RESPONSES_URL", "https://main.test/private/v1");
     expect(diagnosisCapabilities().processor).toEqual(capability.processor);

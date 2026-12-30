@@ -28,8 +28,8 @@ export const evidenceScopeSchema = z.enum([
 /** 提问与运行回执共用的资料范围。 */
 export type EvidenceScope = z.infer<typeof evidenceScopeSchema>;
 
-/** 单店与跨店共用的主模型公开信息，不能从中取得端点路径或凭据。 */
-export interface B1Processor { id: string; label: string }
+/** 单店与跨店提交问题时使用的接收方标识，页面无需知道模型名称和地址。 */
+export interface B1Processor { id: string }
 
 /** 单题回答按业务编号绑定，保留空值以表示此题未答。 */
 export const responseSchema = z.strictObject({
