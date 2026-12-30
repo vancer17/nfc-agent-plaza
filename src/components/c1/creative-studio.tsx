@@ -441,11 +441,11 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
             </div>}
             <div className={s.box}>
             {(attachments.length > 0 || reference || readOnly || transcriptVersion) && <div className={s.chips}>
-              {readOnly && <button aria-label="取消只讨论" disabled={sending}
-                onClick={/** 保留用户已经编辑过的指令。 */ () => setReadOnly(false)}>只讨论，不改片<X/></button>}
               {transcriptVersion && <button aria-label="移除口播稿" disabled={sending}
                 onClick={/** 取消本轮对转写内容的使用。 */ () => setTranscript(undefined)}>
                 <AudioLines/><span>发送第 {transcriptVersion} 版口播稿给模型</span><X/></button>}
+              {readOnly && <button aria-label="取消只讨论" disabled={sending}
+                onClick={/** 保留用户已经编辑过的指令。 */ () => setReadOnly(false)}>只讨论，不改片<X/></button>}
               {reference && <button aria-label="清除片段引用" disabled={sending}
                 onClick={/** 重新针对整片提出要求。 */ () => setQuotation(undefined)}>
                 <Film/><span>{referenceName(reference, session?.versions ?? [])}</span><X/>

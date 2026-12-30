@@ -1,5 +1,6 @@
 /** C1 独立生成回执。只有新消费的授权可发起生成，重启和续作仅接收已有文件或查询原任务。 */
-import { lstat, mkdir, readFile, rm } from "node:fs/promises";
+import { lstatSync, readFileSync } from "node:fs";
+import { lstat, mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
@@ -16,15 +17,25 @@ function location(folder:string, session:string, id:string): string {
   return join(folder,"receipts",session,id.slice(2));
 }
 
-/** 原子改名后的回执才代表完整输出。不存在时仍保留原任务号，等待用户决定是否继续。 */
-async function readReceipt(file:string): Promise<unknown> {
+/** 只同步读取原子改名后的微小回执，确保在下一条进度前完成任务号入库。 */
+function readReceipt(file:string): unknown {
   try {
-    await regular(file, 16 * 1024);
-    return JSON.parse(await readFile(file,"utf8"));
+    const info = lstatSync(file);
+    if (!info.isFile() || !info.size || info.size > 16 * 1024) throw new Error("生成回执文件无效");
+    return JSON.parse(readFileSync(file,"utf8"));
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
     throw error;
   }
+}
+
+/** 供应商接单时立即记录编号，退出和重启时可重复核对同一张回执。 */
+function recordProviderTask(db:DatabaseSync, dir:string, id:string, kind:Authorization["kind"], existing?:string): void {
+  const ticket = readReceipt(join(dir,"provider.json"));
+  if (ticket === undefined) return;
+  const {taskId} = provider.parse(ticket);
+  if (kind !== "transition" || (existing && existing !== taskId)) throw new Error("生成任务不匹配");
+  db.prepare("UPDATE c1_generations SET providerTask=? WHERE charge=? AND providerTask IS NULL").run(taskId,id.slice(2));
 }
 
 /** 从独立目录核对供应商任务和实际媒体，更新已有授权记录。删除作品后绝不重新创建数据库记录。 */
@@ -33,14 +44,8 @@ export async function collectReceipt(db:DatabaseSync, folder:string, session:str
   if (!entry || entry.asset) return;
   const dir = location(folder,session,id);
   const order = proposalSchema.parse(JSON.parse(entry.proposal));
-  const ticket = await readReceipt(join(dir,"provider.json"));
-  if (ticket !== undefined) {
-    const {taskId} = provider.parse(ticket);
-    if (order.kind !== "transition" || (entry.providerTask && entry.providerTask !== taskId))
-      throw new Error("生成任务不匹配");
-    db.prepare("UPDATE c1_generations SET providerTask=? WHERE charge=? AND providerTask IS NULL").run(taskId,id.slice(2));
-  }
-  const result = await readReceipt(join(dir,"result.json"));
+  recordProviderTask(db,dir,id,order.kind,entry.providerTask);
+  const result = readReceipt(join(dir,"result.json"));
   if (result === undefined) return;
   const [item] = receipt.parse(result).generated;
   if (item.id !== id || item.kind !== order.kind || !(await lstat(join(dir,"generated"))).isDirectory())
@@ -81,10 +86,16 @@ export async function supplyAsset(db:DatabaseSync, folder:string, runtime:Runtim
     }
     if (!generationReceipt(db,session,id)?.asset) {
       signal.throwIfAborted();
+      // 续查只能带合法任务号。不能让空编号在序列化时消失，变成新的生成请求。
+      const providerTaskId = fresh ? undefined : provider.parse({taskId:entry.providerTask}).taskId;
       if (!fresh) await rm(join(dir,"generated"),{recursive:true,force:true});
       try {
-        await runEngine(runtime,{outputDir:dir,prompt:"",history:[],assets:input.assets,
-          selectedAssetIds:input.selectedAssetIds,approved,generateOnly:true,providerTaskId:entry.providerTask},signal,report);
+        await runEngine(runtime,{outputDir:dir,prompt:"",history:[],assets:fresh ? input.assets : [],
+          selectedAssetIds:fresh ? input.selectedAssetIds : [],approved,generateOnly:true,providerTaskId},signal,report,
+          /** 写入失败时保留磁盘回执，退出时再次核对，避免异常冒出子进程事件回调。 */ () => {
+            try { recordProviderTask(db,dir,id,approved.kind,entry.providerTask); }
+            catch { console.error("[C1] 退出时需核对任务号",id); }
+          });
       } finally {
         await rm(join(dir,"request.json"),{force:true});
         await collectReceipt(db,folder,session,id);

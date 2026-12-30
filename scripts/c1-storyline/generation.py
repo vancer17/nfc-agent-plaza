@@ -288,21 +288,23 @@ async def generate_approved(job: Data, key: str, output: Path, cfg: Settings) ->
             r"(?:dashscope|[a-z0-9-]+\.cn-beijing\.maas)\.aliyuncs\.com", provider.host):
         raise ValueError("生成服务需要百炼北京站配置")
     approved = job["approved"]
-    selected = job.get("selectedAssetIds")
-    assets = [item for item in job["assets"] if not selected or item["id"] in selected]
-    request = approved_request(approved, assets)
     asset_id = approved["assetId"]
     if not key or not re.fullmatch(r"g-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", asset_id):
         raise ValueError("生成配置无效")
-    kind = request.kind
-    ext, mime = {"voice": ("wav", "audio/wav"), "transition": ("mp4", "video/mp4")}.get(kind, ("png", "image/png"))
-    task = job.get("providerTaskId")
-    if task is not None:
+    if "providerTaskId" in job:
+        # 只查询服务端绑定的原任务。切换基础稿后可能已无原素材，空编号也不能降级为新下单。
+        kind = approved["kind"]
         if kind != "transition":
             raise ValueError("仅过渡镜头可恢复供应商视频任务")
-        task = checked_task_id(task)
+        task = checked_task_id(job["providerTaskId"])
     else:
+        task = None
+        selected = job.get("selectedAssetIds")
+        assets = [item for item in job["assets"] if not selected or item["id"] in selected]
+        request = approved_request(approved, assets)
+        kind = request.kind
         body = generation_payload(request, assets, cfg)
+    ext, mime = {"voice": ("wav", "audio/wav"), "transition": ("mp4", "video/mp4")}.get(kind, ("png", "image/png"))
     directory = output / "generated"
     directory.mkdir(mode=0o700, exist_ok=False)
     path = directory / f"{asset_id}.{ext}"
