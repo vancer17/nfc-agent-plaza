@@ -23,8 +23,8 @@ beforeEach(() => {
 });
 afterEach(() => { vi.unstubAllEnvs(); rmSync(directory,{recursive:true,force:true}); });
 
-it("明确保存的经营补录按店及周期重开，保留零值和空缺并拒绝单位变化",
-  /** 直接通过经营资料读写接口复核两类指标，不启动对话服务。 */
+it("升级前已保存的经营补录按店及周期重开，保留零值和空缺",
+  /** 读取旧版已保存的两类指标，不启动对话服务。 */
   (): void => {
     const a = evidence(createShop("owner", { name: "甲店", category: "restaurant" }).merchant.id);
     const b = evidence(createShop("owner", { name: "乙店", category: "restaurant" }).merchant.id);
@@ -33,12 +33,6 @@ it("明确保存的经营补录按店及周期重开，保留零值和空缺并�
     seedSupplement(a.shopId, a.period, a.asOf, { ...detail, metrics: [
       { metric: "orders", previous: 100, current: 0 }, metric,
     ] });
-    expect(
-      /** 相同店、周期、范围下改用另一单位，原始记录必须保留。 */
-      (): void => seedSupplement(a.shopId, a.period, a.asOf, {
-        ...detail, metrics: [{ ...metric, unit: "人", current: 20 }],
-      }),
-    ).toThrow("相同单位");
     expect(readChatMeasures(a)).toEqual([
       { scope: "堂食", label: "已支付订单", unit: "单", previous: 100, current: 0, estimated: false },
       { scope: "堂食", ...metric, previous: null, estimated: false },

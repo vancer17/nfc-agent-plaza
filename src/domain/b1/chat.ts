@@ -20,12 +20,12 @@ const distinctIds = z.array(nonblank).refine(
 
 /** 本轮查阅范围由服务端结合当前授权校验，独立于是否附带文字。 */
 export const evidenceScopeSchema = z.enum([
-  /** 当前门店或跨店集合。 */
+  /** 当前授权的门店范围，单店可同时使用所选附件。 */
   "store",
-  /** 仅本轮选定、获准的文件。 */
+  /** 兼容旧版只允许使用所选版本的会话和草稿。 */
   "selectedFiles",
 ]);
-/** 浏览器选择和运行回执共用的资料范围。 */
+/** 提问与运行回执共用的资料范围。 */
 export type EvidenceScope = z.infer<typeof evidenceScopeSchema>;
 
 /** 单店与跨店共用的主模型公开信息，不能从中取得端点路径或凭据。 */

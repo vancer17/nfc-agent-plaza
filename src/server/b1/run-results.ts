@@ -142,8 +142,7 @@ export function saveResult(
       .run(page.datasetId, run.id, file.fileId, file.version, page.sheet);
   }
   const sourceRefs = files.length || !persistent ? files : evidence ? [{ evidenceId: resultId }] :
-    operation === "supplement" ? [{ supplement: run.turn_id }] :
-      [{ snapshot: digest(run.id + "-" + run.attempt), asOf: businessTimestamp(run.as_of) }];
+    [{ snapshot: digest(run.id + "-" + run.attempt), asOf: businessTimestamp(run.as_of) }];
   const text = JSON.stringify({ ...result, sourceRefs, resultId });
   if (resultId) {
     // 商业地点的评分、人均与营业时间只允许当轮查阅。持久化结果与历史共用同一份受限投影。

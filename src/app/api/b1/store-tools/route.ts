@@ -125,7 +125,7 @@ export async function POST(request: Request): Promise<Response> {
   }
   if (scope.single) {
     server.registerTool("generate_report", {
-      description: "用已核算结果或本轮补录的 resultId 生成经营报告，报告卡提供预览、PDF 和 Word，有真实明细时同时交付 Excel。报告按节登记依赖，独立于回答引用，只归档到当前会话，生成后可继续分析。",
+      description: "用本轮已核算的 resultId 生成经营报告，报告卡提供预览、PDF 和 Word，有真实明细时同时交付 Excel。报告按节登记依赖，独立于回答引用，只归档到当前会话，生成后可继续分析。",
       inputSchema: reportSchema,
     },
     /** 报告引用由当前授权运行核对，文件和数值全部在服务端生成。 */

@@ -12,7 +12,8 @@ import { chromium } from "playwright-core";
 import { expect, it, vi } from "vitest";
 import { diagnosisWindows } from "@/domain/b1/evidence";
 import { executionLimits } from "@/domain/b1/execution";
-import { merchantSupplement, supplementData, supplementPrompt } from "./chat-supplement";
+import { legacyEntries } from "@/test/b1-supplement";
+import { supplementData, supplementPrompt } from "./chat-supplement";
 import { parseDatasets, queryDataset } from "./dataset";
 import { generateReport, reportSchema, type ReportInput, type ReportSource } from "./report-generate";
 import { renderReport, staticReportCsp } from "./report-render";
@@ -348,12 +349,12 @@ it("补录的两期、原单位与估算说明一起交付，混合单位不能�
   },
 );
 
-it("本轮补录在模型输入和报告中使用同一份差额与变化率，单期、零基期和不同来源分开",
+it("旧补录回执在模型输入和报告中使用同一份差额与变化率，单期、零基期和不同来源分开",
   /** 写入真实内存 SQLite 回执再取提示，覆盖未保存的临时补录和原始来源发生变化的对照。 */
   async (): Promise<void> => {
     const db = new DatabaseSync(":memory:");
     try {
-      const entries = merchantSupplement(db, "店", "lastWeek", "2026-12-08T11:00:00Z", {
+      const entries = legacyEntries("lastWeek", "2026-12-08T11:00:00Z", {
         scope: "午市", estimated: false, saveToShop: false, metrics: [
           { metric: "revenue", previous: 0.1, current: 0.3 }, { metric: "orders", previous: 0, current: 5 },
           { metric: "visitors", current: 3 },

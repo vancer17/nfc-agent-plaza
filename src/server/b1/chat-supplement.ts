@@ -1,8 +1,7 @@
-/** B1 补录在受理事务中生成本轮依据。仅明确勾选的数值进入经营资料，模型无权替商户写入。 */
+/** 只读兼容已受理的旧补录回执，供未完成的运行与报告还原当时的依据。 */
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { businessWindow, diagnosisWindows, type B1Period } from "@/domain/b1/evidence";
-import { supplementDefinition, type Supplement } from "@/domain/b1/supplement";
+import { businessWindow } from "@/domain/b1/evidence";
 import { ShopError } from "@/server/shops/http";
 import { metricChanges } from "./dataset-schema";
 
@@ -31,7 +30,7 @@ export const supplementDataSchema = z.object({
   经营者填报: supplementEntriesSchema, 同期变化: z.array(comparison).optional(),
 });
 
-/** 受理补录时一次配对计算，随后模型与报告直接读取同一回执。 */
+/** 为尚未包含同期变化的历史回执按原口径配对计算。 */
 export function supplementData(entries: Measure[]): { 经营者填报: Measure[]; 同期变化: z.infer<typeof comparison>[] } {
   const pairs = new Map<string, { item: Measure; 上期?: Measure; 本期?: Measure }>();
   for (const item of entries) {
@@ -77,40 +76,4 @@ export function supplementPrompt(db: DatabaseSync, runId: string): {
     同期变化.push({ 指标, 变化, 变化率百分数 });
   }
   return { resultId, 范围, 来源, 保存状态: summary, 填报区间, 填报, 同期变化 };
-}
-
-/** 本轮请求编号防重放。同一口径只更新明确填写的那一期，发生单位冲突时整个受理事务回滚。 */
-export function merchantSupplement(
-  db: DatabaseSync, shop: string, period: B1Period, asOf: string, detail: Supplement,
-): Measure[] {
-  const windows = diagnosisWindows(period, new Date(asOf));
-  const key = [windows.previous.start, windows.previous.end, windows.current.start, windows.current.end].join("/");
-  const quality = detail.estimated ? "商家估算" : "按记录填报";
-  if (detail.saveToShop) db.exec(`CREATE TABLE IF NOT EXISTS b1_chat_measures (
-    shop TEXT NOT NULL REFERENCES shops(id), window TEXT NOT NULL, scope TEXT NOT NULL, label TEXT NOT NULL,
-    period TEXT NOT NULL, start TEXT NOT NULL, end TEXT NOT NULL, amount REAL NOT NULL, unit TEXT NOT NULL,
-    quality TEXT NOT NULL, PRIMARY KEY(shop,window,scope,label,period))`);
-  const write = detail.saveToShop ? db.prepare(`INSERT INTO b1_chat_measures VALUES (?,?,?,?,?,?,?,?,?,?)
-    ON CONFLICT(shop,window,scope,label,period) DO UPDATE SET amount=excluded.amount,quality=excluded.quality`) : null;
-  const prior = detail.saveToShop ? db.prepare(`SELECT 1 FROM b1_chat_measures
-    WHERE shop=? AND window=? AND scope=? AND label=? AND unit<>?`) : null;
-  const entries: Measure[] = [];
-  for (const row of detail.metrics) {
-    const [label, unit] = supplementDefinition(row);
-    if (prior?.get(shop, key, detail.scope, label, unit)) {
-      throw new ShopError(422, "同一周期的同名指标需要采用相同单位，请检查指标及单位。");
-    }
-    for (const side of ["previous", "current"] as const) {
-      const amount = row[side];
-      if (amount === undefined) continue;
-      const { start, end } = windows[side];
-      if (start >= end) throw new ShopError(422, "该期尚无可填报的时间范围。");
-      write?.run(shop, key, detail.scope, label, side, start, end, amount, unit, quality);
-      entries.push({
-        期次: side === "current" ? "本期" : "上期", 门店: "本店", 范围: detail.scope, 指标: label, 数值: amount,
-        单位: unit, 来源: quality, ...businessWindow(windows[side]),
-      });
-    }
-  }
-  return entries;
 }

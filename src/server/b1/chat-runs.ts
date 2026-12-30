@@ -5,17 +5,14 @@ import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { getServerRuntimeConfig } from "@/config/runtime";
 import { clarificationSchema, type ChatEvent, type ClientRun } from "@/domain/b1/chat";
-import { businessTimestamp } from "@/domain/b1/evidence";
 import { executionLimits } from "@/domain/b1/execution";
 import type { HistoryExchange } from "@/domain/b1/history";
 import { withShopDb } from "@/server/shops/store";
 import { ShopError } from "@/server/shops/http";
-import { merchantSupplement, supplementData } from "./chat-supplement";
 import { refreshProposals } from "./note-proposals";
 import { runLimits } from "./run-resources";
 import { projectReport } from "./run-report";
 import { queueNoteCapture } from "./notes";
-import { saveResult } from "./run-results";
 import { effectiveInput, previewStatus, submissionSchema } from "./chat-input";
 import {
   append, bindContextFile, chatSchema, clientView, digest, expireRun, finish, publish, readRun, writeChat, type Run,
@@ -40,7 +37,12 @@ export function acceptChatRun(
 ): ClientRun {
   if (!requestId || !z.uuid().safeParse(requestId).success) throw new ShopError(422, "请提供有效的本轮提交标识。");
   const parsed = submissionSchema.safeParse(raw);
-  if (!parsed.success) throw new ShopError(422, "请核对本轮问题、资料范围和图片授权。");
+  if (!parsed.success) {
+    if (raw && typeof raw === "object" && "supplement" in raw) {
+      throw new ShopError(422, "请刷新页面，直接在消息里补充经营数据。");
+    }
+    throw new ShopError(422, "请核对本轮问题、资料范围和图片授权。");
+  }
   const input = parsed.data, { owner, scope, shopIds } = context;
   const hash = digest(JSON.stringify(input));
   return writeChat(
@@ -104,25 +106,15 @@ export function acceptChatRun(
       const visible: HistoryExchange = {
         runId: id, requestId, recordedAt: created, question: input.message, answer: "", progress: [],
         attachmentsOnly: input.attachmentsOnly, workspaceFileIds: effective.files, evidenceScope: effective.evidenceScope,
-        skipped: effective.skip, supplement: input.supplement,
+        skipped: effective.skip,
       };
       db.prepare(`INSERT INTO b1_runs(id,owner,scope,request_id,session,turn_id,digest,input,created_at,visible,status,deadline_ms)
         VALUES(?,?,?,?,?,?,?,?,?,?,'accepted',?)`).run(id, owner, scope, requestId, session, turn, hash,
         JSON.stringify(effective), created, JSON.stringify(visible), now.getTime() + runLimits.queueMs);
       db.prepare("UPDATE b1_sessions SET status='running',pending=NULL,updated_at=? WHERE id=?").run(created, session);
-      append(db, id, { type: "session", sessionId: session, supplement: input.supplement, workspaceFileIds: effective.files });
+      append(db, id, { type: "session", sessionId: session, workspaceFileIds: effective.files });
       const run = readRun(db, id);
       if (effective.captureText) queueNoteCapture(db, run);
-      if (input.supplement) {
-        const entries = merchantSupplement(db, scope, run.period, run.as_of, input.supplement);
-        saveResult(db, run, "supplement", "本轮经营补录", { saveToShop: input.supplement.saveToShop }, {
-          files: [], result: {
-            status: "ready", summary: input.supplement.saveToShop ? "已保存至本店经营资料。" : "仅供本轮分析，未保存至门店。",
-            data: supplementData(entries), coverage: { 时区: "北京时间", 截止: businessTimestamp(run.as_of) }, truncated: false,
-            limitations: input.supplement.estimated ? ["数值由经营者估算。"] : [],
-          },
-        });
-      }
       if (selected.length) {
         const previewNotice = previewStatus + "可在原消息点“重新选择图片”，再选择允许本问分析的图片，无需重新上传。";
         for (const file of selected) {
