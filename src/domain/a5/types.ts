@@ -1,37 +1,18 @@
 /** 碰卡 AI 店长的发布资料、顾客可见投影和通话契约。行业称呼只能由本店资料提供。 */
 import { z } from "zod";
-import { SHOP_CATALOG_LIMITS, SHOP_ENTRY_LIMITS } from "@/domain/shops";
+import type { CatalogPrice } from "@/domain/catalog-price";
+import { SHOP_ENTRY_LIMITS } from "@/domain/shops";
 
 const id = z.string().trim().min(1).max(160);
-const amount = z.number().int().positive().max(100_000_000);
-const unit = z.string().trim().min(1).max(16);
-const priceSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("none") }).strict(),
-  z.object({ kind: z.literal("free") }).strict(),
-  z.object({ kind: z.literal("negotiable") }).strict(),
-  z.object({ kind: z.literal("fixed"), fen: amount, unit }).strict(),
-  z.object({ kind: z.literal("from"), fen: amount, unit }).strict(),
-  z.object({ kind: z.literal("range"), fen: amount, maxFen: amount, unit }).strict(),
-]).refine(
-  /** 价格区间的上限不能低于下限。 */
-  price => price.kind !== "range" || price.maxFen >= price.fen, "请检查价格范围。",
-);
 
-/** 商家确认的项目报价，未公开费用与明确免费分开表示。 */
-export type A5Price = z.infer<typeof priceSchema>;
-
-/** 只允许引用本店已有项目。说明为单独授权的公开文案，不能自动拷贝内部描述。 */
+/** 接待设置只保存经营者补充的资料。门店介绍留空时，实时沿用门店管理中的简介。 */
 export const profileSchema = z.object({
-  showAddress: z.boolean(),
-  showHours: z.boolean(),
   introduction: z.string().trim().max(1000),
   guidance: z.string().trim().max(1000),
-  allowSelection: z.boolean(),
   faqs: z.array(z.object({
     question: z.string().trim().min(1).max(120), answer: z.string().trim().min(1).max(500),
   }).strict()).max(30),
   points: z.array(z.object({ pointId: id, detail: z.string().trim().max(500) }).strict()).max(SHOP_ENTRY_LIMITS.maxPoints),
-  items: z.array(z.object({ id, detail: z.string().trim().max(500), price: priceSchema }).strict()).max(SHOP_CATALOG_LIMITS.items),
 }).strict();
 
 /** 工作台草稿和发布表单。guidance 为顾客可见的使用指南。 */
@@ -52,7 +33,7 @@ export interface A5Item {
   name: string;
   typeLabel: string;
   detail: string;
-  price: A5Price;
+  price: CatalogPrice;
   imageUrl?: string;
 }
 

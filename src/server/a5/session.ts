@@ -115,7 +115,9 @@ function ownedCall(db: DatabaseSync, request: Request, callId: string) {
   const row = db.prepare(`SELECT shop_id,credential,entry,version,conversation,turn,interrupted,generating_until
     FROM a5_calls WHERE id=? AND expires>?`).get(callId, Date.now());
   if (!row) throw new RequestError(410, "通话已结束，请重新接通。");
-  const entry = entrySchema.parse(JSON.parse(String(row.entry)));
+  const parsed = entrySchema.safeParse(JSON.parse(String(row.entry)));
+  if (!parsed.success) throw new RequestError(409, "资料已更新，请重新接通小禾。");
+  const entry = parsed.data;
   const owner = "preview" in entry ? sessionHash(request.headers) : guest(db, request, String(row.shop_id), false).owner;
   if (!owner || row.credential !== owner) throw new RequestError(403, "当前设备无法使用这次通话。");
   return { row, entry };
