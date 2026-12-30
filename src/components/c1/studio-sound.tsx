@@ -21,6 +21,8 @@ function output(sound: StudioSound): StudioSound {
 
 /** 上传后加入会话的配乐列表。点击预览时才创建新版本。 */
 export function StudioSoundPanel({version, music, card, session, ready, locked, issue, different, close, pause, branch, added, apply}: Props): ReactElement {
+  // 旧版没有分轨记录，保留原有编辑能力。
+  const foreground = version.hasForeground !== false;
   const current = version.sound ?? {denoise:false, normalize:false, duck:false, volume:0};
   const [settings, setSettings] = useState<StudioSound>(current);
   const [file, setFile] = useState<File>();
@@ -87,12 +89,12 @@ export function StudioSoundPanel({version, music, card, session, ready, locked, 
     <header><button onClick={close} aria-label="返回创作对话"><ArrowLeft/></button>
       <strong>声音处理</strong><span>第 {version.version} 版</span></header>
     <div className={s.body}>
-      <label className={s.choice}>减轻环境噪声
+      {foreground ? <><label className={s.choice}>减轻环境噪声
         <input type="checkbox" checked={settings.denoise} disabled={disabled}
           onChange={/** 只处理原声和配音。 */ event => setSettings({...settings,denoise:event.target.checked})}/></label>
       <label className={s.choice}>统一原声音量
         <input type="checkbox" checked={settings.normalize} disabled={disabled}
-          onChange={/** 根据最终混音试听。 */ event => setSettings({...settings,normalize:event.target.checked})}/></label>
+          onChange={/** 根据最终混音试听。 */ event => setSettings({...settings,normalize:event.target.checked})}/></label></> : <p>这版没有原声或配音，可以添加配乐。</p>}
       <div className={s.row}><strong>本作品的配乐</strong>
         <button disabled={disabled} className={s.stamp} onClick={/** 本地选择后仍需授权上传。 */ () => input.current?.click()}>
           <Music2/>选择音频</button></div>
@@ -115,7 +117,7 @@ export function StudioSoundPanel({version, music, card, session, ready, locked, 
         <label className={s.level}>配乐音量 · {settings.volume}%
           <input aria-label="配乐音量" type="range" disabled={disabled} min={0} max={100} step={1} value={settings.volume}
             onChange={/** 零音量会从新稿移除独立配乐。 */ event => setSettings({...settings,volume:event.target.valueAsNumber})}/></label>
-        {settings.volume ? <label className={s.choice}>说话时压低配乐
+        {settings.volume ? foreground && <label className={s.choice}>说话时压低配乐
           <input type="checkbox" checked={settings.duck} disabled={disabled}
             onChange={/** 仅对本作品独立配乐生效。 */ event => setSettings({...settings,duck:event.target.checked})}/></label>
           : <p>新版本会移除配乐。</p>}

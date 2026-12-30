@@ -40,6 +40,15 @@ def edit_sound(tracks: Data, patch: Sound, assets: Data, *, replace: bool = Fals
     tracks["sound"] = sound.model_dump(exclude_none=True)
 
 
+def has_foreground(params: Data) -> bool:
+    """只计算成片实际保留的原声或独立配音，背景音乐不能单独触发降噪或侧链选项。"""
+    tracks = params["plan_timeline"]["tracks"]
+    used = {shot["source_path"] for shot in tracks["video"]}
+    return bool(tracks.get("voiceover") or (params.get("include_video_audio") and any(
+        item["metadata"].get("has_audio") and item["path"] in used for item in params["load_media"]["media"]
+    )))
+
+
 def prepare_sound(params: Data, assets: Data) -> Callable[[Path], None] | None:
     """向渲染副本注入路径，快照不携带背景轨文件。无处理需求时沿用原生裁剪、循环及混音。"""
     tracks = params["plan_timeline"]["tracks"]
@@ -55,11 +64,7 @@ def prepare_sound(params: Data, assets: Data) -> Callable[[Path], None] | None:
         if (not music.is_absolute() or music.is_symlink() or not music.is_file()
                 or music.suffix != ".m4a" or not 1000 <= asset["durationMs"] <= 600000):
             raise ValueError("授权音频不可用")
-    foreground = tracks.get("voiceover") or (params.get("include_video_audio") and any(
-        item["metadata"].get("has_audio") and any(shot["source_path"] == item["path"] for shot in tracks["video"])
-        for item in params["load_media"]["media"]
-    ))
-    if foreground and (sound.denoise or sound.normalize or (sound.duck and music)):
+    if has_foreground(params) and (sound.denoise or sound.normalize or (sound.duck and music)):
         # 先由上游合成对齐时间线的原声和配音，保留独立背景声，避免降噪、响度或侧链作用到错误音轨。
         return partial(mix, sound, music)
     if music:

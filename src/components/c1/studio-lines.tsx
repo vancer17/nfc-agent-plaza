@@ -27,7 +27,9 @@ export function StudioLines(props: Props): ReactElement {
   return <section className={s.panel} aria-label="按句剪辑">
     <header><button onClick={close} aria-label="返回创作对话"><ArrowLeft/></button>
       <strong>按句剪辑</strong><span>第 {version.version} 版</span></header>
-    {lines?.length ? <LinesEditor {...props} lines={lines}/> :
+    {lines?.length ? <LinesEditor {...props} lines={lines}/> : version.hasForeground === false ?
+      <div className={s.notice}><AudioLines/><strong>这版没有独立字幕、原声或配音</strong>
+        <p>可以先让助手添加字幕，或切换到有口播的版本。</p></div> :
       <div className={s.notice}>
         <AudioLines/>
         <strong>先识别视频里的说话声</strong>

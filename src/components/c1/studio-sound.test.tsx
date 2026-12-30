@@ -51,3 +51,12 @@ it("配乐调为零移除背景轨，保留原声处理状态", /** 显式禁用
   fireEvent.click(screen.getByText("生成新版本试听"));
   expect(props.apply.mock.calls[0][0]).toEqual({denoise:true,normalize:false,duck:false,volume:0});
 });
+
+it("无原声或配音的作品仍能配乐，不提供无效的前景声处理", /** 有独立背景声不代表存在前景声。 */ () => {
+  render(<StudioSoundPanel {...fixture()} version={{...version,hasForeground:false}}/>);
+  expect(screen.queryByLabelText("减轻环境噪声")).toBeNull();
+  fireEvent.change(screen.getByLabelText("配乐"),{target:{value:music.id}});
+  expect(screen.queryByLabelText("说话时压低配乐")).toBeNull();
+  expect(screen.getByLabelText("试听配乐原件")).toBeVisible();
+  expect(screen.getByText("生成新版本试听")).toBeEnabled();
+});

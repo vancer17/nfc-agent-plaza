@@ -47,7 +47,7 @@ const generatedFile = z.object({
   durationMs: z.number().int().positive().optional(),
 }).strict();
 const track = z.object({
-  sound: soundSchema.optional(),
+  hasForeground: z.boolean().optional(), sound: soundSchema.optional(),
   logoId: z.string().regex(/^photo_[a-f0-9-]{36}$/).optional(),
   generated: z.array(generatedFile).max(1).optional(),
   reply: z.string().max(16000),

@@ -7,7 +7,7 @@ export type CreateTurn = Extract<StudioAction, { action: "create" }>;
 /** 只持久化工程和视频元数据。可访问的链接按请求身份生成。 */
 export type GeneratedItem = Omit<StudioGenerated, "url">;
 /** 生成素材通过报价关联到唯一的原始任务，后续版本无需重复拷贝。 */
-export type RenderInfo = Pick<StudioVersion, "durationMs" | "width" | "height" | "clips" | "subtitles" | "editable" | "effects" | "logoId" | "sound"> & { generated?: GeneratedItem[] };
+export type RenderInfo = Pick<StudioVersion, "durationMs" | "width" | "height" | "clips" | "subtitles" | "editable" | "effects" | "logoId" | "sound" | "hasForeground"> & { generated?: GeneratedItem[] };
 /** 只读助手产物随原请求返回，不会替换商户主动保存的发布草稿。 */
 export interface TurnExtras { publication?: StudioPublication; transcript?: StudioSubtitle[] }
 /** 未渲染的产物只在相应类型的轮次中解包。 */

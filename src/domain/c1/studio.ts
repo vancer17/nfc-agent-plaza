@@ -91,7 +91,7 @@ export interface StudioEffect { kind: string; targetId: string; durationMs: numb
 export interface StudioVersion {
   version: number; parentVersion: number | null; createdAt: string;
   url: string; downloadUrl: string; durationMs: number; width: number; height: number;
-  logoId?: string; transcript?: StudioSubtitle[]; sound?: StudioSound;
+  logoId?: string; transcript?: StudioSubtitle[]; sound?: StudioSound; hasForeground?: boolean;
   clips: StudioClip[]; subtitles: StudioSubtitle[]; editable: boolean; effects?: StudioEffect[]; generated?: StudioGenerated[];
 }
 /** 一次对话，失败、停止和仅回复时不分配版本。 */

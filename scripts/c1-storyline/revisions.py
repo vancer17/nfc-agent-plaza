@@ -26,7 +26,7 @@ class Shot(BaseModel):
     source: str = Field(description="素材别名，如 m1.mp4，或历史镜头编号，如 v2-1")
     startMs: int | None = Field(default=None, ge=0, description="原片中取样开始位置，毫秒")
     endMs: int | None = Field(default=None, gt=0, description="原片中取样结束位置，毫秒")
-    durationMs: int | None = Field(default=None, gt=0, le=600000, description="在新作品中播放多久，毫秒")
+    durationMs: int | None = Field(default=None, gt=0, le=600000, description="只在变速或静态图片定长时指定。视频的 durationMs 会把完整取样区间变速到此时长，正常裁剪请只给 startMs、endMs")
 
 
 class Caption(BaseModel):
@@ -42,7 +42,7 @@ class ReviseInput(BaseModel):
     """任何一条轨道均可省略，避免模型在只修改文字时重写底片。"""
 
     video: list[Shot] | None = Field(default=None, min_length=1, max_length=500, description=(
-        "只有变更镜头内容、顺序或播放时长时才传。按顺序给新列表，复用旧镜头直接传历史编号，无需换算原片起止"
+        "完整新视频轨，会替换整轨。局部裁剪也必须列出要保留的前后部分，原样保留的镜头传历史编号即可"
     ))
     subtitles: list[Caption] | None = Field(default=None, max_length=500, description=(
         "只有修改字幕文案或显示时间时才传。[] 清空，仅文字动效请省略此字段"
