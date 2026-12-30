@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { GET, POST, DELETE } from "@/app/api/c1/studio/route";
+import { GET as publication, PUT as savePublication } from "@/app/api/c1/studio/publication/route";
 import { GET as media } from "@/app/api/c1/studio/media/route";
 import type { StudioState } from "@/domain/c1/studio";
 import { insertAsset, removeAsset, withLibrary } from "@/server/a2/library";
@@ -306,7 +307,7 @@ it("点评历史稿使用正在看的版本，不修改当前基础稿", /** 授
   expect(state.session?.turns.at(-1)?.previewVersion).toBe(1);
   const job = withLibrary(claimJob)!;
   const context = withLibrary(/** 快照不进入只读点评。 */ db => revisionContext(db,job));
-  expect(context.preview).toEqual({id:first.id,version:1});
+  expect(context.preview).toEqual({id:first.id,version:1,durationMs:1200});
   expect(context.base).toBeUndefined();
   expect(JSON.parse(context.reference!)).toMatchObject({version:1,text:"欢迎进店"});
   withLibrary(/** 时间引用保留在回复中。 */ db => finishJob(db,job,"[00:00] 建议换个开头"));
@@ -338,4 +339,39 @@ it("店照复用当前出片授权，撤权后旧引用不能再次送入引擎"
   saveShop("owner",store.merchant.id,{...next,photos:[{...photo,a2Enabled:false}]});
   expect(files).toThrow("撤回");
   expect((await read(send(undefined,id))).session?.assets).toHaveLength(1);
+});
+
+it("发布准备只影响预览稿，冲突时保留手改，SRT 使用本版毫秒时间", /** 已采用稿与预览稿独立。 */ async () => {
+  const id = (await read(send(prompt()))).session!.id;
+  const a = withLibrary(claimJob)!;
+  withLibrary(/** 第一版不含字幕。 */ db => finishJob(db,a,"一",{...output,subtitles:[]}));
+  await read(send({action:"adopt",version:1},id));
+  await read(send({...prompt(),baseVersion:1},id));
+  const b = withLibrary(claimJob)!;
+  withLibrary(/** 第二版有字幕。 */ db => finishJob(db,b,"二",output));
+  const state = (await read(send(undefined,id))).session!;
+  const draft = {title:"片名",xhs:"小红书",moments:"朋友圈",coverMs:500,candidates:[100,700],showTitle:true};
+  /** 对同一作品的不同版本发起读写。 */
+  const url = (version:number):string => origin+"/api/c1/studio/publication?cardId="+card+"&sessionId="+id+"&version="+version;
+  /** 模拟已经在两个窗口打开同一版。 */
+  const save = (coverMs:number) => savePublication(new Request(url(2),{method:"PUT",headers:{cookie},
+    body:JSON.stringify({revision:0,draft:{...draft,coverMs}})}));
+  expect((await save(1200)).status).toBe(422);
+  expect((await save(500)).status).toBe(200);
+  expect((await save(600)).status).toBe(409);
+  expect((await publication(new Request(url(2)))).status).toBe(401);
+  expect(await (await publication(new Request(url(1),{headers:{cookie}}))).json()).toEqual({revision:0,draft:null});
+  const gen = {...prompt(),baseVersion:2,previewVersion:2,assetIds:[],publish:true};
+  expect((await send(gen,id)).status).toBe(422);
+  await read(send({...gen,readOnly:true},id));
+  const job = withLibrary(claimJob)!;
+  withLibrary(/** 建议单独保存，不能替换已编辑内容。 */ db =>
+    finishJob(db,job,"发布建议",undefined,{publication:{...draft,title:"建议标题"}}));
+  const session = (await read(send(undefined,id))).session!;
+  expect(session.versions).toHaveLength(2);
+  expect(session.turns.at(-1)?.publication?.title).toBe("建议标题");
+  expect(await (await publication(new Request(url(2),{headers:{cookie}}))).json()).toEqual({revision:1,draft});
+  const files = state.versions.map(/** 绑定两份成片的字幕。 */ v => new Request(origin+v.url+"&format=srt",{headers:{cookie}}));
+  expect((await media(files[0])).status).toBe(404);
+  expect(await (await media(files[1])).text()).toContain("00:00:00,100 --> 00:00:00,900\r\n欢迎进店");
 });

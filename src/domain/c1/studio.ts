@@ -7,6 +7,15 @@ export const studioAssetLimit = 12;
 /** 一轮创作指令的最大字符数。 */
 export const studioPromptLimit = 4000;
 
+/** 一份可独立修改的发布草稿。所有时间对应当前预览成片，单位毫秒。 */
+export const publicationSchema = z.object({
+  title: z.string().max(80), xhs: z.string().max(4000), moments: z.string().max(4000),
+  coverMs: z.number().int().nonnegative(), candidates: z.array(z.number().int().nonnegative()).max(5),
+  showTitle: z.boolean(),
+}).strict();
+/** 发布页编辑和只读助手建议共用的字段。 */
+export type StudioPublication = z.infer<typeof publicationSchema>;
+
 /** 正在预览的字幕或镜头，服务器从指定版本查找其真实范围。 */
 export const referenceSchema = z.object({
   version: z.number().int().positive(),
@@ -25,6 +34,7 @@ export const studioActionSchema = z.discriminatedUnion("action", [
     reference: referenceSchema.optional(),
     readOnly: z.boolean().optional(),
     onlySelected: z.boolean().optional(),
+    publish: z.boolean().optional(),
     previewVersion: z.number().int().positive().optional(),
   }).strict(),
   z.object({action: z.literal("approve"), requestId: z.uuid(), quoteId: z.uuid()}).strict(),
@@ -74,6 +84,7 @@ export interface StudioTurn {
   status: "queued" | "running" | "confirming" | "stopped" | "failed" | "completed";
   version: number | null; baseVersion: number | null; assetIds: string[];
   reference?: StudioReference;
+  publish?: boolean; publication?: StudioPublication;
   readOnly?: boolean; previewVersion?: number; onlySelected?: boolean;
 }
 /** 当前门店的项目入口。 */

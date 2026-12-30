@@ -19,6 +19,7 @@ import { StudioHistory, StudioVersions } from "./studio-history";
 import { StudioMaterials } from "./studio-materials";
 import { StudioPlayer } from "./studio-player";
 import { StudioReply } from "./studio-reply";
+import { PublicationDialog } from "./studio-publication";
 import s from "./creative-studio.module.css";
 
 /** 由经营入口筛选出的本店点位和可选的原片、作品。 */
@@ -81,6 +82,8 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   const messages = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const exporting = useRef<HTMLDialogElement>(null);
+  const playback = useRef<() => number | undefined>(null);
+  const [publishing, setPublishing] = useState<{version:number; atMs?:number}>();
   const library = useRef<HTMLElement>(null);
   const assets = studioMedia(state, files);
   const byId = new Map(assets.map(/** 按选择顺序而非素材入库顺序显示引用。 */ item => [item.id, item]));
@@ -89,6 +92,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   // 新稿到达后仍保持用户等待期间主动切换的版本。
   const chosenVersion = watch?.version ?? session?.baseVersion;
   const version = session?.versions.find(/** 恢复上次继续创作的版本。 */ item => item.version === chosenVersion) ?? newest;
+  const publication = session?.versions.find(/** 新稿抵达不会改变已打开的发布目标。 */ item => item.version === publishing?.version);
   const reference = !onlySelected && version && quotation?.version === version.version ? quotation : undefined;
   const effect = reference && effectLabel(version, reference.id);
   const different = !!version && version.version !== session?.baseVersion;
@@ -139,6 +143,11 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
     setReadOnly(discuss);
     setPrompt(text);
     composer.current?.focus({preventScroll:true});
+  }
+  /** 封面只能使用打开时正在观看的同一版画面，不能带入原片或其他版本的播放位置。 */
+  function prepare(number: number): void {
+    const atMs = playback.current?.();
+    setPublishing({version:number, atMs:!active && !generated && version?.version === number ? atMs : undefined});
   }
   /** 查看、从旧稿继续与采用分别独立，不通过切换预览隐式写入。 */
   async function change(action: "branch" | "adopt"): Promise<void> {
@@ -250,9 +259,12 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
       <Link href={workspace + "?view=library&card=" + encodeURIComponent(cardId)} title="旧作品、母版和手动剪辑"
         className={s.projects} aria-label="项目库"><FolderOpen/><span>项目库</span></Link>
       {session?.adoptedVersion && <span className={s.adopted}><CircleCheck/>已采用第 {session.adoptedVersion} 版</span>}
-      <button className={s.solid} disabled={!version} onClick={/** 导出目标固定为当前工作稿。 */ () => exporting.current?.showModal()}>
-        <Upload/>导出
+      <button className={s.export} aria-label="导出" title="导出 MP4" disabled={!version}
+        onClick={/** 导出目标固定为当前工作稿。 */ () => exporting.current?.showModal()}>
+        <Upload/><span>导出</span>
       </button>
+      <button className={s.solid} disabled={!version}
+        onClick={/** 预览与采用相互独立。 */ () => { if (version) prepare(version.version); }}>准备发布</button>
     </div>
     <div className={s.desk}>
       <div className={s.workspace}>
@@ -279,7 +291,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
             quote({kind:"generated", id:generated.id, version:version.version});
             setPreview(null);
           }}/>
-          : media ? <StudioPlayer key={media.url} quote={quote} reference={reference} media={media} position={watch} zoomed={zoom} zoom={/** 放大只影响工作台内部。 */ () => setZoom(!zoom)}
+          : media ? <StudioPlayer key={media.url} capture={playback} quote={quote} reference={reference} media={media} position={watch} zoomed={zoom} zoom={/** 放大只影响工作台内部。 */ () => setZoom(!zoom)}
           header={<>
             {active ? <strong><Clapperboard/>原片预览</strong> : version && <>
               <button className={s.watch} title="切换版本" onClick={/** 打开历史版本入口。 */ () => {
@@ -325,7 +337,10 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
               <div className={s.answer} data-failed={turn.status === "failed"}>
                 {!gate && pending?.requestId === turn.requestId ? <LoaderCircle className={s.spin}/> : <Sparkles/>}
                 <StudioReply turn={turn} versions={session.versions} view={view}/>
-                {turn === latest && turn.readOnly && turn.status === "completed" && turn.previewVersion === version?.version &&
+                {turn.publication && turn.previewVersion && <button onClick={/** 从生成建议返回当时的版本。 */ () => {
+                  if (turn.previewVersion) prepare(turn.previewVersion);
+                }}>查看第 {turn.previewVersion} 版发布建议</button>}
+                {turn === latest && turn.readOnly && !turn.publication && turn.status === "completed" && turn.previewVersion === version?.version &&
                   version?.editable && !different && !prompt && <button className={s.revise}
                     onClick={/** 用户仍可在发送前限定要应用的建议。 */ () => suggest("按刚才的建议改一版，其他地方保持不变。", false)}>
                     按建议改一版</button>}
@@ -393,6 +408,13 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
       <p>{session?.title}</p><p>{clock(version.durationMs)} · {aspect(version)} · {version.width} × {version.height}</p>
       <a className={s.solid} href={version.downloadUrl} download><Download/>下载 MP4</a>
     </dialog>}
+    {publication && session && <PublicationDialog key={publication.version} version={publication} atMs={publishing?.atMs}
+      card={cardId} session={session.id} turns={session.turns} issue={issue} ready={ready} busy={locked}
+      close={/** 不改变选中的成片。 */ () => setPublishing(undefined)}
+      generate={/** 发布建议是只读任务，不带入输入框未提交的创意与附件。 */ () => void submit({
+        action:"create", readOnly:true, publish:true, prompt:"为第 " + publication.version + " 版准备封面、标题、小红书和朋友圈文案。",
+        previewVersion:publication.version, baseVersion:session.baseVersion, assetIds:[],
+      })}/>}
     <input ref={input} hidden type="file" multiple aria-label="导入照片或视频" onChange={importFiles}
       accept="image/jpeg,image/png,image/webp,video/mp4,video/webm,video/quicktime"/>
   </section>;

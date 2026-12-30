@@ -58,9 +58,9 @@ async function prepare(job: Job, outputDir: string): Promise<Creation> {
     const brief = !photo && !asset.id.startsWith("usr_") ? originalBrief(db,shops,job,asset.id) : undefined;
     assets.push({ id: asset.id, name: asset.name, path, brief, logo: asset.logo });
   }
-  const { prompt, assetIds, readOnly } = turnInput(job);
+  const { prompt, assetIds, readOnly, publish } = turnInput(job);
   const { base, previous, reference, generated: records, preview } = revisionContext(db, job);
-  const film = preview && {version: preview.version, path: join(folder, preview.id, "video.mp4")};
+  const film = preview && {version: preview.version, durationMs:preview.durationMs, path: join(folder, preview.id, "video.mp4")};
   if (film && !(await lstat(film.path)).isFile()) throw new Error("预览成片不可用");
   const generated: NonNullable<Creation["generated"]> = [];
   for (const item of records) {
@@ -78,7 +78,7 @@ async function prepare(job: Job, outputDir: string): Promise<Creation> {
     if (snapshot?.isFile()) versionRefs.push({ version: item.version, dir });
   }
   return {
-    outputDir, prompt, assets, generated, readOnly, preview: film, selectedAssetIds: assetIds, history: jobHistory(db, job),
+    outputDir, prompt, assets: publish ? [] : assets, generated, readOnly, publish, preview: film, selectedAssetIds: assetIds, history: jobHistory(db, job),
     reference, versionRefs, baseVersion: base?.version, baseDir: base ? join(folder, base.id) : undefined,
   };
 }
@@ -116,7 +116,7 @@ async function execute(job: Job): Promise<void> {
       reportJob(db, job, message);
       console.info("[C1] 创作进度", job.id, message);
     });
-    const { reply, info, proposal } = await inspectOutput(input);
+    const { reply, info, proposal, extras } = await inspectOutput(input);
     await rm(join(outputDir, "request.json"), { force: true });
     check();
     signal.throwIfAborted();
@@ -126,7 +126,7 @@ async function execute(job: Job): Promise<void> {
       quoteJob(db, job, proposal, Number(budget));
       return;
     }
-    retained = finishJob(db, job, reply, info) && !!info;
+    retained = finishJob(db, job, reply, info, extras) && !!info;
     console.info("[C1] 任务结束", job.id, retained ? "成片" : "无新版本");
   } catch (error) {
     if (!activeJob(db, job.id)) return;
