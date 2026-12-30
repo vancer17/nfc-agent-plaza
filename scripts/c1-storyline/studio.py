@@ -14,7 +14,8 @@ from typing import Any, AsyncIterator
 import av
 import httpx
 import uvicorn
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain.tools import ToolRuntime
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_mcp_adapters.interceptors import MCPToolCallRequest
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
@@ -236,13 +237,15 @@ def validate_keys(value: Any) -> None:
 
 async def restricted(request: MCPToolCallRequest, handler: Any) -> Any:
     """先按公开 schema 过滤模型输入，随后让原生拦截器注入可信的依赖和文件。"""
+    store: StudioStore = request.runtime.store
+    # 任何后续工具尝试（包括校验失败）都取消前一个剪辑步骤的自动收尾资格。
+    store.pending_render = None
     node = next(node for node in NODES if node.meta.name == request.name)
     schema = node.input_schema
     if set(request.args) - set(schema.model_fields):
         raise ValueError("不支持的工具参数")
     validate_keys(request.args)
     args = schema.model_validate(request.args).model_dump(exclude_unset=True)
-    store: StudioStore = request.runtime.store
     if latest(store, "propose_media"):
         raise ValueError("已向用户报价，请结束本轮，等待用户确认")
     if node is ProposalNode and (store.approved_id or latest(store, "render_video")):
@@ -266,7 +269,12 @@ async def restricted(request: MCPToolCallRequest, handler: Any) -> Any:
             args = {**previous, **args} if args.get("change_settings") else previous.copy()
         args["authorizedLayers"] = store.generated
     print(request.name, file=sys.__stdout__, flush=True)
-    return await handler(request.override(args=args))
+    edit = node in (StudioPlan, RevisionNode)
+    before = store.plan_time() if edit else 0
+    response = await handler(request.override(args=args))
+    if edit and store.plan_time() > before:
+        store.pending_render = request.runtime.tool_call_id
+    return response
 
 
 def messages_for(job: Data, cfg: Settings, sources: Sources, store: StudioStore) -> list[BaseMessage]:
@@ -357,6 +365,21 @@ async def connect(cfg: Settings, store: StudioStore) -> tuple[Any, ClientContext
     return agent, context
 
 
+async def render_pending(messages: list[BaseMessage], store: StudioStore, context: ClientContext) -> Data:
+    """遗漏导出时仅收尾本轮最后一条已成功写入的时间线，拒绝并行、失败或中断的工具调用。"""
+    if not store.pending_render:
+        return {}
+    tool = next((msg for msg in reversed(messages) if isinstance(msg, ToolMessage)), None)
+    called = next((msg for msg in reversed(messages) if isinstance(msg, AIMessage) and msg.tool_calls), None)
+    if (not tool or tool.status != "success" or tool.tool_call_id != store.pending_render
+            or not called or len(called.tool_calls) != 1 or called.tool_calls[0]["id"] != store.pending_render):
+        return {}
+    runtime = ToolRuntime(state={}, context=context, config={}, stream_writer=print,
+                          tool_call_id="finish_render", store=store)
+    await context.node_manager.get_tool("render_video").arun({"runtime": runtime})
+    return latest(store, "render_video")
+
+
 async def create(cfg: Settings, job: Data, sources: Sources) -> tuple[Data, Data | None, Path | None]:
     """运行单轮原生 Agent。服务端取消或关闭任务时由父进程终止整个独立进程组。"""
     store = StudioStore(cfg.project.outputs_dir, SESSION, job, sources)
@@ -378,6 +401,9 @@ async def create(cfg: Settings, job: Data, sources: Sources) -> tuple[Data, Data
             render = latest(store, "render_video")
             proposal = latest(store, "propose_media")
             if not render and not proposal:
+                finished = await render_pending(result["messages"], store, context)
+                if finished:
+                    return delivery(finished, "", sources)
                 return {"reply": "这次没能生成新视频。可以换个说法，或指出具体想改的片段再试。"}, None, None
         if proposal:
             if render or store.approved_id:
