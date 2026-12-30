@@ -38,6 +38,9 @@ export async function readProduct(work: string, title: string): Promise<Buffer> 
   } finally { await file.close(); }
 }
 
+/** 工作台已明确拒绝，不能当作成功后丢失响应。 */
+class Rejected extends Error {}
+
 /** 在本次租约内装载授权资料，或将一个明确选中的最终文件交给平台校验。 */
 export async function analyzeFiles(
   config: { origin: string; token: string }, access: string, callId: string, args: unknown, signal: AbortSignal,
@@ -49,34 +52,55 @@ export async function analyzeFiles(
   for (const id of renderIds) {
     if (!fileIds.includes(id)) return { success: false, text: "renderIds 只能选取 fileIds 中已有的 Office 文件编号。" };
   }
-  const body = JSON.stringify(parsed.data);
+  const body = JSON.stringify(outputName ? { outputName } : parsed.data);
   const bytes = Buffer.byteLength(body);
   if (bytes > executionLimits.toolInputBytes) return { success: false, text: "请分次装载原件。" };
   const digest = createHash("sha256").update(body).digest("hex");
   const active = AbortSignal.any([signal, AbortSignal.timeout(85000)]);
   /** 不接受模型指定的目标地址或请求头，也不跟随重定向。 */
-  async function send(action: AnalysisCommand["action"], data?: Buffer): Promise<Response> {
+  async function send(action: AnalysisCommand["action"], data?: Buffer, timeout = active): Promise<Response> {
     const request: AnalysisCommand = { callId, fileIds, digest, bytes, action };
     const metadata = JSON.stringify(request);
     const response = await fetch(config.origin + "/api/internal/b1/analysis", {
-      method: "POST", redirect: "error", signal: active, body: data ? new Uint8Array(data) : metadata,
+      method: "POST", redirect: "error", signal: timeout, body: data ? new Uint8Array(data) : metadata,
       headers: { Authorization: "Bearer " + config.token, [storeToolHeader]: access,
         ...data ? { "Content-Type": "application/octet-stream", [productHeader]: Buffer.from(metadata).toString("base64url") }
           : { "Content-Type": "application/json" } },
     });
     if (!response.ok) {
       await response.body?.cancel();
-      throw new Error("计算请求被拒绝");
+      if (response.status >= 400 && response.status < 500) throw new Rejected("计算请求被拒绝");
+      throw new Error("计算请求未确认");
     }
     return response;
   }
+  let loading = false;
   try {
-    await send({ op: "start" });
+    active.throwIfAborted();
     if (outputName) {
+      // 本地取件失败无需预占工作台的执行位。工作台只在收到完整文件后登记调用。
       const data = await readProduct(workspace.work, outputName);
-      const reply = await send({ op: "deliver", title: outputName }, data);
-      return { success: true, text: (await boundedBody(reply, executionLimits.receiptBytes)).toString("utf8") };
+      let text: string;
+      try {
+        const reply = await send({ op: "deliver", title: outputName }, data);
+        text = (await boundedBody(reply, executionLimits.receiptBytes)).toString("utf8");
+      } catch (error) {
+        if (error instanceof Rejected) throw error;
+        signal.throwIfAborted();
+        const checksum = createHash("sha256").update(data).digest("hex");
+        const reply = await send({ op: "receipt", title: outputName, checksum }, undefined,
+          AbortSignal.any([signal, AbortSignal.timeout(4000)]));
+        text = (await boundedBody(reply, executionLimits.receiptBytes)).toString("utf8");
+      }
+      return { success: true, text };
     }
+    try { await send({ op: "start" }); }
+    catch (error) {
+      if (error instanceof Rejected) return { success: false, text: "无法开始装载。请核对编号、类型、授权和可用额度。" };
+      loading = true;
+      throw error;
+    }
+    loading = true;
     const group = randomUUID().slice(0, 12);
     const directory = join(workspace.input, "..", group);
     await mkdir(directory, { mode: 0o700 });
@@ -108,6 +132,13 @@ export async function analyzeFiles(
     await rename(directory, join(workspace.input, group));
     return { success: true, text: JSON.stringify({ files: loaded }) };
   } catch {
+    // 工作目录异常或请求超时仍须释放装载预留。回执已结算时工作台拒绝覆盖，失联由轮次终态兜底。
+    if (loading) {
+      try {
+        const ended = await send({ op: "finish", result: { ok: false, output: "未完成装载。" } }, undefined, AbortSignal.timeout(4000));
+        await ended.body?.cancel();
+      } catch { /* 已结算、失租或工作台不可达，不在失败路径无限重试。 */ }
+    }
     signal.throwIfAborted();
     if (outputName) return { success: false, text: "未确认交付。请核对 /work 直属文件、大小和类型，移除公式、外链、脚本或宏后重试。临时资料不能导出。" };
     return { success: false, text: "未能装载文件。请核对编号、类型、授权和可用额度。照片请用随附的画面。" };

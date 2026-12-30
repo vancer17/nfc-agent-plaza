@@ -527,7 +527,7 @@ it("跨店只读经营查询固定本轮快照，门店增减后目录、调用�
         body: JSON.stringify({ callId: randomUUID(), fileIds, bytes: 15, digest: "b".repeat(64), action: { op: "start" } }),
       }));
     }
-    expect((await compute([])).status).toBe(204);
+    expect((await compute([])).status).toBe(403);
     expect((await compute([randomUUID()])).status).toBe(403);
     const records = await tool(job.access, "get_business_records");
     for (const value of ["一店样本", "二店样本", "321", "234"]) expect(records).toContain(value);
@@ -1963,19 +1963,22 @@ it("分析成果按版本归档，导出工作表可复读且依赖撤销后不�
       const workbook = new ExcelJS.Workbook();
       workbook.addWorksheet("明细").addRows([["批次", "数量"], ["=1+1", 2], ["第二次", 12 + version]]);
       for (const [title, content] of [
-        ["入库.png", await sharp({ create: { width: 80, height: 70, channels: 3, background: "blue" } }).png().toBuffer()],
+        ["入库.png", await sharp({ create: { width: 80 + version, height: 70, channels: 3, background: "blue" } }).png().toBuffer()],
         ["入库.xlsx", Buffer.from(await workbook.xlsx.writeBuffer())],
       ] as const) {
         command.callId = randomUUID();
-        expect((await invoke({ op: "start" })).status).toBe(204);
         const action = { op: "deliver", title };
         expect((await invoke(action, Buffer.from("invalid"))).status).toBe(422);
+        expect((await invoke(action, content)).status).toBe(409);
+        command.callId = randomUUID();
         const response = await invoke(action, content);
         expect(response.status).toBe(200);
         const data = (await response.json()).data;
         expect(data.artifacts).toMatchObject([{ title, version }]);
         ids.push(data.artifacts[0].id);
-        expect((await invoke(action, content)).status).toBe(409);
+        expect((await (await invoke(action, content)).json()).data).toEqual(data);
+        expect((await invoke({ ...action, title: "替换.txt" }, content)).status).toBe(409);
+        expect((await invoke(action, Buffer.from("替换内容"))).status).toBe(409);
       }
     }
     const context = { sessionId: run.sessionId };

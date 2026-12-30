@@ -34,6 +34,8 @@ export const analysisCommand = z.strictObject({
     z.strictObject({ op: z.literal("finish"), result: z.strictObject({ ok: z.boolean(), output: z.string().max(512) }) }),
     /** 内容独立传输，按任务、文件名和调用编号共同核验。 */
     z.strictObject({ op: z.literal("deliver"), title: productName }),
+    /** 二进制传输结果未知时只核对原调用的回执，不重新提交文件。 */
+    z.strictObject({ op: z.literal("receipt"), title: productName, checksum: z.string().regex(/^[a-f0-9]{64}$/) }),
   ]),
 });
 /** Web 与 Worker 共用的内部分析请求。 */
