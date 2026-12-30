@@ -1241,7 +1241,7 @@ test("碰卡 AI 店长的商家预览、发布、独立顾客入口和停用",
     const { shop: draft }: { shop: ShopConfig } = await created.json();
     const id = draft.merchant.id;
     test.info().annotations.push({ type: "createdShop", description: id });
-    const shop = await saveStore(page, { ...draft, status: "active", items: [
+    const shop = await saveStore(page, { ...draft, status: "active", enabledApps: ["a1", "a2", "a3"], items: [
       { id: "workshop", merchantId: id, name: "版画体验", type: "custom", typeLabel: "课程", description: "内部打标信息" },
     ] });
     let visits = 0;
@@ -1275,6 +1275,14 @@ test("碰卡 AI 店长的商家预览、发布、独立顾客入口和停用",
     try {
       const customer = await guest.newPage();
       await customer.goto("/t/" + shop.cards[0].cardId);
+      // 小禾是第四项服务时才换成两列，图标中的 SVG 节点不计入服务数。
+      const services = customer.getByRole("region", { name: "到店服务" }).getByRole("link");
+      await expect(services).toHaveCount(4);
+      const rows = () => services.evaluateAll(links => links.map(link => link.getBoundingClientRect().top));
+      const [first, second, third, fourth] = await rows();
+      expect(first).toBe(second);
+      expect(third).toBeGreaterThan(first);
+      expect(fourth).toBe(third);
       await customer.getByRole("link", { name: "和小禾聊聊" }).click();
       await expect(customer.getByRole("navigation", { name: "工作台导航" })).toHaveCount(0);
       await customer.getByRole("button", { name: "打字聊" }).click();
@@ -1297,6 +1305,9 @@ test("碰卡 AI 店长的商家预览、发布、独立顾客入口和停用",
       await expect(page.getByText("已停用接待，草稿保留。")).toBeVisible();
       await customer.reload();
       await expect(customer.getByRole("heading", { name: "这项服务暂未开放" })).toBeVisible();
+      await customer.goto("/t/" + shop.cards[0].cardId);
+      await expect(services).toHaveCount(3);
+      expect(new Set(await rows()).size).toBe(1);
     } finally {
       await guest.close();
     }

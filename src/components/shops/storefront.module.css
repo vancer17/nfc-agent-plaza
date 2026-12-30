@@ -238,7 +238,7 @@ html:has(dialog[open] .storefront), html:has(.storefront dialog[open]),
 .tile[data-app=a2] { background: #f0ebff; color: #7649dc; }
 .tile[data-app=a3] { background: #e0f6f3; color: #078270; }
 .tile[data-app=a5] { background: #ffeaf3; color: #c13477; }
-.actions:has(:nth-child(4)) { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.actions:has(> :nth-child(4)) { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .sectionNav {
   position: sticky;
   z-index: 2;
