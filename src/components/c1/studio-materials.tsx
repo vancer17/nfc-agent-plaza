@@ -1,7 +1,7 @@
 /** 当前作品的素材区。预览和附给助手独立，只在进入可视区域时加载视频封面。 */
 import Image from "next/image";
 import { Check, FileVideo, Plus } from "lucide-react";
-import { useEffect, useRef, useState, type ReactElement } from "react";
+import { useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
 import type { A2Asset } from "@/domain/a2/model";
 import type { StudioSource } from "@/domain/c1/studio";
 import { clock, durationMs } from "./studio-view";
@@ -29,18 +29,20 @@ export function MovieCover({url}: {url: string}): ReactElement {
 
 /** 素材卡的播放和引用分别对应两个按钮，避免只想查看就改变模型输入。 */
 interface MaterialsProps {
+  children?: ReactNode;
   assets: A2Asset[];
   sources: StudioSource[];
   selected: string[];
   current?: string;
   loading: boolean;
+  locked: boolean;
   preview: (id: string) => void;
   toggle: (id: string) => void;
   upload: () => void;
 }
 
 /** 已经进入会话的原片仍按真实来源归类。 */
-export function StudioMaterials({assets, sources, selected, current, loading, preview, toggle, upload}: MaterialsProps): ReactElement {
+export function StudioMaterials({children, assets, sources, selected, current, loading, locked, preview, toggle, upload}: MaterialsProps): ReactElement {
   const generated = new Set(sources.map(/** 提取可用出片标识。 */ item => item.asset.id));
   const local = assets.filter(/** 仅列出本作的其他上传。 */ item => !generated.has(item.id));
   /** 生成一个可独立预览、引用的素材卡。 */
@@ -55,18 +57,19 @@ export function StudioMaterials({assets, sources, selected, current, loading, pr
         </span>
         <span>{asset.name}</span>
       </button>
-      <button className={s.tick} aria-label={"引用 " + asset.name} aria-pressed={checked} disabled={loading}
+      <button className={s.tick} aria-label={"引用 " + asset.name} aria-pressed={checked} disabled={loading || locked}
         onClick={/** 修改当前输入框中明确选择的素材。 */ () => toggle(asset.id)}>
         {checked ? <Check/> : <Plus/>}
       </button>
     </div>;
   }
   return <div className={s.materials}>
+    {children}
     <h3>碰卡出片 <span>{sources.length}</span></h3>
     {!sources.length && <p>本店暂无可用成片。可以先导入照片或视频。</p>}
     <div className={s.assets}>
       {sources.map(/** 沿用出片时间排序。 */ item => tile(item.asset))}
-      <button className={s.importButton} disabled={loading} onClick={upload}>
+      <button className={s.importButton} disabled={loading || locked} onClick={upload}>
         <span className={s.thumb}><Plus/>{loading ? "正在导入…" : "导入素材"}</span>
       </button>
     </div>

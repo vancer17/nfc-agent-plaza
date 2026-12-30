@@ -423,3 +423,42 @@
 @container editing (max-width: 630px) {
   .adopted { display: none; }
 }
+
+/* 付费确认占用原输入区，避免回车发送或切换预览时误操作。 */
+.review {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid #50545d;
+  background: #1b1d21;
+}
+.review > strong, .review footer { display: flex; align-items: center; gap: 7px; }
+.review svg, .review div strong { color: var(--aqua); }
+.review p { color: #d8dae0; line-height: 1.55; max-height: 18dvh; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.review footer { justify-content: flex-end; }
+.review footer button:first-child { border: 1px solid #50545d; padding-inline: 14px; }
+.answer button { max-width: 100%; }
+.answer button span, .generatedName { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.generatedName { padding: 0 var(--in); align-self: center; text-align: center; color: var(--dim); }
+.voiceCover, .voice {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+}
+.voiceCover { background: #283f40; color: #b3f9f4; }
+.voiceCover svg { width: 28px; height: 28px; }
+.voice { padding-inline: var(--in); }
+.voice svg { width: 58px; height: 58px; color: var(--aqua); stroke-width: 1.3; }
+.voice audio { width: min(100%, 360px); }
+@container editing (max-width: 630px) {
+  .review { padding: 8px; gap: 5px; }
+  .review p { max-height: 8dvh; }
+  .voice svg { width: 32px; height: 32px; }
+}

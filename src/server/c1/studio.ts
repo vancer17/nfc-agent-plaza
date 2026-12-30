@@ -10,7 +10,8 @@ import { withGenerationLibrary } from "@/server/a2/generation-store";
 import { resolveMerchantContext } from "@/server/merchant-context";
 import { RequestError } from "@/server/request";
 import { listStudioSources } from "./projects";
-import { initializeStudio, readTurns, renderInfo, turnInput, workerReady, type CreateTurn,
+import { decideQuote, pendingQuote } from "./charges";
+import { generatedMedia, originTask, initializeStudio, readTurns, renderInfo, turnInput, workerReady, type CreateTurn,
   type SessionRow, type TurnRow } from "./storage";
 
 /** 每次请求重新核验门店身份。传入任何卡都不能改变账号。 */
@@ -78,6 +79,13 @@ function priorRequest(db: DatabaseSync, scope: Scope, action: CreateTurn): strin
   return requireSession(db, { ...scope, session: String(previous.session) }).id;
 }
 
+/** 确认付费的任务也要遵守同一账号和服务总排队上限。 */
+function requireCapacity(db: DatabaseSync, owner: string): void {
+  const load = db.prepare(`SELECT count(*) AS total,coalesce(sum(owner=?),0) AS mine FROM c1_turns
+    WHERE status IN ('queued','running')`).get(owner)!;
+  if (Number(load.total) >= 20 || Number(load.mine) >= 2) throw new RequestError(429, "创作任务较多，请稍后再试。");
+}
+
 /** 在短事务中提交任务或停止运行。长任务独立执行，断开浏览器不会丢失。 */
 function update(db: DatabaseSync, scope: Scope, action: StudioAction, sources: StudioSource[]): string {
   const now = new Date().toISOString();
@@ -93,10 +101,28 @@ function update(db: DatabaseSync, scope: Scope, action: StudioAction, sources: S
     }
   }
   const session = requireSession(db, scope);
+  if (action.action === "approve" || action.action === "decline") {
+    if (action.action === "approve" && !workerReady(db)) throw new RequestError(503, "请待服务恢复后再确认。");
+    if (action.action === "approve") {
+      requireCapacity(db, scope.owner);
+      // 询价和确认之间原片可能已删除，须按当前权限复核。
+      const turn = db.prepare("SELECT input FROM c1_turns WHERE session=? AND request=?")
+        .get(session.id, action.requestId) as unknown as TurnRow | undefined;
+      if (turn) selectMaterials(db, scope, turnInput(turn), sources);
+    }
+    if (!decideQuote(db, session.id, action.requestId, action.quoteId, action.action === "approve"))
+      throw new RequestError(409, "这份报价已经处理或不属于本轮，请刷新。");
+    return session.id;
+  }
+  if (pendingQuote(db, session.id)) throw new RequestError(409, "请先确认或放弃待处理的生成请求。");
   if (action.action === "stop") {
-    const changed = db.prepare(`UPDATE c1_turns SET status='stopped',reply='已停止创作。'
+    const changed = db.prepare(`UPDATE c1_turns SET status='stopped',reply=CASE WHEN EXISTS
+      (SELECT 1 FROM c1_charges WHERE turn=c1_turns.id AND state='used')
+      THEN '已停止创作。已发出的生成请求仍可能计费。' ELSE '已停止创作。' END
       WHERE session=? AND request=? AND status IN ('queued','running')`).run(session.id, action.requestId);
     if (!changed.changes) throw new RequestError(409, "任务已经结束，请刷新查看。");
+    db.prepare(`UPDATE c1_charges SET state='declined' WHERE state='approved' AND turn IN
+      (SELECT id FROM c1_turns WHERE session=? AND request=?)`).run(session.id, action.requestId);
     return session.id;
   }
   if (db.prepare("SELECT 1 FROM c1_turns WHERE session=? AND status IN ('queued','running')").get(session.id))
@@ -114,13 +140,11 @@ function update(db: DatabaseSync, scope: Scope, action: StudioAction, sources: S
     const ref = action.reference;
     if (ref.version !== session.base) throw new RequestError(409, "请先选定要继续修改的版本。");
     const v = checkedVersion(db, session.id, ref.version);
-    const parts = ref.kind === "subtitle" ? v.subtitles : v.clips;
+    const parts = ref.kind === "generated" ? v.generated ?? [] : ref.kind === "subtitle" ? v.subtitles : v.clips;
     if (!parts.some(/** 确认当前版中存在所引用的片段。 */ part => part.id === ref.id))
       throw new RequestError(422, "找不到所选片段。");
   }
-  const load = db.prepare(`SELECT count(*) AS total,coalesce(sum(owner=?),0) AS mine FROM c1_turns
-    WHERE status IN ('queued','running')`).get(scope.owner)!;
-  if (Number(load.total) >= 20 || Number(load.mine) >= 2) throw new RequestError(429, "创作任务较多，请稍后再试。");
+  requireCapacity(db, scope.owner);
   if (Number(db.prepare("SELECT count(*) AS n FROM c1_turns WHERE session=?").get(session.id)?.n) >= 200)
     throw new RequestError(409, "当前作品记录较多，请新建创作。");
   selectMaterials(db, scope, action, sources);
@@ -136,16 +160,21 @@ function details(db: DatabaseSync, scope: Scope): StudioSession {
   const assets = db.prepare(`SELECT a.* FROM c1_materials m JOIN assets a ON a.id=m.asset
     WHERE m.session=? AND a.owner=? ORDER BY m.rowid`).all(session.id, scope.owner) as unknown as AssetRow[];
   const turns: StudioTurn[] = [], versions: StudioVersion[] = [];
+  const pending = pendingQuote(db, session.id);
   for (const row of readTurns(db, session.id)) {
     const input = turnInput(row);
+    const quote = pending?.request === row.request ? pending.quote : undefined;
     turns.push({ requestId: row.request, prompt: input.prompt, reply: row.reply, createdAt: row.created,
-      status: row.status, version: row.version, baseVersion: input.baseVersion,
+      status: quote ? "confirming" : row.status, quote, version: row.version, baseVersion: input.baseVersion,
       reference: input.reference, assetIds: input.assetIds });
     const result = renderInfo(row);
     if (!result || !row.version) continue;
     const params = new URLSearchParams({ cardId: scope.card, sessionId: session.id, version: String(row.version) });
     const url = "/api/c1/studio/media?" + params;
-    versions.push({ ...result, version: row.version, parentVersion: input.baseVersion,
+    const generated = result.generated?.map(/** 只能通过当前门店和可见版本播放生成素材。 */ item => ({
+      ...item, url: url + "&asset=" + encodeURIComponent(item.id),
+    }));
+    versions.push({ ...result, generated, version: row.version, parentVersion: input.baseVersion,
       createdAt: row.created, url, downloadUrl: url + "&download=1" });
   }
   return { id: session.id, title: session.title, updatedAt: session.updated, assets: assets.map(assetView),
@@ -181,6 +210,16 @@ export function studioVideo(request: Request): { file: string; headers: Headers 
     const session = requireSession(db, scope);
     const row = db.prepare("SELECT id FROM c1_turns WHERE session=? AND version=? AND status='completed'").get(session.id, version);
     if (!row) throw new RequestError(404, "找不到这个版本。");
+    const asset = params.get("asset");
+    if (asset !== null) {
+      const item = checkedVersion(db, session.id, version).generated?.find(
+        /** 历史文件不能借其他版本的地址越权打开。 */ media => media.id === asset);
+      const task = item && originTask(db, session.id, item.id);
+      if (!item || !task || !/^g-[0-9a-f-]{36}$/.test(asset)) throw new RequestError(404, "本版没有这份素材。");
+      const {suffix,type} = generatedMedia(item.kind);
+      return { file: join(dataRoot(), "c1", task, "generated", item.id + suffix),
+        headers: new Headers({ "Content-Type": type }) };
+    }
     const headers = new Headers({ "Content-Type": "video/mp4" });
     if (params.get("download") === "1") headers.set("Content-Disposition", 'attachment; filename="studio-v' + version + '.mp4"');
     return { file: join(dataRoot(), "c1", String(row.id), "video.mp4"), headers };

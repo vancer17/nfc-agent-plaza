@@ -1,11 +1,13 @@
 /** C1 持久化契约。由 Web 和独立 Node 进程共用，不依赖 Next、模型或客户端。 */
 import type { DatabaseSync } from "node:sqlite";
-import type { StudioAction, StudioTurn, StudioVersion } from "../../domain/c1/studio.ts";
+import type { StudioAction, StudioTurn, StudioVersion, StudioGenerated } from "../../domain/c1/studio.ts";
 
 /** 每轮请求的用户输入。 */
 export type CreateTurn = Extract<StudioAction, { action: "create" }>;
 /** 只持久化工程和视频元数据。可访问的链接按请求身份生成。 */
-export type RenderInfo = Pick<StudioVersion, "durationMs" | "width" | "height" | "clips" | "subtitles" | "editable" | "effects">;
+export type GeneratedItem = Omit<StudioGenerated, "url">;
+/** 生成素材通过报价关联到唯一的原始任务，后续版本无需重复拷贝。 */
+export type RenderInfo = Pick<StudioVersion, "durationMs" | "width" | "height" | "clips" | "subtitles" | "editable" | "effects"> & { generated?: GeneratedItem[] };
 /** 会话绑定内容归属和门店，不绑定可能停用的单个点位。 */
 export interface SessionRow {
   id: string; owner: string; shop: string; title: string; updated: string;
@@ -34,6 +36,11 @@ export function initializeStudio(db: DatabaseSync): void {
     CREATE UNIQUE INDEX IF NOT EXISTS c1_active ON c1_turns(session) WHERE status IN ('queued','running');
     CREATE TABLE IF NOT EXISTS c1_materials (
       session TEXT NOT NULL REFERENCES c1_sessions(id), asset TEXT NOT NULL, PRIMARY KEY(session,asset));
+    CREATE TABLE IF NOT EXISTS c1_charges (
+      id TEXT PRIMARY KEY, turn TEXT UNIQUE NOT NULL REFERENCES c1_turns(id), owner TEXT NOT NULL,
+      proposal TEXT NOT NULL, cost INTEGER NOT NULL CHECK(cost>0),
+      state TEXT NOT NULL CHECK(state IN ('waiting','declined','approved','used')), authorized INTEGER);
+    CREATE INDEX IF NOT EXISTS c1_cost ON c1_charges(owner,authorized);
     CREATE TABLE IF NOT EXISTS c1_worker (singleton INTEGER PRIMARY KEY CHECK(singleton=1), heartbeat INTEGER NOT NULL);
   `);
 }
@@ -57,4 +64,18 @@ export function readTurns(db: DatabaseSync, session: string): TurnRow[] {
 export function workerReady(db: DatabaseSync): boolean {
   const last = db.prepare("SELECT heartbeat FROM c1_worker WHERE singleton=1").get();
   return !!last && Date.now() - Number(last.heartbeat) < 30_000;
+}
+
+/** 文件类型来自已验证的供应商回执。请求和模型均不能直接指定扩展名。 */
+export function generatedMedia(kind: GeneratedItem["kind"]): { suffix:string; type:string } {
+  if (kind === "voice") return {suffix:".wav", type:"audio/wav"};
+  if (kind === "transition") return {suffix:".mp4", type:"video/mp4"};
+  return {suffix:".png", type:"image/png"};
+}
+
+/** 仅返回本作品内曾经确认且已经实际交付的生成素材目录编号。 */
+export function originTask(db: DatabaseSync, session: string, asset: string): string | undefined {
+  const row = db.prepare(`SELECT t.id FROM c1_turns t JOIN c1_charges q ON t.id=q.turn
+    WHERE t.session=? AND t.version IS NOT NULL AND q.state='used' AND q.id=?`).get(session,asset.slice(2));
+  return row && String(row.id);
 }

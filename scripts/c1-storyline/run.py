@@ -125,8 +125,19 @@ def main() -> None:
         output.mkdir(mode=0o700, parents=True, exist_ok=True)
         if any((output / name).exists() for name in ["result.json", "video.mp4", "snapshot.json"]):
             raise FileExistsError("禁止写入已有版本")
+        generated = None
+        if job.get("approved"):
+            # 生成只允许在模型工具以外用服务端批准的固定规格执行一次。
+            from generation import generate_approved
+
+            print("generate_approved", file=sys.__stdout__, flush=True)
+            generated = asyncio.run(generate_approved(job, key, output, cfg))
         sources = stage_files(job, Path.cwd())
         result, snapshot, video = asyncio.run(create(cfg, job, sources))
+        if generated:
+            if not snapshot or not video:
+                raise RuntimeError("已生成的素材未能加入成片")
+            result["generated"] = [generated]
         if snapshot and video:
             shutil.copyfile(video, output / "video.mp4")
             save_json(output / "snapshot.json", snapshot)

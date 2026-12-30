@@ -9,11 +9,12 @@ import {
 import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent, type ReactElement } from "react";
 import { uploadStudioFiles } from "@/components/a2/studio-media";
 import type { A2Asset } from "@/domain/a2/model";
-import { studioAssetLimit, studioPromptLimit, type StudioReference, type StudioState } from "@/domain/c1/studio";
+import { studioAssetLimit, studioPromptLimit, type StudioGenerated, type StudioReference, type StudioState } from "@/domain/c1/studio";
 import { workspace } from "./navigation";
 import { useStudioResource } from "./use-studio-resource";
 import { useStudioSession } from "./use-studio-session";
 import { aspect, clock, effectLabel, initialSelection, referenceName, studioHref, studioMedia, studioUrl } from "./studio-view";
+import { ChargeReview, GeneratedMaterials, GeneratedPreview } from "./studio-generation";
 import { StudioHistory, StudioVersions } from "./studio-history";
 import { StudioMaterials } from "./studio-materials";
 import { StudioPlayer } from "./studio-player";
@@ -27,6 +28,9 @@ interface Entry {
   jobId?: string;
   back?: string;
 }
+
+/** 生成素材只在持有它的版本内可选，原片按所属素材库身份读取。 */
+type Preview = {source: string} | {version: number; generated: string};
 
 /** 先验证门店。失效的卡或跨店会话不能自动降级为其他店的素材。 */
 export function CreativeStudio(props: Entry): ReactElement {
@@ -63,7 +67,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState("");
   const [prompt, setPrompt] = useState("");
-  const [preview, setPreview] = useState<string | null>(null);
+  const [preview, setPreview] = useState<Preview | null>(null);
   const [panel, setPanel] = useState<"open" | "closed" | "auto">("auto");
   const [history, setHistory] = useState(false);
   const [watch, setWatch] = useState<{version: number; latest: number | undefined}>();
@@ -86,7 +90,10 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   const effect = reference && effectLabel(version, reference.id);
   const different = !!version && version.version !== session?.baseVersion;
   const locked = !!pending || sending;
-  const active = assets.find(/** 区分原片预览和工作稿预览。 */ item => item.id === preview) ??
+  const gate = pending?.status === "confirming" ? pending : undefined;
+  const generated = preview && "generated" in preview && preview.version === version?.version
+    ? version.generated?.find(/** 同一标识在不同版本的内容可能不同。 */ item => item.id === preview.generated) : undefined;
+  const active = assets.find(/** 区分原片预览和工作稿预览。 */ item => preview && "source" in preview && item.id === preview.source) ??
     (!version ? attachments[0] ?? session?.assets[0] : undefined);
   const media = active ?? version;
   const chosen = !!active && selected.includes(active.id);
@@ -138,6 +145,22 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
     composer.current?.focus({preventScroll:true});
   }
 
+  /** 助手等待报价时只允许用户显式确认或放弃，切换预览并不会提交。 */
+  async function decide(action: "approve" | "decline"): Promise<void> {
+    if (!gate?.quote) return;
+    if (await submit({action, requestId: gate.requestId, quoteId: gate.quote.id})) {
+      setError("");
+      if (action === "approve") setPreview(null);
+    }
+  }
+
+  /** 预览当前版本附带的生成素材，切换后关闭窄屏抽屉。 */
+  function playGenerated(item: StudioGenerated): void {
+    if (!version) return;
+    setPreview({version: version.version, generated: item.id});
+    dismissDrawer();
+  }
+
   /** 在素材区和输入框之间同步选择，复用已授权的会话素材。 */
   function toggle(id: string): void {
     if (!used.has(id) && used.size >= studioAssetLimit) {
@@ -164,7 +187,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
       const {failures} = await uploadStudioFiles(batch, /** 只把成功的素材带入输入框。 */ (asset): void => {
         setFiles(/** 会话前也可随时重新选取。 */ old => [...old, asset]);
         setSelected(/** 自动选中刚上传的文件。 */ old => [...old, asset.id]);
-        setPreview(asset.id);
+        setPreview({source: asset.id});
       }, "merchant");
       setError(failures.join(" "));
     } finally { setUploading(false); }
@@ -227,11 +250,20 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
           </div>
           {history ? <StudioVersions session={session} current={active ? undefined : version?.version} view={view}/>
           : <StudioMaterials assets={assets} selected={selected} current={active?.id} sources={sources} upload={choose}
-            loading={uploading || sending} toggle={toggle} preview={/** 预览原片不自动添加引用。 */ id => {
-              setPreview(id); dismissDrawer();
-            }}/> }
+            loading={uploading} locked={sending || !!gate} toggle={toggle} preview={/** 预览原片不自动添加引用。 */ id => {
+              setPreview({source:id}); dismissDrawer();
+            }}>
+              {!!version?.generated?.length && <GeneratedMaterials items={version.generated}
+                active={generated?.id} preview={playGenerated}/>}
+            </StudioMaterials>}
         </section>
-        {media ? <StudioPlayer key={media.url} quote={quote} reference={reference} media={media} zoomed={zoom} zoom={/** 放大只影响工作台内部。 */ () => setZoom(!zoom)}
+        {generated && version ? <GeneratedPreview key={generated.url} item={generated} editable={version.editable && !gate}
+          back={/** 返回成片继续预览。 */ () => setPreview(null)}
+          quote={/** 将当前版本的生成素材插入输入框。 */ () => {
+            quote({kind:"generated", id:generated.id, version:version.version});
+            setPreview(null);
+          }}/>
+          : media ? <StudioPlayer key={media.url} quote={quote} reference={reference} media={media} zoomed={zoom} zoom={/** 放大只影响工作台内部。 */ () => setZoom(!zoom)}
           header={<>
             {active ? <strong><Clapperboard/>原片预览</strong> : version && <>
               <button className={s.watch} title="切换版本" onClick={/** 打开历史版本入口。 */ () => {
@@ -245,7 +277,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
             {active && version && <button className={s.secondary} onClick={/** 返回导出对应的稿件。 */ () => setPreview(null)}>
               <ArrowLeft/>回到作品
             </button>}
-            {active && <button className={s.apply} disabled={uploading || sending} onClick={/** 引用播放器内的原片。 */ () => toggle(active.id)}>
+            {active && <button className={s.apply} disabled={uploading || sending || !!gate} onClick={/** 引用播放器内的原片。 */ () => toggle(active.id)}>
               {chosen && <Check/>}{chosen ? "已引用" : "引用素材"}
             </button>}
           </>}/> : <section className={s.empty}>
@@ -273,8 +305,12 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
                 {turn.prompt}
               </p>
               <div className={s.answer} data-failed={turn.status === "failed"}>
-                {pending?.requestId === turn.requestId ? <LoaderCircle className={s.spin}/> : <Sparkles/>}
+                {!gate && pending?.requestId === turn.requestId ? <LoaderCircle className={s.spin}/> : <Sparkles/>}
                 {turn.reply || (turn.status === "queued" ? "等待开始…" : turn.status === "running" ? "正在创作…" : "")}
+                {turn.version === version?.version && version?.generated?.map(/** 窄屏不必展开素材栏也能试听或查看。 */ item =>
+                  <button key={item.id} title={item.name} onClick={/** 切换当前播放器。 */ () => playGenerated(item)}>
+                    <Play/><span>{item.kind === "voice" ? "试听" : "预览"} · {item.name}</span>
+                  </button>)}
                 {turn.version !== null && turn.version !== version?.version &&
                   <button onClick={/** 便于从某次回复直接定位当时的成片。 */ () => {
                     if (turn.version !== null) view(turn.version);
@@ -286,7 +322,8 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
           {(!ready || noSource || issue || error) && <div role="alert" className={s.issue}>
             {error || issue || (noSource ? "这条原片已不可用，请重新选择。" : "创作助手暂时离线，已有作品仍可查看和下载。")}
           </div>}
-          <div className={s.box}>
+          {gate ? <ChargeReview turn={gate} sending={sending} ready={ready} decide={decide}/>
+          : <div className={s.box}>
             {(attachments.length > 0 || reference) && <div className={s.chips}>
               {reference && <button aria-label="清除片段引用" disabled={sending}
                 onClick={/** 重新针对整片提出要求。 */ () => setQuotation(undefined)}>
@@ -310,7 +347,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
                 void submit({action: "stop", requestId: pending.requestId})} title="停止创作" aria-label="停止创作"><Square fill="currentColor"/></button>
               : <button className={s.go} onClick={send} disabled={!canSend} title="发送" aria-label="发送"><ArrowUp/></button>}
             </div>
-          </div>
+          </div>}
         </div>
       </section>
     </div>

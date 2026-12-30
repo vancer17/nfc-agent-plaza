@@ -6,7 +6,9 @@ import { lstat, readFile, readlink, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
-import type { RenderInfo } from "../../src/server/c1/storage.ts";
+import { generatedKind } from "../../src/domain/c1/studio.ts";
+import { proposalSchema, type Authorization } from "../../src/server/c1/charges.ts";
+import { generatedMedia, type GeneratedItem, type RenderInfo } from "../../src/server/c1/storage.ts";
 
 /** 由启动入口固定的引擎目录和子进程白名单环境。 */
 export interface Runtime {
@@ -21,6 +23,8 @@ export interface Creation {
   prompt: string;
   selectedAssetIds: string[];
   assets: { id: string; name: string; path: string }[];
+  generated?: (GeneratedItem & { path: string })[];
+  approved?: Authorization;
   history: { prompt: string; reply: string }[];
   baseDir?: string;
   baseVersion?: number;
@@ -30,7 +34,13 @@ export interface Creation {
 
 /** 细化可引用片段，拒绝引擎返回任意文件路径作为客户端结果。 */
 const interval = z.object({ id: z.string().min(1).max(180), startMs: z.number().int().nonnegative(), endMs: z.number().int().positive() });
+const generatedFile = z.object({
+  id: z.string().regex(/^g-[0-9a-f-]{36}$/), kind: generatedKind, name: z.string().min(1).max(240),
+  width: z.number().int().positive().optional(), height: z.number().int().positive().optional(),
+  durationMs: z.number().int().positive().optional(),
+}).strict();
 const track = z.object({
+  generated: z.array(generatedFile).max(1).optional(),
   reply: z.string().max(16000),
   width: z.number().int().positive(), height: z.number().int().positive(),
   durationMs: z.number().int().positive(),
@@ -43,6 +53,7 @@ const track = z.object({
   })).max(500),
   subtitles: z.array(interval.extend({ text: z.string().max(2000) })).max(500),
 });
+const estimate = z.object({ reply: z.string().max(16000), proposal: proposalSchema }).strict();
 const question = z.object({ reply: z.string().min(1).max(16000) }).strict();
 
 /** 子进程使用私有进程、临时目录和只读的运行环境，不能发现其他顾客的素材或配置。 */
@@ -56,6 +67,7 @@ async function isolate(runtime: Runtime, request?: Creation): Promise<string[]> 
   if (request?.baseDir) dirs.add(join(request.baseDir, "snapshot.json"));
   for (const ref of request?.versionRefs ?? []) dirs.add(join(ref.dir, "snapshot.json"));
   for (const asset of request?.assets ?? []) dirs.add(asset.path);
+  for (const item of request?.generated ?? []) dirs.add(item.path);
   const args = ["--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
     "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
     "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64"];
@@ -83,6 +95,8 @@ const progress = new Map<string, string>([
   ["generate_script", "正在编排短片内容…"],
   ["plan_timeline_pro", "正在安排镜头和字幕…"],
   ["revise_timeline", "正在修改时间线…"],
+  ["propose_media", "正在核算生成费用…"],
+  ["generate_approved", "正在生成已授权的素材…"],
   ["render_video", "正在渲染成片…"],
 ]);
 
@@ -132,13 +146,31 @@ async function regular(path: string, max: number): Promise<void> {
 }
 
 /** 只接收有效的视频、真实时长与可引用的时间段。原样导出不算修改成功。 */
-export async function inspectOutput(request: Creation): Promise<{ reply: string; info?: RenderInfo }> {
+export async function inspectOutput(request: Creation): Promise<{ reply: string; info?: RenderInfo; proposal?: z.infer<typeof proposalSchema> }> {
   const path = join(request.outputDir, "result.json"), video = join(request.outputDir, "video.mp4");
   await regular(path, 2 * 1024 * 1024);
   const raw: unknown = JSON.parse(await readFile(path, "utf8"));
-  const text = question.safeParse(raw);
-  if (text.success) return text.data;
+  if (!request.approved) {
+    const quote = estimate.safeParse(raw);
+    if (quote.success) return quote.data;
+    const text = question.safeParse(raw);
+    if (text.success) return text.data;
+  }
   const { reply, ...data } = track.parse(raw);
+  const added = data.generated?.[0];
+  if (added || request.approved) {
+    if (!added || added.id !== request.approved?.assetId || added.kind !== request.approved.kind)
+      throw new Error("生成素材不符合本次授权");
+    const dir = join(request.outputDir, "generated");
+    if (!(await lstat(dir)).isDirectory()) throw new Error("生成目录无效");
+    await regular(join(dir, added.id + generatedMedia(added.kind).suffix), 100 * 1024 * 1024);
+  }
+  // 不把服务端的绝对路径交给浏览器，也不复制历史文件。
+  const previous = (request.generated ?? []).map(/** 历史元数据再次过白名单。 */ item => {
+    const { id, kind, name, width, height, durationMs } = item;
+    return { id, kind, name, width, height, durationMs };
+  });
+  data.generated = added ? [...previous, added] : previous;
   await regular(video, 256 * 1024 * 1024);
   const media = await promisify(execFile)("ffprobe", ["-v", "error", "-protocol_whitelist", "file",
     "-f", "mov", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration",
@@ -156,11 +188,13 @@ export async function inspectOutput(request: Creation): Promise<{ reply: string;
     }
   }
   for (const clip of data.clips) {
-    if (!request.assets.some(/** 引用必须来自本次提交的授权输入。 */ asset => asset.id === clip.assetId))
+    if (added?.id !== clip.assetId && !request.assets.some(/** 引用必须来自本次提交的授权输入。 */ asset => asset.id === clip.assetId))
       throw new Error("未知素材");
   }
-  if (request.baseDir && await fingerprint(video) === await fingerprint(join(request.baseDir, "video.mp4")))
+  if (request.baseDir && await fingerprint(video) === await fingerprint(join(request.baseDir, "video.mp4"))) {
+    if (added) throw new Error("已生成素材未进入成片");
     return { reply: "这次生成的成片与上一版相同，已保留原版。可以换个说法继续修改。" };
+  }
   const snapshot = join(request.outputDir, "snapshot.json");
   const editable = await regular(snapshot, 16 * 1024 * 1024)
     .then(/** 已有快照，可以继续创作。 */ () => true, /** 缺快照的历史成片仍允许导出。 */ () => false);
