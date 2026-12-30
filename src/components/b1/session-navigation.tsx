@@ -1,8 +1,9 @@
+/** B1 诊断历史和当前会话的导航，按聊天可用宽度切换抽屉。 */
 "use client";
 
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactElement } from "react";
 import { createPortal } from "react-dom";
-import { Archive, ArchiveRestore, ChevronLeft, Ellipsis, FileSpreadsheet, History, MessageSquare, Pencil, Pin, PinOff, Plus, Trash2, X } from "lucide-react";
+import { Archive, ArchiveRestore, ChevronLeft, Ellipsis, FileSpreadsheet, History, FolderOpen, PanelLeft, PanelLeftClose, Pencil, Pin, PinOff, SquarePen, Trash2, X } from "lucide-react";
 import type { HistoryItem } from "@/domain/b1/history";
 import styles from "./chat.module.css";
 import nav from "./session-navigation.module.css";
@@ -10,17 +11,19 @@ import nav from "./session-navigation.module.css";
 export type HistoryAction = "pin"|"unpin"|"rename"|"archive"|"restore"|"delete";
 const dateFormat = new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",month:"short",day:"numeric"});
 const timeFormat = new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
-const calendarDay = new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",dateStyle:"short"});
+const calendarDay = new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",year:"numeric",month:"2-digit",day:"2-digit"});
 const statusLabel:Partial<Record<HistoryItem["status"],string>> = {
   waiting:"待你补充",running:"正在分析",interrupted:"已中断",expired:"补数已超时",
 };
 
-export function SessionNavigation({items,active,archived,loading,error,onSelect,onNew,onRetry,onArchiveView,onManage,children,allShops=false}:{
+/** 复用会话目录和真实资料操作，窄屏选择入口后先释放抽屉焦点。 */
+export function SessionNavigation({items,active,archived,loading,error,onSelect,onNew,onRetry,onArchiveView,onManage,children,allShops=false,onLibrary}:{
   items:HistoryItem[];active?:string;archived:boolean;loading:boolean;error:string;allShops?:boolean;
   onSelect:(id:string)=>void;onNew:()=>void;onRetry:()=>void;onArchiveView:(archived:boolean)=>void;
   onManage:(item:HistoryItem,action:HistoryAction,title?:string)=>Promise<void>;
-  children:(toggle:()=>void,visible:boolean)=>React.ReactNode;
-}){
+  onLibrary?:()=>void;
+  children:(toggle:()=>void,visible:boolean,narrow:boolean)=>React.ReactNode;
+}): ReactElement {
   const [expanded,setExpanded]=useState(true);
   const [narrow,setNarrow]=useState(false);
   const [open,setOpen]=useState(false);
@@ -96,26 +99,55 @@ export function SessionNavigation({items,active,archived,loading,error,onSelect,
   const toggle=()=>{setMenu(null);if(narrow)setOpen(!open);else setExpanded(!expanded);};
   const changeView=()=>{setMenu(null);setActionError("");onArchiveView(!archived);};
   const recent=(item:HistoryItem)=>calendarDay.format(new Date(item.updatedAt))===calendarDay.format(now);
+  /** 今天之前的六个本地日期与今天组成七天的历史组。 */
+  const thisWeek = (row: HistoryItem): boolean => {
+    const past = new Date(row.updatedAt);
+    return calendarDay.format(past) >= calendarDay.format(new Date(now.getTime() - 6 * 86400_000));
+  };
+  /** 从侧栏进入对话或资料时避免同时打开两个模态框。 */
+  function leaveDrawer(action: () => void): void {
+    setMenu(null);
+    if (drawer.current?.open) drawer.current.close();
+    setOpen(false);
+    action();
+  }
   const shown=items.filter(item=>Boolean(item.archivedAt)===archived);
   const groups:[string,HistoryItem[]][]=archived?[["",shown]]:[
     ["已置顶",shown.filter(x=>x.pinnedAt).sort((a,b)=>b.pinnedAt!.localeCompare(a.pinnedAt!))],
-    ["今天",shown.filter(x=>!x.pinnedAt&&recent(x))],["更早",shown.filter(x=>!x.pinnedAt&&!recent(x))],
+    ["今天", shown.filter(
+      /** 今天的新对话与置顶组互斥。 */
+      (row: HistoryItem): boolean => !row.pinnedAt && recent(row),
+    )],
+    ["最近 7 天",shown.filter(
+      /** 最近六天未置顶的旧会话。 */
+      (row: HistoryItem): boolean => !row.pinnedAt && !recent(row) && thisWeek(row),
+    )],
+    ["更早",shown.filter(
+      /** 已在本周之前的其余会话。 */
+      (row: HistoryItem): boolean => !row.pinnedAt && !thisWeek(row),
+    )],
   ];
   const item=menu&&shown.find(row=>row.id===menu.id);
   const listName=allShops?"跨店会话":"本店会话";
   const list=<>
-    <div className={styles.listHead}><span>{archived?"已归档会话":listName}</span><button type="button" aria-label="收起会话列表" onClick={toggle}>{narrow?<X size={16}/>:<ChevronLeft size={16}/>}</button></div>
-    <button className={styles.start} type="button" onClick={()=>{setMenu(null);setOpen(false);onNew();}}><Plus size={16}/>新建诊断</button>
+    <div className={styles.listHead}><span>{archived?"已归档会话":"诊断会话"}</span><button type="button" aria-label="收起会话列表" onClick={toggle}>{narrow?<X size={20}/>:<PanelLeftClose size={20}/>}</button></div>
+    <button className={styles.start} type="button" onClick={
+      /** 新建会话沿用工作台当前业务范围。 */
+      (): void => leaveDrawer(onNew)
+    }><SquarePen size={18}/>新建诊断</button>
+    {onLibrary && <button className={styles.start} type="button" aria-haspopup="dialog" onClick={
+      /** 从会话侧栏打开该会话的资料目录。 */
+      (): void => leaveDrawer(onLibrary)
+    }><FolderOpen size={18}/>资料空间</button>}
     <div className={styles.listItems} aria-label="历史诊断">
       {!shown.length&&!error&&<p className={styles.noHistory}>{loading?"正在读取会话…":archived?"暂无已归档的会话。":"暂无历史会话。"}</p>}
       {error&&<p className={styles.historyError}>{error} <button type="button" onClick={onRetry}>重试</button></p>}
       {actionError&&!edit&&<p className={styles.historyError} role="alert">{actionError}</p>}
       {groups.map(([label,rows])=>rows.length>0&&<div key={label}>{label&&<p className={styles.listGroup}>{label}</p>}{rows.map(row=>{
-        const Icon=row.kind==="workbook"?FileSpreadsheet:MessageSquare;
         return <div key={row.id} className={nav.row} data-selected={row.id===active}>
           <button type="button" title={row.title} className={styles.sessionRow} aria-current={row.id===active?"page":undefined}
             onClick={()=>{setMenu(null);setOpen(false);onSelect(row.id);}}>
-            <Icon size={15} aria-hidden/><span><strong>{row.title}</strong><small>
+            {row.kind==="workbook" && <FileSpreadsheet size={15} aria-hidden/>}<span><strong>{row.title}</strong><small className={!statusLabel[row.status] && row.kind!=="workbook" ? styles.srOnly : undefined}>
               <time dateTime={row.updatedAt}>{(recent(row)?timeFormat:dateFormat).format(new Date(row.updatedAt))}</time>
               {row.kind==="workbook"&&<> · <span className={nav.fileName} title={row.fileName}>{row.fileName||"报表分析"}</span></>}
               {statusLabel[row.status]&&<em data-waiting={row.status==="waiting"}> · {statusLabel[row.status]}</em>}
@@ -163,9 +195,13 @@ export function SessionNavigation({items,active,archived,loading,error,onSelect,
             {working?"正在保存…":edit.action==="rename"?"保存":stopDelete?"停止并删除":"删除会话"}</button></div>
       </form>
     </dialog>}
-    {children(toggle,narrow?open:expanded)}
+    {children(toggle,narrow?open:expanded,narrow)}
   </div>;
 }
-export function HistoryButton({onClick,expanded}:{onClick:()=>void;expanded:boolean}){
-  return <button className={styles.historyButton} type="button" onClick={onClick} aria-expanded={expanded} aria-label="会话列表"><History size={15}/>会话</button>;
+/** 诊断历史使用时钟图标，与顶栏的工作台菜单区分。 */
+export function HistoryButton({onClick, expanded, narrow}: {onClick:()=>void; expanded:boolean; narrow:boolean}): ReactElement {
+  return <button className={styles.historyButton} type="button" onClick={onClick}
+    aria-expanded={expanded} aria-label="会话列表" title="诊断会话">
+    {narrow ? <History size={20}/> : <PanelLeft size={20}/>}
+  </button>;
 }

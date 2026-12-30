@@ -1,7 +1,10 @@
 // @vitest-environment node
 /** 经营笔记故障重试、权限与并存的新旧版本在隔离数据库中验证。 */
 import { fixtureProcessorId } from "@/test/b1-processor";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { mkdir, writeFile } from "node:fs/promises";
 import { mkdtempSync,rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -259,6 +262,69 @@ it("撤销后重开、删除会话或变更门店归属都不能发布已经送�
           expect(db.prepare("SELECT count(*) n FROM b1_note_captures").get()?.n).toBe(0);
         },
       );
+    }
+  },
+);
+
+it.each(["继续授权", "关闭再开", "租约过期", "日期重提炼"])("ReMe 每次发送前核验任务，%s",
+  /** 使用真实服务适配器和本地 HTTP 接收端，首包在途时撤权，统计包含原话的提炼请求。 */
+  async (scenario: string): Promise<void> => {
+    const { sessionId } = businessTurn();
+    noteCapturePreference(owner, shop, sessionId, true);
+    const runId = captureTurn(sessionId);
+    const reme = await vi.importActual<typeof import("./notes-reme")>("./notes-reme");
+    vi.mocked(distillOperatingNote).mockImplementationOnce(reme.distillOperatingNote);
+    const workspace = join(path, "reme", createHash("sha256").update(shop).digest("hex"));
+    await mkdir(workspace, { recursive: true });
+    await writeFile(join(workspace, ".access"), "fixture");
+    const requests: string[] = [];
+    let reads = 0;
+    const server = createServer(
+      /** 调用真实开关，随后返回可重试的服务错误或带有错误日期的笔记。 */
+      (request: IncomingMessage, response: ServerResponse): void => {
+        const chunks: Buffer[] = [];
+        request.on("data",
+          /** 只拼接本次合成消息，避免把商户数据写入日志。 */
+          (chunk: Buffer): void => { chunks.push(chunk); },
+        );
+        request.on("end",
+          /** 只有自动提炼请求携带原话，读取候选用两个独立的服务调用。 */
+          (): void => {
+            response.setHeader("content-type", "application/json");
+            if (request.url === "/auto_memory") {
+              requests.push(String(JSON.parse(Buffer.concat(chunks).toString()).session_id));
+              if (scenario === "关闭再开") {
+                noteCapturePreference(owner, shop, sessionId, false);
+                noteCapturePreference(owner, shop, sessionId, true);
+              } else if (scenario === "租约过期") withShopDb(
+                /** 失租后即便任务仍标记为运行中也不得重复发送。 */
+                (db: DatabaseSync): void => { db.prepare("UPDATE b1_note_captures SET lease=1 WHERE run=?").run(runId); },
+              );
+              const reply = scenario === "日期重提炼"
+                ? { success: true, answer: "", metadata: { path: "daily/2026-12-09/note.md" } }
+                : { success: false, answer: "function.arguments invalid JSON format" };
+              response.end(JSON.stringify(reply));
+            } else {
+              if (++reads === 2) noteCapturePreference(owner, shop, sessionId, false);
+              response.end(JSON.stringify({ success: true, answer: "# 施工\n2026年12月9日开工",
+                metadata: { frontmatter: { session_id: requests[0] } } }));
+            }
+          },
+        );
+      },
+    );
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("未能取得测试服务端口");
+      vi.stubEnv("B1_REME_PORT", String(address.port));
+      expect(await processNoteCapture(AbortSignal.timeout(5000))).toBe(true);
+      expect(requests).toHaveLength(scenario === "继续授权" ? 2 : 1);
+      expect(new Set(requests).size).toBe(1);
+      if (scenario === "日期重提炼") expect(reads).toBe(2);
+      expect(listOperatingNotes(owner, shop)).toEqual([]);
+    } finally {
+      await server[Symbol.asyncDispose]();
     }
   },
 );

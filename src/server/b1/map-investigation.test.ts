@@ -1,11 +1,14 @@
 // @vitest-environment node
+/** 验证商户位置、真实地图请求与来源证据的边界。外网用例仅在显式开启时运行。 */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { investigateMap } from "./map-investigation";
+import { investigateMap, mapRequestSchema } from "./map-investigation";
 import { openStreetMapProvider } from "./maps/openstreetmap";
 import { place } from "./maps/providers";
 import { reconcilePlaces } from "./maps/merge";
 
 const allKeys = [
+  "B1_BAIDU_SERVER_AK",
+  "B1_BAIDU_MAP_AK",
   "B1_AMAP_WEB_KEY",
   "AMAP_WEB_SERVICE_KEY",
   "AMAP_MAPS_API_KEY",
@@ -24,6 +27,122 @@ describe("门店周边调查", () => {
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
   });
+  it("浏览器 AK 不启用百度后台，服务端 AK 被拒时不转交其他平台或生成零匹配",
+    /** 同时配置其他来源，核对本轮选用的唯一接口和实际凭据。 */
+    async (): Promise<void> => {
+      vi.stubEnv("B1_BAIDU_MAP_AK", "browser-only");
+      vi.stubEnv("B1_OSM_FALLBACK", "0");
+      const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ status: 240, results: [] }));
+      vi.stubGlobal("fetch", fetcher);
+      const request = { center, keyword: "文具" };
+      expect((await investigateMap(request)).status).toBe("unavailable");
+      expect(fetcher).not.toHaveBeenCalled();
+      vi.stubEnv("B1_BAIDU_SERVER_AK", "private-web-service");
+      vi.stubEnv("B1_AMAP_WEB_KEY", "amap-fixture");
+      vi.stubEnv("B1_TENCENT_MAP_KEY", "tencent-fixture");
+      vi.stubEnv("B1_OSM_FALLBACK", "1");
+      const failed = await investigateMap(request);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      const outgoing = new URL(String(fetcher.mock.calls[0][0]));
+      expect(outgoing.hostname).toBe("api.map.baidu.com");
+      expect(outgoing.searchParams.get("ak")).toBe("private-web-service");
+      expect(failed).toMatchObject({ source: "百度地图", status: "unavailable" });
+      expect(failed.counts).toBeUndefined();
+      expect(JSON.stringify(failed)).not.toContain("private-web-service");
+    },
+  );
+  it("附近概览复用国内地图的逆地址解析，保留每个地点的来源和实际分类",
+    /** 检查经纬度顺序、半径与返回字段，确认概览不预置行业筛选。 */
+    async (): Promise<void> => {
+      vi.stubEnv("B1_AMAP_WEB_KEY", "amap-fixture");
+      vi.stubEnv("B1_TENCENT_MAP_KEY", "tencent-fixture");
+      const calls: URL[] = [];
+      vi.stubGlobal("fetch",
+        /** 返回两种结构的地点清单和一条超出指定范围的记录。 */
+        async (url: URL): Promise<Response> => {
+          calls.push(url);
+          if (url.pathname === "/v3/geocode/regeo") return Response.json({ status: "1", regeocode: { pois: [
+            { id: "a", name: "云岭驿站", type: "便民服务", location: "121.501,31.23" },
+            { id: "far", name: "远郊", location: "121.6,31.23" },
+          ] } });
+          if (url.pathname === "/ws/geocoder/v1/") return Response.json({ status: 0, result: { pois: [
+            { id: "b", title: "新城运动中心", category: "体育设施", location: { lng: 121.5, lat: 31.232 } },
+          ] } });
+          throw new Error("概览不应调用预设行业的检索。");
+        },
+      );
+      const result = await investigateMap({ center, discover: true, radiusMeters: 650 });
+      expect(calls).toHaveLength(2);
+      expect(Object.fromEntries(calls[0].searchParams)).toEqual({
+        key: "amap-fixture", location: "121.500000,31.230000", radius: "650", extensions: "all",
+      });
+      expect(Object.fromEntries(calls[1].searchParams)).toEqual({
+        key: "tencent-fixture", location: "31.230000,121.500000", get_poi: "1", poi_options: "radius=650;policy=1",
+      });
+      expect(result).toMatchObject({
+        status: "ready", keyword: "", counts: { raw: 3, unique: 2 },
+        places: [{ source: "高德地图", category: "便民服务" }, { source: "腾讯地图", category: "体育设施" }],
+      });
+    },
+  );
+  it("逆地址解析超过高德范围时不缩小半径或冒充有效空结果",
+    /** 已设置国内服务时不将超范围的门店位置转交给公开地图。 */
+    async (): Promise<void> => {
+      vi.stubEnv("B1_AMAP_WEB_KEY", "fixture");
+      const external = vi.fn<typeof fetch>();
+      vi.stubGlobal("fetch", external);
+      const response = await investigateMap({ center, discover: true, radiusMeters: 3001 });
+      expect(response.status).toBe("unavailable");
+      expect(response.counts).toBeUndefined();
+      expect(external).not.toHaveBeenCalled();
+    },
+  );
+  it("备用地图按指定的原生类别或地名检索，地点类别只取自实际响应",
+    /** 类别选择由调用方决定。地名检索不能被内置词典改写。 */
+    async (): Promise<void> => {
+      vi.stubEnv("B1_OSM_FALLBACK", "1");
+      vi.stubEnv("B1_PHOTON_URL", "https://tags.invalid");
+      const calls: URL[] = [];
+      vi.stubGlobal("fetch",
+        /** 名称和类别不同的近邻点位，保留原始标记供模型判断。 */
+        async (url: URL): Promise<Response> => {
+          calls.push(url);
+          return Response.json({ features: [{
+            geometry: { coordinates: [Number(url.searchParams.get("lon")), Number(url.searchParams.get("lat"))] },
+            properties: { name: "综合服务中心", osm_id: 2, osm_type: "W", osm_key: "office", osm_value: "government" },
+          }] });
+        },
+      );
+      const byTag = await investigateMap({ center, keyword: "办公", osmTags: ["office", "building:office"] });
+      expect(byTag.places[0]).toMatchObject({ name: "综合服务中心", category: "office:government" });
+      expect(calls[0].pathname).toBe("/reverse");
+      expect(calls[0].searchParams.getAll("osm_tag")).toEqual(["office", "building:office"]);
+      expect(calls[0].searchParams.has("q")).toBe(false);
+      vi.stubEnv("B1_PHOTON_URL", "https://name.invalid");
+      await investigateMap({ center, keyword: "超市" });
+      expect(calls[1].pathname).toBe("/api/");
+      expect(calls[1].searchParams.get("q")).toBe("超市");
+      expect(calls[1].searchParams.has("osm_tag")).toBe(false);
+      expect(mapRequestSchema.safeParse({ keyword: "办公", osmTags: ["!office"] }).success).toBe(false);
+    },
+  );
+  it("查询全部失败时标记不可用，仅有效空响应计为零个匹配",
+    /** 门店入口可用也不能掩盖地点服务错误。 */
+    async (): Promise<void> => {
+      vi.stubEnv("B1_TENCENT_MAP_KEY", "fixture");
+      vi.stubGlobal("fetch", vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(Response.json({ status: 0, result: {} }))
+        .mockRejectedValueOnce(new Error("超时"))
+        .mockResolvedValueOnce(Response.json({ status: 0, data: [] })));
+      for (const request of [{ discover: true } as const, { keyword: "器材" }]) {
+        const failed = await investigateMap({ center, ...request });
+        expect(failed).toMatchObject({ status: "unavailable", source: "腾讯地图" });
+        expect(failed.counts).toBeUndefined();
+      }
+      const empty = await investigateMap({ center, keyword: "器材" });
+      expect(empty).toMatchObject({ status: "ready", counts: { unique: 0 } });
+    },
+  );
   it("Photon 精确地标优先，城市与区县字段用于核对，多个同名城内地点待确认", async () => {
     vi.stubEnv("B1_PHOTON_URL", "https://geo-city-test.invalid");
     const seen: string[] = [];
@@ -226,6 +345,7 @@ it.runIf(process.env.B1_MAP_LIVE_TEST === "1")(
       address: "上海环球金融中心",
       city: "上海市浦东新区",
       keyword: "咖啡",
+      osmTags: ["amenity:cafe"],
       radiusMeters: 800,
       origin: "上海中心大厦",
     });

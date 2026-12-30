@@ -1,78 +1,98 @@
-/** 为当前诊断补资料和独立查表的入口。原生对话框负责浮层、焦点和 Escape。 */
+/** B1 会话内的操作浮层。原生对话框处理焦点和 Escape，操作及授权判断留在当前业务组件。 */
 "use client";
 
-import {useEffect, useId, useRef, useState, type KeyboardEvent} from "react";
-import {Camera, ImagePlus, MapPin, FileSpreadsheet, Paperclip, Plus, Table2, X} from "lucide-react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactElement, type ReactNode } from "react";
 import styles from "./materials-menu.module.css";
 
-export function MaterialsMenu({onMeasure,onUpload,onWorkbook,onCamera,onAlbum,onMap,onReviews,onPin}:{
-  onMeasure:()=>void; onUpload:()=>void; onWorkbook?:()=>void; onCamera:()=>void;onAlbum:()=>void;onMap:()=>void;onReviews?:()=>void;onPin?:()=>void;
-}) {
-  const id=useId();
-  const trigger=useRef<HTMLButtonElement>(null);
-  const menu=useRef<HTMLDialogElement>(null);
-  const [open,setOpen]=useState(false);
+/** 触发器、标题和权限过滤后的按钮均由调用方给出。 */
+interface MenuProps {
+  label: string;
+  heading?: string;
+  trigger: ReactNode;
+  className: string;
+  children: ReactNode;
+}
 
-  function position(){
-    const node=menu.current,button=trigger.current;
-    if(!node?.open||!button)return;
-    if(window.matchMedia("(max-width: 639px)").matches){
-      node.style.removeProperty("left");node.style.removeProperty("top");return;
+/** 依据可视区域与触发器的位置择边展开，避免被滚动输入框和手机键盘遮挡。 */
+export function ActionMenu({ label, heading = label, trigger, className, children }: MenuProps): ReactElement {
+  const id = useId();
+  const button = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDialogElement>(null);
+  const [open, setOpen] = useState(false);
+
+  /** 宽度先由局部样式决定，再限制在当前可见视口内。 */
+  function position(): void {
+    const node = menu.current;
+    if (!node?.open || !button.current) return;
+    const anchor = button.current.getBoundingClientRect();
+    const view = window.visualViewport;
+    const top = (view?.offsetTop ?? 0) + 8;
+    const bottom = top + (view?.height ?? window.innerHeight) - 16;
+    const left = (view?.offsetLeft ?? 0) + 8;
+    const right = left + (view?.width ?? window.innerWidth) - 16;
+    const above = anchor.top - top - 8;
+    const below = bottom - anchor.bottom - 8;
+    node.style.maxHeight = Math.max(48, above, below) + "px";
+    node.style.left = Math.max(left, Math.min(anchor.left, right - node.offsetWidth)) + "px";
+    node.style.top = (above >= below ? anchor.top - node.offsetHeight - 8 : anchor.bottom + 8) + "px";
+  }
+  useEffect(
+    /** 只在菜单可见时跟随软键盘、旋转和滚动。 */
+    (): (() => void) | undefined => {
+      if (!open) return;
+      window.addEventListener("resize", position);
+      window.addEventListener("scroll", position, true);
+      window.visualViewport?.addEventListener("resize", position);
+      /** 菜单关闭后解除视口监听。 */
+      return (): void => {
+        window.removeEventListener("resize", position);
+        window.removeEventListener("scroll", position, true);
+        window.visualViewport?.removeEventListener("resize", position);
+      };
+    }, [open],
+  );
+
+  /** 使用原生顶层确保相邻面板不会截断操作菜单。 */
+  function show(): void {
+    if (!menu.current || menu.current.open) return;
+    menu.current.showModal();
+    setOpen(true);
+    position();
+  }
+  /** 在子按钮的业务逻辑之前关闭菜单，允许下一个表单接管焦点。 */
+  function dismiss(event: MouseEvent<HTMLDialogElement>): void {
+    const node = event.currentTarget;
+    const box = node.getBoundingClientRect();
+    const outside = event.clientX < box.left || event.clientX > box.right ||
+      event.clientY < box.top || event.clientY > box.bottom;
+    if ((event.target instanceof Element && event.target.closest("button")) || (event.target === node && outside)) {
+      node.close();
+      setOpen(false);
     }
-    const anchor=button.getBoundingClientRect();
-    const gap=8, height=node.offsetHeight;
-    const above=anchor.top-height-gap;
-    const top=above>=gap?above:Math.min(anchor.bottom+gap,window.innerHeight-height-gap);
-    node.style.top=Math.max(gap,top)+"px";
-    node.style.left=Math.max(gap,Math.min(anchor.left,window.innerWidth-node.offsetWidth-gap))+"px";
   }
-  useEffect(()=>{
-    if(!open)return;
-    window.addEventListener("resize",position);
-    window.addEventListener("scroll",position,true);
-    return ()=>{
-      window.removeEventListener("resize",position);
-      window.removeEventListener("scroll",position,true);
-    };
-  },[open]);
-  function show(){
-    const node=menu.current;if(!node||node.open)return;
-    node.showModal();position();setOpen(true);
-  }
-  function select(action:()=>void){
-    menu.current?.close();action();
-  }
-  function navigate(e:KeyboardEvent<HTMLDivElement>){
-    if(!["ArrowDown","ArrowUp","Home","End"].includes(e.key))return;
-    const items=Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
-    const index=items.indexOf(document.activeElement as HTMLButtonElement);
-    const next=e.key==="Home"?0:e.key==="End"?items.length-1:(index+(e.key==="ArrowDown"?1:-1)+items.length)%items.length;
-    e.preventDefault();items[next]?.focus();
+  /** 在可执行操作间移动焦点，同时保留浏览器原生的 Tab 行为。 */
+  function navigate(event: KeyboardEvent<HTMLDialogElement>): void {
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:enabled"));
+    if (!items.length) return;
+    const index = items.findIndex(
+      /** 找出当前获得焦点的按钮。 */
+      (item: HTMLButtonElement): boolean => item === document.activeElement,
+    );
+    const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 :
+      (index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+    event.preventDefault();
+    items[next].focus();
   }
   return <>
-    <button type="button" ref={trigger} className={styles.trigger} aria-haspopup="dialog" aria-expanded={open}
-      aria-controls={id} onClick={show}><Plus size={16} aria-hidden/>添加资料</button>
-    <dialog id={id} ref={menu} aria-label="添加资料" className={styles.popup} onClose={()=>setOpen(false)}
-      onClick={e=>{
-        if(e.target!==e.currentTarget)return;
-        const r=e.currentTarget.getBoundingClientRect();
-        if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)e.currentTarget.close();
-      }}>
-      <header className={styles.sheetHeader}><strong>添加资料</strong><button type="button" aria-label="关闭添加资料" onClick={()=>menu.current?.close()}><X size={18}/></button></header>
-      <div role="menu" aria-label="经营资料操作" onKeyDown={navigate}>
-        <div role="group" aria-label="用于当前诊断"><p aria-hidden>用于当前诊断</p>
-          <button type="button" role="menuitem" onClick={()=>select(onCamera)}><Camera size={18}/><span>拍摄门店现场</span></button>
-          <button type="button" role="menuitem" onClick={()=>select(onAlbum)}><ImagePlus size={18}/><span>选择门店照片</span></button>
-          <button type="button" role="menuitem" onClick={()=>select(onMap)}><MapPin size={18}/><span>调查门店周边</span></button>
-          {onPin&&<button type="button" role="menuitem" onClick={()=>select(onPin)}><MapPin size={18}/><span>标注本次门店位置</span></button>}
-          {onReviews&&<button type="button" role="menuitem" onClick={()=>select(onReviews)}><FileSpreadsheet size={18}/><span>导入顾客评价<small>CSV / XLSX · 评价内容或逐条评分，另可含门店、来源和日期</small></span></button>}
-          <button type="button" role="menuitem" onClick={()=>select(onMeasure)}><Table2 size={18}/><span>填写两期经营数据</span></button>
-          <button type="button" role="menuitem" onClick={()=>select(onUpload)}><Paperclip size={18}/><span>上传经营表<small>CSV / XLSX · 最大 1 MB · 仅读取首张工作表</small></span></button>
-        </div>
-        {onWorkbook&&<div role="group" aria-label="单独分析报表"><p aria-hidden>单独分析报表</p>
-          <button type="button" role="menuitem" onClick={()=>select(onWorkbook)}><FileSpreadsheet size={18}/><span>分析报表<small>单独查看这张报表的结果</small></span></button>
-        </div>}
-      </div>
+    <button type="button" ref={button} className={className} aria-label={label} title={label}
+      aria-haspopup="dialog" aria-expanded={open} aria-controls={id} onClick={show}>{trigger}</button>
+    <dialog className={styles.popup} ref={menu} id={id} aria-label={label} onKeyDown={navigate}
+      onClickCapture={dismiss} onClose={
+        /** Escape 等系统关闭事件和按钮状态同步。 */
+        (): void => setOpen(false)
+      }>
+      <h3>{heading}</h3>{children}
     </dialog>
   </>;
 }

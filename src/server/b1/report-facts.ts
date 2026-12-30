@@ -5,8 +5,8 @@
 import { z } from "zod";
 import { formatDiagnosisTimestamp, formatDiagnosisWindow } from "@/domain/b1/evidence";
 import { ShopError } from "@/server/shops/http";
-import { supplementEntriesSchema } from "./chat-supplement";
-import { aggregateDatasetSchema, datasetResultSchema } from "./dataset-schema";
+import { supplementData, supplementDataSchema } from "./chat-supplement";
+import { aggregateDatasetSchema, datasetResultSchema, metricComparisonSchema, metricValueSchema } from "./dataset-schema";
 import type { ReportCell, ReportTable } from "./report-workbook";
 
 /** 调用方已对本轮编号及依赖资料重新鉴权。原回执与参数取自同一条计算记录。 */
@@ -43,14 +43,6 @@ const instant = z.iso.datetime({ offset: true });
 const interval = z.object({ 开始: instant, 结束: instant });
 const periodColumn = "统计时段（北京时间）";
 const scalar = z.union([z.string(), z.number(), z.boolean(), z.null()]);
-const metricValue = z.object({
-  rows: z.int().positive(), value: z.number().nullable(), numerator: z.number().optional(), denominator: z.number().nonnegative().optional(),
-});
-const comparison = z.object({
-  previous: metricValue.nullable(), current: metricValue.nullable(), change: z.number().nullable(),
-  numeratorChange: z.number().nullable().optional(), denominatorChange: z.number().nullable().optional(),
-});
-
 /** 统一报告中的短小数显示，区分空值、百分数和真实的零。 */
 export function reportText(cell: ReportCell): string {
   if (cell === null) return "未知";
@@ -74,12 +66,29 @@ function dataset(source: ReportSource, receipt: Receipt): ReportFacts {
   if (compare) headers.push(...(ratio ? ["对比期分子", "对比期分母", "对比期比率"] : ["对比期"]));
   headers.push(...(ratio ? ["本期分子", "本期分母", "本期比率"] : ["本期"]));
   if (compare) headers.push(...(ratio ? ["变化（百分点）", "分子变化", "分母变化"] : ["变化"]));
-  const rows: ReportCell[][] = [], findings: string[] = [];
+  // 旧回执无相对变化率，补件沿用原始列序和字节。
+  const hasRate = compare && ((data.total && "relativeChangePercent" in data.total) || data.groups.some(
+    /** 不含总计的查询由分组回执决定列。 */
+    (group: Record<string, unknown>): boolean => "relativeChangePercent" in group,
+  ));
+  if (hasRate) headers.push("相对变化率");
+  const rows: ReportCell[][] = [], findings: string[] = [], notes: string[] = [];
+  /** 只标记有缺口的期间。小计放在单独的说明列，避免图表将其误作完整数值。 */
+  function gap(value: z.infer<typeof metricValueSchema> | null, prefix: string): string {
+    if (!value?.missing) return "";
+    const parts = [prefix + "缺 " + value.missing + " 笔"];
+    if (value.knownSubtotal !== undefined) parts.push("已知小计 " + reportText(value.knownSubtotal));
+    if (value.knownNumerator !== undefined) parts.push("已知分子小计 " + reportText(value.knownNumerator));
+    if (value.knownDenominator !== undefined) parts.push("已知分母小计 " + reportText(value.knownDenominator));
+    return parts.join("，");
+  }
   /** 每期只映射已存在的数值。缺期或零分母保留空值。 */
-  function period(value: z.infer<typeof metricValue> | null): ReportCell[] {
+  function period(value: z.infer<typeof metricValueSchema> | null): ReportCell[] {
+    if (value?.missing && value.value !== null) throw new ShopError(422, "数据缺失时不能将小计作为完整数值。");
     if (!ratio) return [value?.value ?? null];
     if (!value) return [null, null, null];
-    if (value.numerator === undefined || value.denominator === undefined || (value.denominator === 0) !== (value.value === null)) {
+    if (value.numerator === undefined || value.denominator === undefined ||
+        (!value.missing && (value.numerator === null || value.denominator === null || (value.denominator === 0) !== (value.value === null)))) {
       throw new ShopError(422, "比率缺少可复核的分子或分母。");
     }
     return [value.numerator, value.denominator, value.value === null ? null : { percent: value.value }];
@@ -92,18 +101,29 @@ function dataset(source: ReportSource, receipt: Receipt): ReportFacts {
   /** 合计与各组共用同一列定义，缺测时不补零或生成差值。 */
   function add(label: string, item: unknown): void {
     if (!compare) {
-      const current = period(metricValue.parse(item));
+      const metric = metricValueSchema.parse(item);
+      const current = period(metric);
+      const note = gap(metric, "");
+      notes.push(note);
       rows.push([label, ...current]);
-      findings.push(label + "　" + shown(current));
+      findings.push(label + "　" + shown(current) + (note ? "，" + note : ""));
       return;
     }
-    const pair = comparison.parse(item);
+    const pair = metricComparisonSchema.parse(item);
+    if ((pair.previous?.value == null || pair.current?.value == null) && (pair.change !== null || pair.relativeChangePercent != null)) {
+      throw new ShopError(422, "缺少可比的两期数值。");
+    }
     const previous = period(pair.previous), current = period(pair.current);
     const values = [label, ...previous, ...current, pair.change];
     if (ratio) values.push(pair.numeratorChange ?? null, pair.denominatorChange ?? null);
+    const rate = pair.relativeChangePercent == null ? null : { percent: pair.relativeChangePercent };
+    if (hasRate) values.push(rate);
     rows.push(values);
+    const note = [gap(pair.previous, "对比期"), gap(pair.current, "本期")].filter(Boolean).join("，");
+    notes.push(note);
     const change = pair.change === null ? "未知" : (pair.change > 0 ? "+" : "") + reportText(pair.change) + (ratio ? " 个百分点" : "");
-    findings.push(label + "　" + shown(previous) + " → " + shown(current) + "，变化 " + change);
+    const relative = hasRate ? "，相对变化率 " + reportText(rate) : "";
+    findings.push(label + "　" + shown(previous) + " → " + shown(current) + "，变化 " + change + relative + (note ? "，" + note : ""));
   }
   if (data.total) add("总计", data.total);
   for (const group of data.groups) {
@@ -111,6 +131,10 @@ function dataset(source: ReportSource, receipt: Receipt): ReportFacts {
     for (const field of data.groupBy) names.push(scalar.parse(labels[field]) ?? "（未填）");
     if (!names.length) throw new ShopError(422, "分组结果没有可核对的维度。");
     add(names.join(" / "), group);
+  }
+  if (notes.some(Boolean)) {
+    headers.push("缺测与已知小计");
+    for (const [index, row] of rows.entries()) row.push(notes[index]);
   }
   const unit = ratio ? 3 : 1;
   const bars = { labels: [0], values: compare ? [unit, unit * 2] : [unit] };
@@ -144,26 +168,23 @@ function storeTable(title: string, input: unknown, headers: string[], series: st
 /** 只比较明确标注期次且范围、指标、单位及填报口径相同的记录，精确时间留在对应明细行。 */
 function supplement(receipt: Receipt): ReportFacts {
   const title = "经营补录";
-  const entries = supplementEntriesSchema.parse(record.parse(receipt.data).经营者填报);
-  const rows = [], findings: string[] = [], units = new Set<string>();
-  const pairs = new Map<string, { item: typeof entries[number]; 上期?: number; 本期?: number }>();
+  const { 经营者填报: entries, 同期变化 } = supplementDataSchema.parse(receipt.data);
+  const rows = [], findings = [], units = new Set<string>();
   for (const item of entries) {
     const range = formatDiagnosisWindow({ start: item.开始, end: item.结束 });
     rows.push([item.门店, item.指标, item.期次, item.数值, item.单位, item.范围, item.来源, range]);
     units.add(item.单位);
-    const key = JSON.stringify([item.门店, item.范围, item.指标, item.单位, item.来源]);
-    const pair = pairs.get(key) ?? { item };
-    if (pair[item.期次] !== undefined) throw new ShopError(422, "同一期存在多笔相同口径的补录，请先核实。");
-    pair[item.期次] = item.数值;
-    pairs.set(key, pair);
   }
-  for (const { item, 上期, 本期 } of pairs.values()) {
+  for (const item of 同期变化 ?? supplementData(entries).同期变化) {
+    const { 上期, 本期, 变化率百分数 } = item;
     const parts = [item.范围 + item.指标];
-    if (上期 !== undefined) parts.push("上期 " + 上期 + " " + item.单位);
-    if (本期 !== undefined) parts.push("本期 " + 本期 + " " + item.单位);
-    if (上期 !== undefined && 本期 !== undefined) {
-      const change = Number((本期 - 上期).toPrecision(15));
+    if (上期 !== null) parts.push("上期 " + 上期 + " " + item.单位);
+    if (本期 !== null) parts.push("本期 " + 本期 + " " + item.单位);
+    if (上期 !== null && 本期 !== null && item.变化 !== null) {
+      // 历史补件需复现原摘要的浮点舍入；最后一份不含同期变化的报告退出后移除此分支。
+      const change = 同期变化 ? item.变化 : Number((本期 - 上期).toPrecision(15));
       parts.push(change === 0 ? "持平" : (change > 0 ? "增加 " : "减少 ") + reportText(Math.abs(change)) + " " + item.单位);
+      if (同期变化) parts.push("相对变化率 " + reportText(变化率百分数 === null ? null : { percent: 变化率百分数 }));
     }
     findings.push(parts.join("，") + "（" + item.来源 + "）");
   }
@@ -204,6 +225,10 @@ function business(operation: string, receipt: Receipt): ReportFacts {
     const tasks = storeTable("评价任务", data.评价任务, ["门店", "点位", "已开始", "已提交评价"], ["已开始", "已提交评价"]);
     tables.push(visits, feedback, members, tasks,
       storeTable("经营者填报", measures, ["门店", "指标", "数值", "单位", "范围", "来源", ...timeColumns]));
+    if (data.同期变化) {
+      tables.push(storeTable("经营记录同期变化", data.同期变化, ["门店", "指标", "单位", "分组", "上期", "本期", "变化", "变化率百分数"],
+        [], ["变化率百分数"]));
+    }
     // 新摘要已标明查询时段。向内对齐的小时和日边界仅在确有对应统计行时展示。
     const ranges = [];
     if (!zone || visits.rows.length) ranges.push("点位访问");
@@ -222,6 +247,12 @@ function business(operation: string, receipt: Receipt): ReportFacts {
       for (const item of records.parse(row.按小时)) hourly.push({ ...item, 门店: row.门店, 区域: row.区域, [hour]: item.时段 });
     }
     tables.push(storeTable("分时客流", hourly, ["门店", "区域", hour, ...columns], [], ["有人时段占比"]));
+  } else if (operation === "compare_traffic_periods" && !Array.isArray(receipt.data)) {
+    title = "入口同期客流";
+    const series = ["上期进店人次", "本期进店人次"];
+    const rates = ["进店变化率百分数", "出店变化率百分数"];
+    tables.push(storeTable(title, record.parse(receipt.data).入口对比,
+      ["门店", "入口", "共同有效分钟", ...series, "上期出店人次", "本期出店人次", "进店变化人次", "出店变化人次", ...rates, "可比较"], series, rates));
   } else if (operation === "compare_traffic_periods") {
     title = "同期客流";
     const series = ["对比期平均在场人数", "本期平均在场人数"], percentages = ["对比期有人时段占比", "本期有人时段占比"];

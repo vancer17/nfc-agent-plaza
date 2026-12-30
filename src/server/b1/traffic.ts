@@ -181,7 +181,7 @@ class Total {
 
 /** 按开始时间汇总一个固定机位、标定、质量和区域的序列。可选对比期需已校验为等长且同星期同时刻。 */
 export function aggregateTraffic(records: Iterable<TrafficBucket>, zone: boolean, current: TrafficWindow,
-  previous?: TrafficWindow, includeHourly: boolean = true): Pick<TrafficSeries, "current" | "previous" | "hours" | "matched"> {
+  previous?: TrafficWindow, includeHourly: boolean = true, observed?: Set<number>): Pick<TrafficSeries, "current" | "previous" | "hours" | "matched"> {
   const now = new Total(zone), prior = new Total(zone);
   const matchedNow = new Total(zone), matchedPrior = new Total(zone);
   const baseline = new Map<number, TrafficBucket>(), hours = new Map<number, Total>();
@@ -199,6 +199,8 @@ export function aggregateTraffic(records: Iterable<TrafficBucket>, zone: boolean
         hours.set(hour, part);
       }
       const other = complete && baseline.get(row.start - current.start);
+      // 跨店覆盖只登记完整区间。涉及两期时还需同一标定的对比期观测。
+      if (observed && (previous ? other : complete)) observed.add(row.start);
       if (other) {
         matchedNow.add(row);
         matchedPrior.add(other);

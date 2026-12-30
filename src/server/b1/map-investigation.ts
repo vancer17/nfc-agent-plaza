@@ -1,22 +1,29 @@
 /** B1 会话地图调查。每次只查询当前问题需要的证据，不从地点密度推导销量或客流。 */
 import "server-only";
 import { z } from "zod";
-import type { B1MapPoint, B1MapRequest, B1MapResult } from "@/domain/b1/map-investigation";
+import { baiduMapSource, type B1MapPlace, type B1MapPoint, type B1MapRequest, type B1MapResult, type MapReference } from "@/domain/b1/map-investigation";
 import { wgs84ToGcj02 } from "../../../third-party/site-selection/geo";
 import { createDomesticProvider } from "./maps/domestic";
+import { baiduMapProvider } from "./maps/baidu";
 import { getServerRuntimeConfig } from "@/config/runtime";
 import { openStreetMapProvider } from "./maps/openstreetmap";
 import { reconcilePlaces } from "./maps/merge";
 import type { MapProvider, Nearby, GeocodeIssue } from "./maps/providers";
 
+/** 周边工具未指定范围时使用的检索半径，单位为米。 */
+export const defaultMapRadiusMeters = 800;
+
 export const mapRequestSchema = z
   .object({
     address: z.string().trim().max(200).optional(),
     city: z.string().trim().max(60).optional(),
-    keyword: z.string().trim().max(60).optional(),
+    discover: z.literal(true).optional(),
+    keyword: z.string().trim().min(1).max(60).optional(),
+    osmTags: z.array(z.string().trim().max(80).regex(/^[a-z][a-z0-9_]*(?::[a-z0-9_][a-z0-9_-]*)?$/)).min(1).max(8).optional(),
     origin: z.string().trim().max(200).optional(),
     radiusMeters: z.number().int().min(10).max(5000).optional(),
     shopName: z.string().trim().max(120).optional(),
+    baiduPoiId: z.string().trim().min(1).max(128).optional(),
     center: z
       .object({
         lat: z.number().min(-90).max(90),
@@ -28,9 +35,12 @@ export const mapRequestSchema = z
   })
   .strict();
 
+/** 优先使用已配置的国内服务。只有未配置且允许公开检索时才选择备用地图。 */
 export function configuredProviders(): MapProvider[] {
   const providers: MapProvider[] = [];
   const maps = getServerRuntimeConfig().maps;
+  // 选定百度后不将同一门店的位置并发或自动转交其他平台。
+  if (maps.baiduServerAk) return [baiduMapProvider(maps.baiduServerAk)];
   const amap = maps.amapKey;
   const qq = maps.tencentKey;
   if (amap) providers.push(createDomesticProvider("amap", amap));
@@ -39,18 +49,27 @@ export function configuredProviders(): MapProvider[] {
   return providers;
 }
 
+/** 保留历史地图证据的通用形状，只有真正检索成功后才会有点位计数。 */
 export function mapReceipt(label: string, keyword = "", radiusMeters = 0): B1MapResult {
   return {kind: "map", status: "ready", label, source: "", observedAt: new Date().toISOString(),
     crs: "gcj02", places: [], radiusMeters, keyword, notes: []};
 }
 
+/** 概览与定向检索都实际查询周边。仅核对中心点时不设定搜索半径。 */
 export async function investigateMap(raw: B1MapRequest, signal?: AbortSignal): Promise<B1MapResult> {
   const input = mapRequestSchema.parse(raw);
-  const { address = "", city = "", keyword = "", radiusMeters = 800, origin = "" } = input;
+  const { address = "", city = "", keyword = "", radiusMeters = defaultMapRadiusMeters, origin = "" } = input;
   const providers = configuredProviders();
-  const result = mapReceipt("门店周边调查", keyword, radiusMeters);
-  const sources = providers.map(p => p.source).join("、");
-  const issue = (code: NonNullable<B1MapResult["locationIssue"]>["code"]) => ({ code, address, scope: city, source: sources });
+  const search = input.discover || Boolean(keyword);
+  const result = search ? mapReceipt(input.discover ? "周边地点概览" : "门店周边调查", keyword, radiusMeters)
+    : mapReceipt(origin ? "步行路线核对" : "门店位置核对");
+  const sources = providers.map(
+    /** 未取得位置时只列出本次选用的地图来源。 */
+    (provider: MapProvider): string => provider.source,
+  ).join("、");
+  /** 保存未能定位的具体原因，供会话决定是否需要店主补充位置。 */
+  const issue = (code: NonNullable<B1MapResult["locationIssue"]>["code"]): NonNullable<B1MapResult["locationIssue"]> =>
+    ({ code, address, scope: city, source: sources });
   if (!address && !input.center)
     return {
       ...result,
@@ -116,29 +135,35 @@ export async function investigateMap(raw: B1MapRequest, signal?: AbortSignal): P
   result.locationQuery = {address,scope:city};
   if (!providers.length) {
     result.source = "商户提供的门店位置";
-    if (keyword || origin) {
+    if (search || origin) {
       result.status = "unavailable";
       result.notes.push("已保留确认的门店位置。此环境尚未配置周边和步行服务。");
     }
     return result;
   }
   let partial = false;
-  if (keyword) {
+  if (search) {
+    const query = input.discover ? {} : { keyword, osmTags: input.osmTags };
     const searches = await Promise.allSettled(
-      providers.map(async (p) => ({
-        data: await p.nearby(center, keyword, radiusMeters, signal),
-        source: p.source,
-      })),
+      providers.map(
+        /** 供应商只取得已核实的中心和本次查询条件。 */
+        async (provider: MapProvider): Promise<Nearby> => provider.nearby(center, query, radiusMeters, signal),
+      ),
     );
     signal?.throwIfAborted();
     const retrieved: Nearby[] = [];
-    for (const [i, search] of searches.entries()) {
-      if (search.status === "rejected") {
+    for (const [i, response] of searches.entries()) {
+      if (response.status === "rejected") {
         partial = true;
         result.notes.push(providers[i].source + " 周边检索暂不可用或查询超出该服务支持范围。");
         continue;
       }
-      const { data, source } = search.value;
+      const data = response.value;
+      const source = providers[i].source;
+      if (keyword && providers[i].supportsOsmTags) {
+        result.label = input.osmTags ? "按类别检索周边" : "按名称检索周边";
+        if (!input.osmTags) result.notes.push("本次只按地点名称检索，不能据此判断同类地点的分布。");
+      }
       retrieved.push(data);
       used.add(source);
       if (data.limited)
@@ -149,14 +174,20 @@ export async function investigateMap(raw: B1MapRequest, signal?: AbortSignal): P
       const records = retrieved
         .flatMap((x) => x.places)
         .filter((p) => (p.distanceMeters ?? Infinity) <= radiusMeters);
+      const byId = !!input.baiduPoiId && used.has(baiduMapSource);
       const own = records.filter(
-        (p) => !!input.shopName && p.name === input.shopName && (p.distanceMeters ?? Infinity) <= 15,
+        /** 百度已保存入口按原始编号核对，避免店名标点差异或相邻同名分店造成误判。 */
+        (p: B1MapPlace): boolean => byId ? p.references.some(
+          /** 只使用同一地图来源的原始编号。 */
+          (ref: MapReference): boolean => ref.source === baiduMapSource && ref.id === input.baiduPoiId,
+        ) : !!input.shopName && p.name === input.shopName && (p.distanceMeters ?? Infinity) <= 15,
       );
-      // 同名门店也可能在同一商场。仅一条候选时排除门店自身；多条保留待核。
-      const usable = own.length === 1 ? records.filter((p) => p !== own[0]) : records;
-      if (own.length === 1) {
+      const matched = byId ? own.length > 0 : own.length === 1;
+      const usable = matched ? records.filter((p) => !own.includes(p)) : records;
+      if (matched) {
         result.matchedStore = own[0];
-        result.notes.push("与本店名称一致且坐标相邻的候选记录另列，可按原始 ID 核查本店详情。");
+        result.notes.push(byId ? "与已保存门店入口编号一致的地点另列，不计入周边点位。"
+          : "与本店名称一致且坐标相邻的候选记录另列，可按原始 ID 核查本店详情。");
       }
       const reconciliation = await reconcilePlaces(usable, signal);
       result.places = reconciliation.places;
@@ -177,7 +208,9 @@ export async function investigateMap(raw: B1MapRequest, signal?: AbortSignal): P
       if (ambiguous)
         result.notes.push(ambiguous + " 个近邻同名或近似点位保留待核。可用楼层、铺号和原始 ID 区分。");
       if (!result.places.length)
-        result.notes.push("在本次来源和关键词下未取得半径内匹配点位，仍可能有未收录商家。");
+        result.notes.push("本次地图检索在指定半径内未取得匹配点位，仍可能有未收录的地点。");
+      if (input.discover)
+        result.notes.push("概览是附近地点样本。需要核实特定类别或名称时可单独检索，不能用概览判断某类地点是否存在。");
       result.notes.push(
         "点位距离为直线距离；地点数量仅描述地图收录情况，实际客流和经营变化需结合门店数据。",
       );
@@ -211,6 +244,12 @@ export async function investigateMap(raw: B1MapRequest, signal?: AbortSignal): P
       partial = true;
       result.notes.push("起点地址服务暂不可用，步行路线待核实。");
     }
+  }
+  // 未取得任何检索响应时保留未知计数。中心点可用不代表周边服务可用。
+  if (search && !result.counts && !result.route) {
+    result.source = sources;
+    result.status = "unavailable";
+    return result;
   }
   result.source = [...used].join("、") || "商户提供的门店位置";
   if (providers.some((p) => p.source === "OpenStreetMap") && used.has("OpenStreetMap"))

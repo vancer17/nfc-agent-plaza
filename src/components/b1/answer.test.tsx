@@ -1,19 +1,18 @@
-/** 经营回答只解析普通页面和经营依据链接，正文无权触发文件读取。 */
+/** 经营回答只解析普通页面链接，正文无权触发文件读取。 */
 import { expect, it, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import { Answer } from "./answer";
 
-it("客流和经营依据保留页内跳转，商户页面和普通网页单独打开",
-  /** 验证工作台侧栏锚点和外链的浏览器行为。 */
+it("旧客流和经营依据锚点仅保留文字，商户页面和普通网页单独打开",
+  /** 验证旧工作台锚点和外链的浏览器行为。 */
   (): void => {
     render(<Answer text={"[核对客流](#b1-traffic) · [经营依据](#b1-data) · [未知](#unknown)" +
       " · [门店管理](/merchant/stores) · [资料](https://example.org/)"} />);
     const links = screen.getAllByRole("link");
-    expect(links).toHaveLength(4);
-    expect(links[0]).toHaveAttribute("href", "#b1-traffic");
-    expect(links[1]).toHaveAttribute("href", "#b1-data");
-    for (const link of links.slice(0, 2)) expect(link).not.toHaveAttribute("target");
-    for (const link of links.slice(2)) expect(link).toHaveAttribute("rel", "noreferrer");
+    expect(links).toHaveLength(2);
+    expect(screen.getByText("核对客流")).toBeVisible();
+    expect(screen.getByText("经营依据")).toBeVisible();
+    for (const link of links) expect(link).toHaveAttribute("rel", "noreferrer");
   },
 );
 

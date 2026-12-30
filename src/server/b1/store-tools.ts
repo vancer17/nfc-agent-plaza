@@ -27,10 +27,21 @@ export const timeRangeSchema = z.strictObject({
   start: timestamp.optional().describe("默认使用会话本期。自定义起点（含）与 end 同时提供，均使用带时区的 ISO 时间，北京时间用 +08:00。"),
   end: timestamp.optional().describe("不含终点，不超过本轮统计截止时间。"),
 });
+/** 经营记录支持相邻日期等长比较，无需满足监控同星期的配对限制。 */
+export const recordsRangeSchema = timeRangeSchema.extend({
+  previousStart: timestamp.optional().describe("可选的对比期开始（含），与 previousEnd 一起提供。"),
+  previousEnd: timestamp.optional().describe("对比期结束（不含），与本期等长且在本期之前，可以比较相邻自然日。"),
+});
 export const trafficRangeSchema = timeRangeSchema.extend({
   includeHourly: z.boolean().optional().describe("是否返回按小时的观测，默认返回。"),
 });
 export const compareRangeSchema = z.strictObject({
+  target: z.enum([
+    /** 区域在场人数，沿用原默认口径。 */
+    "zone",
+    /** 入口进出人次。 */
+    "entrance",
+  ]).optional().describe("默认 zone 比较区域，entrance 比较入口。"),
   currentStart: timestamp.optional().describe("本期起点（含）。自定义比较须提供四个带时区的 ISO 时间，北京时间用 +08:00。"),
   currentEnd: timestamp.optional().describe("本期排他终点，不超过本轮统计截止时间。"),
   previousStart: timestamp.optional().describe("对比期起点，应早于本期整周数，按北京时间对齐。"),
@@ -197,7 +208,8 @@ export function compareTraffic(token: string, input: z.infer<typeof compareRange
     /** 在读取客流序列之前拒绝时段错配。 */
     (db: DatabaseSync, shops: ReadonlyMap<string, string>, context: StoreContext): string => {
       const { current, previous } = resolveCompare(input, context);
-      return traffic.compareTraffic(db, shops, current, previous);
+      return input.target === "entrance" ? traffic.compareEntrances(db, shops, current, previous)
+        : traffic.compareTraffic(db, shops, current, previous);
     },
   );
 }
@@ -212,10 +224,18 @@ export function entranceFlow(token: string, input: z.infer<typeof timeRangeSchem
 }
 
 /** 按每个来源实际能提供的时间粒度读取本轮门店的经营记录。 */
-export function businessRecords(token: string, input: z.infer<typeof timeRangeSchema>): string {
+export function businessRecords(token: string, input: z.infer<typeof recordsRangeSchema>): string {
   return withStoreSnapshot(token,
     /** 在当前读事务内按规范化时段筛选经营来源。 */
-    (db: DatabaseSync, shops: ReadonlyMap<string, string>, context: StoreContext): string =>
-      readBusinessRecords(db, shops, resolveRange(input, context), context.asOf),
+    (db: DatabaseSync, shops: ReadonlyMap<string, string>, context: StoreContext): string => {
+      const window = resolveRange(input, context);
+      let previous: B1Window | undefined;
+      if (input.previousStart !== undefined || input.previousEnd !== undefined) {
+        previous = resolveRange({ start: input.previousStart, end: input.previousEnd }, context);
+        if (previous.end > window.start || Date.parse(window.end) - Date.parse(window.start) !==
+          Date.parse(previous.end) - Date.parse(previous.start)) throw new ShopError(422, "对比期须早于本期，两期等长且不重叠。");
+      }
+      return readBusinessRecords(db, shops, window, context.asOf, previous);
+    },
   );
 }

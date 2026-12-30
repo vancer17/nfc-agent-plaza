@@ -187,18 +187,27 @@ export async function saveOperatingNote(owner:string,shop:string,d:Draft):Promis
     ) : undefined;
     const input:NoteSource[]=prior && start.sources.length>6?
       [{text:"此前笔记（经营者最新更正优先）："+prior.body,at:prior.created,sessionId:null,turnId:null},...start.sources.slice(-2)] : start.sources;
-    const result=await distillOperatingNote(shop,digest(owner+":"+shop+":"+d.requestId),start.created,input,true);
+    /** 本人明确发起的笔记保存独立于自动整理开关，但租约、门店、原话和更正版本每次都必须有效。 */
+    const checkDraft = (db: DatabaseSync): void => {
+      const still = db.prepare(`SELECT 1 FROM b1_note_jobs WHERE owner=? AND shop=? AND request_key=?
+        AND status='running' AND lease=? AND lease>?`).get(owner, shop, d.requestId, start.lease, Date.now());
+      if (!still) throw new ShopError(409, "笔记提交状态已变化，请刷新。");
+      if (!currentScope(db, owner, shop)) throw new ShopError(404, "未找到当前门店。");
+      if (d.sessionId && turnSource(db, owner, shop, d).text !== start.sources.at(-1)?.text)
+        throw new ShopError(409, "来源消息已变化，请重新保存。");
+      if (d.id && latest(db, owner, shop, d.id)?.version !== d.revision)
+        throw new ShopError(409, "经营笔记已有新版本，请刷新后再更正。");
+    };
+    const result = await distillOperatingNote(shop, digest(owner + ":" + shop + ":" + d.requestId), start.created, input, true,
+      /** 每次网络调用前重新取连接，核权期间不等待远端。 */
+      (): void => withShopDb(checkDraft),
+    );
     const saved=withShopDb(
       /** 外部提炼结束后重新取得连接，不跨网络请求持有事务。 */
       (db: DatabaseSync): RecordRow | undefined => transaction(db,
         /** 发布目录与笔记之前重新核对同一轮来源，处理删除、关停和归属变更。 */
         (): RecordRow | undefined => {
-          const still=db.prepare("SELECT lease,status FROM b1_note_jobs WHERE owner=? AND shop=? AND request_key=?")
-            .get(owner,shop,d.requestId);
-          if (still?.status!=="running" || Number(still.lease)!==start.lease) throw new ShopError(409,"笔记提交状态已变化，请刷新。");
-          if (!currentScope(db, owner, shop)) throw new ShopError(404, "未找到当前门店。");
-          if (d.sessionId && turnSource(db, owner, shop, d).text !== start.sources.at(-1)?.text)
-            throw new ShopError(409, "来源消息已变化，请重新保存。");
+          checkDraft(db);
           if (result) publishNoteVersion(db, owner, shop, { ...start, ...result, requestId: d.requestId });
           db.prepare("UPDATE b1_note_jobs SET lease=0,status=? WHERE owner=? AND shop=? AND request_key=?")
             .run(result?"done":"skipped",owner,shop,d.requestId);
@@ -474,7 +483,16 @@ export async function processNoteCapture(signal: AbortSignal): Promise<boolean> 
   const { run, source, requestId } = task;
   try {
     const candidate = task.candidate ?? await distillOperatingNote(run.scope, digest(requestId), run.created_at,
-      [source], false, signal);
+      [source], false,
+      /** 服务内部重试或再次提炼日期时也要核对当前任务，重开开关不能恢复已撤销的任务。 */
+      (): void => {
+        const active = writeChat(
+          /** 可能撤销已失效的候选，检查与撤销共享同一写锁。 */
+          (db: DatabaseSync): boolean => activeCapture(db, task),
+        );
+        if (!active) throw new ShopError(403, "本轮整理授权已失效。");
+      }, signal,
+    );
     signal.throwIfAborted();
     if (!task.candidate) {
       const ready = writeChat(

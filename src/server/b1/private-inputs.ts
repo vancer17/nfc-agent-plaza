@@ -62,11 +62,6 @@ export function saveB1Input(evidence: B1Evidence, input: B1Input): B1Input {
   });
 }
 
-/** 模型调用才占用 B1 演示预算，上海自然日内原子计次。 */
-export function reserveB1Generation(): boolean {
-  return withShopDb(reserveGenerationIn);
-}
-
 /** 在当前写事务内占用一次同库模型预算，派发检查点失败时一并回滚。 */
 export function reserveGenerationIn(db: DatabaseSync): boolean {
   const day = new Date(Date.now() + beijingOffsetMs).toISOString().slice(0, 10);

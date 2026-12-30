@@ -1,5 +1,6 @@
-.row { display:flex;align-items:center;gap:1px;border-radius:.5rem; }
-.row[data-selected=true] { background:#e4edfb; }
+/* B1 会话列表与会话管理浮层。 */
+.row { display:flex;align-items:center;gap:1px;border-radius:9px; }
+.row[data-selected=true] { background:#eaf0ff; }
 .row:hover,.row:focus-within { background:#e9eff8; }
 .row>button:first-child { min-width:0;flex:1; }
 .row small:has(.fileName) { display:flex;align-items:baseline;gap:.17rem;white-space:nowrap; }

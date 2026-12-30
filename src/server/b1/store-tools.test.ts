@@ -75,7 +75,7 @@ it("单店工具返回经营语言结果，比较只使用两期同时段完整�
   expect(overview.summary).toContain("门诊店");
   expect(JSON.stringify(overview)).not.toMatch(/zone_occupancy_5m|entrance_flow_5m|merchant_measures/);
   const traffic=JSON.parse(trafficSummary(token,{includeHourly:false}));
-  expect(traffic).toMatchObject({status:"ready"});
+  expect(traffic).toMatchObject({status:"partial"});
   expect(traffic.data[0]).toMatchObject({"平均在场人数":2,"有人时段占比":100,"观测分钟":5});
   const compared=JSON.parse(compareTraffic(token,{}));
   expect(compared.data[0]).toMatchObject({"可比较":true,"本期平均在场人数":2,"对比期平均在场人数":1,"变化人数":1});
@@ -242,15 +242,24 @@ it("MCP 仅向本次尝试列出并执行工具，拒绝空令牌、旧凭证和
   /** 通过真实传输层检查目录和调用的授权边界。 */
   async (): Promise<void> => {
     /** 构造独立的无状态工具请求。 */
-    function call(access: string, method: string = "tools/list", headers: Record<string, string> = {}): Promise<Response> {
+    function call(access: string, method: string = "tools/list", headers: Record<string, string> = {},
+      name = "get_store_overview", args: object = {}): Promise<Response> {
       const params = method === "tools/list" ? {} :
-        { name: "get_store_overview", arguments: {}, _meta: { callId: crypto.randomUUID() } };
+        { name, arguments: args, _meta: { callId: crypto.randomUUID() } };
       return mcpPost(new Request("http://localhost/api/b1/store-tools", { method: "POST", headers: {
         "Content-Type": "application/json", Accept: "application/json, text/event-stream", [storeToolHeader]: access, ...headers,
       }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }));
     }
     const listing = await (await call(token)).json();
     expect(listing.result.tools).toEqual(expect.arrayContaining([expect.objectContaining({ name: "get_store_overview" })]));
+    const args = { unit: "元/单", calculation: { operation: "divide", numerator: 12000, denominator: 80 } };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const computed = await (await call(token, "tools/call", {}, "calculate_metrics", args)).json();
+      const receipt: unknown = JSON.parse(computed.result.content[0].text);
+      expect(receipt).toMatchObject({ value: 150, unit: "元/单" });
+      expect(receipt).not.toHaveProperty("resultId");
+      expect(receipt).not.toHaveProperty("sourceRefs");
+    }
     const overview = await (await call(token, "tools/call")).json();
     expect(JSON.parse(overview.result.content[0].text)).toMatchObject({ status: "ready" });
     for (const access of ["", "a".repeat(64), "run_" + "a".repeat(64)]) {
@@ -287,6 +296,15 @@ it("跨店工具按门店分别返回，门店重名后各项经营结果仍可�
       expect.objectContaining({ 门店: "一号店", 区域: "一号店 · 入口机位 · 内区左", 平均在场人数: 2 }),
       expect.objectContaining({ 门店: "二号店", 区域: "二号店 · 入口机位 · 内区左", 平均在场人数: 4 }),
     ]));
+    insertEntrance(db, first, windows.current.start, true);
+    const later = new Date(Date.parse(windows.current.start) + 300_000).toISOString();
+    insertEntrance(db, second, later, true);
+    const query = { start: windows.current.start, end: new Date(Date.parse(later) + 300_000).toISOString() };
+    const doors = JSON.parse(entranceFlow(access, query));
+    expect(doors).toMatchObject({ status: "partial", coverage: { 跨店共同观测分钟: 0 },
+      data: [{ 观测分钟: 5 }, { 观测分钟: 5 }], limitations: expect.arrayContaining([expect.stringContaining("不能跨店排名")]) });
+    insertEntrance(db, first, later, true);
+    expect(JSON.parse(entranceFlow(access, query)).coverage.跨店共同观测分钟).toBe(5);
     db.exec("UPDATE store_profile SET shop_name='分店'");
     const saved = db.prepare("INSERT INTO merchant_measures VALUES (?,?,?,?,?,?,?,?,?,?)");
     saved.run(ids[0], "week", "current", windows.current.start, asOf, "全店", "营业额", 0, "元", "按记录填报");
@@ -314,5 +332,23 @@ it("跨店工具按门店分别返回，门店重名后各项经营结果仍可�
     db.prepare("UPDATE store_profile SET scope_key=?").run(bindingKey);
     db.prepare("DELETE FROM store_profile WHERE shop_id=?").run(second);
     expect(read).toThrow(expect.objectContaining({ status: 409 }));
+  },
+);
+
+it("入口同期只比较完整配对的时段，零基数和方向未知分别处理",
+  /** 两期各加入一个同标定入口，另一个区间仅本期有值，不参与变化计算。 */
+  (): void => {
+    using db = new DatabaseSync(file);
+    const { current, previous } = diagnosisWindows("week", new Date(asOf));
+    insertEntrance(db, null, previous.start, false, "door", 0);
+    insertEntrance(db, null, new Date(Date.parse(current.start) + 300000).toISOString(), false, "door", 100);
+    const query = { target: "entrance" } as const;
+    expect(JSON.parse(compareTraffic(token, query))).toMatchObject({ status: "partial", data: { 入口对比: [
+      { 共同有效分钟: 5, 上期进店人次: 0, 本期进店人次: 5, 进店变化人次: 5, 进店变化率百分数: null, 出店变化率百分数: 0 },
+    ] } });
+    db.prepare("UPDATE entrance_flow_5m SET uncertain=1 WHERE start_utc=?").run(current.start);
+    const unmatched = JSON.parse(compareTraffic(token, query));
+    expect(unmatched).toMatchObject({ status: "unavailable", data: { 入口对比: [{ 可比较: false, 共同有效分钟: 0 }] } });
+    expect(unmatched.data.入口对比[0]).not.toHaveProperty("进店变化人次");
   },
 );

@@ -1,8 +1,4 @@
 # 经营诊断专用策略。部署器只将其合入工作台配置，并向执行服务派发 execution。
-ai:
-  # 独立报表问数和标题模型，省略时沿用 A1。
-  b1:
-    model: qwen3.6-plus
 b1:
   # 需要问答时取消以下注释，同时在 secrets/plaza.env 填写执行服务身份和模型密钥。
   # execution:

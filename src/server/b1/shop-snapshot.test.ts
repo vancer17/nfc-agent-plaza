@@ -15,7 +15,7 @@ it("单店快照只保留获准的经营汇总和登记地址，缺失来源与�
     try {
       using db = new DatabaseSync(source);
       db.exec(`CREATE TABLE shops(id TEXT,owner TEXT,config TEXT);
-        CREATE TABLE store_visits(id TEXT,shop TEXT,opened TEXT,point TEXT);
+        CREATE TABLE store_visits(id TEXT,shop TEXT,opened TEXT,point TEXT,card TEXT);
         CREATE TABLE store_feedback(visit TEXT,shop TEXT,payload TEXT);
         CREATE TABLE b1_inputs(shop TEXT,kind TEXT,window TEXT,payload TEXT);`);
       for (const id of ["first", "second"]) {
@@ -24,8 +24,8 @@ it("单店快照只保留获准的经营汇总和登记地址，缺失来源与�
             mapPin: { label: "正式入口标注", lat: 31, lng: 121 } }, photos: [{ category: "相册分类" }],
         }));
       }
-      db.exec(`INSERT INTO store_visits VALUES ('private-visit','first','2026-12-06T17:10:00Z','门口'),
-        ('other-visit','second','2026-12-05T12:00:00Z','其他店点位');
+      db.exec(`INSERT INTO store_visits VALUES ('private-visit','first','2026-12-06T17:10:00Z','门口','private-card'),
+        ('other-visit','second','2026-12-05T12:00:00Z','其他店点位','private-card2');
         INSERT INTO store_feedback VALUES ('private-visit','first','{"submitted":"2026-12-06T17:15:00Z","score":1,"content":"顾客私有原文"}');
         INSERT INTO b1_inputs VALUES ('first','location','profile','{"label":"私有位置标注","latitude":31,"longitude":121}');`);
       refreshShopSnapshot(source, target, "first", "owner-first");
@@ -42,7 +42,7 @@ it("单店快照只保留获准的经营汇总和登记地址，缺失来源与�
       const bytes = readFileSync(target);
       for (const text of ["photo_inventory", "metric_definitions", "confirmed_latitude", "confirmed_longitude",
         "merchant_confirmed_location", "相册分类", "私有位置标注", "正式入口标注", "其他店点位", "顾客私有原文",
-        "private-visit", "owner-first", "store_visits", "store_feedback"]) expect(bytes.includes(text)).toBe(false);
+        "private-visit", "private-card", "owner-first", "store_visits", "store_feedback"]) expect(bytes.includes(text)).toBe(false);
       /** 经营者无权读取目标门店。 */
       const forbidden = (): void => refreshShopSnapshot(source, target, "first", "owner-second");
       /** 已核实另一间店的经营者也不可将其数据写入原文件。 */

@@ -20,16 +20,16 @@ const distinctIds = z.array(nonblank).refine(
 
 /** 本轮查阅范围由服务端结合当前授权校验，独立于是否附带文字。 */
 export const evidenceScopeSchema = z.enum([
-  /** 当前门店或跨店集合。 */
+  /** 当前授权的门店范围，单店可同时使用所选附件。 */
   "store",
-  /** 仅本轮选定、获准的文件。 */
+  /** 兼容旧版只允许使用所选版本的会话和草稿。 */
   "selectedFiles",
 ]);
-/** 浏览器选择和运行回执共用的资料范围。 */
+/** 提问与运行回执共用的资料范围。 */
 export type EvidenceScope = z.infer<typeof evidenceScopeSchema>;
 
-/** 单店与跨店共用的主模型公开信息，不能从中取得端点路径或凭据。 */
-export interface B1Processor { id: string; label: string }
+/** 单店与跨店提交问题时使用的接收方标识，页面无需知道模型名称和地址。 */
+export interface B1Processor { id: string }
 
 /** 单题回答按业务编号绑定，保留空值以表示此题未答。 */
 export const responseSchema = z.strictObject({
@@ -161,7 +161,7 @@ export type FieldEvidence = B1MapResult | FieldPhotoEvidence | ReviewEvidence;
 const point = z.object({ lng: z.number(), lat: z.number(), name: z.string() });
 const reference = z.object({ source: z.string(), id: z.string() });
 const place = point.extend({
-  ...reference.shape, address: z.string(), distanceMeters: z.number().optional(),
+  ...reference.shape, address: z.string(), category: z.string().optional(), distanceMeters: z.number().optional(),
   floor: z.string().optional(), needsReview: z.boolean().optional(), references: z.array(reference),
 });
 const strings = z.array(z.string());

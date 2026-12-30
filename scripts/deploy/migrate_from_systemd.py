@@ -32,7 +32,7 @@ _CONFIG = Path("/etc/nfc-agent-plaza")
 _STATE = Path("/var/lib/nfc-agent-plaza")
 # 允许进入 plaza.env 的外部凭据。历史地图键名只在迁移时折叠。
 _SECRETS = (
-    "ALIBABA_API_KEY", "B1_BAIDU_MAP_AK", "B1_AMAP_WEB_KEY", "B1_TENCENT_MAP_KEY",
+    "ALIBABA_API_KEY", "B1_BAIDU_MAP_AK", "B1_BAIDU_SERVER_AK", "B1_AMAP_WEB_KEY", "B1_TENCENT_MAP_KEY",
     "B1_VISION_API_KEY", "B2_LLM_API_KEY",
 )
 _ALIASES = {

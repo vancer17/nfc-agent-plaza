@@ -1,8 +1,8 @@
-/** 经营补录只接受商户本轮明确填写的数值，缺失与真实零值分别保存。 */
+/** 仅用于读取和回放旧版经营补录，缺失与真实零值分别展示。 */
 import { z } from "zod";
 
-/** 预设口径的名称与单位同时用于填报、校验和经营资料。 */
-export const supplementMetrics = {
+/** 沿用历史回执的指标名称与单位。 */
+const supplementMetrics = {
   /** 成交金额。 */
   revenue: ["成交额", "元"],
   /** 已支付的订单数。 */
@@ -30,7 +30,7 @@ const fields = z.strictObject({
   scope: z.string().trim().min(1).max(120), estimated: z.boolean(), saveToShop: z.boolean(),
   metrics: z.array(measurement).min(1).max(40),
 });
-/** 只在受理本轮时提交，是否存入门店由经营者选择。 */
+/** 已受理的历史补录及其原始保存选择。 */
 export type Supplement = z.infer<typeof fields>;
 /** 防止用自定义同名项绕过计数或金额约束。 */
 export const supplementSchema = fields.refine(
@@ -51,5 +51,5 @@ export const supplementSchema = fields.refine(
       }
     }
     return true;
-  }, "请检查补录指标、单位和数值，同一指标只填写一次。",
+  }, "历史补录的指标、单位或数值无效。",
 );

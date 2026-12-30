@@ -9,8 +9,8 @@ import { bindContextFile, digest, publish, readSource, type Run } from "./chat-s
 import { datasetResultSchema } from "./dataset-schema";
 import { datasetRef, fileRef, readFileMeta, type FileRef, type Material } from "./run-materials";
 
-/** 缓存与归档共用口径版本。新版提供实际填报区间与北京时间，避免命中旧的门店可用性回执。 */
-export const analysisRevision = 3;
+/** 缓存与归档共用口径版本。新版按指标保留缺口、已知小计和可比变化，旧查询不得复用。 */
+export const analysisRevision = 4;
 /** 模型只能引用本轮实读文件、确认送达的图片或有效计算结果。 */
 export const citeSchema = z.strictObject({
   ids: z.array(z.uuid()).min(1).describe("支撑本次回答的 resultId、已读取正文或随附图片的文件版本 id，支持分批追加。"),
@@ -133,7 +133,7 @@ export function saveResult(
     if (persistent && (previous?.stage === "read" || previous?.stage === "cited")) continue;
     publish(db, run, { type: "source", source: {
       id: item.id, fileId: item.id, version: item.version, fileName: item.title, name: "经营资料",
-      stage: read ? "read" : "searched", summary: persistent && read ? "已核对原件，详见本轮分析依据。" : summary,
+      stage: read ? "read" : "searched", summary: persistent && read ? "已核对原件，计算结果见本轮分析过程。" : summary,
       limitations: persistent ? previous?.limitations : limitations, truncated: persistent ? previous?.truncated : truncated,
     } });
   }
@@ -142,8 +142,7 @@ export function saveResult(
       .run(page.datasetId, run.id, file.fileId, file.version, page.sheet);
   }
   const sourceRefs = files.length || !persistent ? files : evidence ? [{ evidenceId: resultId }] :
-    operation === "supplement" ? [{ supplement: run.turn_id }] :
-      [{ snapshot: digest(run.id + "-" + run.attempt), asOf: businessTimestamp(run.as_of) }];
+    [{ snapshot: digest(run.id + "-" + run.attempt), asOf: businessTimestamp(run.as_of) }];
   const text = JSON.stringify({ ...result, sourceRefs, resultId });
   if (resultId) {
     // 商业地点的评分、人均与营业时间只允许当轮查阅。持久化结果与历史共用同一份受限投影。

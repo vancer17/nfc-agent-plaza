@@ -1,27 +1,23 @@
 /** 经营诊断的会话切换和地址恢复，保持门店范围与工作台导航一致。 */
 "use client";
 
-import { useCallback, useContext, useEffect, useImperativeHandle, useRef, useState, type ReactElement, type Ref } from "react";
-import { Database, FileSpreadsheet, FolderOpen } from "lucide-react";
+import { useCallback, useContext, useEffect, useRef, useState, type ReactElement } from "react";
+import { SquarePen, FolderOpen } from "lucide-react";
 import { clarificationSchema, reportSchema, sourceSchema } from "@/domain/b1/chat";
 import { noteProposalSchema } from "@/domain/b1/operating-note";
 import { supplementSchema } from "@/domain/b1/supplement";
-import type { HistoryDetail, HistoryItem } from "@/domain/b1/history";
+import { historyTitle, titleBatchLimit, type HistoryDetail, type HistoryItem } from "@/domain/b1/history";
 import type { B1Period } from "@/domain/b1/evidence";
 import { getSubmission, retireExperimentalRuns, submissionKey } from "./run-client";
+import { watchChatCopy } from "./chat-copy";
 import { Conversation, type ConversationProps, type Thread } from "./conversation";
 import { HistoryButton, SessionNavigation, type HistoryAction } from "./session-navigation";
-import { WorkbookResult } from "./workbook-analysis";
+import { WorkbookResult } from "./workbook-result";
 import {SpaceContext,fileDraftKey,hasRetainedDraft,useFileDraft} from "./space-context";
 import {chatEndpoint,chatRequest,diagnosisStorage,writeDiagnosisScope} from "./diagnosis-scope";
 import styles from "./chat.module.css";
 
-export interface DiagnosisChatHandle {
-  openSession:(session:string|HistoryDetail)=>void;
-}
 type Props = ConversationProps & {
-  chatRef?:Ref<DiagnosisChatHandle>;
-  onOpenWorkbook?():void;
   onSelectWindow?:(period:B1Period,asOf:string)=>void;
   onActiveSessionChange?:(id:string|undefined)=>void;
 }
@@ -86,9 +82,19 @@ function updateAddress(storage:string,shopId:string|undefined,period:B1Period,as
 function historyEntry(item:HistoryItem,all:HistoryItem[]){
   return [item,...all.filter(row=>row.id!==item.id)].sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt));
 }
+
+/** 获取当前门店范围的会话目录，刷新标题不需要下载对话内容。 */
+async function readDirectory(url: string, signal?: AbortSignal): Promise<HistoryItem[]> {
+  const response = await fetch(url, { cache: "no-store", signal });
+  if (!response.ok) throw new Error(response.status === 409 ? changedScope : undefined);
+  const { sessions } = await response.json() as { sessions: HistoryItem[] };
+  if (!Array.isArray(sessions)) throw new Error();
+  return sessions;
+}
+
 /** 按门店和窗口管理获准的会话、资料入口和未完成的请求。 */
 export function DiagnosisChat(props:Props):ReactElement {
-  const {shopId,period,asOf,chatRef,onActiveSessionChange,onSelectWindow,onNewTopic,onOpenWorkbook}=props;
+  const {shopId,period,asOf,onActiveSessionChange,onSelectWindow,onNewTopic}=props;
   const space=useContext(SpaceContext);
   const storage=diagnosisStorage(props);
   const url=chatEndpoint(props,"history");
@@ -126,12 +132,13 @@ export function DiagnosisChat(props:Props):ReactElement {
     const includeArchive=archiveRef.current || Boolean(current.detail?.archivedAt || (current.id&&latestManagement.current.get(current.id)?.archivedAt));
     const generation=++listVersion.current;setListing(true);
     try{
-      async function read(archived:boolean){
-        const res=await fetch(archived?chatRequest(url,{archived:"true"}):url,{cache:"no-store"});
-        if(!res.ok)throw new Error(res.status===409?changedScope:undefined);
-        const data=await res.json() as {sessions:HistoryItem[]};
-        if(!Array.isArray(data.sessions))throw new Error();
-        return data.sessions.filter(row=>!deletedIds.current.has(row.id));
+      /** 已从本地删除的会话不再从迟到的目录响应中恢复。 */
+      async function read(archived: boolean): Promise<HistoryItem[]> {
+        const sessions = await readDirectory(archived ? chatRequest(url, { archived: "true" }) : url);
+        return sessions.filter(
+          /** 同一标签页的删除通知优先。 */
+          (row: HistoryItem): boolean => !deletedIds.current.has(row.id),
+        );
       }
       const [active,archive]=await Promise.all([read(false),includeArchive?read(true):Promise.resolve([])]);
       if(alive.current && generation===listVersion.current){
@@ -149,32 +156,70 @@ export function DiagnosisChat(props:Props):ReactElement {
       return [];
     }finally{if(alive.current && generation===listVersion.current)setListing(false);}
   },[url]);
+  const pendingIds = items.filter(
+    /** 仅刷新正在生成标题的会话。 */
+    (item: HistoryItem): boolean => Boolean(item.titlePending),
+  ).map(
+    /** 同一批标题不会因发新消息、置顶或切换会话重置等待时限。 */
+    (item: HistoryItem): string => item.id,
+  ).sort().join(",");
+  useEffect(
+    /** 按范围合并检查标题，仅改目录与顶栏的名称，不移动列表或重载正文和草稿。 */
+    (): (() => void) | undefined => {
+      if (!pendingIds) return;
+      const ids = pendingIds.split(",");
+      return watchChatCopy(
+        /** 用户改名、删除或会话状态刷新后丢弃在途的旧版本。 */
+        async (signal: AbortSignal): Promise<boolean> => {
+          const generation = listVersion.current;
+          const ready = new Map<string, string>();
+          let pending = false;
+          for (let start = 0; start < ids.length; start += titleBatchLimit) {
+            const titles = ids.slice(start, start + titleBatchLimit).join(",");
+            const sessions = await readDirectory(chatRequest(url, { titles }), signal);
+            if (signal.aborted || generation !== listVersion.current) return true;
+            for (const item of sessions) {
+              if (item.titlePending) pending = true;
+              else if (item.title) ready.set(item.id, item.title);
+            }
+          }
+          if (ready.size) setItems(
+            /** 只处理仍在等待的条目，新名称与既有消息互不覆盖。 */
+            (rows: HistoryItem[]): HistoryItem[] => rows.map(
+              /** 先完成的手动改名不再处于等待状态。 */
+              (row: HistoryItem): HistoryItem => {
+                const title = row.titlePending && ready.get(row.id);
+                return title ? { ...row, title, titlePending: false } : row;
+              },
+            ),
+          );
+          return pending;
+        }, false,
+      );
+    }, [pendingIds, url],
+  );
   const switchArchive=useCallback((value:boolean)=>{
     archiveRef.current=value;setArchiveView(value);void refreshList();
   },[refreshList]);
   const select=useCallback(
     /** 只恢复与当前选择相同的业务会话，读取失败时保留原有页面和订阅。 */
-    async(target:string|HistoryDetail,push:boolean=true,initial:boolean=false):Promise<void>=>{
+    async(targetId:string,push:boolean=true,initial:boolean=false):Promise<void>=>{
     const wasGenerating=Boolean(connection.current&&!connection.current.signal.aborted);
     const seq=++version.current;detailRequest.current?.abort();
     const controller=new AbortController();detailRequest.current=controller;
     setLoading(true);setError("");
-    const targetId=typeof target==="string"?target:target.id;
     const previousManagement=latestManagement.current.get(targetId);
     try{
-      let detail:HistoryDetail;
-      if(typeof target==="string"){
-        const res=await fetch(chatRequest(url,{sessionId:target}),{cache:"no-store",signal:controller.signal});
-        // 仅隐式恢复时放弃已失效的最近会话。显式地址错误仍展示，网络故障保留恢复机会。
-        if (initial && (res.status === 404 || res.status === 400) && !new URL(window.location.href).searchParams.has("sessionId") &&
-            alive.current && version.current === seq && !controller.signal.aborted) {
-          const { period, asOf } = selectedRef.current;
-          choose({ key: seq, draft: newDraftId(), period, asOf, thread: { asOf, turns: [] } }, false, true);
-          return;
-        }
-        if(!res.ok)throw new Error(res.status===409?changedScope:res.status===404?"这条会话不存在，或不属于当前门店范围。":"未能读取这条会话，请重试。");
-        detail=(await res.json() as {session:HistoryDetail}).session;
-      }else detail=target;
+      const res=await fetch(chatRequest(url,{sessionId:targetId}),{cache:"no-store",signal:controller.signal});
+      // 仅隐式恢复时放弃已失效的最近会话。显式地址错误仍展示，网络故障保留恢复机会。
+      if (initial && (res.status === 404 || res.status === 400) && !new URL(window.location.href).searchParams.has("sessionId") &&
+          alive.current && version.current === seq && !controller.signal.aborted) {
+        const { period, asOf } = selectedRef.current;
+        choose({ key: seq, draft: newDraftId(), period, asOf, thread: { asOf, turns: [] } }, false, true);
+        return;
+      }
+      if(!res.ok)throw new Error(res.status===409?changedScope:res.status===404?"这条会话不存在，或不属于当前门店范围。":"未能读取这条会话，请重试。");
+      let detail=(await res.json() as {session:HistoryDetail}).session;
       if(!detail?.id || detail.id !== targetId || !Array.isArray(detail.turns))throw new Error("这条会话暂时无法读取。");
       for (const turn of detail.turns) {
         if ((turn.noteProposals !== undefined && !proposalsSchema.safeParse(turn.noteProposals).success) ||
@@ -213,7 +258,6 @@ export function DiagnosisChat(props:Props):ReactElement {
   },[choose,switchArchive]);
   // 旧链接、历史和草稿各自恢复原窗口，只有新建诊断才从当前时间开始。
   const newCurrent=useCallback((push=true)=>start("week",new Date().toISOString(),push),[start]);
-  useImperativeHandle(chatRef,()=>({openSession:target=>void select(target)}),[select]);
   useEffect(
     /** 首次载入与前进后退都重新通过授权的历史接口恢复会话。 */
     (): (() => void) => {
@@ -225,7 +269,7 @@ export function DiagnosisChat(props:Props):ReactElement {
     const explicit=params.get("sessionId");
     retireExperimentalRuns(storage);
     const last=readLast(storage);
-    // 单独打开经营依据时按链接的时段查看，不自动套用上一次对话的日期。
+    // 旧链接按原窗口恢复，不自动套用上一次对话的日期。
     const directPanel=window.location.hash.startsWith("#b1-");
     const restoreRecent=!directPanel&&!params.has("period")&&!params.has("asOf");
     const candidate=explicit || (restoreRecent && last!=="new"?last:null);
@@ -247,10 +291,8 @@ export function DiagnosisChat(props:Props):ReactElement {
       const id=address.searchParams.get("sessionId"), current=selectedRef.current;
       const draft=address.searchParams.get("draft")||undefined;
       if(id ? id===current.id : !current.id&&draft===current.draft)return;
-      // 浏览器返回带经营依据的历史页时，异步恢复会话不能关闭刚打开的面板。
-      const withPanel=address.hash.startsWith("#b1-");
-      if(id)void select(id,false,withPanel);
-      else start(address.searchParams.get("period")==="lastWeek"?"lastWeek":"week",address.searchParams.get("asOf")||initial.asOf,false,draft,withPanel);
+      if(id)void select(id,false);
+      else start(address.searchParams.get("period")==="lastWeek"?"lastWeek":"week",address.searchParams.get("asOf")||initial.asOf,false,draft);
     };
     window.addEventListener("popstate",pop);
     return ()=>{ended=true;alive.current=false;detailRequest.current?.abort();window.removeEventListener("popstate",pop);};
@@ -284,7 +326,7 @@ export function DiagnosisChat(props:Props):ReactElement {
     setItems(rows=>historyEntry(item,rows));
     const current=selectedRef.current;
     if(current.id===item.id && current.detail){
-      const next={...current,detail:{...current.detail,title:item.title,titlePending:item.titlePending,archivedAt:item.archivedAt,pinnedAt:item.pinnedAt}};
+      const next={...current,detail:{...current.detail,title:item.title,archivedAt:item.archivedAt,pinnedAt:item.pinnedAt}};
       selectedRef.current=next;setSelected(next);
     }
   },[]);
@@ -332,22 +374,6 @@ export function DiagnosisChat(props:Props):ReactElement {
     return ()=>{channel.close();historyChannel.current=null;};
   },[storage,refreshList,removeLocal,applyItem,url]);
 
-  // 标题独立于分析生成。只在当前页面持有待命名记录时刷新，获取终态后即停止。
-  const pendingTitle=items.some(row=>row.titlePending && (Boolean(row.archivedAt)===archiveView||row.id===selected.id));
-  useEffect(()=>{
-    if(!pendingTitle)return;
-    let stopped=false,reading=false;
-    const poll=async()=>{
-      if(stopped||reading||document.visibilityState==="hidden")return;
-      reading=true;
-      try{await refreshList();}finally{reading=false;}
-    };
-    const timer=window.setInterval(()=>void poll(),2500);
-    const visible=()=>{if(document.visibilityState==="visible")void poll();};
-    document.addEventListener("visibilitychange",visible);
-    return ()=>{stopped=true;window.clearInterval(timer);document.removeEventListener("visibilitychange",visible);};
-  },[pendingTitle,refreshList]);
-
   function changed(key:number,id:string,title:string,status:"running"|"waiting"|"done"|"interrupted"|"expired"){
     if(!alive.current || selectedRef.current.key!==key || deletedIds.current.has(id))return;
     const current=selectedRef.current;
@@ -364,7 +390,7 @@ export function DiagnosisChat(props:Props):ReactElement {
     ++listVersion.current;setListing(false);
     setItems(rows=>{
       const existing=rows.find(row=>row.id===id)??current.detail;
-      return historyEntry({...existing,id,title:existing?.title||title.slice(0,60),titlePending:existing?existing.titlePending:true,
+      return historyEntry({...existing,id,title:existing?.title||historyTitle(title),
         kind:"diagnosis",status,period:current.period,asOf:current.asOf,updatedAt:new Date().toISOString()},rows);
     });
     if(status!=="running")void refreshList();
@@ -372,24 +398,29 @@ export function DiagnosisChat(props:Props):ReactElement {
   const record=selected.detail;
   const currentItem=items.find(item=>item.id===selected.id)||record;
   const title=currentItem?.title;
+  /** 资料目录包含当前输入框的暂存件，打开目录不提交问题。 */
+  function openLibrary(): void {
+    space?.open({ mode: "browse", ...fileDraft.getLocation() });
+  }
+  const library = !initializing && shopId && space ? openLibrary : undefined;
   return <SessionNavigation allShops={!shopId} items={items} active={selected.id} loading={listing} error={listError}
+    onLibrary={library}
     archived={archiveView} onArchiveView={switchArchive} onManage={manage}
     onSelect={id=>{if(id!==selected.id || error)void select(id);}} onNew={()=>newCurrent()} onRetry={()=>void refreshList()}>
     {/** 从会话导航接收开关和展开状态，渲染当前会话及其独立的资料草稿。 */
-    (toggle: () => void, visible: boolean): ReactElement => {
+    (toggle: () => void, visible: boolean, narrow: boolean): ReactElement => {
       const header=<header className={styles.header}>
-        <HistoryButton onClick={toggle} expanded={visible}/>
-        <div className={styles.chatTitle}><strong>{title || "经营分析助手"}</strong>
-          <span>{props.shopName}{currentItem?.archivedAt&&" · 已归档"}</span></div>
-        {!initializing&&!shopId&&props.onOpenEvidence&&<button type="button" className={styles.headerTool} aria-label="经营依据" title="经营依据" aria-haspopup="dialog" onClick={props.onOpenEvidence}>
-          <Database size={15}/><span>经营依据</span></button>}
-        {!initializing&&shopId&&onOpenWorkbook&&<button type="button" className={styles.headerTool} aria-label="分析报表" title="分析报表" aria-haspopup="dialog" onClick={onOpenWorkbook}>
-          <FileSpreadsheet size={15}/><span>分析报表</span></button>}
-        {!initializing&&shopId&&space&&<button type="button" className={styles.headerTool} aria-label="资料空间" title="资料空间" aria-haspopup="dialog" onClick={
-          /** 资料目录包含当前输入框的暂存件，查看并不代表提交。 */
-          (): void => space.open({ mode: "browse", ...fileDraft.getLocation() })
-        }>
-          <FolderOpen size={15}/><span>资料空间</span></button>}</header>;
+        {(!visible || narrow) && <HistoryButton onClick={toggle} expanded={visible} narrow={narrow}/>}
+        <div className={styles.chatTitle}><strong>{title || "新对话"}{currentItem?.archivedAt && " · 已归档"}</strong></div>
+        {(!visible || narrow) && library && <button type="button" className={styles.headerTool}
+          aria-label="资料空间" title="资料空间" aria-haspopup="dialog" onClick={library}>
+          <FolderOpen size={19}/>{!narrow && <span>资料空间</span>}</button>}
+        {!initializing && !unavailable && <button type="button" className={styles.headerTool}
+          aria-label={visible && !narrow ? "开始新对话" : "新建诊断"} title="新建诊断" onClick={
+            /** 在新窗口开始会话，原会话草稿保留。 */
+            (): void => newCurrent()
+          }><SquarePen size={20}/></button>}
+      </header>;
       if(initializing||unavailable)return <section className={styles.card} aria-label="经营诊断">{header}
         <div className={styles.statusNote}>{initializing||loading?<p role="status">正在加载…</p>:<><p role="alert">{error}</p>
           <button onClick={()=>newCurrent()}>新建诊断</button></>}</div></section>;

@@ -1,9 +1,20 @@
 /** 门店周边调查的输入、地图要素和来源。返回要素统一为 GCJ-02 坐标。 */
+
+/** 百度地点引用、步行路线和商户地图链接共用的来源标识。 */
+export const baiduMapSource = "百度地图";
+
+/** 单次定位、概览或定向检索使用的地点条件。 */
 export interface B1MapRequest {
   address?: string;
   shopName?: string;
+  /** 正式门店入口的百度地点编号，只供服务端核对本店。 */
+  baiduPoiId?: string;
   city?: string;
+  /** 仅周边概览工具设置，未指定类别时也实际查询地图。 */
+  discover?: true;
   keyword?: string;
+  /** 备用地图的原生分类。检索具体名称时不指定。 */
+  osmTags?: string[];
   radiusMeters?: number;
   origin?: string;
   center?: { lat: number; lng: number; crs: "gcj02" | "wgs84" };
@@ -18,6 +29,8 @@ export interface B1MapPlace extends B1MapPoint {
   id: string;
   source: string;
   address: string;
+  /** 地图记录本身的类别，不能从用户的搜索词推断。 */
+  category?: string;
   distanceMeters?: number;
   floor?: string;
   needsReview?: boolean;

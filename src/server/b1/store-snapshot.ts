@@ -4,21 +4,13 @@
  */
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
 import { ShopError } from "@/server/shops/http";
-import type { tables } from "./shop-snapshot";
+import { displayLabel, type tables } from "./shop-snapshot";
 import { withShopDb } from "@/server/shops/store";
 import { authorizedRun, storeContext, type StoreContext } from "./run-snapshot";
 
 /** 依据快照主表的绑定键区分单店和跨店，即使当前经营者只有一家店也按真实结构查询。 */
 function groupedSnapshot(db: DatabaseSync): boolean {
   return Boolean(db.prepare("SELECT 1 FROM pragma_table_info('store_profile') WHERE name='scope_key'").get());
-}
-
-/** 为已经按内部标识区分的门店或观测分配本次回执内唯一的展示名，不用于统计关联。 */
-export function displayLabel(name: string, used: Set<string>): string {
-  let label = name;
-  for (let i = 2; used.has(label); i++) label = name + "（同名 " + i + "）";
-  used.add(label);
-  return label;
 }
 
 /** 从当前租约解析门店，验证快照的归属和完整集合后，将只读连接、名称与会话范围交给本次查询。 */

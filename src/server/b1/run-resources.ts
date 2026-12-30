@@ -1,7 +1,7 @@
 /** B1 运行资源账。所有预留、结算与授权检查共用业务写事务，按可执行的字节预算保护，不估算供应商账单。 */
 import type { DatabaseSync } from "node:sqlite";
 import { beijingOffsetMs } from "@/domain/b1/evidence";
-import { executionLimits, type RunReport } from "@/domain/b1/execution";
+import { copyLimits, executionLimits, type RunReport } from "@/domain/b1/execution";
 import { ShopError } from "@/server/shops/http";
 import type { Run } from "./chat-store";
 
@@ -72,6 +72,14 @@ interface Transfer {
 /** 传输预留和接近上限时的余额使用同一北京时间自然日。 */
 function transferDay(now: number): string {
   return new Date(now + beijingOffsetMs).toISOString().slice(0, 10);
+}
+
+/** 一项展示文案只发一个小请求。按整包上限计入当日传输，不占用店主的诊断次数。 */
+export function reserveCopyTransfer(db: DatabaseSync, now: number): boolean {
+  const bytes = copyLimits.requestBytes + copyLimits.responseBytes;
+  return db.prepare(`INSERT INTO b1_transfer_days(day,bytes) VALUES(?,?)
+    ON CONFLICT(day) DO UPDATE SET bytes=bytes+excluded.bytes WHERE bytes+excluded.bytes<=?`)
+    .run(transferDay(now),bytes,runLimits.dailyBytes).changes === 1;
 }
 
 /** 在模型响应结算时按已知事实提示资源余量。只披露本轮可用容量，不透露其他经营者用量或估算剩余次数。 */

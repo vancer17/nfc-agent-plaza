@@ -40,14 +40,11 @@ const executionSchema = z.strictObject({
   concurrency: z.number().int().min(1).max(b1MaxConcurrency).default(2),
 });
 
-/** 主模型的公开接收方。端点路径和模型共同绑定本次处理，页面只能看到主机和模型名称。 */
+/** 经营诊断用端点和模型共同生成接收方标识，供页面提交和执行服务核对。 */
 function processor(settings: z.infer<typeof executionSchema>): B1Processor {
   const { baseUrl, model } = settings;
   const target = baseUrl.replace(/\/+$/, "");
-  return {
-    id: createHash("sha256").update(JSON.stringify([target, model])).digest("hex"),
-    label: model + " · " + new URL(target).host,
-  };
+  return { id: createHash("sha256").update(JSON.stringify([target, model])).digest("hex") };
 }
 
 /** 本地 Web 与 Worker 共用同一套模型地址和名称，只有 Worker 读取实际调用密钥。 */
@@ -325,6 +322,7 @@ export function getServerRuntimeConfig() {
       amapKey: env("B1_AMAP_WEB_KEY") ?? env("AMAP_WEB_SERVICE_KEY") ?? env("AMAP_MAPS_API_KEY") ?? "",
       tencentKey: env("B1_TENCENT_MAP_KEY") ?? env("TENCENT_MAP_KEY") ?? "",
       baiduBrowserAk: env("B1_BAIDU_MAP_AK") ?? null,
+      baiduServerAk: env("B1_BAIDU_SERVER_AK") ?? null,
       osmFallback: envBoolean("B1_OSM_FALLBACK", file.maps.osmFallback),
       osmDemoRouting: envBoolean("B1_OSM_DEMO_ROUTING", file.maps.osmDemoRouting),
       photonUrl: env("B1_PHOTON_URL") ?? file.maps.photonUrl ?? "",

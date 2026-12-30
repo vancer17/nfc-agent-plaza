@@ -162,6 +162,46 @@ export const datasetResultSchema = z.strictObject({
 /** 未附上工作台结果编号的本地统计回执。 */
 export type DatasetResult = z.infer<typeof datasetResultSchema>;
 
+/** 合计与分组共用的单期原始量。缺行时仅保留能核实的小计，禁止将其用作完整指标。 */
+export const metricValueSchema = z.object({
+  rows: z.int().nonnegative(), value: z.number().nullable(), missing: z.int().positive().optional(),
+  knownSubtotal: z.number().optional(), numerator: z.number().nullable().optional(), denominator: z.number().nonnegative().nullable().optional(),
+  knownNumerator: z.number().optional(), knownDenominator: z.number().nonnegative().optional(),
+});
+
+/** 报告读取同轮原始比较值。早期存档没有相对变化率，按原列恢复。 */
+export const metricComparisonSchema = z.object({
+  previous: metricValueSchema.nullable(), current: metricValueSchema.nullable(), change: z.number().nullable(),
+  relativeChangePercent: z.number().nullable().optional(),
+  numeratorChange: z.number().nullable().optional(), denominatorChange: z.number().nullable().optional(),
+});
+
+/** 以十进制有效数字和指数表示有限数值；对齐小数位后计算差额，避免金额相减产生浮点尾差。 */
+export function decimalParts(value: number): { digits: string; exponent: number } {
+  const [mantissa, power = "0"] = String(value).split("e");
+  const [whole, fraction = ""] = mantissa.split(".");
+  return { digits: whole + fraction, exponent: Number(power) - fraction.length };
+}
+
+/** 比较同口径的两期数值。相对变化率单位为百分数，基数非正时只返回差额，缺期不补零。 */
+export function metricChanges(previous: number | null, current: number | null): {
+  change: number | null; relativeChangePercent: number | null;
+} {
+  if (previous === null || current === null || !Number.isFinite(previous) || !Number.isFinite(current)) {
+    return { change: null, relativeChangePercent: null };
+  }
+  const before = decimalParts(previous), after = decimalParts(current);
+  const exponent = Math.min(before.exponent, after.exponent);
+  const difference = BigInt(after.digits + "0".repeat(after.exponent - exponent)) -
+    BigInt(before.digits + "0".repeat(before.exponent - exponent));
+  const change = Number(String(difference) + "e" + exponent);
+  const percent = previous > 0 ? change / previous * 100 : null;
+  return {
+    change: Number.isFinite(change) ? change : null,
+    relativeChangePercent: percent !== null && Number.isFinite(percent) ? Number(percent.toPrecision(15)) : null,
+  };
+}
+
 const cells = z.array(z.union([z.string(), z.number(), z.boolean(), z.null()])).max(datasetLimits.columns);
 
 /** 表头和数据行以独立 JSON 行编码。只解码当前一行，便于评论读取方按批让出执行权。 */

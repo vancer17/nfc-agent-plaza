@@ -24,6 +24,8 @@ export interface SpaceRequest extends SpaceLocation {
 }
 /** 工作台提供资料面板，输入框只接收当前草稿绑定的资料引用。 */
 export interface SpaceActions {
+  /** 触屏及窄窗口把本机上传和最近资料合并到文件页。 */
+  compact?: boolean;
   open:(request:SpaceRequest)=>void;
   register:(receive:(items:FileRef[])=>void)=>()=>void;
 }

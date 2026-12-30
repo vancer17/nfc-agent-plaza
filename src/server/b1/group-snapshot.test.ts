@@ -20,14 +20,14 @@ beforeEach(
     file = join(dir, "group.sqlite");
     db = new DatabaseSync(source);
     db.exec(`CREATE TABLE shops(id TEXT PRIMARY KEY, owner TEXT, config TEXT);
-      CREATE TABLE store_visits(id TEXT, shop TEXT, opened TEXT, point TEXT);
+      CREATE TABLE store_visits(id TEXT, shop TEXT, opened TEXT, point TEXT, card TEXT);
       CREATE TABLE b1_inputs(shop TEXT, kind TEXT, window TEXT, payload TEXT);`);
     for (const id of [...shops, "other"]) {
       const config = { merchant:{ name:id, categoryLabel:"餐饮", address:"", businessHours:"" }, photos:[{category:"门面",takenOn:"2026-12-01"}] };
       db.prepare("INSERT INTO shops VALUES (?,?,?)").run(id, id === "other" ? "another" : "private-owner", JSON.stringify(config));
-      db.prepare("INSERT INTO store_visits VALUES (?,?,?,?)").run("private-" + id, id, "2026-12-06T18:00:00Z", "入口");
+      db.prepare("INSERT INTO store_visits VALUES (?,?,?,?,'card-a')").run("private-" + id, id, "2026-12-06T18:00:00Z", "入口");
     }
-    db.exec("INSERT INTO store_visits VALUES ('private-2','two','2026-12-06T18:05:00Z','入口')");
+    db.exec("INSERT INTO store_visits VALUES ('private-2','two','2026-12-06T18:05:00Z','入口','card-a')");
   },
 );
 afterEach(

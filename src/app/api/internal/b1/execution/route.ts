@@ -3,6 +3,7 @@ import { timingSafeEqual } from "node:crypto";
 import { getServerRuntimeConfig } from "@/config/runtime";
 import { executionRequest } from "@/domain/b1/execution";
 import { controlRun, pollJob } from "@/server/b1/chat-execution";
+import { claimCopy, finishCopy } from "@/server/b1/chat-copy";
 import { prepareImage } from "@/server/b1/run-images";
 import { processNoteCapture } from "@/server/b1/notes";
 import { boundedBody } from "@/server/request";
@@ -29,6 +30,11 @@ export function POST(request: Request): Promise<Response> {
       try { body = JSON.parse(bytes.toString("utf8")); }
       catch { throw new ShopError(400, "执行请求格式无效。"); }
       const command = executionRequest.parse(body);
+      if (command.op === "claimCopy") return Response.json({ job: claimCopy(command.processorId) });
+      if (command.op === "finishCopy") {
+        finishCopy(command.id, command.processorId, command.result);
+        return Response.json({ ok: true });
+      }
       if (command.op === "claim") return Response.json({ job: await pollJob(request.signal) });
       if (command.op === "capture") return Response.json({ processed: await processNoteCapture(request.signal) });
       if (command.op === "image") {

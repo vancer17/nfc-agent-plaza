@@ -155,7 +155,7 @@ class ConfigurationTests(unittest.TestCase):
         self.configure("--check", error="profile")
         self.configure("--check", "--b1", error="B1_WORKER_TOKEN")
         token = "d" * 64
-        base = f"ALIBABA_API_KEY={self.key}\nB1_WORKER_TOKEN={token}\n"
+        base = f"ALIBABA_API_KEY={self.key}\nB1_WORKER_TOKEN={token}\nB1_BAIDU_SERVER_AK=synthetic-private-map\n"
         self.write_secrets(base)
         self.configure("--b1", error="B1_RESPONSES_API_KEY")
         self.write_secrets(base + f"B1_RESPONSES_API_KEY={token}\n")
@@ -182,6 +182,8 @@ class ConfigurationTests(unittest.TestCase):
         })
         web = self.read_env(self.output / "web.env")
         self.assertNotIn("B1_RESPONSES_API_KEY", web)
+        self.assertTrue(web["B1_BAIDU_SERVER_AK"] == "synthetic-private-map")
+        self.assertNotIn("B1_BAIDU_MAP_AK", web)
         self.assertTrue(web["B1_WORKER_TOKEN"] == token)
         self.b1.unlink()
         self.configure("--b1", error="profile")

@@ -82,7 +82,7 @@ test("无模型时仍可回看业务附件、原件与报告，旧续传键与�
     await expect(dialog.getByRole("link", { name: "下载图片" })).toHaveAttribute("href", files[2].downloadUrl);
     await page.keyboard.press("Escape");
     await expect(thumb.first()).toBeFocused();
-    await page.getByText("查看本轮依据（1）").click();
+    await page.getByText("已查看经营数据", { exact: true }).click();
     await expect(page.getByRole("link", { name: "预览原件" })).toHaveAttribute("href", files[0].url);
     await expect(page.getByRole("link", { name: "下载原件" })).toHaveAttribute("href", files[0].downloadUrl);
     await page.getByRole("button", { name: "查看图文报告：门店现场报告" }).click();
@@ -98,5 +98,59 @@ test("无模型时仍可回看业务附件、原件与报告，旧续传键与�
       (key: string): string | null => sessionStorage.getItem(key), retired,
     )).toBeNull();
     expect(unexpected).toEqual([]);
+  },
+);
+
+test("广场导航和诊断历史独立开合，跨越桌面断点保留两组入口",
+  /** 在真实工作台中确认侧栏数量、当前页、抽屉互斥和键盘关闭，不依赖模型服务。 */
+  async ({ page }: { page: Page }): Promise<void> => {
+    const created = await page.request.post("/api/merchant/shops", {
+      data: { name: "西街门店-" + randomUUID().slice(0, 4), category: "restaurant" },
+    });
+    expect(created.status()).toBe(201);
+    const shop: string = (await created.json()).shop.merchant.id;
+    const desktop = (page.viewportSize()?.width ?? 0) >= 1024;
+    if (desktop) await page.setViewportSize({ width: 1024, height: 820 });
+    await page.goto("/agents/operation-diagnosis?" + new URLSearchParams({ shop }));
+    const navigation = page.getByRole("navigation", { name: "工作台导航" });
+    const history = page.getByRole("navigation", { name: "本店会话" });
+    const workbook = page.getByRole("button", { name: "分析报表", exact: true });
+    const menu = page.getByRole("button", { name: "打开工作台导航" });
+    const toggle = page.getByRole("button", { name: "会话列表", exact: true });
+    const drawer = page.getByRole("dialog", { name: "本店会话" });
+    /** 折叠诊断历史、打开广场抽屉等操作均不减损原有导航。 */
+    async function verifyNavigation(): Promise<void> {
+      await expect(navigation.getByRole("link")).toHaveCount(11);
+      await expect(navigation.getByRole("link", { name: "经营诊断" })).toHaveAttribute("aria-current", "page");
+    }
+    if (desktop) {
+      await expect(history).toBeVisible();
+      await expect(workbook).toHaveCount(0);
+      await verifyNavigation();
+      await history.getByRole("button", { name: "收起会话列表" }).click();
+      await expect(history).toBeHidden();
+      await expect(workbook).toHaveCount(0);
+      await verifyNavigation();
+      await toggle.click();
+      await expect(history).toBeVisible();
+      await page.setViewportSize({ width: 1023, height: 820 });
+      await expect(menu).toBeVisible();
+      await page.setViewportSize({ width: 390, height: 844 });
+    }
+    await expect(toggle).toBeVisible();
+    await toggle.click();
+    await expect(drawer).toBeVisible();
+    await expect(drawer.getByRole("button", { name: "资料空间", exact: true })).toBeVisible();
+    await expect(workbook).toHaveCount(0);
+    await expect(page.locator("dialog[open]")).toHaveCount(1);
+    await page.keyboard.press("Escape");
+    await expect(drawer).toBeHidden();
+    await menu.click();
+    await expect(page.getByRole("dialog", { name: "工作台菜单" })).toBeVisible();
+    await verifyNavigation();
+    await expect(page.locator("dialog[open]")).toHaveCount(1);
+    await page.keyboard.press("Escape");
+    await expect(menu).toBeFocused();
+    await expect(toggle).toBeVisible();
   },
 );

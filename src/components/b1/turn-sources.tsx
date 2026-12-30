@@ -25,19 +25,19 @@ interface TurnSourcesProps {
   sessionId?: string;
 }
 
-/** 在回答下展开来源、工作表、统计口径与限制，展开本身不发起文件请求。 */
+/** 在公开分析步骤内展示来源、工作表、统计口径与限制，展开本身不发起文件请求。 */
 function SourceList({ sources, shopId, sessionId }: TurnSourcesProps): ReactElement {
   const { rows, pager } = useTurnPage(sources, "本轮依据分页");
   const limited = sources.some(
-    /** 在折叠时也提醒经营者检查截断或缺测。 */
+    /** 提醒经营者检查截断或缺测。 */
     (item: ChatSource): boolean => Boolean(item.truncated || item.limitations?.length ||
       item.imageStatus === "unknown" || item.imageStatus === "failed" || item.imageStatus === "preview"),
   );
-  return <details className={styles.sources}>
-    <summary>
-      <span>查看本轮依据（{sources.length}）</span>
+  return <section className={styles.sources}>
+    <h4>
+      <span>资料来源（{sources.length}）</span>
       {limited && <span className={styles.sourceAlert}>部分资料受限</span>}
-    </summary>
+    </h4>
     {pager}
     <dl>{rows.map(
       /** 每条计算结果单独呈现，文件名和页签相同也不合并结果。 */
@@ -62,7 +62,12 @@ function SourceList({ sources, shopId, sessionId }: TurnSourcesProps): ReactElem
           </dt>
           {metadata && <dd className={styles.sourceMeta}>{metadata}</dd>}
           {source.metric && <dd>统计口径 · {source.metric}</dd>}
-          <dd className={styles.sourceSummary} data-image={source.imageStatus}>{source.summary}</dd>
+          {/* 历史预览的摘要可能指向已移除的勾选区，按实际投递状态展示当前可用操作。 */}
+          <dd className={styles.sourceSummary} data-image={source.imageStatus}>
+            {source.imageStatus === "preview" && source.stage === "provided"
+              ? "这张图片仅供预览，未随本问发送。可在原消息点“重新选择图片”，无需重新上传。"
+              : source.summary}
+          </dd>
           {!!source.details?.length && <dd>
             <ul className={styles.sourceDetails} aria-label="核算明细">{source.details.map(
               /** 逐项保留工具返回的原始计数、分母、单位与分组变化。 */
@@ -86,7 +91,7 @@ function SourceList({ sources, shopId, sessionId }: TurnSourcesProps): ReactElem
         </div>;
       },
     )}</dl>
-  </details>;
+  </section>;
 }
 
 /** 仅在来源、当前授权范围或页码改变时更新明细，流式回答不触发整表扫描。 */

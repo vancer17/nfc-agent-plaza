@@ -5,12 +5,15 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import AdmZip from "adm-zip";
 import ExcelJS from "exceljs";
 import { chromium } from "playwright-core";
 import { expect, it, vi } from "vitest";
 import { diagnosisWindows } from "@/domain/b1/evidence";
 import { executionLimits } from "@/domain/b1/execution";
+import { legacyEntries } from "@/test/b1-supplement";
+import { supplementData, supplementPrompt } from "./chat-supplement";
 import { parseDatasets, queryDataset } from "./dataset";
 import { generateReport, reportSchema, type ReportInput, type ReportSource } from "./report-generate";
 import { renderReport, staticReportCsp } from "./report-render";
@@ -130,6 +133,78 @@ it("无分组统计只给已核实总计，不虚构可下载明细",
     expect(report.workbookMissing).toBeUndefined();
     item.receipt = JSON.stringify({ ...receipt, status: "unavailable" });
     await expect(generateReport(input, [item], signal)).rejects.toThrow("统计结果");
+  },
+);
+
+it("缺金额时摘要、图表和明细仅保留已知小计；同一笔实收为零时给出实际降幅",
+  /** 完整走 CSV、两期计算与工作簿输出，确认未知数不进入可比较的数值列。 */
+  async (): Promise<void> => {
+    const rows = "日期,渠道,实收元\n2026-11-23,堂食,100\n2026-11-23,外卖,100\n2026-11-30,堂食,100\n2026-11-30,外卖,";
+    const params = { datasetId: randomUUID(), periodField: "c1", groupBy: ["c2"], metric: { kind: "sum", field: "c3" } };
+    for (const amount of ["", "0"]) {
+      const [{ payload }] = await parseDatasets("实收.csv", Buffer.from(rows + amount), signal);
+      if (!payload) throw new Error("未取得实收表");
+      const result = await queryDataset("compare_periods", params, payload, windows, signal);
+      const id = randomUUID();
+      const item = { id, operation: "compare_periods", parameters: JSON.stringify(params),
+        receipt: JSON.stringify({ ...result, resultId: id, sourceRefs: [{ sheet: "CSV" }] }) };
+      const report = await generateReport({ title, sections: [{ resultId: id }] }, [item], signal);
+      if (!report.workbook) throw new Error("缺少实收明细");
+      const book = new ExcelJS.Workbook();
+      await book.xlsx.load(new Uint8Array(report.workbook).buffer);
+      const sheet = book.getWorksheet("两期比较");
+      expect(sheet?.getCell("D3").value).toBe(0);
+      if (amount === "") {
+        expect(report.summary).toContain("总计 200 → 未知，变化 未知");
+        expect(report.summary).toContain("本期缺 1 笔，已知小计 100");
+        expect(report.html.toString()).not.toContain("-100");
+        for (const coord of ["C2", "D2", "E2", "C4", "D4", "E4"]) expect(sheet?.getCell(coord).value).toBeNull();
+        expect(sheet?.getCell("F2").value).toContain("已知小计 100");
+      } else {
+        expect(report.summary).toContain("总计 200 → 100，变化 -100，相对变化率 -50%");
+        expect(sheet?.getCell("C4").value).toBe(0);
+        expect(sheet?.getCell("D2").value).toBe(-100);
+        expect(sheet?.getCell("E2").value).toBe(-0.5);
+      }
+    }
+  }, 20000,
+);
+
+it("历史比较回执补件保持原有列数，不回填原本没有的变化率",
+  /** 补件读取固定回执，不能用新计算规则重写旧报告。 */
+  async (): Promise<void> => {
+    const params = { metric: { kind: "sum", field: "c2" }, groupBy: [] };
+    const record = source("compare_periods", { ...params, groups: [],
+      total: { previous: { rows: 1, value: 100 }, current: { rows: 1, value: 80 }, change: -20 } });
+    record.parameters = JSON.stringify(params);
+    record.receipt = JSON.stringify({ ...JSON.parse(record.receipt), metric: "实收元合计" });
+    const report = await generateReport({ title, sections: [{ resultId: record.id }] }, [record], signal);
+    expect(report.html.toString()).toContain("<th>分组</th><th>对比期</th><th>本期</th><th>变化</th></tr>");
+    expect(report.summary).toContain("总计 100 → 80，变化 -20");
+    expect(report.summary).not.toContain("变化率");
+  },
+);
+
+it("经营记录与门线同期比较保留真实零、无法比较的空值和各自百分数",
+  /** 同一份工作簿中不同来源分别成表，入口人数不混入点位访问。 */
+  async (): Promise<void> => {
+    const record = source("get_business_records", { 点位访问: [], 会员: [], 评价任务: [], 顾客反馈: [], 经营者填报: [],
+      同期变化: [{ 门店: "本店", 指标: "访问次数", 单位: "次", 分组: "北门", 上期: 100, 本期: 70, 变化: -30, 变化率百分数: -30 }] });
+    const door = source("compare_traffic_periods", {
+      入口对比: [{ 门店: "本店", 入口: "北门", 共同有效分钟: 10, 可比较: true,
+        上期进店人次: 0, 本期进店人次: 5, 进店变化人次: 5, 进店变化率百分数: null,
+        上期出店人次: 20, 本期出店人次: 30, 出店变化人次: 10, 出店变化率百分数: 50 }],
+    }, { 门店: [{ 门店: "本店", 查询时段: "周一", 对比时段: "上周一" }] });
+    const report = await generateReport({ title, sections: [{ resultId: record.id }, { resultId: door.id }] }, [record, door], signal);
+    if (!report.workbook) throw new Error("缺少同比明细");
+    const book = new ExcelJS.Workbook();
+    await book.xlsx.load(new Uint8Array(report.workbook).buffer);
+    expect(book.getWorksheet("经营记录同期变化")?.getCell("H2").value).toBe(-0.3);
+    const entrance = book.getWorksheet("入口同期客流");
+    expect(entrance?.getCell("D2").value).toBe(0);
+    expect(entrance?.getCell("J2").value).toBeNull();
+    expect(entrance?.getCell("K2").value).toBe(0.5);
+    expect(entrance?.getCell("L2").value).toBe("是");
   },
 );
 
@@ -271,6 +346,40 @@ it("补录的两期、原单位与估算说明一起交付，混合单位不能�
     expect(compared.html.toString()).toContain("上期 50 元，本期 65 元");
     const mixed = source("supplement", { 经营者填报: [before, { ...now, 指标: "人数", 单位: "人" }] });
     await expect(generateReport({ title, sections: [{ resultId: mixed.id, chart: "bar" }] }, [mixed], signal)).rejects.toThrow("条形图");
+  },
+);
+
+it("旧补录回执在模型输入和报告中使用同一份差额与变化率，单期、零基期和不同来源分开",
+  /** 写入真实内存 SQLite 回执再取提示，覆盖未保存的临时补录和原始来源发生变化的对照。 */
+  async (): Promise<void> => {
+    const db = new DatabaseSync(":memory:");
+    try {
+      const entries = legacyEntries("lastWeek", "2026-12-08T11:00:00Z", {
+        scope: "午市", estimated: false, saveToShop: false, metrics: [
+          { metric: "revenue", previous: 0.1, current: 0.3 }, { metric: "orders", previous: 0, current: 5 },
+          { metric: "visitors", current: 3 },
+        ],
+      });
+      const data = supplementData(entries);
+      const record = source("supplement", data);
+      db.exec("CREATE TABLE b1_run_results(run TEXT,operation TEXT,receipt TEXT)");
+      db.prepare("INSERT INTO b1_run_results VALUES (?,?,?)").run("本轮", "supplement", record.receipt);
+      expect(supplementPrompt(db, "本轮")?.同期变化).toEqual([
+        { 指标: "成交额", 变化: 0.2, 变化率百分数: 200 }, { 指标: "已支付订单", 变化: 5, 变化率百分数: null },
+        { 指标: "实际进店人数", 变化: null, 变化率百分数: null },
+      ]);
+      const report = await generateReport({ title, sections: [{ resultId: record.id }] }, [record], signal);
+      expect(report.summary).toContain("增加 0.2 元，相对变化率 200%");
+      expect(report.html.toString()).not.toContain("Infinity");
+      expect(supplementData([entries[0], { ...entries[1], 来源: "商家估算" }]).同期变化)
+        .toMatchObject([{ 变化: null }, { 变化: null }]);
+      expect(
+        /** 重复录入不能被默默合并。 */
+        (): void => { supplementData([entries[0], entries[0]]); },
+      ).toThrow("同一期");
+    } finally {
+      db.close();
+    }
   },
 );
 
