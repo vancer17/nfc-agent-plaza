@@ -538,6 +538,14 @@ it("供应商编号只在服务端恢复，未知状态不重提也不向前端�
     expect(state.session!.turns[0].recovery).toEqual({id:paid.assetId});
     expect(generationReceipt(db,id,paid.assetId)?.providerTask).toBe("ticket-secret");
     expect(claimJob(db)).toBeNull();
+    const insert = db.prepare(`INSERT INTO c1_turns(id,session,owner,request,input,created,status)
+      SELECT ?,session,owner,?,input,created,'completed' FROM c1_turns WHERE id=?`);
+    for (let i=0; i<199; i++) insert.run(randomUUID(),randomUUID(),job.id);
+    expect((await send(prompt(),id)).status).toBe(409);
+    expect((await send({...retry,prompt:"另一个任务"},id)).status).toBe(409);
     expect((await send(retry,id)).status).toBe(200);
+    const resumed = claimJob(db)!;
+    finishJob(db,resumed,"素材已取回",output);
+    expect((await send({...retry,baseVersion:1,requestId:randomUUID()},id)).status).toBe(409);
   } finally { db.close(); }
 });

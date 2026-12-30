@@ -94,13 +94,13 @@ export function generatedMedia(kind: GeneratedItem["kind"]): { suffix:string; ty
 /** 已消费的授权只在原作品内可查，交付素材和供应商任务号独立于成片版本。 */
 export function generationReceipt(db: DatabaseSync, session: string, id: string) {
   if (!/^g-[0-9a-f-]{36}$/.test(id)) return;
-  const row = db.prepare(`SELECT t.id,t.input,t.request,q.proposal,r.providerTask,r.asset FROM c1_generations r
+  const row = db.prepare(`SELECT t.id,t.input,t.status,t.request,q.proposal,r.providerTask,r.asset FROM c1_generations r
     JOIN c1_charges q ON q.id=r.charge JOIN c1_turns t ON t.id=q.turn AND t.owner=q.owner
     WHERE t.session=? AND q.id=? AND q.state='used'`).get(session,id.slice(2));
   if (!row) return;
   const asset = row.asset ? JSON.parse(String(row.asset)) as GeneratedItem : undefined;
   if (asset && asset.id !== id) throw new Error("生成回执与授权不匹配");
-  return { asset, providerTask: row.providerTask ? String(row.providerTask) : undefined,
+  return { asset, status:row.status, providerTask: row.providerTask ? String(row.providerTask) : undefined,
     request: String(row.request), original: JSON.parse(String(row.input)) as CreateTurn, proposal: String(row.proposal) };
 }
 

@@ -17,6 +17,7 @@ export function useStudioSession(card: string, initial: StudioState): {
   const [state, setState] = useState(initial);
   const [issue, setIssue] = useState("");
   const [sending, setSending] = useState(false);
+  const [verifyStop, setVerifyStop] = useState(false);
   const active = useRef<AbortController | null>(null);
   const writing = useRef(false);
   const previous = useRef<{ input: string; requestId: string } | null>(null);
@@ -32,7 +33,9 @@ export function useStudioSession(card: string, initial: StudioState): {
   }, []);
 
   useEffect(/** 生成期间串行轮询，离线时低频重连。写操作期间暂停，避免旧回执覆盖新状态。 */ () => {
-    if ((!task && ready) || sending) return;
+    if ((!task && ready && !verifyStop) || sending) return;
+    // 停止响应可能早于工作进程收尾。等过一次停止检测后再读一次，接收在途的任务号或素材。
+    const finalCheck = !task && ready;
     const controller = new AbortController();
     active.current = controller;
     let timer: ReturnType<typeof setTimeout>;
@@ -48,13 +51,14 @@ export function useStudioSession(card: string, initial: StudioState): {
       } catch {
         if (controller.signal.aborted) return;
         delay = task && !waiting ? 5000 : 15000;
-        setIssue("暂时无法获取进度，正在重新连接…");
+        if (!finalCheck) setIssue("暂时无法获取进度，正在重新连接…");
       }
+      if (finalCheck) { setVerifyStop(false); return; }
       timer = setTimeout(update, delay);
     }
-    timer = setTimeout(update, task && !waiting ? 1200 : 15000);
+    timer = setTimeout(update, finalCheck ? 2000 : task && !waiting ? 1200 : 15000);
     return /** 离开任务后不再读取它的回执。 */ (): void => { clearTimeout(timer); controller.abort(); };
-  }, [url, task, sending, ready, waiting]);
+  }, [url, task, sending, ready, waiting, verifyStop]);
 
   /** 回执成功后才清空输入框并更新可恢复地址。 */
   async function submit(input: Prompt | Exclude<StudioAction, {action: "create"}>): Promise<boolean> {
@@ -81,6 +85,7 @@ export function useStudioSession(card: string, initial: StudioState): {
       if (controller.signal.aborted) return false;
       if (!state.session && next.session) window.history.replaceState(null, "", studioHref(card, next.session.id));
       previous.current = null;
+      setVerifyStop(input.action === "stop");
       setState(next);
       return true;
     } catch (error) {
