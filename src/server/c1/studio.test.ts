@@ -565,6 +565,57 @@ async function authorizeTransition() {
   return {id,job,paid,dir};
 }
 
+it("原单已有任务号但尚未建立轮询，重启后原轮和手动续查轮都能继续且不重复消费",
+  /** 模拟三次中断，最后一次发生在已取回画面但未完成成片时。 */ async () => {
+    const {id,job,paid,dir} = await authorizeTransition();
+    const db = new DatabaseSync(join(root,"library.sqlite"));
+    try {
+      writeFileSync(join(dir,"provider.json"),JSON.stringify({taskId:"provider-ticket"}));
+      await reconcileReceipts(db,join(root,"c1"));
+      recoverInterrupted(db);
+      const active = claimJob(db)!;
+      expect(active.id).toBe(job.id);
+      const poll = db.prepare("SELECT * FROM c1_polls WHERE turn=?").get(active.id);
+      expect(poll?.charge).toBe(paid.assetId.slice(2));
+      recoverInterrupted(db);
+      expect(db.prepare("SELECT * FROM c1_polls WHERE turn=?").get(active.id)).toEqual(poll);
+      expect(consumeAuthorization(db,claimJob(db)!)).toBeUndefined();
+      await read(send({action:"stop",requestId:job.request},id));
+      recoverInterrupted(db);
+      expect(claimJob(db)).toBeNull();
+      await read(send({...prompt(),resumeAssetId:paid.assetId},id));
+      const resumed = claimJob(db)!;
+      recoverInterrupted(db);
+      expect(claimJob(db)?.id).toBe(resumed.id);
+      expect(db.prepare("SELECT charge FROM c1_polls").all()).toEqual([{charge:paid.assetId.slice(2)}]);
+      expect(db.prepare("SELECT state FROM c1_charges").all()).toEqual([{state:"used"}]);
+      db.prepare("UPDATE c1_generations SET asset=?").run(JSON.stringify({id:paid.assetId,kind:"transition"}));
+      recoverInterrupted(db);
+      expect(claimJob(db)).toBeNull();
+      expect(db.prepare("SELECT 1 FROM c1_polls").get()).toBeUndefined();
+    } finally { db.close(); }
+  });
+
+it("原供应商任务还在等待取回时，报价预留最后一个配乐位置", /** 确保恢复不会超出曲目上限。 */ async () => {
+  const session = (await read(send(prompt()))).session!.id;
+  const proposal = {kind:"music" as const,description:"器乐试听",currency:"CNY" as const,costFen:20,spec:{previewOnly:true}};
+  withLibrary(/** 先交付十一首并保留一份未下载的回执。 */ db => {
+    quoteJob(db,claimJob(db)!,proposal,20,"music");
+    const job = claimJob(db)!;
+    const order = consumeAuthorization(db,job)!;
+    db.prepare("INSERT INTO c1_generations(charge,providerTask) VALUES(?,?)").run(order.assetId.slice(2),"pending");
+    failJob(db,job,"稍后取回");
+    for (let i=0;i<11;i++) db.prepare("INSERT INTO c1_music VALUES(?,?,?,?,?)").run("music_"+randomUUID(),session,"试听",1500,2000);
+  });
+  await read(send(prompt(),session));
+  withLibrary(/** 已终止的供应商任务才释放位置。 */ db => {
+    const job = claimJob(db)!;
+    expect(/** 第十三首不能报价。 */ () => quoteJob(db,job,proposal,20)).toThrow("配乐数量已达上限");
+    db.exec("UPDATE c1_generations SET providerFailure='FAILED'");
+    quoteJob(db,job,proposal,20);
+  });
+});
+
 it("供应商编号只在服务端恢复，未知状态不重提也不向前端返回票据", /** 不模拟付费网络调用。 */ async () => {
   const {id,job,paid,dir} = await authorizeTransition();
   const db = new DatabaseSync(join(root,"library.sqlite"));

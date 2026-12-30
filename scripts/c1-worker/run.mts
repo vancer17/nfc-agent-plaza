@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { activeJob, authorizedShop, claimJob, failJob, finishJob, heartbeat, jobHistory,
   timedLines, previewMaterials, jobMaterials, originalBrief, shopContext, recoverInterrupted, reportJob, revisionContext, type Job } from "../../src/server/c1/jobs.ts";
 import { variantSettings } from "../../src/server/c1/variants.ts";
-import { quoteJob, consumeAuthorization } from "../../src/server/c1/charges.ts";
+import { quoteJob, consumeAuthorization, proposalSchema } from "../../src/server/c1/charges.ts";
 import { latestMix, computationLimit, computedItems, generationReceipt, generationMessage, generatedMedia, originTask, initializeStudio, turnInput } from "../../src/server/c1/storage.ts";
 import { authorizedModels, cloudOptions } from "./bailian.mts";
 import type { StudioCapabilities } from "../../src/domain/c1/studio.ts";
@@ -184,11 +184,16 @@ async function execute(job: Job): Promise<void> {
     await mkdir(outputDir);
     const { revision: current, ...shop } = shopContext(shops, job);
     revision = current;
-    const input = await prepare(job, outputDir);
-    if (!turnInput(job).onlySelected) input.shop = shop;
+    const resume = waiting ? "g-"+waiting.charge : turnInput(job).resumeAssetId;
+    const ticket = resume ? generationReceipt(db,job.session,resume) : undefined;
+    const originalOrder = ticket && proposalSchema.parse(JSON.parse(ticket.proposal));
+    // 纯配乐试听只取原单，不因无关旧稿文件缺失而阻塞，也不加载任何门店素材。
+    const musicOnly = originalOrder?.kind === "music" && originalOrder.spec.previewOnly === true;
+    const input: Creation = musicOnly ? {outputDir,prompt:"",assets:[],selectedAssetIds:[],history:[]} : await prepare(job, outputDir);
+    if (!musicOnly && !turnInput(job).onlySelected) input.shop = shop;
     check();
     signal.throwIfAborted();
-    const order = waiting ? "g-"+waiting.charge : turnInput(job).resumeAssetId ?? consumeAuthorization(db, job);
+    const order = resume ?? consumeAuthorization(db, job);
     const speech = turnInput(job).speech;
     if (speech?.action === "transcribe" && speech.cloud) {
       const duration = input.preview?.durationMs;
@@ -255,8 +260,9 @@ async function execute(job: Job): Promise<void> {
     }
     console.info("[C1] 任务结束", job.id, info ? "成片" : "无新版本");
   } catch (error) {
-    if (!activeJob(db, job.id)) return;
-    if (error instanceof WaitingOnProvider && charge) {
+    // 正常重启保留运行状态，启动时在核对落盘回执后决定是否续查。用户主动停止仍保持停止。
+    if (shutdown.signal.aborted || !activeJob(db, job.id)) return;
+    if (error instanceof WaitingOnProvider && charge && !signal.aborted) {
       const now = Date.now();
       db.prepare(`INSERT INTO c1_polls(turn,charge,due,deadline) VALUES(?,?,?,?)
         ON CONFLICT(turn) DO UPDATE SET due=excluded.due`).run(job.id,charge.slice(2),now+10000,now+1800000);
@@ -271,6 +277,8 @@ async function execute(job: Job): Promise<void> {
       : "本次未能完成请求，已有作品未改变。请稍后重试。"));
   } finally {
     clearInterval(monitor);
+    db.prepare(`DELETE FROM c1_polls WHERE turn=? AND NOT EXISTS
+      (SELECT 1 FROM c1_turns WHERE id=? AND status IN ('running','queued'))`).run(job.id,job.id);
     if (!retained) await rm(outputDir, { recursive: true, force: true });
   }
 }

@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { generatedKind, type StudioQuote } from "../../domain/c1/studio.ts";
+import { generatedKind, studioAssetLimit, type StudioQuote } from "../../domain/c1/studio.ts";
 import type { Job } from "./jobs.ts";
 import { turnInput } from "./storage.ts";
 
@@ -31,8 +31,6 @@ export function pendingQuote(db: DatabaseSync, session: string): { request: stri
 /** 同一内容账号下全部作品共同消耗配置的自动额度。未配置时为零，显式授权也计入累计。 */
 export function quoteJob(db: DatabaseSync, job: Job, proposal: z.infer<typeof proposalSchema>, budgetFen: number, purpose?: StudioQuote["kind"]): void {
   const input = turnInput(job);
-  if (proposal.kind === "music" && Number(db.prepare("SELECT count(*) AS n FROM c1_music WHERE session=?")
-      .get(job.session)?.n) >= 12) throw new Error("配乐数量已达上限");
   if (input.musicPreview && proposal.kind !== "music") throw new Error("生成用途不匹配");
   if (input.readOnly && !(input.speech?.action === "transcribe" && input.speech.cloud && proposal.kind === "transcript")) throw new Error("只读请求不允许报价");
   if (input.batch) throw new Error("批量制作只能使用已有素材");
@@ -40,6 +38,15 @@ export function quoteJob(db: DatabaseSync, job: Job, proposal: z.infer<typeof pr
   const now = Date.now();
   db.exec("BEGIN IMMEDIATE");
   try {
+    // 已付但尚待取回的曲目也占一个位置，避免用户重试新生成后原单无法归档。
+    if (proposal.kind === "music") {
+      const total = db.prepare(`SELECT (SELECT count(*) FROM c1_music WHERE session=?) +
+        (SELECT count(*) FROM c1_charges q JOIN c1_turns t ON t.id=q.turn
+         JOIN c1_generations g ON g.charge=q.id WHERE t.session=? AND q.proposal->>'$.kind'='music'
+         AND q.state='used' AND g.providerTask IS NOT NULL AND g.asset IS NULL AND g.providerFailure IS NULL) AS n`)
+        .get(job.session,job.session);
+      if (Number(total?.n) >= studioAssetLimit) throw new Error("配乐数量已达上限");
+    }
     const since = now - 86_400_000;
     db.prepare("DELETE FROM c1_past_cost WHERE authorized<?").run(since);
     const charged = db.prepare(`SELECT coalesce(sum(cost),0) AS total FROM (
