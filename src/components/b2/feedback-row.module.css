@@ -1,51 +1,38 @@
-/* 仅在批量模式中为复选框留列，正文保持完整，供商家直接审核。 */
-.row {
-  min-width: 0;
-  padding: 1rem 1.25rem;
-  scroll-margin-top: 8rem;
+/* 列表只放原评摘要和当前状态。进入批量模式才追加可逐条核对的完整稿。 */
+.row { display: flex; align-items: stretch; min-width: 0; border-bottom: 1px solid #ebeff5; }
+.row:hover { background: #f9faff; }
+.row[data-active=true], .row[data-selected=true] { background: #f0f5ff; }
+.row[data-active=true] { box-shadow: inset 3px 0 var(--accent); }
+.row > label { flex-shrink: 0; }
+.row > label + .review { padding-left: 5px; }
+.review { display: block; flex: 1; min-width: 0; padding: 16px 18px; text-align: left; overflow-wrap: anywhere; }
+.review:focus-visible { outline-offset: -3px; }
+.meta, .state, .tail, .rating, .flag { display: flex; align-items: center; gap: 5px; }
+.meta, .tail { color: var(--muted); font-size: 12px; line-height: 1.5; }
+.meta { flex-wrap: wrap; gap: 4px 8px; }
+.meta strong { color: #41516a; font-weight: 600; font-size: 13px; }
+.state { margin-left: auto; font-size: 11.5px; color: #536580; border-radius: 6px; background: #f0f3f8; padding: 2px 7px; }
+.state[data-status=ready], .state[data-status=running], .state[data-status=queued] { background: #e8efff; color: #2253da; }
+.state[data-status=failed] { background: #fff0ed; color: #b2362b; }
+.state[data-status=adopted], .state[data-status=replied] { background: #e5f8ef; color: #107753; }
+.original {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+  margin: 7px 0 10px; color: #252e3e; font-size: 14.5px; line-height: 1.6;
 }
-.row + .row { border-top: 1px solid var(--line); }
-.row[data-batch=true] {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: start;
-  padding-left: .55rem;
-}
-.row[data-selected=true] { background: #f0f5ff; }
-.row > label { margin-top: -.45rem; }
-.row :is(input,button) { scroll-margin-top: 12rem; }
-.body { min-width: 0; overflow-wrap: anywhere; }
-.state, .state > span, .actions { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem; }
-.state { margin-left: auto; }
-.original { padding-top: .3rem; font-size: .95rem; line-height: 1.7; color: var(--ink); font-weight: 550; }
+.tail { gap: 12px; min-height: 18px; }
+.tail > svg { margin-left: auto; color: #8896ac; }
+.rating { gap: 2px; flex-shrink: 0; }
+.rating svg { fill: #dae0e9; stroke: #dae0e9; }
+.rating svg[data-lit=true] { fill: #f4ad38; stroke: #f4ad38; }
+.flag { color: #995917; }
+.resolved { color: #107753; }
 .reply {
-  margin-top: .5rem;
-  padding: .62rem .8rem;
-  background: #f4f7fd;
-  border-radius: .55rem;
-  color: #405372;
-  font-size: .9rem;
-  line-height: 1.75;
+  display: block; margin-top: .5rem; border-radius: .55rem; padding: .65rem .75rem; background: #f4f7fd;
+  white-space: pre-wrap; color: #405372; font-size: .875rem; line-height: 1.65;
 }
-.row[data-selected=true] .reply { background: var(--surface); }
-.reply span { color: var(--accent-deep); font-size: .8rem; font-weight: 600; margin-right: .55rem; }
-.reply p { display: inline; }
-.original, .reply p { white-space: pre-wrap; }
-.actions { justify-content: flex-end; gap: .5rem; margin-top: .65rem; }
-.actions button:last-child { min-width: 4.5rem; }
-.notice { color: #435778; font-size: .8rem; margin-right: auto; order: -1; }
-@media (max-width: 600px) {
-  .row { padding: .85rem; }
-  .row[data-batch=true] { padding-left: .12rem; }
-  .reply { padding: .55rem .7rem; }
-  .actions { gap: .4rem; }
-  .actions button { padding-inline: .6rem; }
-  .notice { flex-basis: 100%; }
-}
-@media (max-width: 380px) {
-  .actions button { padding-inline: .4rem; font-size: .81rem; }
-  .actions button:last-child { min-width: 3.8rem; }
-}
-@media (pointer: coarse) {
-  .row > label { margin-top: -.62rem; }
+.row[data-selected=true] .reply, .row[data-active=true] .reply { background: var(--surface); }
+@media (max-width: 825px) {
+  .row[data-active=true] { box-shadow: none; }
+  .review { padding: 15px 16px; }
+  .original { font-size: 15px; margin-bottom: 8px; }
 }

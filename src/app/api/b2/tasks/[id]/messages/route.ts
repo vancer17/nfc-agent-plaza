@@ -3,7 +3,7 @@ import { legacyB2Message } from "@/domain/b2/schema";
 import { b2Endpoint, b2Json, readB2Json } from "@/server/b2/http";
 import { B2GenerationError } from "@/server/b2/generate";
 import { beginB2Run, failB2Run } from "@/server/b2/repository";
-import { runB2Reply } from "@/server/b2/run";
+import { B2RunWarning, runB2Reply } from "@/server/b2/run";
 import { RequestError } from "@/server/request";
 import { sameShopOrigin, shopIdentity } from "@/server/shops/http";
 export const runtime = "nodejs";
@@ -29,7 +29,8 @@ export function POST(request: Request, context: Context): Promise<Response> {
       const known = error instanceof B2GenerationError || error instanceof RequestError;
       const message = known ? error.message : "这次生成未能完成，已保留草稿和补充内容，请重试。";
       const cancelled = request.signal.aborted || (error instanceof B2GenerationError && error.code === "cancelled");
-      const current = failB2Run(owner, id, task.run.id, cancelled ? null : message);
+      const current = failB2Run(owner, id, task.run.id, cancelled ? null : message,
+        error instanceof B2RunWarning ? error.verifyStore : undefined);
       return b2Json({ error: message, task: current }, known ? error.status : 502);
     }
   });

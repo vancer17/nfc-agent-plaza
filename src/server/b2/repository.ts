@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import {
-  B2_PAGE_SIZE, b2CanBatch, b2CreateTaskSchema, b2RequestMessage, b2RequestSchema, b2ReviewedDraftSchema, b2ReviewSchema,
+  B2_PAGE_SIZE, b2CanBatch, b2ComplaintSignal, b2CreateTaskSchema, b2RequestMessage, b2RequestSchema, b2ReviewedDraftSchema, b2ReviewSchema,
   b2SavePreferencesSchema, b2SendMessageSchema, b2Status, b2TaskPatchSchema, EMPTY_B2_FACTS, EMPTY_B2_PREFERENCES,
   type B2Filters, type B2ImportRow, type B2Message, type B2Preferences, type B2Request,
   type B2SendMessage, type B2StoreField, type B2Task, type B2Workspace,
@@ -70,8 +70,15 @@ export function withB2Db<T>(run: (db: DatabaseSync) => T): T {
   });
 }
 
+/** 起草错误可因重试、手改或跳过而清空，疑似投诉仍须在跟进中可见。 */
+function rememberFailedComplaint(task: B2Task): void {
+  if (task.runError && task.review?.text && b2ComplaintSignal(task.review.text)) task.failedComplaint = true;
+}
+
 /** 在持有写锁的事务中替换当前门店真实任务，拒绝错店或越权写入。 */
 export function saveTask(db: DatabaseSync, owner: string, task: B2Task, generated = false): void {
+  if (generated) delete task.failedComplaint;
+  else rememberFailedComplaint(task);
   const result = db.prepare(`UPDATE b2_reply_tasks SET payload=?,updated=?
     WHERE id=? AND owner=? AND shop=? AND source_key=?`)
     .run(JSON.stringify(task), task.updatedAt, task.id, owner, task.shopId, "feedback:" + task.review.id);
@@ -82,6 +89,8 @@ export function saveTask(db: DatabaseSync, owner: string, task: B2Task, generate
 /** 补齐历史任务的快照。缺失、损坏或指向其他任务的请求不具备重试资格。 */
 export function storedTask(payload: string): B2Task {
   const task = JSON.parse(payload) as B2Task;
+  // 旧任务只有 runError，须在接管或取消清空错误之前补齐。
+  rememberFailedComplaint(task);
   if (task.reviewedDraft != null && !b2ReviewedDraftSchema.safeParse(task.reviewedDraft).success) task.reviewedDraft = null;
   const request = task.request && b2RequestSchema.safeParse(task.request);
   if (!request?.success || ("messageId" in request.data && !b2RequestMessage(task)) ||
@@ -129,9 +138,9 @@ function revokeApproval(task: B2Task): void {
 }
 
 /** 只有审校成功写回才能签发正文版本。修改依据时撤销版本，保留核实要求。 */
-function updateReviewState(task: B2Task, delivery?: B2Delivery, fields: B2StoreField[] = []): void {
+function updateReviewState(task: B2Task, delivery?: B2Delivery, fields: B2StoreField[] = [], warning = false): void {
   task.reviewedDraft = delivery ? { draftVersion: task.draftVersion, revision: task.revision, fields } : null;
-  const needsHuman = delivery?.needsHuman ?? Boolean(task.analysis?.needsHuman || task.questions?.length);
+  const needsHuman = delivery?.needsHuman || task.analysis?.needsHuman || task.questions?.length || warning;
   task.analysis = needsHuman ? {
     summary: "", topics: [], usedSources: [], missingFacts: [], suggestedActions: [], needsHuman: true,
   } : null;
@@ -154,7 +163,8 @@ function appendAssistantMessage(task: B2Task, kind: B2Message["kind"], content: 
 }
 
 /** 终止一次执行，仅为仍可重试的手动失败保留请求。调用方在原事务中递增版本并落库。 */
-export function recordB2Failure(task: B2Task, message: string): void {
+export function recordB2Failure(task: B2Task, message: string, warning = false): void {
+  if (warning) updateReviewState(task, undefined, [], true);
   const request = task.automation ? null : task.request;
   stopRun(task);
   task.runError = message;
@@ -212,8 +222,10 @@ function preferencesFromDb(db: DatabaseSync, owner: string, shopId: string): B2P
 }
 
 /** 每次导入整批提交，任意分店或编号冲突都不会留下半批记录。 */
-export function importB2Reviews(owner: string, shopId: string, rows: B2ImportRow[]): B2ImportResult {
-  return withB2Db(db => transaction(db, () => saveImportedReviews(db, owner, shopId, rows)));
+export function importB2Reviews(owner: string, shopId: string, rows: B2ImportRow[], expectedVersion?: number): B2ImportResult {
+  return withB2Db(/** 领取当前门店连接。 */ (db: DatabaseSync): B2ImportResult =>
+    transaction(db, /** 复核预览与分店归属后再写入整批。 */ (): B2ImportResult =>
+      saveImportedReviews(db, owner, shopId, rows, expectedVersion)));
 }
 
 /** 同一门店的偏好按版本保存，防止另一窗口静默覆盖。 */
@@ -288,22 +300,27 @@ function pendingOrder(db: DatabaseSync, now: number, risk: string): string {
     ELSE 4 END, `;
 }
 
-/** 在同一个数据库快照内确定偏好和范围。投诉单独开通时以已存在的任务为准，不重跑投诉匹配或补建任务。 */
-function workspaceScope(scope: B2Filters["scope"], scores: number[] | null) {
-  const bindings: Record<string, string> = {};
-  if (!scope || scores === null) return { pending: scope === "outside" ? "0" : `NOT ${B2_HISTORY}`, outside: "0", bindings };
-  // 无评分用 0 参与范围取反，保证范围外的无评分草稿不会被 SQL 的 NULL 语义遗漏。
-  const included = scores.length ? "COALESCE(json_extract(f.payload,'$.score'),0) IN (SELECT value FROM json_each(:scores))"
-    : "t.id IS NOT NULL";
-  if (scores.length) bindings.scores = JSON.stringify(scores);
-  const outside = `NOT (${included}) AND ${B2_READY}`;
-  const pending = scope === "outside" ? outside : `NOT ${B2_HISTORY} AND (${included})`;
-  return { pending, outside, bindings };
+/** 跟随偏好仅筛选显示范围，不补建任务。复用入队判断以包含高星投诉。 */
+function workspaceScope(
+  db: DatabaseSync, scope: B2Filters["scope"], preferences: B2Preferences,
+): { pending: string; outside: string } {
+  if (!scope || preferences.autoDraft === false) {
+    return { pending: scope === "outside" ? "0" : `NOT ${B2_HISTORY}`, outside: "0" };
+  }
+  db.function("b2_auto", { deterministic: true },
+    /** 只投影本条原评的评分和正文，平台无评分仍独立于起草星级。 */
+    (score, text): number => Number(autoDraftApplies(preferences, {
+      score: score === null ? null : Number(score), text: String(text),
+    })),
+  );
+  const included = "b2_auto(json_extract(f.payload,'$.score'), json_extract(f.payload,'$.text'))";
+  const outside = `NOT ${included} AND ${B2_READY}`;
+  return { pending: scope === "outside" ? outside : `NOT ${B2_HISTORY} AND ${included}`, outside };
 }
 
 /** 先按当前门店、范围、任务状态筛选排序再分页。历史记录始终独立于自动起草偏好。 */
 export function getB2Workspace(
-  owner: string, shopId?: string | null, page = 1, tab: "pending" | "history" = "pending", filters: B2Filters = {},
+  owner: string, shopId?: string | null, page = 1, tab: "pending" | "history" | "follow" = "pending", filters: B2Filters = {},
 ): B2Workspace {
   const shops = listOwnedShops(owner).map(/** 仅返回切换门店需要的字段。 */ ({ merchant }: ShopConfig) =>
     ({ id: merchant.id, name: merchant.name, categoryLabel: merchant.categoryLabel }));
@@ -311,7 +328,7 @@ export function getB2Workspace(
   if (shopId && !currentShop) throw new ShopError(404, "找不到可管理的门店。");
   const workspace: B2Workspace = {
     shops, currentShop: currentShop ?? null, feedbacks: [], tasks: [], preferences: { ...EMPTY_B2_PREFERENCES, examples: [] },
-    page: 1, total: 0, pendingCount: 0, historyCount: 0,
+    page: 1, total: 0, pendingCount: 0, historyCount: 0, followCount: 0,
   };
   if (!currentShop) return workspace;
   const { id } = currentShop;
@@ -322,34 +339,48 @@ export function getB2Workspace(
         workspace.preferences.autoScores ?? EMPTY_B2_PREFERENCES.autoScores!;
       workspace.activeBatches = activeBatchProgress(db, owner, id);
       const { clause, values, risk } = workspaceFilter(db, filters);
-      const source = b2FeedbackFrom(db) + " AND f.shop=?" + clause;
-      const { pending, outside, bindings } = workspaceScope(tab === "pending" ? filters.scope : undefined, workspace.effectiveScores);
-      const counts = db.prepare(`SELECT COUNT(*) FILTER (WHERE ${pending}) AS pending,
-        COUNT(*) FILTER (WHERE ${outside}) AS outside, COUNT(*) FILTER (WHERE ${B2_HISTORY}) AS history ${source}`)
-        .get(bindings, owner, id, ...values);
+      const now = Date.now();
+      const base = b2FeedbackFrom(db) + " AND f.shop=?";
+      const source = base + clause;
+      const { pending, outside } = workspaceScope(db, tab === "pending" ? filters.scope : undefined, workspace.preferences);
+      db.function("b2_status", { deterministic: true },
+        /** 超时的手动任务计入失败，实际恢复仍在读取本页任务时进行。 */
+        (payload): string => {
+          const task = payload ? storedTask(String(payload)) : undefined;
+          return task && isExpiredManualRun(task, now) ? "failed" : b2Status(task);
+        },
+      );
+      // 跟进按原评去重，跨待处理与历史。主动备注或已命中核实的原评在采用后仍然可见。
+      const handling = "COALESCE(json_extract(t.payload,'$.handlingStatus'),'pending')";
+      const follow = `(${handling}<>'resolved' AND (${handling}='in_progress' OR ${risk}
+        OR json_extract(t.payload,'$.failedComplaint')=1
+        OR (t.id IS NOT NULL AND b2_complaint(json_extract(f.payload,'$.text'))
+          AND (COALESCE(json_extract(t.payload,'$.runError'),'')<>'' OR b2_status(t.payload)='failed'))))`;
+      const counts = db.prepare(`SELECT COUNT(*) FILTER (WHERE NOT ${B2_HISTORY}) AS pending,
+        COUNT(*) FILTER (WHERE ${follow}) AS follow, COUNT(*) FILTER (WHERE ${B2_HISTORY}) AS history ${base}`)
+        .get(owner, id);
       workspace.historyCount = Number(counts?.history ?? 0);
       workspace.pendingCount = Number(counts?.pending ?? 0);
-      workspace.outsideReadyCount = filters.status && filters.status !== "ready" ? 0 : Number(counts?.outside ?? 0);
-      const now = Date.now();
-      let filter = tab === "history" ? B2_HISTORY : pending;
-      if (filters.status) {
-        /** 分页前复用界面状态，超时的手动任务可直接在「起草失败」中找到。 */
-        db.function("b2_status", { deterministic: true }, payload => {
-          const task = payload ? storedTask(String(payload)) : undefined;
-          const status = b2Status(task);
-          return task && status === "running" && isExpiredManualRun(task, now) ? "failed" : status;
-        });
+      workspace.followCount = Number(counts?.follow ?? 0);
+      workspace.outsideReadyCount = outside === "0" || (filters.status && filters.status !== "ready") ? 0 :
+        Number(db.prepare(`SELECT COUNT(*) AS n ${source} AND ${outside}`).get(owner, id, ...values)?.n);
+      let filter = tab === "history" ? B2_HISTORY : tab === "follow" ? follow : pending;
+      if (filters.status === "busy") filter += " AND b2_status(t.payload) IN ('queued','running')";
+      else if (filters.status) {
         filter += " AND b2_status(t.payload)=?";
         values.push(filters.status);
-        workspace.total = Number(db.prepare(`SELECT COUNT(*) AS n ${source} AND ${filter}`).get(bindings, owner, id, ...values)?.n);
-      } else workspace.total = tab === "history" ? workspace.historyCount : workspace.pendingCount;
+      }
+      workspace.total = clause || filters.status || filters.scope ?
+        Number(db.prepare(`SELECT COUNT(*) AS n ${source} AND ${filter}`).get(owner, id, ...values)?.n) :
+        tab === "history" ? workspace.historyCount : tab === "follow" ? workspace.followCount : workspace.pendingCount;
       workspace.page = Math.max(1, Math.min(page, Math.ceil(workspace.total / B2_PAGE_SIZE)));
       const order = tab === "pending" ? pendingOrder(db, now, risk) : "";
-      const rows = db.prepare(`SELECT f.visit,f.payload,f.kind,t.payload AS task ${source} AND ${filter}
-        ORDER BY ${order}f.received DESC, f.ordinal DESC, f.visit DESC LIMIT ? OFFSET ?`)
-        .all(bindings, owner, id, ...values, B2_PAGE_SIZE, (workspace.page - 1) * B2_PAGE_SIZE);
+      const rows = db.prepare(`SELECT f.visit,f.payload,f.kind,f.importedAt,t.payload AS task ${source} AND ${filter}
+        ORDER BY ${order}CASE WHEN length(f.received)=10 THEN julianday(f.received, '-8 hours') ELSE julianday(f.received) END DESC,
+          f.ordinal DESC, f.visit DESC LIMIT ? OFFSET ?`)
+        .all(owner, id, ...values, B2_PAGE_SIZE, (workspace.page - 1) * B2_PAGE_SIZE);
       for (const row of rows) {
-        workspace.feedbacks.push(asReview(id, String(row.visit), String(row.payload), String(row.kind)));
+        workspace.feedbacks.push(asReview(id, String(row.visit), String(row.payload), String(row.kind), row.importedAt));
         if (row.task) workspace.tasks.push(recoverExpired(db, owner, storedTask(String(row.task))));
       }
       return workspace;
@@ -358,7 +389,7 @@ export function getB2Workspace(
 
 /** 已有写事务中按访问号创建或复用本店反馈任务，避免人工与自动起草各建一份。 */
 export function findOrCreateB2Task(db: DatabaseSync, owner: string, shopId: string, feedbackId: string, expectNew = false): B2Task {
-  const row = db.prepare(`SELECT f.payload,f.kind,t.payload AS task ${b2FeedbackFrom(db)}
+  const row = db.prepare(`SELECT f.payload,f.kind,f.importedAt,t.payload AS task ${b2FeedbackFrom(db)}
     AND f.shop=? AND f.visit=?`).get(owner, shopId, feedbackId);
   if (!row) {
     const conflict = db.prepare("SELECT 1 FROM b2_reply_tasks WHERE owner=? AND shop=? AND source_key=?")
@@ -368,7 +399,7 @@ export function findOrCreateB2Task(db: DatabaseSync, owner: string, shopId: stri
   }
   if (row.task && expectNew) throw new ShopError(409, "评价已开始处理，请刷新后重新选择。");
   if (row.task) return recoverExpired(db, owner, storedTask(String(row.task)));
-  const review = asReview(shopId, feedbackId, String(row.payload), String(row.kind));
+  const review = asReview(shopId, feedbackId, String(row.payload), String(row.kind), row.importedAt);
   const now = new Date().toISOString();
   const task: B2Task = {
     id: randomUUID(), shopId, mode: "feedback", title: review.text.replace(/\s+/gu, " ").slice(0, 36),
@@ -440,6 +471,13 @@ export function patchB2Task(owner: string, id: string, input: unknown): B2Task {
   return withB2Db(/** 取当前任务并核对原始版本。 */ (db: DatabaseSync): B2Task =>
     transaction(db, /** 实际回复、复制和处理进展各自独立。 */ (): B2Task => {
       const task = recoverExpired(db, owner, taskRow(db, owner, id));
+      if (patch.action === "mark_replied" && task.manuallyRepliedAt) {
+        // 回执丢失时允许同稿同内容回读。已登记的实发正文不可因重试或后来手改而改变。
+        if (patch.draftVersion === task.draftVersion && task.repliedDraft && task.repliedDraft === (patch.repliedDraft ?? task.draft)) {
+          return task;
+        }
+        throw new ShopError(409, "此评价已有实际回复，请刷新后核对。");
+      }
       // 复制只登记浏览器已完成的事件，按正文版本核对，不与生成启动争抢编辑版本。
       if (patch.action !== "copied" && patch.revision !== task.revision) throw new ShopError(409, "任务已有更新，请重新载入后再操作。");
       if (task.run && !["save_draft", "save_facts", "cancel_run", "copied"].includes(patch.action)) {
@@ -453,7 +491,7 @@ export function patchB2Task(owner: string, id: string, input: unknown): B2Task {
           task.reviewedDraft = null;
           task.replyNote = "";
           task.draftVersion++;
-          task.decision = null;
+          if (!task.manuallyRepliedAt) task.decision = null;
           revokeApproval(task);
           break;
         case "save_facts": {
@@ -461,27 +499,31 @@ export function patchB2Task(owner: string, id: string, input: unknown): B2Task {
           if (verifiedFacts !== task.facts.verifiedFacts || completedActions !== task.facts.completedActions) {
             stopRun(task);
             updateReviewState(task);
-            task.decision = null;
+            if (!task.manuallyRepliedAt) task.decision = null;
             revokeApproval(task);
           } else if (authorizedActions === task.facts.authorizedActions) return task;
           task.facts = { verifiedFacts, completedActions, authorizedActions };
           break;
         }
         case "copied":
-        case "mark_replied":
           if (!task.draft || patch.draftVersion !== task.draftVersion) {
             throw new ShopError(409, "回复版本已更新，请使用当前草稿再操作。");
           }
-          if (patch.action === "copied") {
-            task.copiedAt = new Date().toISOString();
-            task.copiedDraftVersion = task.draftVersion;
-          } else {
-            stopRun(task);
-            task.manuallyRepliedAt = new Date().toISOString();
-            task.repliedDraftVersion = task.draftVersion;
-            task.repliedDraft = task.draft;
-          }
+          task.copiedAt = new Date().toISOString();
+          task.copiedDraftVersion = task.draftVersion;
           break;
+        case "mark_replied": {
+          const actual = patch.repliedDraft ?? task.draft;
+          if (task.decision?.kind === "skip") throw new ShopError(409, "请先撤销无需回复，再登记实际回复。");
+          if (!actual || patch.draftVersion !== task.draftVersion) {
+            throw new ShopError(409, "回复版本已更新，请核对实际发出的内容。");
+          }
+          stopRun(task);
+          task.manuallyRepliedAt = new Date().toISOString();
+          task.repliedDraftVersion = actual === task.draft && task.draftVersion > 0 ? task.draftVersion : null;
+          task.repliedDraft = actual;
+          break;
+        }
         case "set_handling":
           if (patch.handlingStatus === "resolved" && !patch.handlingNote.trim()) {
             throw new ShopError(422, "请补充实际处理结果，再登记为已解决。");
@@ -551,7 +593,7 @@ export function beginB2Run(owner: string, id: string, input: unknown): B2Task {
 }
 
 /** 生成器只接收写作输入。门店依据在最终提交事务中单独复核。 */
-type GenerationContext = B2GenerationInput & {
+export type GenerationContext = B2GenerationInput & {
   /** 返回已复核的配置组，未查配置时返回空数组，失效时返回 null。 */
   verifyStore(db: DatabaseSync): B2StoreField[] | null;
 };
@@ -574,7 +616,7 @@ export function finishB2Run(
       updateReviewState(task, result, fields);
       appendAssistantMessage(task, "message", result.message);
       stopRun(task);
-      task.decision = null;
+      if (!task.manuallyRepliedAt) task.decision = null;
       revokeApproval(task);
       touch(task);
       saveTask(db, owner, task, true);
@@ -583,14 +625,16 @@ export function finishB2Run(
 }
 
 /** 手动执行失败时登记可读错误，取消时传入空值并撤销重试资格。已有稿件、决定和输入均保留。 */
-export function failB2Run(owner: string, id: string, runId: string, message: string | null): B2Task {
+export function failB2Run(
+  owner: string, id: string, runId: string, message: string | null, verifyWarning?: GenerationContext["verifyStore"],
+): B2Task {
   return withB2Db(/** 只处理当前请求持有的运行。 */ (db: DatabaseSync): B2Task =>
     transaction(db, /** 迟到失败不得中断后来的生成。 */ (): B2Task => {
       const task = taskRow(db, owner, id);
       if (task.automation || task.run?.id !== runId || !matchesB2Batch(db, task)) return task;
       if (isExpiredManualRun(task)) return recoverExpired(db, owner, task);
       if (message === null) stopRun(task);
-      else recordB2Failure(task, message);
+      else recordB2Failure(task, message, Boolean(verifyWarning && activeB2Run(db, owner, id, runId) && verifyWarning(db)));
       touch(task);
       saveTask(db, owner, task);
       return task;
@@ -603,10 +647,16 @@ export function getB2GenerationContext(owner: string, task: B2Task): GenerationC
   if (!task.run) throw new ShopError(409, "请先启动本次回复生成。");
   const runId = task.run.id;
   const used: { query: StoreQuery; result: StoreContext }[] = [];
+  // 旧确认稿能够撤销，实际回复为独立快照。仅跟踪确实返回给模型的旧确认版本。
+  const approvals = new Map<string, number>();
   let checkedVersion: number | undefined;
 
   /** 配置版本变化时仅重查使用过的字段和筛选结果。未使用的点位、照片等变更不撤权。 */
   function verifyStore(db: DatabaseSync): B2StoreField[] | null {
+    for (const [sampleId, version] of approvals) {
+      const sample = findB2Task(db, owner, sampleId);
+      if (!sample || sample.shopId !== shopId || sample.approvedVersion !== version || sample.draftVersion !== version) return null;
+    }
     if (checkedVersion === undefined) return [];
     const version = storeVersion(db, owner, shopId);
     if (version !== checkedVersion) {
@@ -663,7 +713,10 @@ export function getB2GenerationContext(owner: string, task: B2Task): GenerationC
     /** 口吻样例使用本次原评的来源和平台，不能由工具参数指定。 */
     readExamples(query: ExamplesQuery): ReplyExample[] {
       return read(/** 从已授权门店取有限样例。 */ (db: DatabaseSync, current: B2Task): ReplyExample[] =>
-        replyExamples(db, owner, current, query));
+        replyExamples(db, owner, current, query,
+          /** 仅在服务端保留样例的身份与版本。 */
+          (sampleId: string, version: number): void => { approvals.set(sampleId, version); },
+        ));
     },
   };
   if (materials.review.sourceKind === "internal_feedback" && materials.merchantConversation.currentInput) {

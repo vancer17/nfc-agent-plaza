@@ -2,7 +2,7 @@
 import "server-only";
 import { B2GenerationError } from "./generate";
 import { claimB2Draft, releaseB2Draft } from "./queue";
-import { B2_POLL_MS, b2FailureFrames, runB2Reply } from "./run";
+import { B2_POLL_MS, B2RunWarning, b2FailureFrames, runB2Reply } from "./run";
 
 /** 每次推进一条待起草记录。所有模型访问均在 SQLite 事务外，取消后的结果由租约拒绝。 */
 export async function advanceB2Draft(): Promise<boolean> {
@@ -14,7 +14,8 @@ export async function advanceB2Draft(): Promise<boolean> {
   } catch (error) {
     const modelError = error instanceof B2GenerationError;
     const transient = modelError && (error.code === "model_timeout" || error.code === "model_transient");
-    releaseB2Draft(claim, modelError ? error.message : "起草未完成，请手动重试。", transient);
+    releaseB2Draft(claim, modelError ? error.message : "起草未完成，请手动重试。", transient,
+      error instanceof B2RunWarning ? error.verifyStore : undefined);
   }
   return true;
 }

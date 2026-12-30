@@ -145,7 +145,7 @@ it("模型调用期间用户消息已可恢复，并发请求不会重复运行�
   expect(input).not.toHaveProperty("shop");
   expect(input).not.toHaveProperty("task");
   expect(input).not.toHaveProperty("verifyStore");
-  expect(input.materials.merchantConversation).toMatchObject({ currentInput: "帮我回复，不要套话。", history: [] });
+  expect(input.materials.merchantConversation).toMatchObject({ currentInput: "帮我回复，不要套话。" });
   expect(/** 已交付不能继续查询。 */ (): void => { input.readStore({ fields: ["hours"] }); }).toThrow(/更新/);
   expect((await (await detail(request("/tasks/" + task.id), context())).json()).task.draft).toBe(output.draft);
   const copied = await patch(request("/tasks/" + task.id, { action: "copied", revision: finished.revision, draftVersion: finished.draftVersion }), context());

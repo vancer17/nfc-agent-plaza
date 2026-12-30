@@ -191,7 +191,7 @@ it("写回前复验交付契约，缺失核实判定、拒稿、空正文和旧�
     }
   });
 
-it("正文相同的审校稿仍更新核实标记与任务版本，显式通过后解除旧补问，保留本地风险判断",
+it("正文相同的审校稿仍更新核实标记与任务版本，新稿不能静默解除核实要求，保留本地风险判断",
   /** 使用同一正文连续交付，检查旧分析、说明、批量资格和版本互不混淆。 */
   (): void => {
     const legacy = legacyAnalysis(generated(feedbackTask().task), ["等候原因是什么？"]);
@@ -213,14 +213,14 @@ it("正文相同的审校稿仍更新核实标记与任务版本，显式通过�
     if (!second.run) throw new Error("缺少重新审校的运行。");
     const ready = finishB2Run("owner", second.id, second.run.id, result(second.draft));
     expect(ready).toMatchObject({
-      draftVersion: legacy.draftVersion, revision: second.revision + 1, questions: [], analysis: null, replyNote: "", messages: flagged.messages,
+      draftVersion: legacy.draftVersion, revision: second.revision + 1, questions: [], analysis: { needsHuman: true }, replyNote: "", messages: flagged.messages,
       reviewedDraft: { revision: second.revision + 1, draftVersion: legacy.draftVersion, fields: [] },
     });
-    expect(b2CanBatch(ready)).toBe(true);
+    expect(b2CanBatch(ready)).toBe(false);
     const next = startDraft(ready);
     if (!next.run) throw new Error("缺少新一轮运行。");
     const commitment = finishB2Run("owner", next.id, next.run.id, result("我们保证不会再让您久等。"));
-    expect(commitment.analysis).toBeNull();
+    expect(commitment.analysis?.needsHuman).toBe(true);
     expect(b2CanBatch(commitment)).toBe(false);
   });
 
@@ -258,7 +258,7 @@ it("修改正文或关键事实都会取消旧确认，旧窗口版本不能覆�
   expect(task.analysis).toBeNull();
 });
 
-it("编辑、事实和处理记录变更分别撤销审校依据，同文重审才恢复批量资格",
+it("编辑、事实和处理记录变更分别撤销审校依据，处理中不恢复批量资格",
   /** 将改稿手动改回旧正文也不能继承审校。事实和处理记录不改正文版本，仍须重新审校。 */
   (): void => {
     const first = generated(feedbackTask().task);
@@ -280,14 +280,14 @@ it("编辑、事实和处理记录变更分别撤销审校依据，同文重审�
       expect(ready.reviewedDraft).toEqual({ revision: ready.revision, draftVersion: ready.draftVersion, fields: [] });
       const changed = patchB2Task("owner", id, { ...change, revision: ready.revision });
       expect(changed).toMatchObject({ draft, draftVersion: restored.draftVersion, reviewedDraft: null });
-      expect(b2BatchState(changed.review, changed)).toBe("single");
+      expect(b2BatchState(changed.review, changed)).toBe(change.action === "set_handling" ? "blocked" : "single");
       expect(/** 即使商家使用最新任务版本也不可用旧稿批量决定。 */ (): B2Task[] =>
         reviewB2Tasks("owner", decision([changed], "adopt", "batch")),
       ).toThrow(expect.objectContaining({ status: 409 }));
       ready = generated(changed);
       expect(ready.draftVersion).toBe(restored.draftVersion);
       expect(patchB2Task("owner", id, { ...change, revision: ready.revision })).toEqual(ready);
-      expect(b2CanBatch(ready)).toBe(true);
+      expect(b2CanBatch(ready)).toBe(change.action !== "set_handling");
     }
   },
 );
@@ -654,7 +654,7 @@ it("仅本轮店内原话有权查询有限片段，其他任务、旧指令和�
     expect(/** 本轮永远不能替换店号。 */ (): void => { query(forged); }).toThrow();
     const delivered = finishB2Run("owner", task.id, context.runId, result(), context.verifyStore);
     const next = getB2GenerationContext("owner", startDraft(delivered));
-    expect(next.materials.merchantConversation.history).toEqual(["用短句。"]);
+    expect(next.materials.merchantConversation).not.toHaveProperty("history");
     expect(next.findRelatedFeedback).toBeUndefined();
     withShopDb(/** 模拟另一个进程变更门店所属经营者。 */ (db: DatabaseSync): void => {
       db.prepare("UPDATE shops SET owner=? WHERE id=?").run("new-owner", task.shopId);
@@ -1025,7 +1025,7 @@ it("人工核实、可审核、失败、生成和待起草按优先级排列，�
   expect(page.tasks.map(b2Status)).toEqual(["queued", "ready", "ready", "failed", "failed", "queued", "running", "pending"]);
 });
 
-it("修改事实或偏好不能消除模型核实标记，只有成功改写后重新判断",
+it("修改事实、偏好或重新起草不能清除已命中的核实提醒",
   /** 旧版补问和显式核实标记都应保护未重写的草稿。 */ (): void => {
     const { task, store } = feedbackTask();
     const started = startDraft(task);
@@ -1042,7 +1042,8 @@ it("修改事实或偏好不能消除模型核实标记，只有成功改写后�
       expect(/** 不允许通过清除提示绕过人工核实。 */ () => reviewB2Tasks("owner",
         decision([after], "skip", "batch"))).toThrow(/单独核实/);
       const ready = generated(after);
-      expect(reviewB2Tasks("owner", decision([ready], "adopt", "batch"))[0].decision?.kind).toBe("adopt");
+      expect(b2CanBatch(ready)).toBe(false);
+      expect(reviewB2Tasks("owner", decision([ready], "adopt", "single"))[0].decision?.kind).toBe("adopt");
     }
   });
 
@@ -1066,3 +1067,70 @@ it("若历史任务误关联到高分确认稿，无论通过详情、审核还�
     expect(/** 重复进入不覆盖旧数据，也不因唯一约束报数据库错误。 */ () => createB2Task("owner",
       { shopId: task.shopId, mode: "feedback", feedbackId: task.review.id })).toThrow(/不匹配/);
   });
+
+it("用作口吻样例的旧确认稿被替换后，读过它的运行不可继续或交付",
+  /** 未查询样例的运行不受影响，重新查询不会再返回已失效的版本。 */
+  (): void => {
+    const { store, task } = feedbackTask();
+    const saved = legacyConfirmed(generated(task));
+    const running = startDraft(anotherTask(store));
+    const context = getB2GenerationContext("owner", running);
+    const untouched = getB2GenerationContext("owner", startDraft(anotherTask(store, "窗边很舒服。")));
+    expect(context.readExamples({ limit: 4 })).toEqual([{ source: "approved", text: saved.draft }]);
+    patchB2Task("owner", saved.id, { action: "save_draft", revision: saved.revision, draft: "手动替换。" });
+    expect(context.isActive()).toBe(false);
+    expect(untouched.readExamples({ limit: 4 })).toEqual([]);
+    expect(/** 交付事务再次检查，不能依赖出站前检查。 */ (): void => {
+      finishB2Run("owner", running.id, context.runId, result(), context.verifyStore);
+    }).toThrow(/资料已有更新/);
+    expect(getB2Task("owner", running.id).draft).toBe("");
+  },
+);
+
+it("商家可无稿补记实发正文，重试只回读，不能补成草稿或覆盖历史",
+  /** 校验当前双版本、零版本、空白、长度和实际样例来源。 */
+  (): void => {
+    const { store, task } = feedbackTask();
+    const { id, revision, draftVersion } = task;
+    const patch = { action: "mark_replied", revision, draftVersion };
+    for (const repliedDraft of [undefined, "  ", "字".repeat(4001)]) {
+      expect(/** 无稿必须有实发内容。 */ (): B2Task => patchB2Task("owner", id, { ...patch, repliedDraft })).toThrow();
+    }
+    const actual = { ...patch, repliedDraft: "今晚让您久等了，很抱歉。" };
+    for (const stale of [{ revision: revision + 1 }, { draftVersion: draftVersion + 1 }]) {
+      expect(/** 不接受其他窗口提供的过期版本。 */ (): B2Task => patchB2Task("owner", id, { ...actual, ...stale }))
+        .toThrow(expect.objectContaining({ status: 409 }));
+    }
+    const recorded = patchB2Task("owner", id, actual);
+    expect(recorded).toMatchObject({ draft: "", draftVersion: 0, repliedDraftVersion: null, repliedDraft: actual.repliedDraft });
+    expect(patchB2Task("owner", id, actual)).toEqual(recorded);
+    expect(/** 最新任务版本也不能重新登记。 */ (): B2Task =>
+      patchB2Task("owner", id, { ...actual, revision: recorded.revision, repliedDraft: "覆盖回复。" }),
+    ).toThrow(/已有实际回复/);
+    const next = getB2GenerationContext("owner", startDraft(anotherTask(store)));
+    expect(next.readExamples({ limit: 4 })).toEqual([{ source: "replied", text: actual.repliedDraft }]);
+    expect(getB2Task("owner", id).repliedDraftVersion).toBeNull();
+  },
+);
+
+it("实发内容与采用稿分开保存，后续编辑、备注和处理完成均保留当时的两份正文",
+  /** 处理完成只影响跟进，不恢复批量资格，也不改变回复决定。 */
+  (): void => {
+    const task = generated(feedbackTask().task);
+    const [adopted] = reviewB2Tasks("owner", decision([task], "adopt"));
+    const repliedDraft = "谢谢你告诉我们，当晚让您久等了。";
+    let current = patchB2Task("owner", task.id, {
+      action: "mark_replied", revision: adopted.revision, draftVersion: adopted.draftVersion, repliedDraft,
+    });
+    expect(current).toMatchObject({ draft: task.draft, decision: adopted.decision, repliedDraft, repliedDraftVersion: null });
+    for (const patch of [
+      { action: "save_draft", draft: "另外编辑的草稿。" },
+      { action: "set_handling", handlingStatus: "in_progress", handlingNote: "店长已接手。" },
+      { action: "set_handling", handlingStatus: "resolved", handlingNote: "已核对并解释原因。" },
+    ]) {
+      current = patchB2Task("owner", task.id, { ...patch, revision: current.revision });
+      expect(current).toMatchObject({ decision: adopted.decision, repliedDraft, repliedDraftVersion: null });
+      expect(b2CanBatch(current)).toBe(false);
+    }
+  },
+);
