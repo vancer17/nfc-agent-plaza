@@ -108,3 +108,33 @@ it("仅配置了工厂的站点显示入口，单店和所有门店的筛选都�
   expect(screen.getByRole("link", { name:"经营诊断" })).toHaveAttribute("href", "/agents/operation-diagnosis?scope=all");
   expect(screen.getByRole("link", { name:"AI 应用工厂" })).toHaveAttribute("aria-current", "page");
 });
+
+it("自建应用只展示本店营业入口，停用时同步移除，旧版和新版路径各自稳定",
+  /** 不在侧栏直连草稿，跨应用切换时与工厂导航互斥高亮。 */ async (): Promise<void> => {
+    const stock = {id:"a",shopId:"s",engine:"sqlpage",title:"仓库出入库",active:true,version:2,activatedAt:2};
+    const old = {...stock,engine:"baserow",id:"b",title:"洗护工单",activatedAt:1};
+    const catalog=vi.fn().mockResolvedValueOnce(Response.json({apps:[
+      {...stock,id:"c",active:false,title:"已停用"}, {...stock,id:"d",version:0,title:"未发布"},
+      {...stock,id:"e",shopId:"other",title:"其他门店"}, old,stock,
+    ]})).mockResolvedValueOnce(Response.json({apps:[{...stock,active:false},old]}));
+    vi.stubGlobal("fetch",/** 区分相互独立的评价审核计数与工厂目录。 */ (url:string): Promise<Response> =>
+      url.includes("app-factory") ? catalog(url) : Promise.resolve(Response.json({count:0})));
+    try {
+      window.history.replaceState(null,"","/agents/app-factory?shop=s#project/a/live");
+      Object.assign(route,{pathname:"/agents/app-factory",search:"shop=s",pending:false});
+      render(<WorkspaceNavigation factory/>);
+      const link=await screen.findByRole("link",{name:"仓库出入库"});
+      expect(catalog.mock.calls[0][0]).toBe("/api/merchant/app-factory/projects?shop=s");
+      expect(link).toHaveAttribute("href","/agents/app-factory?shop=s#project/a/live");
+      expect(link).toHaveAttribute("aria-current","page");
+      expect(screen.getByRole("link",{name:"洗护工单"})).toHaveAttribute("href","/agents/app-factory?shop=s#app/b/live");
+      expect(screen.getByRole("link",{name:"AI 应用工厂"})).not.toHaveAttribute("aria-current");
+      expect(screen.queryByText(/其他门店|已停用|未发布/)).toBeNull();
+      act(/** 模拟同页完成停用。 */ (): void => {window.dispatchEvent(new Event("factory:catalog"));});
+      await waitFor(/** 确保使用最新回执。 */ (): void => {expect(screen.queryByText("仓库出入库")).toBeNull();});
+      expect(screen.getByRole("link",{name:"洗护工单"})).toBeVisible();
+    } finally {
+      window.history.replaceState(null,"","/");
+      vi.unstubAllGlobals();
+    }
+  });
