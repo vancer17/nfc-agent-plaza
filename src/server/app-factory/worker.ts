@@ -2,6 +2,8 @@
  * 工厂进程内的任务调度入口。数据库决定执行归属和提交权，关闭页面不会终止任务。
  * 领取、工具调用和回执提交分离，失去租约后丢弃任何迟到的变更。
  */
+import { factoryVisible, sqlSocket } from "@/config/factory-sql";
+import { advanceProject, sweepProjects } from "./sql-worker";
 import { factoryConfigured } from "@/config/factory-baserow";
 import { RequestError } from "@/server/request";
 import { claim, finish, renew, type Assignment } from "./repository";
@@ -81,11 +83,21 @@ const host = globalThis as typeof globalThis & { factoryTimer?: NodeJS.Timeout }
 
 /** 未配置的站点不创建计时器，不打开工厂表，也不改变已有服务的并发数。 */
 export function startFactoryWorker(): void {
-  if (host.factoryTimer || !factoryConfigured()) return;
+  if (host.factoryTimer || !factoryVisible()) return;
+  let nextSweep = 0;
   let lastError = 0;
   /** 工具超时、取消与落库由任务独立托管；进程轮询只负责受理与异常限频。 */
   function tick(): void {
-    void advanceFactory().catch(/** 轮询异常禁止输出配置内容。 */ (error: unknown): void => {
+    const tasks: Promise<unknown>[] = [];
+    if (factoryConfigured()) tasks.push(advanceFactory());
+    if (sqlSocket()) {
+      tasks.push(advanceProject());
+      if (Date.now() >= nextSweep) {
+        nextSweep = Date.now() + 10 * 60_000;
+        tasks.push(sweepProjects());
+      }
+    }
+    void Promise.all(tasks).catch(/** 轮询异常禁止输出配置内容。 */ (error: unknown): void => {
       if (Date.now() - lastError < 60_000) return;
       lastError = Date.now();
       console.error("[应用工厂] 队列异常", error instanceof Error ? error.name : "unknown");
