@@ -1,9 +1,13 @@
 /** C1 持久化契约。由 Web 和独立 Node 进程共用，不依赖 Next、模型或客户端。 */
 import type { DatabaseSync } from "node:sqlite";
+import type { VariantRequest, BrandSettings } from "../../domain/c1/variants.ts";
 import type { StudioCapabilities, StudioSubtitle, StudioPublication, StudioAction, StudioTurn, StudioVersion, StudioGenerated } from "../../domain/c1/studio.ts";
 
 /** 每轮请求的用户输入。 */
-export type CreateTurn = Extract<StudioAction, { action: "create" }>;
+export type CreateTurn = Extract<StudioAction, { action: "create" }> & {
+  /** 仅服务端生成的批次计划与已确认风格快照，普通创作接口不可写入。 */
+  batch?:{plan:VariantRequest; index:number; brand?:BrandSettings};
+};
 /** 只持久化工程和视频元数据。可访问的链接按请求身份生成。 */
 export type GeneratedItem = Omit<StudioGenerated, "url">;
 /** 生成素材通过报价关联到唯一的原始任务，后续版本无需重复拷贝。 */
@@ -82,6 +86,10 @@ export function initializeStudio(db: DatabaseSync): void {
       session TEXT NOT NULL REFERENCES c1_sessions(id) ON DELETE CASCADE, version INTEGER NOT NULL,
       revision INTEGER NOT NULL, draft TEXT NOT NULL, PRIMARY KEY(session,version));
     CREATE TABLE IF NOT EXISTS c1_capabilities (singleton INTEGER PRIMARY KEY CHECK(singleton=1), features TEXT NOT NULL);
+    -- 本店主动保存的可复用设置，独立于作品生命周期，不包含媒体或费用授权。
+    CREATE TABLE IF NOT EXISTS c1_brands (
+      id TEXT PRIMARY KEY, owner TEXT NOT NULL, shop TEXT NOT NULL, name TEXT NOT NULL,
+      revision INTEGER NOT NULL, settings TEXT NOT NULL, UNIQUE(owner,shop,name));
     CREATE TABLE IF NOT EXISTS c1_worker (singleton INTEGER PRIMARY KEY CHECK(singleton=1), heartbeat INTEGER NOT NULL);
   `);
   const present = db.prepare("SELECT 1 FROM pragma_table_info('c1_generations') WHERE name='providerFailure'");

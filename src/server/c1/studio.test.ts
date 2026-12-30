@@ -766,3 +766,102 @@ it("等待云端期间允许别的作品出队，重启只查原任务，试听�
     expect(JSON.parse(revisionContext(db,next).reference!).id).toBe(current.music![0].id);
   } finally {db.close();}
 });
+
+it("同父稿串行制作，失败继续，采用和续改独立，停止整组后忽略晚到结果", /** 真正操作任务表和接口。 */ async () => {
+  const id = (await read(send(prompt()))).session!.id;
+  const base = withLibrary(claimJob)!;
+  withLibrary(/** 准备已采用稿。 */ db => finishJob(db,base,"母稿",output));
+  await read(send({action:"adopt",version:1},id));
+  const action = {action:"variants",requestId:randomUUID(),baseVersion:1,
+    items:[{aspect:"16:9"},{aspect:"1:1",direction:"保留商品"},{direction:"剪得活泼些"}]};
+  expect((await send({...action,items:[{},{}]},id)).status).toBe(422);
+  expect((await send({...action,items:[{direction:"一样"},{direction:"一样 "}]},id)).status).toBe(422);
+  expect((await send({...action,items:[...action.items,{}]},id)).status).toBe(422);
+  expect((await read(send(action,id))).session?.turns.at(-1)?.batch).toMatchObject({ordinal:1,count:3});
+  expect((await read(send(action,id))).session!.turns).toHaveLength(2);
+  expect((await send({...action,items:[{direction:"恶意替换"}]},id)).status).toBe(409);
+  expect((await send({action:"branch",version:1},id)).status).toBe(409);
+  const first = withLibrary(claimJob)!;
+  expect(withLibrary(claimJob)).toBeNull();
+  expect(() => withLibrary(/** 已有额度也无法自动购买新的素材。 */ db => quoteJob(db,first,{
+    kind:"voice",description:"问候",currency:"CNY",costFen:1,spec:{},
+  },500))).toThrow("批量");
+  withLibrary(/** 完成后立即释放下一候选。 */ db => finishJob(db,first,"横版",{...output,width:320,height:180}));
+  const second = withLibrary(claimJob)!;
+  expect(withLibrary(/** 当前稿的修改历史不含同组候选。 */ db => jobHistory(db,second))).toHaveLength(1);
+  expect(withLibrary(/** 只从母稿生成。 */ db => revisionContext(db,second))).toMatchObject({base:{version:1},previous:[]});
+  withLibrary(/** 模拟一项失败。 */ db => failJob(db,second,"未交付"));
+  withLibrary(/** 迟到的失败回执不能再次排队。 */ db => failJob(db,second,"重复失败"));
+  const last = withLibrary(claimJob)!;
+  withLibrary(/** 最后一版交付不会推进母稿。 */ db => finishJob(db,last,"活泼",output));
+  const session = (await read(send(action,id))).session!;
+  expect(session).toMatchObject({baseVersion:1,adoptedVersion:1});
+  expect(session.turns.map(/** 确保没有重复任务。 */ t => t.status)).toEqual(["completed","completed","failed","completed"]);
+  expect(session.versions.map(/** 同母稿而非前一候选。 */ item => item.parentVersion)).toEqual([null,1,1]);
+  await read(send({action:"adopt",version:2},id));
+  const branched = await read(send({action:"branch",version:3},id));
+  expect(branched.session).toMatchObject({baseVersion:3,adoptedVersion:2});
+  const next = {...action,requestId:randomUUID(),baseVersion:3};
+  await read(send(next,id));
+  withLibrary(claimJob);
+  withLibrary(recoverInterrupted);
+  const active = withLibrary(claimJob)!;
+  expect(active.request).not.toBe(next.requestId);
+  const stop = await read(send({action:"stop",requestId:next.requestId},id));
+  expect(stop.session?.turns.at(-1)?.status).toBe("stopped");
+  expect(withLibrary(/** 晚到结果不能提交第三项。 */ db => finishJob(db,active,"晚到",output))).toBe(false);
+  expect(withLibrary(claimJob)).toBeNull();
+});
+
+it("显式保存的风格只属于同店，跨作品复用时重新选择 Logo，更新和删除检查修订", /** 验证真实快照投影与店照撤权。 */ async () => {
+  const store = getShopByCard(card)!;
+  const photo = {id:"photo_"+randomUUID(),uploadedAt:new Date().toISOString(),visible:false,cover:false,
+    category:"other",itemId:null,caption:"标志",takenOn:"",a2Enabled:true,a2Role:"logo"};
+  withShopDb(/** 为当前门店登记商标。 */ db => insertPhotoFile(db,store.merchant.id,photo.id,500,photo.uploadedAt));
+  const saved = saveShop("owner",store.merchant.id,{...store,photos:[photo]});
+  const id = (await read(send({...prompt(),assetIds:["usr_first",photo.id]}))).session!.id;
+  const base = withLibrary(claimJob)!;
+  const own = join(root,"c1",base.id);
+  mkdirSync(own,{recursive:true});
+  writeFileSync(join(own,"snapshot.json"),JSON.stringify({
+    style:{font_color:[255,180,40,255],font_size:42,margin_bottom:140,stroke_width:3,stroke_color:[0,0,0,255],
+      bg_color:[0,0,0],aspect_ratio:"1:1",include_video_audio:true,private:"不应迁移"},
+    tracks:{video:[{assetId:"usr_first",timeline_window:{end:1200}}],subtitles:[{text:"仅限该作品"}],
+      sound:{musicId:"不可复制"},effects:[{kind:"fade_out",durationMs:210}],
+      decorations:[{assetId:photo.id,widthPercent:18,position:"top_right",timeline_window:{start:900,end:1200}}]},
+  }));
+  withLibrary(/** 生产已完成的可编辑版本。 */ db => finishJob(db,base,"完成",{...output,logoId:photo.id}));
+  const save = {action:"saveBrand",version:1,name:"门店主色"};
+  expect((await send({...save,settings:{font_size:99}},id)).status).toBe(422);
+  const actual = (await read(send(save,id))).brands![0];
+  const ref = {id:actual.id,revision:actual.revision};
+  expect(actual).toMatchObject({name:"门店主色",revision:1,typography:{typeface:"Noto",font_size:42},
+    logo:{position:"top_right",tailMs:300,widthPercent:18},fadeMs:210});
+  expect(JSON.stringify(actual)).not.toMatch(/不应迁移|仅限该作品|不可复制|photo_|usr_first|aspect_ratio/);
+  const other = createStore("另一门店");
+  expect((await read(send(undefined,undefined,other))).brands).toEqual([]);
+  const foreign = (await read(send(prompt(),undefined,other))).session!.id;
+  const foreignJob = withLibrary(claimJob)!;
+  withLibrary(/** 另一门店也有可编辑母稿。 */ db => finishJob(db,foreignJob,"第二家门店",output));
+  const apply = {action:"variants",requestId:randomUUID(),items:[{}],baseVersion:1,brand:ref};
+  expect((await send(apply,foreign,other)).status).toBe(409);
+  expect((await send({action:"deleteBrand",target:ref},foreign,other)).status).toBe(409);
+  expect((await send(save,id,other)).status).toBe(404);
+  const second = (await read(send(prompt()))).session!.id;
+  const job = withLibrary(claimJob)!;
+  withLibrary(/** 第二作品只包含原片。 */ db => finishJob(db,job,"另一稿",output));
+  expect((await send({...apply,logoId:"photo_"+randomUUID()},second)).status).toBe(422);
+  const result = await read(send({...apply,logoId:photo.id},second));
+  expect(result.session?.turns.at(-1)?.assetIds).toEqual([photo.id]);
+  const queued = withLibrary(claimJob)!;
+  saveShop("owner",store.merchant.id,{...saved,photos:[{...photo,a2Enabled:false}]});
+  expect(() => withLibrary(db => withShopDb(shops => jobMaterials(db,queued,shops)))).toThrow("撤回");
+  withLibrary(/** 无权继续生成。 */ db => failJob(db,queued,"标志不可用"));
+  const renamed = await read(send({action:"renameBrand",target:ref,name:"更新名称"},id));
+  expect(renamed.brands![0]).toMatchObject({revision:2,name:"更新名称"});
+  expect((await send({action:"deleteBrand",target:ref},id)).status).toBe(409);
+  const updated = await read(send({...save,target:{...ref,revision:2}},id));
+  expect(updated.brands![0]).toMatchObject({revision:3,name:"门店主色"});
+  expect((await read(send({action:"deleteBrand",target:{...ref,revision:3}},id))).brands).toEqual([]);
+  expect((await read(send(undefined,id))).session?.versions).toHaveLength(1);
+});

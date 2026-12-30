@@ -21,6 +21,7 @@ import { StudioPlayer } from "./studio-player";
 import { StudioReply } from "./studio-reply";
 import { PublicationDialog } from "./studio-publication";
 import { StudioLines } from "./studio-lines";
+import { StudioVariants } from "./studio-variants";
 import { StudioSoundPanel } from "./studio-sound";
 import s from "./creative-studio.module.css";
 
@@ -90,7 +91,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
   const [audition, setAudition] = useState<string>();
   const playback = useRef<() => number | undefined>(null);
   const [publishing, setPublishing] = useState<{version:number; atMs?:number}>();
-  const [tool, setTool] = useState<"lines" | "sound">();
+  const [tool, setTool] = useState<"lines" | "sound" | "variants">();
   const library = useRef<HTMLElement>(null);
   const assets = studioMedia(state, files);
   const byId = new Map(assets.map(/** 按选择顺序而非素材入库顺序显示引用。 */ item => [item.id, item]));
@@ -382,6 +383,8 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
                 setAudition(undefined);
                 setTool(tool === "sound" ? undefined : "sound");
               }}><AudioLines/>声音</button>
+            {version?.editable && <button aria-pressed={tool === "variants"} disabled={locked} title="多稿、画幅与本店风格"
+              onClick={/** 同稿多版和本店样式在助手位置打开。 */ () => setTool(tool === "variants" ? undefined : "variants")}>多稿</button>}
           </>}
           header={<>
             {active ? <strong><Clapperboard/>原片预览</strong> : listening ? <strong><AudioLines/>混音试听 · 未保存</strong> : version && <>
@@ -406,7 +409,11 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
           </section>}
       </div>
       <section className={s.copilot} aria-label="创作助手">
-        {tool === "lines" && version && session ? <StudioLines key={version.version} version={version} turns={session.turns}
+        {tool === "variants" && version && session ? <StudioVariants key={version.version} version={version} brands={state.brands ?? []}
+          photos={state.shopPhotos ?? []} submit={submit} ready={state.ready} assistant={ready} different={different} locked={locked} issue={issue}
+          branch={/** 以当前预览版制作新候选，需要手动切换基础。 */ () => void change("branch")}
+          close={/** 回到创作对话，保持当前预览。 */ () => setTool(undefined)}/>
+        : tool === "lines" && version && session ? <StudioLines key={version.version} version={version} turns={session.turns}
           cloud={state.capabilities?.cloudSpeech} local={state.capabilities?.localSpeech} ready={state.ready} locked={locked} different={different} issue={issue}
           close={/** 不提交草稿，返回助手。 */ () => setTool(undefined)}
           seek={/** 回看语句定位到对应的成片画面。 */ atMs => setWatch({version:version.version,atMs})}
@@ -438,6 +445,7 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
             <div key={turn.requestId} className={s.turn}>
               <p className={s.ask}>
                 {turn.readOnly && <small>{turn.previewVersion ? "只讨论 · 第 " + turn.previewVersion + " 版" : "只讨论"}</small>}
+                {turn.batch && <small>第 {turn.baseVersion} 版的候选 {turn.batch.ordinal} / {turn.batch.count}</small>}
                 {turn.transcriptVersion && <small>第 {turn.transcriptVersion} 版口播稿</small>}
                 {turn.onlySelected && <small>仅本轮素材</small>}
                 {turn.assetIds.length > 0 && <small>{turn.assetIds.map(/** 与助手收到的顺序保持一致。 */ id =>
@@ -537,7 +545,8 @@ function EditingDesk({cardId, shops, back, initial, jobId}: Entry & {cardId: str
                   onClick={/** 继续旧稿不会改变已采用稿。 */ () => void change("branch")}>从第 {version.version} 版继续</button>
                 : <span>接着第 {version.version} 版改</span>}
               {pending ? <button className={s.go} disabled={sending} onClick={/** 停止真实任务。 */ () =>
-                void submit({action: "stop", requestId: pending.requestId})} title="停止创作" aria-label="停止创作"><Square fill="currentColor"/></button>
+                void submit({action:"stop",requestId:pending.batch?.requestId ?? pending.requestId})}
+                  title={pending.batch ? "停止本批剩余创作" : "停止创作"} aria-label={pending.batch ? "停止本批剩余创作" : "停止创作"}><Square fill="currentColor"/></button>
               : <button className={s.go} onClick={send} disabled={!canSend} title="发送" aria-label="发送"><ArrowUp/></button>}
             </div>
           </div></>}

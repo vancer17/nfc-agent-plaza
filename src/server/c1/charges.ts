@@ -35,6 +35,7 @@ export function quoteJob(db: DatabaseSync, job: Job, proposal: z.infer<typeof pr
       .get(job.session)?.n) >= 12) throw new Error("配乐数量已达上限");
   if (input.musicPreview && proposal.kind !== "music") throw new Error("生成用途不匹配");
   if (input.readOnly && !(input.speech?.action === "transcribe" && input.speech.cloud && proposal.kind === "transcript")) throw new Error("只读请求不允许报价");
+  if (input.batch) throw new Error("批量制作只能使用已有素材");
   const id = randomUUID();
   const now = Date.now();
   db.exec("BEGIN IMMEDIATE");

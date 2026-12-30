@@ -2,12 +2,12 @@
 import { contentAssetUrls } from "@/domain/a2/content-scope";
 import { studioActionSchema, type StudioAction } from "@/domain/c1/studio";
 import { A2Error, boundedBody, endpoint, sameOrigin } from "@/server/a2/http";
-import { deleteStudioSession, studioState } from "@/server/c1/studio";
+import { deleteStudioSession, saveStudioBrand, studioState } from "@/server/c1/studio";
 
 export const runtime = "nodejs";
 
 /** 预览 URL 继承本次经营内容归属，不能退回顾客会话。 */
-function state(request: Request, action?: StudioAction): Response {
+function state(request: Request, action?: Exclude<StudioAction,{action:"saveBrand"}>): Response {
   return Response.json(contentAssetUrls(studioState(request, action), "merchant"));
 }
 
@@ -26,6 +26,10 @@ export function POST(request: Request): Promise<Response> {
     catch { throw new A2Error(400, "请提交有效的创作指令。"); }
     const result = studioActionSchema.safeParse(value);
     if (!result.success) throw new A2Error(422, "请检查创作要求、选择的素材和版本。");
+    if (result.data.action === "saveBrand") {
+      await saveStudioBrand(request,result.data);
+      return state(request);
+    }
     return state(request, result.data);
   });
 }

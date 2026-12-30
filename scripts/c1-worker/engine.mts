@@ -6,6 +6,7 @@ import { lstat, readFile, readlink, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
+import type { VariantSettings } from "../../src/domain/c1/variants.ts";
 import { generatedKind, publicationSchema, soundSchema, type StudioSound } from "../../src/domain/c1/studio.ts";
 import { proposalSchema, type Authorization } from "../../src/server/c1/charges.ts";
 import { generatedMedia, type GeneratedItem, type RenderInfo, type TurnExtras } from "../../src/server/c1/storage.ts";
@@ -30,6 +31,7 @@ export interface Creation {
     timeline?: Pick<RenderInfo,"clips" | "subtitles" | "effects">; transcript?: RenderInfo["subtitles"]};
   publish?: boolean;
   sound?: StudioSound;
+  variant?:VariantSettings;
   music?: {id:string; path:string; name:string; durationMs:number}[];
   speech?: {action:"transcribe"} | {action:"edit";lines:(RenderInfo["subtitles"][number] & {deleted?:boolean})[]};
   selectedAssetIds: string[];
@@ -99,7 +101,7 @@ async function isolate(runtime: Runtime, request?: Creation): Promise<string[]> 
     "--proc", "/proc", "--dev", "/dev", "--size", "1073741824", "--tmpfs", "/tmp",
     "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64"];
   for (const path of dirs) args.push("--ro-bind", path, path);
-  if (request?.speech || request?.sound) args.push("--unshare-net");
+  if (request?.speech || request?.sound || (request?.variant && !request.variant.creative)) args.push("--unshare-net");
   if (request) args.push("--bind", request.outputDir, request.outputDir);
   args.push("--chdir", "/tmp", "--", python,
     join(runtime.scripts, "run.py"), request ? join(request.outputDir, "request.json") : "--check");
@@ -139,7 +141,7 @@ export async function runEngine(runtime: Runtime, request: Creation, signal: Abo
   signal.throwIfAborted();
   await new Promise<void>(/** 等待沙箱进程完全退出，之后才能删除工作目录。 */ (accept, reject) => {
     const env = {...runtime.environment};
-    if (request.speech || request.sound) env.C1_MODEL_API_KEY = "";
+    if (request.speech || request.sound || (request.variant && !request.variant.creative)) env.C1_MODEL_API_KEY = "";
     if (request.generateOnly && request.approved?.spec.source &&
       (request.approved.kind === "effect" || request.approved.spec.model === "wan2.7-videoedit")) {
       for (const k of ["C1_AUDIO_OSS_ID", "C1_AUDIO_OSS_SECRET", "C1_AUDIO_OSS_BUCKET"]) env[k] = process.env[k];
@@ -252,6 +254,13 @@ export async function inspectOutput(request: Creation): Promise<{ reply: string;
     if (text.success) return {...text.data,extras};
   }
   const { voiceCount, effectCount, computedIds = [], generatedIds, ...data } = track.omit({reply:true}).parse(payload);
+  const aspect = request.variant?.aspect;
+  if (aspect) {
+    const [width,height] = aspect.split(":").map(Number);
+    if (Math.abs(data.width * height - data.height * width) > 2 * Math.max(width,height))
+      throw new Error("成片比例与该候选要求不符");
+  }
+  if (request.variant?.logoId && request.variant.logoId !== data.logoId) throw new Error("未加入选定的门店标志");
   if (data.sound?.musicId && !request.music?.some(/** 仅接受本次提供的授权音轨。 */ item => item.id === data.sound?.musicId)) throw new Error("配乐未获授权");
   if (data.logoId && !request.assets.some(/** 标志只能来自本轮授权原件。 */ a => a.logo && a.id === data.logoId))
     throw new Error("门店标志不在授权范围");

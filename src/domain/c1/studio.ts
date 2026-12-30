@@ -1,5 +1,6 @@
 /** C1 商户创作桌协议。时间区间均为左闭右开的毫秒数，素材和版本按当前门店授权。 */
 import { z } from "zod";
+import { variantsSchema, saveBrandSchema, renameBrandSchema, deleteBrandSchema, type StudioBrand } from "./variants.ts";
 import type { A2Asset } from "@/domain/a2/model";
 
 /** 每个创作会话可同时使用的素材上限。 */
@@ -61,6 +62,7 @@ export const referenceSchema = z.object({
 
 /** 请求由浏览器生成去重标识，首轮不传会话编号，后续由查询参数承载。 */
 export const studioActionSchema = z.discriminatedUnion("action", [
+  variantsSchema, saveBrandSchema, renameBrandSchema, deleteBrandSchema,
   z.object({
     action: z.literal("create"),
     requestId: z.uuid(),
@@ -127,6 +129,7 @@ export interface StudioVersion {
 }
 /** 一次对话，失败、停止和仅回复时不分配版本。 */
 export interface StudioTurn {
+  batch?: {requestId:string; ordinal:number; count:number};
   requestId: string; prompt: string; reply: string; createdAt: string;
   /** 已交付候选独立于成片版本，不会因稍后的改稿被覆盖。 */
   candidates?: StudioGenerated[];
@@ -150,6 +153,7 @@ export interface StudioSession extends StudioSummary {
 }
 /** 创作桌首次打开或读写一次操作后的完整视图。 */
 export interface StudioState {
+  brands?: StudioBrand[];
   shopPhotos?: (A2Asset & {logo: boolean})[];
   sources: StudioSource[]; sessions: StudioSummary[]; session: StudioSession | null;
   /** 工作进程正常时，缺失云凭据仍允许本地编辑。 */

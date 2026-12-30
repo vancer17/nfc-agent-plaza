@@ -11,6 +11,8 @@ import { generationGallery, withGenerationLibrary } from "@/server/a2/generation
 import { resolveMerchantContext } from "@/server/merchant-context";
 import { RequestError } from "@/server/request";
 import { timedLines } from "./jobs";
+import { brands, extractBrand, manageBrand, selectedBrand } from "./brands";
+import { enqueueVariant } from "./variants";
 import { listStudioSources } from "./projects";
 import { decideQuote, pendingQuote, releaseQuotes } from "./charges";
 import { latestMix, computedItems, generationReceipt, generationMessage, turnExtras, generatedMedia, originTask, initializeStudio, readTurns, renderInfo, turnInput, studioCapabilities, workerReady, type CreateTurn,
@@ -47,7 +49,7 @@ function requireSession(db: DatabaseSync, scope: Scope): SessionRow {
 }
 
 /** 只接受本店成功归档的原片和用户明确挑选的个人上传，其他店铺成片不能当作上传重新提交。 */
-function selectMaterials(db: DatabaseSync, scope: Scope, action: CreateTurn, sources: StudioSource[]): void {
+function selectMaterials(db: DatabaseSync, scope: Scope, action: Pick<CreateTurn,"onlySelected"|"assetIds"|"previewVersion"|"reference">, sources: StudioSource[]): void {
   const allowed = new Set<string>();
   for (const item of sources) allowed.add(item.asset.id);
   const photos = new Set(scope.photos.map(/** 只接受授权图库的标识。 */ photo => photo.id));
@@ -108,8 +110,18 @@ function requireCapacity(db: DatabaseSync, owner: string): void {
 }
 
 /** 在短事务中提交任务或停止运行。长任务独立执行，断开浏览器不会丢失。 */
-function update(db: DatabaseSync, scope: Scope, action: StudioAction, sources: StudioSource[]): string {
+function update(db: DatabaseSync, scope: Scope, action: Exclude<StudioAction,{action:"saveBrand"}>, sources: StudioSource[]): string {
   const now = new Date().toISOString();
+  if (action.action === "variants") {
+    const previous = db.prepare("SELECT session,input FROM c1_turns WHERE owner=? AND request=?")
+      .get(scope.owner,action.requestId);
+    if (previous) {
+      const plan = turnInput(previous as unknown as TurnRow).batch?.plan;
+      if (scope.session !== previous.session || JSON.stringify(plan) !== JSON.stringify(action))
+        throw new RequestError(409,"本次请求已经提交，请刷新作品。");
+      return requireSession(db,scope).id;
+    }
+  }
   if (action.action === "create") {
     const prior = priorRequest(db, scope, action);
     if (prior) return prior;
@@ -152,7 +164,8 @@ function update(db: DatabaseSync, scope: Scope, action: StudioAction, sources: S
     const changed = db.prepare(`UPDATE c1_turns SET status='stopped',reply=CASE WHEN EXISTS
       (SELECT 1 FROM c1_charges WHERE turn=c1_turns.id AND state='used')
       THEN '已停止创作。已发出的生成请求仍可能计费。' ELSE '已停止创作。' END
-      WHERE session=? AND request=? AND status IN ('queued','running')`).run(session.id, action.requestId);
+      WHERE session=? AND (request=? OR input->>'$.batch.plan.requestId'=?) AND status IN ('queued','running')`)
+      .run(session.id, action.requestId, action.requestId);
     if (!changed.changes) throw new RequestError(409, "任务已经结束，请刷新查看。");
     db.prepare(`UPDATE c1_charges SET state='declined' WHERE state='approved' AND turn IN
       (SELECT id FROM c1_turns WHERE session=? AND request=?)`).run(session.id, action.requestId);
@@ -168,7 +181,30 @@ function update(db: DatabaseSync, scope: Scope, action: StudioAction, sources: S
         info.editable ? action.version : session.base, now, session.id);
     return session.id;
   }
+  if (action.action === "renameBrand" || action.action === "deleteBrand") {
+    manageBrand(db,scope,action);
+    return session.id;
+  }
   if (action.baseVersion !== session.base) throw new RequestError(409, "创作基础版已在其他页面更改，请刷新后再发。");
+  if (action.action === "variants") {
+    if (!workerReady(db)) throw new RequestError(503,"创作服务暂时离线。");
+    if (studioCapabilities(db)?.assistant === false && action.items.some(item => item.direction))
+      throw new RequestError(503,"助手离线，仍可换画幅和风格。");
+    if (!checkedVersion(db,session.id,action.baseVersion).editable) throw new RequestError(409,"这版不可编辑。");
+    requireCapacity(db,scope.owner);
+    const count = Number(db.prepare("SELECT count(*) AS n FROM c1_turns WHERE session=?").get(session.id)?.n);
+    if (count + action.items.length > 200) throw new RequestError(409,"当前作品记录较多，请减少候选或新建创作。");
+    if (new Set(action.items.map(/** 相同要求不重复排队。 */ item => JSON.stringify(item))).size !== action.items.length ||
+        action.items.some(/** 纯换风格的候选可不附创意和画幅。 */ item => !item.aspect && !item.direction && !action.brand))
+      throw new RequestError(422,"请为每个方案选择不同的画幅或描述不同要求。");
+    const brand = selectedBrand(db,scope,action.brand);
+    if (action.logoId && (!brand?.logo || !scope.photos.some(/** 只接收本次授权的真实标志。 */
+        item => item.logo && item.id === action.logoId))) throw new RequestError(422,"请重新选择本店标志。");
+    selectMaterials(db,scope,{assetIds:action.logoId ? [action.logoId] : []},sources);
+    enqueueVariant(db,session.id,scope.owner,{plan:action,index:0,brand});
+    db.prepare("UPDATE c1_sessions SET updated=? WHERE id=?").run(now,session.id);
+    return session.id;
+  }
   const receipt = action.resumeAssetId && generationReceipt(db,session.id,action.resumeAssetId);
   if (action.resumeAssetId) {
     const entry = receipt;
@@ -292,7 +328,8 @@ function details(db: DatabaseSync, scope: Scope): StudioSession {
       if (item) candidates.push({...item,url:"/api/c1/studio/media?"+
         new URLSearchParams({cardId:scope.card,sessionId:session.id,receipt:id})});
     }
-    turns.push({ soundPreview:input.soundPreview, candidates:candidates.length ? candidates : undefined, candidateId:input.candidateId, recovery, publication:extras.publication, speech:input.speech?.action, publish:input.publish, requestId: row.request, prompt: input.prompt, reply, createdAt: row.created,
+    turns.push({ batch:input.batch && {requestId:input.batch.plan.requestId,ordinal:input.batch.index+1,count:input.batch.plan.items.length},
+      soundPreview:input.soundPreview, candidates:candidates.length ? candidates : undefined, candidateId:input.candidateId, recovery, publication:extras.publication, speech:input.speech?.action, publish:input.publish, requestId: row.request, prompt: input.prompt, reply, createdAt: row.created,
       status: quote ? "confirming" : row.status, quote, version: row.version, baseVersion: input.baseVersion,
       onlySelected: input.onlySelected, transcriptVersion:input.transcriptVersion, reference: input.reference, assetIds: input.assetIds, previewVersion: input.previewVersion, readOnly: input.readOnly });
     const result = renderInfo(row);
@@ -316,7 +353,7 @@ function details(db: DatabaseSync, scope: Scope): StudioSession {
 }
 
 /** 读写共享同一门店授权与事务快照。 */
-export function studioState(request: Request, action?: StudioAction): StudioState {
+export function studioState(request: Request, action?: Exclude<StudioAction,{action:"saveBrand"}>): StudioState {
   const scope = scopeOf(request);
   const sources = listStudioSources(scope.owner, scope.card);
   return withGenerationLibrary(/** 会话和 A2 原片使用相同的私有库。 */ db => {
@@ -328,9 +365,32 @@ export function studioState(request: Request, action?: StudioAction): StudioStat
       const sessions = rows.map(/** 仅暴露选择会话需要的字段。 */ row => ({
         id: String(row.id), title: String(row.title), updatedAt: String(row.updated),
       }));
-      return { sessions, sources, shopPhotos: scope.photos, ready: workerReady(db), capabilities:studioCapabilities(db), session: id ? details(db, { ...scope, session: id }) : null };
+      return { sessions, sources, brands:brands(db,scope), shopPhotos: scope.photos, ready: workerReady(db), capabilities:studioCapabilities(db), session: id ? details(db, { ...scope, session: id }) : null };
     });
   });
+}
+
+/** 提取已选版本的风格。文件读取期间不占数据库锁，写入时重新校验会话和版本归属。 */
+export async function saveStudioBrand(request:Request,action:Extract<StudioAction,{action:"saveBrand"}>):Promise<void> {
+  /** 同一作品的已交付版本不可覆盖，只能被删除后重新创建作品。 */
+  function source(db:DatabaseSync,scope:Scope) {
+    const session = requireSession(db,scope);
+    const row = db.prepare("SELECT * FROM c1_turns WHERE session=? AND status='completed' AND version=?")
+      .get(session.id,action.version) as unknown as TurnRow | undefined;
+    const info = row && renderInfo(row);
+    if (!row || !info?.editable || !/^[a-f0-9-]{36}$/.test(row.id)) throw new RequestError(404,"找不到这份可编辑成片。");
+    return {id:row.id,logoId:info.logoId};
+  }
+  const version = withGenerationLibrary(/** 首次验证读取权限。 */ db => {
+    initializeStudio(db);
+    return source(db,scopeOf(request));
+  });
+  const settings = await extractBrand(join(dataRoot(),"c1",version.id,"snapshot.json"),version.logoId);
+  const scope = scopeOf(request);
+  withGenerationLibrary(/** 再次验证授权并原子保存样式。 */ db => transaction(db,/** 同步事务内没有媒体读写。 */ () => {
+    if (source(db,scope).id !== version.id) throw new RequestError(409,"版本已变化，请重新选择。");
+    manageBrand(db,scope,action,settings);
+  }));
 }
 
 /** 每次使用指定预览版时重查门店、会话和完成状态。数据库事务中只处理记录，不读写媒体文件。 */

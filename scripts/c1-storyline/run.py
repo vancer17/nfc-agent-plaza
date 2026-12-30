@@ -77,7 +77,10 @@ def workspace() -> Iterator[Settings]:
         (work / "skills").mkdir()
         if not FONT.is_file():
             raise FileNotFoundError("缺少中文字体")
-        save_json(work / "font.json", [{"font_name": "Noto", "font_path": str(FONT)}])
+        fonts = {"Noto": FONT, "NotoBold": FONT.with_name("NotoSansCJK-Bold.ttc"),
+                 "NotoSerif": FONT.with_name("NotoSerifCJK-Regular.ttc")}
+        save_json(work / "font.json", [{"font_name": name, "font_path": str(file)}
+                                       for name, file in fonts.items() if file.is_file()])
         from open_storyline.config import load_settings
 
         cfg = load_settings(UPSTREAM / "config.toml")
@@ -158,7 +161,10 @@ def main() -> None:
                                 for item in (job.get("music") if approved["kind"] == "music" else job.get("generated")) or []):
             raise ValueError("未提供已生成的授权素材")
         sources = stage_files(job, Path.cwd())
-        if job.get("speech"):
+        if job.get("variant") and not job["variant"]["creative"]:
+            from variants import variant_request
+            result, snapshot, video = asyncio.run(variant_request(cfg, job, sources))
+        elif job.get("speech"):
             from speech import speech_request
             result, snapshot, video = asyncio.run(speech_request(cfg, job, sources, ROOT / "c1-asr"))
         elif job.get("sound"):

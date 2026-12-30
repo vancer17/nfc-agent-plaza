@@ -372,3 +372,46 @@ it("本轮只有候选时支持试听和明确引用，预览不改变基础稿�
     action:"create",baseVersion:null,candidateId:item.id,prompt:"音量减半",
   }));
 });
+
+it("多稿提交固定母稿，不带未发送内容或样式原件，失败重试整组复用同一请求", /** 保留编辑框并单独执行多稿。 */ async () => {
+  vi.spyOn(HTMLCanvasElement.prototype,"getContext").mockReturnValue(null);
+  vi.spyOn(HTMLMediaElement.prototype,"pause").mockImplementation(/** 测试页面不播放视频。 */ () => {});
+  const brand = {id:crypto.randomUUID(),revision:2,name:"书香",typography:{
+    typeface:"NotoSerif" as const,font_size:36,font_color:[255,180,100,255],bg_color:[0,0,0],
+    margin_bottom:180,stroke_color:[0,0,0,255],stroke_width:2,
+  }};
+  const state:StudioState = {...initial,brands:[brand],session:{
+    id:"job",title:"新书",updatedAt:"2026-12-30",assets:[sources[0].asset],baseVersion:2,adoptedVersion:1,turns:[],
+    versions:[{version:2,parentVersion:1,createdAt:"2026-12-30",url:"/v2",downloadUrl:"/d2",
+      width:720,height:1280,durationMs:5000,clips:[],subtitles:[],editable:true}],
+  }};
+  const actions:StudioAction[] = [];
+  vi.stubGlobal("fetch", /** 丢失响应后不清空本批创作方向。 */ async (_url:string, init?:RequestInit):Promise<Response> => {
+    if (init?.method !== "POST") return Response.json(state);
+    actions.push(studioActionSchema.parse(JSON.parse(String(init.body))));
+    return Response.json({error:"请重试"},{status:503});
+  });
+  render(<CreativeStudio shops={shops} cardId="BOOKS" sessionId="job"/>);
+  const input = await screen.findByLabelText("向创作助手描述要求");
+  fireEvent.change(input,{target:{value:"暂存的想法"}});
+  fireEvent.click(screen.getByText("多稿"));
+  expect(screen.getByText("制作 1 份候选")).toBeDisabled();
+  fireEvent.click(screen.getByText("本店风格"));
+  fireEvent.click(screen.getByText("套用风格"));
+  expect(screen.getByText("制作 1 份候选")).toBeEnabled();
+  fireEvent.change(screen.getByLabelText("候选 1 画幅"),{target:{value:"16:9"}});
+  fireEvent.click(screen.getByText("添加候选"));
+  fireEvent.change(screen.getByLabelText("候选 2 创作要求"),{target:{value:"加快节奏"}});
+  const send = screen.getByText("制作 2 份候选");
+  fireEvent.click(send);
+  await screen.findByText("请重试");
+  expect(actions[0]).toEqual({
+    action:"variants",requestId:expect.any(String),baseVersion:2,items:[{aspect:"16:9"},{direction:"加快节奏"}],
+    brand:{id:brand.id,revision:2},
+  });
+  fireEvent.click(send);
+  await waitFor(/** 保留整组幂等键。 */ () => expect(actions).toHaveLength(2));
+  expect(actions[1]).toEqual(actions[0]);
+  fireEvent.click(screen.getByLabelText("返回创作助手"));
+  expect(screen.getByLabelText("向创作助手描述要求")).toHaveValue("暂存的想法");
+});
