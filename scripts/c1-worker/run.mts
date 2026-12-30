@@ -4,7 +4,7 @@ import { access, lstat, mkdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { activeJob, authorizedShop, claimJob, failJob, finishJob, heartbeat, jobHistory,
-  timedLines, jobMaterials, originalBrief, shopContext, recoverInterrupted, reportJob, revisionContext, type Job } from "../../src/server/c1/jobs.ts";
+  timedLines, previewMaterials, jobMaterials, originalBrief, shopContext, recoverInterrupted, reportJob, revisionContext, type Job } from "../../src/server/c1/jobs.ts";
 import { quoteJob, consumeAuthorization } from "../../src/server/c1/charges.ts";
 import { generationReceipt, generatedMedia, originTask, initializeStudio, turnInput } from "../../src/server/c1/storage.ts";
 import { reconcileReceipts, supplyAsset } from "./receipts.mts";
@@ -62,7 +62,7 @@ async function prepare(job: Job, outputDir: string): Promise<Creation> {
   }
   const { prompt, assetIds, readOnly, publish, speech, sound, onlySelected } = turnInput(job);
   const { base, previous, reference, generated: records, preview } = revisionContext(db, job);
-  const film = preview && {version: preview.version, durationMs:preview.durationMs, path: join(folder, preview.id, "video.mp4")};
+  const film = preview && {...previewMaterials(db, job), version: preview.version, durationMs:preview.durationMs, path: join(folder, preview.id, "video.mp4")};
   if (film && !(await lstat(film.path)).isFile()) throw new Error("预览成片不可用");
   let edit: Creation["speech"];
   if (speech?.action === "transcribe") edit = speech;

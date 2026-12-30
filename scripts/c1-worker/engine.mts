@@ -22,7 +22,8 @@ export interface Creation {
   outputDir: string;
   prompt: string;
   readOnly?: boolean;
-  preview?: {path: string; version: number; durationMs: number};
+  preview?: {path: string; version: number; durationMs: number;
+    timeline?: Pick<RenderInfo,"clips" | "subtitles" | "effects">; transcript?: RenderInfo["subtitles"]};
   publish?: boolean;
   sound?: StudioSound;
   music?: {id:string; path:string; name:string; durationMs:number}[];

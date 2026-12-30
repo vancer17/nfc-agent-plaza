@@ -17,7 +17,19 @@ from run import stage_files, workspace
 
 SAMPLE = Path(__file__).resolve().parents[2] / "public/a2/window-lunch.mp4"
 CODE = """
-import subprocess
+import json, subprocess
+from pathlib import Path
+timeline = json.loads(Path('/input/timeline.json').read_text())
+transcript = json.loads(Path('/input/transcript.json').read_text())
+assert timeline['version'] == transcript['version'] == 2
+assert timeline['clips'][0]['source'] == 'm1.mp4' and 'assetId' not in timeline['clips'][0]
+assert transcript['lines'][0]['text'] == '开场白'
+assert not Path('/input/versions.json').exists()
+try:
+    Path('/input/transcript.json').write_text('不能修改')
+    raise AssertionError('输入必须只读')
+except OSError:
+    pass
 subprocess.run(['ffmpeg','-v','error','-ss','0.2','-i','/input/preview.mp4','-frames:v','1','frame.png'],check=True)
 frame = Image.open('frame.png')
 print('封面',frame.size)
@@ -95,7 +107,11 @@ print('本轮完成')
                     model.api_key, model.model, model.base_url = "unused", tag, "http://127.0.0.1:9"
                 job: dict[str, Any] = {"prompt": "写脚本", "assets": []}
                 if preview:
-                    job.update(prompt="只看预览版", readOnly=True, preview={"path": str(SAMPLE), "version": 2},
+                    job.update(prompt="只看预览版", readOnly=True, preview={
+                        "path": str(SAMPLE), "version": 2, "durationMs": 12000,
+                        "timeline": {"clips": [{"id": "shot-1", "assetId": "original"}], "subtitles": []},
+                        "transcript": [{"id": "speech-1", "text": "开场白", "startMs": 40, "endMs": 500}],
+                    },
                                assets=[{"id": "original", "name": "原片", "path": str(SAMPLE)}],
                                reference=json.dumps({"assetId": "another", "version": 2}))
                 result, snapshot, video = asyncio.run(create(cfg, job, stage_files(job, Path.cwd())))
