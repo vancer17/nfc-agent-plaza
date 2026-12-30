@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import aclosing
 from pathlib import Path
 import re
 import sys
@@ -334,19 +335,49 @@ async def request_once(client: httpx.AsyncClient, key: str, body: Data, director
     return await video_result(client, key, task, directory, output, defer=defer)
 
 
-async def download(client: httpx.AsyncClient, url: str, dest: Path) -> None:
-    """只从百炼结果桶以 HTTPS 下载，不转发 API Key，不接收模型自选 URL。"""
-    target = httpx.URL(url)
-    if (target.scheme not in {"http", "https"} or target.port or target.userinfo or
-            not re.fullmatch(r"dashscope-result-[a-z0-9-]+\.oss-cn-[a-z0-9-]+\.aliyuncs\.com", target.host)):
+# 只信任已核实的结果桶。其他 OSS 用户也可以注册带 dashscope 前缀的桶。
+RESULT_HOSTS = frozenset({
+    "dashscope-result-bj.oss-cn-beijing.aliyuncs.com",  # 北京站配音、图片和视频
+    "dashscope-a717.oss-accelerate.aliyuncs.com",  # HappyShrimp 配乐
+})
+MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
+
+
+def result_url(url: str) -> httpx.URL:
+    """解析百炼回执，先校验原始主机以拒绝会被客户端归一化的端口和空凭据，再将旧配音地址升级为 HTTPS。"""
+    match = re.match(r"https?://([a-z0-9.-]+)/[^/?]", url, re.ASCII | re.I) if isinstance(url, str) else None
+    if (not match or match[1].lower() not in RESULT_HOSTS or
+            re.search(r"[\x00-\x20\x7f\\#]|%0[ad]", url, re.I)):
         raise ValueError("无效的生成结果地址")
-    async with client.stream("GET", target.copy_with(scheme="https")) as response:
-        response.raise_for_status()
-        with dest.open("xb") as file:
-            async for data in response.aiter_bytes():
-                if file.tell() + len(data) > 64 * 1024 * 1024:
-                    raise ValueError("生成素材过大")
-                file.write(data)
+    try:
+        return httpx.URL(url).copy_with(scheme="https")
+    except httpx.InvalidURL:
+        raise ValueError("无效的生成结果地址") from None
+
+
+async def download(client: httpx.AsyncClient, url: str, dest: Path) -> None:
+    """只取回完整的单个结果文件。独立请求不继承计费凭证和 Cookie，不跟随跳转，不在错误中暴露签名。"""
+    request = httpx.Request("GET", result_url(url), headers={"Accept-Encoding": "identity"})
+    try:
+        async with aclosing(await client.send(request, auth=None, stream=True, follow_redirects=False)) as response:
+            if response.status_code != 200 or response.headers.get("content-encoding", "identity").lower() != "identity":
+                raise ValueError("生成结果下载失败")
+            length = response.headers.get("content-length")
+            if length is not None and (not length.isdecimal() or not 0 < int(length) <= MAX_DOWNLOAD_BYTES):
+                raise ValueError("生成素材大小异常")
+            with dest.open("xb") as file:
+                try:
+                    async for data in response.aiter_bytes():
+                        if file.tell() + len(data) > MAX_DOWNLOAD_BYTES:
+                            raise ValueError("生成素材过大")
+                        file.write(data)
+                    if not file.tell() or (length is not None and file.tell() != int(length)):
+                        raise ValueError("生成素材不完整")
+                except BaseException:
+                    dest.unlink(missing_ok=True)
+                    raise
+    except (httpx.HTTPError, httpx.InvalidURL):
+        raise ValueError("生成结果下载失败") from None
 
 
 def inspect_result(path: Path, kind: str) -> Data:

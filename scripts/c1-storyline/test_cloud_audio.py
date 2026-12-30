@@ -13,7 +13,7 @@ import wave
 import httpx
 
 from run import workspace
-from test_generation import BUCKET, sample_voice
+from test_generation import MUSIC_BUCKET, sample_voice
 from cloud_audio import extract_speech, lines_from, transcribe
 
 
@@ -56,9 +56,15 @@ class AudioTests(unittest.TestCase):
             folder.mkdir()
             actions = []
 
-            def serve(req):
+            signed_path = "/result.mp3?Expires=123&Signature=test%2Fabc%2Bdef%3D"
+
+            def serve(req: httpx.Request) -> httpx.Response:
+                """模拟音乐提交、查单和加速域名下载，校验签名与凭证隔离。"""
                 actions.append(req.method)
-                if req.url.host == BUCKET:
+                if req.url.host == MUSIC_BUCKET:
+                    self.assertEqual(req.url.scheme, "https")
+                    self.assertEqual(req.url.raw_path, signed_path.encode())
+                    self.assertNotIn("cookie", req.headers)
                     self.assertNotIn("authorization", req.headers)
                     return httpx.Response(200, content=original.read_bytes())
                 self.assertEqual(req.url.host, "llm-mock.cn-beijing.maas.aliyuncs.com")
@@ -69,10 +75,11 @@ class AudioTests(unittest.TestCase):
                     return httpx.Response(200, json={"output": {"task_id": "original", "task_status": "PENDING"}})
                 self.assertTrue(req.url.path.endswith("/tasks/original"))
                 return httpx.Response(200, json={"output": {"task_id": "original", "task_status": "SUCCEEDED",
-                                                         "audio_url": "https://" + BUCKET + "/result.mp3"}})
+                                                         "audio_url": "https://" + MUSIC_BUCKET + signed_path}})
 
             for attempt in range(2):
-                client = httpx.AsyncClient(transport=httpx.MockTransport(serve))
+                client = httpx.AsyncClient(transport=httpx.MockTransport(serve), cookies={"session": "private"},
+                                           headers={"Authorization": "Bearer private"})
                 with patch("httpx.AsyncClient", return_value=client):
                     result = asyncio.run(generate_approved(job, "test", folder, cfg))
                 if not attempt:
@@ -82,6 +89,8 @@ class AudioTests(unittest.TestCase):
             self.assertEqual(actions, ["POST", "GET", "GET"])
             self.assertTrue((folder / "generated" / (order["assetId"] + ".m4a")).exists())
             self.assertAlmostEqual(result["durationMs"], 12000, delta=60)
+            for receipt in folder.glob("*.json"):
+                self.assertNotIn("Signature", receipt.read_text())
 
     def test_foreground(self):
         with workspace():
