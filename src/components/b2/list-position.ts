@@ -1,5 +1,5 @@
-/** 服务端重新排序后保持经营者正在阅读的位置，分页和筛选时显式回到列表顶部。 */
-import { useCallback, useLayoutEffect, useRef } from "react";
+/** 保留工作台内评价列表的阅读位置，避免后台更新或关闭详情时整页跳动。 */
+import { useCallback, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import type { B2Workspace } from "@/domain/b2/schema";
 
 interface Anchor {
@@ -7,39 +7,71 @@ interface Anchor {
   top: number;
 }
 
-/** 第一条可见评价被移入历史时，保留下一条可见评价的相对位置。 */
+const wide = "(min-width: 826px)";
+
+/** 与工作台分栏断点一致，窄屏只由显式选择进入详情。 */
+function subscribe(notify: () => void): () => void {
+  const media = window.matchMedia?.(wide);
+  media?.addEventListener("change", notify);
+  return /** 切店时解除订阅。 */ (): void => media?.removeEventListener("change", notify);
+}
+
+/** 服务端和无布局环境默认列表优先，避免初次渲染误开详情。 */
+export function useWideWorkspace(): boolean {
+  return useSyncExternalStore(subscribe, /** 查看是否能同时显示两栏。 */ (): boolean =>
+    !!window.matchMedia?.(wide).matches, /** 服务端读取。 */ (): boolean => false);
+}
+
+/** 第一条可见评价移入历史时，保留下一条可见评价在列表内的相对位置。 */
 export function useListPosition(data?: B2Workspace) {
-  const list = useRef<HTMLElement>(null);
+  const list = useRef<HTMLDivElement>(null);
   const anchors = useRef<Anchor[]>([]);
-  const capture = useCallback(() => {
+  const restore = useRef<number | undefined>(undefined);
+  const scrollTop = useCallback(/** 撤销时恢复决定前的位置。 */ (): number => list.current?.scrollTop ?? 0, []);
+  const restoreOnRefresh = useCallback(/** 先等原评价回到列表，避免滚动位置被短列表截断。 */ (top: number): void => {
+    restore.current = top;
+  }, []);
+  const capture = useCallback(/** 仅记录滚动区域中的可见项。 */ (): void => {
     anchors.current = [];
     const panel = list.current;
-    if (!panel || panel.getBoundingClientRect().top >= 0) return;
+    if (!panel?.scrollTop) return;
+    const view = panel.getBoundingClientRect();
     for (const row of panel.querySelectorAll<HTMLElement>("[data-feedback-id]")) {
       const { top, bottom } = row.getBoundingClientRect();
-      if (top >= window.innerHeight) break;
-      if (bottom > 65 && row.dataset.feedbackId) anchors.current.push({ id: row.dataset.feedbackId, top });
+      if (top >= view.bottom) break;
+      if (bottom > view.top && row.dataset.feedbackId) anchors.current.push({ id: row.dataset.feedbackId, top: top - view.top });
     }
   }, []);
-  useLayoutEffect(() => {
-    if (!anchors.current.length) return;
-    const rows = list.current?.querySelectorAll<HTMLElement>("[data-feedback-id]") ?? [];
+  useLayoutEffect(/** 更新后只滚动列表，不影响广场的顶部和导航。 */ (): void => {
+    const panel = list.current;
+    if (panel && restore.current !== undefined) {
+      panel.scrollTop = restore.current;
+      restore.current = undefined;
+      anchors.current = [];
+      return;
+    }
+    if (!anchors.current.length || !panel) return;
+    const rows = Array.from(panel.querySelectorAll<HTMLElement>("[data-feedback-id]"));
     for (const anchor of anchors.current) {
-      const row = Array.from(rows).find(element => element.dataset.feedbackId === anchor.id);
+      const row = rows.find(/** 使用反馈编号找到同一项。 */ (element): boolean => element.dataset.feedbackId === anchor.id);
       if (!row) continue;
-      const delta = row.getBoundingClientRect().top - anchor.top;
-      if (Math.abs(delta) > 1) window.scrollBy({ top: delta, behavior: "instant" });
+      panel.scrollTop += row.getBoundingClientRect().top - panel.getBoundingClientRect().top - anchor.top;
       break;
     }
     anchors.current = [];
   }, [data]);
-  return { list, capture };
+  const reset = useCallback(/** 新范围始终从第一条开始。 */ (): void => {
+    anchors.current = [];
+    restore.current = undefined;
+    if (list.current) list.current.scrollTop = 0;
+  }, []);
+  return { list, capture, reset, scrollTop, restoreOnRefresh };
 }
 
 /** 后台轮询只更新当前页的内容。相同记录集不打乱阅读顺序，主动刷新恢复最新排序。 */
 export function keepPageOrder(current: B2Workspace | undefined, next: B2Workspace): B2Workspace {
   if (!current || current.page !== next.page || current.feedbacks.length !== next.feedbacks.length) return next;
-  const incoming = new Map(next.feedbacks.map(review => [review.id, review]));
-  if (!current.feedbacks.every(review => incoming.has(review.id))) return next;
-  return { ...next, feedbacks: current.feedbacks.map(review => incoming.get(review.id)!) };
+  const incoming = new Map(next.feedbacks.map(/** 当前页新版本。 */ (review) => [review.id, review]));
+  if (!current.feedbacks.every(/** 仅相同记录集保序。 */ (review): boolean => incoming.has(review.id))) return next;
+  return { ...next, feedbacks: current.feedbacks.map(/** 回填新版本内容。 */ (review) => incoming.get(review.id)!) };
 }

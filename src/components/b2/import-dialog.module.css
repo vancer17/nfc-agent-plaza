@@ -27,3 +27,4 @@
   .launch button { width: 100%; }
   .launch p { text-align: left; }
 }
+.warning { display: grid; gap: .4rem; background: #fff6e4; color: #87500f; border-radius: .5rem; padding: .75rem; font-size: .84rem; }

@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import ExcelJS from "exceljs";
 import { POST } from "@/app/api/b2/import/route";
 import { GET as workspace } from "@/app/api/b2/workspace/route";
 import { createShop, withShopDb } from "@/server/shops/store";
@@ -29,6 +30,7 @@ beforeEach(() => {
   url = "http://local.test/api/b2/import?shop=" + shop.merchant.id;
 });
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllEnvs();
   inspect.mockReset();
   rmSync(directory, { recursive: true, force: true });
@@ -86,4 +88,99 @@ it("表格先预览再提交，保留文本编号，跳过未发布和跨店数�
     const one = db.prepare("SELECT payload FROM b2_platform_reviews WHERE json_extract(payload,'$.platform')='xiaohongshu'").get()!;
     expect(JSON.parse(String(one.payload))).toMatchObject({ platformReviewId: "000123", score: null, originalUrl: noteUrl });
   });
+});
+
+/** 用相同的上传表单分别请求预览与确认。 */
+function upload(file: File, digest?: string): Promise<Response> {
+  const form = new FormData();
+  form.set("file", file);
+  if (digest) form.set("digest", digest);
+  return POST(new Request(url, { method: "POST", body: form }));
+}
+
+/** 单条添加用来模拟两次表格请求之间的新增评价。 */
+function add(platformReviewId: string, platformShopId?: string): Promise<Response> {
+  const row = { platform: "dianping", score: 5, text: "不错。", platformReviewId, platformShopId };
+  return POST(new Request(url, { method: "POST", body: JSON.stringify({ action: "add", row }) }));
+}
+
+it("疑似重复先排除，确认前出现新冲突整批重预览，不误合并其他分店", /** 同一原评编号在不同分店可独立存在。 */ async (): Promise<void> => {
+  expect((await add("001")).status).toBe(201);
+  const content = "平台,评价内容,评分,评价编号,平台门店id\n大众点评,不错。,5,001,store\n大众点评,不错。,5,002,store\n大众点评,不错。,5,003,store";
+  const file = new File([content], "门店.csv");
+  const summary = await (await upload(file)).json();
+  expect(summary).toMatchObject({ count: 2, skipped: 1, suspected: 1, suspectedPreview: [expect.stringContaining("001")] });
+  expect((await add("003")).status).toBe(201);
+  expect((await upload(file, summary.digest)).status).toBe(409);
+  const path = url.replace("/import?", "/workspace?");
+  expect(await (await workspace(new Request(path))).json()).toMatchObject({ total: 2, tasks: [] });
+  const fresh = await (await upload(file)).json();
+  expect(fresh).toMatchObject({ count: 1, skipped: 2, suspected: 2 });
+  expect(await (await upload(file, fresh.digest)).json()).toMatchObject({ added: 1 });
+  expect((await add("002")).status).toBe(409);
+  expect((await add("001", "store")).status).toBe(409);
+  expect(await (await add("002", "other")).json()).toMatchObject({ added: 1 });
+  const onlySuspected = new File(["平台,评价内容,评价编号\n大众点评,不错。,002"], "无分店.csv");
+  const empty = await (await upload(onlySuspected)).json();
+  expect(empty).toMatchObject({ count: 0, suspected: 1 });
+  expect((await upload(onlySuspected, empty.digest)).status).toBe(409);
+  const mixed = new File(["平台,评价内容,评价编号,门店编号\n美团,不错。,004,\n美团,不错。,004,store"], "同表重复.csv");
+  expect(await (await upload(mixed)).json()).toMatchObject({ count: 0, suspected: 1 });
+});
+
+it("近 24 小时按原评钟点和日期精度跨日过滤，无日期保留导入时刻", /** 过滤优先级与页签计数使用同一快照。 */ async (): Promise<void> => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-12-30T01:00:00+08:00"));
+  const content = [
+    "平台,评价内容,评价时间",
+    "美团,昨天夜里,2026-12-29 23:10",
+    "美团,带偏移,2026-12-29T09:10:00-05:00",
+    "美团,昨天,2026-12-29",
+    "美团,重复扣款,",
+    "美团,昨天凌晨,2026-12-29 00:59:59",
+    "美团,前天,2026-12-28",
+  ];
+  const file = new File([content.join("\n")], "评价.csv");
+  const summary = await (await upload(file)).json();
+  expect(summary).toMatchObject({ count: 6, preview: [
+    expect.stringContaining("2026-12-29 23:10"), expect.stringContaining("2026-12-29 22:10"), expect.stringContaining("仅有日期"),
+  ] });
+  const receipt = await (await upload(file, summary.digest)).json();
+  const path = url.replace("/import?", "/workspace?") + "&days=1&importId=" + receipt.importId;
+  expect(await (await workspace(new Request(path))).json()).toMatchObject({
+    total: 4, tasks: [], pendingCount: 6, followCount: 1, feedbacks: [
+      { text: "重复扣款", submitted: null, importedAt: "2026-12-29T17:00:00.000Z" },
+      { text: "昨天夜里", submitted: "2026-12-29T15:10:00.000Z" },
+      { text: "带偏移", submitted: "2026-12-29T14:10:00.000Z" },
+      { text: "昨天", submitted: "2026-12-29" },
+    ],
+  });
+  expect(await (await workspace(new Request(path + "&tab=follow"))).json()).toMatchObject({ total: 1, feedbacks: [{ text: "重复扣款" }] });
+  expect(await (await workspace(new Request(path + "&status=busy"))).json()).toMatchObject({ total: 0, followCount: 1 });
+  const invalid = new File(["平台,评价内容,时间\n美团,坏日期,2026-02-30"], "坏日期.csv");
+  expect((await upload(invalid)).status).toBe(422);
+});
+
+it("Excel 原生日期时间按本地钟点处理，明确的 UTC 文本保留原偏移", /** 同一表格混用原生日期和文本。 */ async (): Promise<void> => {
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet("原评");
+  sheet.addRow(["平台", "评价内容", "评价时间"]);
+  sheet.addRow(["美团", "当地钟点", new Date("2026-12-29T23:10:00.000Z")]);
+  sheet.addRow([]);
+  sheet.addRow(["美团", "日期", new Date("2026-12-29T00:00:00.000Z")]);
+  sheet.addRow(["美团", "UTC 文本", "2026-12-29T15:10:00.000Z"]);
+  const file = new File([new Uint8Array(await workbook.xlsx.writeBuffer())], "原评.xlsx");
+  const summary = await (await upload(file)).json();
+  expect(summary).toMatchObject({ count: 3, preview: [
+    expect.stringContaining("2026-12-29 23:10"), expect.stringContaining("仅有日期"), expect.stringContaining("2026-12-29 23:10"),
+  ] });
+  expect(await (await upload(file, summary.digest)).json()).toMatchObject({ added: 3 });
+});
+
+it("表格中不同原评编号不互补分店号，含缺号行的同表确认可重试", /** 分店号随每条原评原样保存。 */ async (): Promise<void> => {
+  const file = new File(["平台,评价内容,评价编号,门店编号\n美团,不错。,001,store\n美团,很好。,002,"], "不同编号.csv");
+  const summary = await (await upload(file)).json();
+  expect(summary).toMatchObject({ count: 2, suspected: 0 });
+  expect(await (await upload(file, summary.digest)).json()).toMatchObject({ added: 2 });
+  expect(await (await upload(file, summary.digest)).json()).toEqual({ added: 0, duplicates: 2 });
 });

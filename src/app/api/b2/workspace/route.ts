@@ -1,4 +1,4 @@
-/** 当前经营者的 B2 待处理与历史反馈队列、任务和门店回复设置。 */
+/** 当前经营者的 B2 待处理、需跟进与历史反馈队列、任务和门店回复设置。 */
 import { b2FiltersSchema } from "@/domain/b2/schema";
 import { b2Endpoint, b2Json } from "@/server/b2/http";
 import { getB2Workspace } from "@/server/b2/repository";
@@ -17,7 +17,7 @@ export function GET(request: Request): Promise<Response> {
     const tab = query.get("tab") ?? "pending";
     const page = query.get("page") ?? "1";
     if (new Set(query.keys()).size !== query.size ||
-      (tab !== "pending" && tab !== "history") || !/^[1-9]\d*$/u.test(page) || !Number.isSafeInteger(Number(page))
+      (tab !== "pending" && tab !== "history" && tab !== "follow") || !/^[1-9]\d*$/u.test(page) || !Number.isSafeInteger(Number(page))
       || (query.has("mode") && query.get("mode") !== "feedback")) {
       throw new RequestError(422, "请检查反馈列表的筛选条件和页码。");
     }
