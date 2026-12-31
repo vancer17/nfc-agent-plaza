@@ -27,7 +27,21 @@ async function lanOrigin(path: string): Promise<string | null> {
   }
 }
 
-/** 固定站点优先于网关地址文件。未配置两者时，沿用当前请求的公开主机与代理协议。 */
+/** 双入口只从固定站点和网关当前地址选择。Host 只用于精确匹配，转发头不能提供新的站点。 */
+async function gatewayOrigin(request: Request, site: URL, file: string): Promise<string | null> {
+  const host = (request.headers.get("host") ?? new URL(request.url).host).toLowerCase();
+  if (host === site.host || (!site.port && host === site.hostname + (site.protocol === "https:" ? ":443" : ":80"))) {
+    return site.origin;
+  }
+  const lan = await lanOrigin(file);
+  if (!lan || !lan.startsWith("http://")) return null;
+  const ip = new URL(lan).hostname;
+  // 本机管理端复制的链接供同一局域网的顾客使用，不能包含回环地址或后端端口。
+  if (host === ip || host === ip + ":80" || host === "127.0.0.1:3189" || host === "127.0.0.1:13189") return lan;
+  return host === ip + ":8443" ? "https://" + ip + ":8443" : null;
+}
+
+/** 单独配置固定站点或网关文件时始终使用该来源。都未配置时沿用原有代理规则。 */
 export async function customerOrigin(request: Request): Promise<string | null> {
   const { customerPublicOrigin, customerOriginFile } = getServerRuntimeConfig().identity;
   const configured = customerPublicOrigin.trim();
@@ -36,7 +50,7 @@ export async function customerOrigin(request: Request): Promise<string | null> {
     const url = new URL(configured);
     if (!["http:", "https:"].includes(url.protocol) || url.username || url.password ||
         url.pathname !== "/" || url.search || url.hash) return null;
-    return url.origin;
+    return customerOriginFile ? gatewayOrigin(request, url, customerOriginFile) : url.origin;
   }
   if (customerOriginFile) return lanOrigin(customerOriginFile);
   const url = new URL(request.url);

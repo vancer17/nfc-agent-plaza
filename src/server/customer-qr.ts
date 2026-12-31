@@ -43,8 +43,7 @@ export async function customerShareResponse(
   const query = new URLSearchParams();
   if (app.data) query.set("app", app.data);
   // 同一文档内的浏览器可能复用已解码的图片，即使响应标了 no-store。网关换址时必须更换图片 URL。
-  const { customerOriginFile, customerPublicOrigin } = getServerRuntimeConfig().identity;
-  if (customerOriginFile && !customerPublicOrigin) query.set("origin", origin);
+  if (getServerRuntimeConfig().identity.customerOriginFile) query.set("origin", origin);
   const qrPath = (online ? "/api/stores/" : "/api/stores/entry/") + encodeURIComponent(id) + "/qr";
   return Response.json({ url, homeUrl: new URL(homePath, origin).href,
     qrUrl: qrPath + (query.size ? "?" + query.toString() : "") }, { headers });

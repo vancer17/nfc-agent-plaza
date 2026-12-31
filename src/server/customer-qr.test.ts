@@ -61,12 +61,43 @@ it.each(["store", "card"])("%s 分享二维码按当前局域网地址更新，�
     const image = await updated.text();
     expect(image).not.toBe(await svg.text());
     expect(await (await qr(qrPath)).text()).toBe(image);
+    vi.stubEnv("CUSTOMER_ORIGIN_FILE", "");
     vi.stubEnv("CUSTOMER_PUBLIC_ORIGIN", "https://store.example");
     expect(await (await share()).json()).toMatchObject({ qrUrl: qrPath });
     vi.stubEnv("CUSTOMER_PUBLIC_ORIGIN", "");
-    vi.stubEnv("CUSTOMER_ORIGIN_FILE", "");
     expect(await (await share()).json()).toMatchObject({ qrUrl: qrPath, homeUrl: base + home });
     saveShop("owner", storeId, { ...shop, status: "paused" });
     expect((await qr(qrPath)).status).toBe(404);
+  },
+);
+
+it("双入口的二维码不能跨站点使用，管理端换址后必须重新获取",
+  /** 验证同一分享入口在 HTTPS 域名、局域网端口和回环管理端生成不同且受约束的二维码。 */
+  async (): Promise<void> => {
+    const draft = createShop("owner", { name: "门店", category: "other" });
+    const storeId = draft.merchant.id;
+    saveShop("owner", storeId, { ...draft, status: "active" });
+    const path = "/api/stores/" + storeId;
+    const local = "127.0.0.1:13189";
+    const domain = "https://store.example";
+    const ip = "192.168.10.84";
+    vi.stubEnv("CUSTOMER_PUBLIC_ORIGIN", domain);
+    await writeFile(file, "http://" + ip + "\n");
+    /** Host 由网关填入，图片地址的参数只参与一致性校验。 */
+    const fetchQr = (host: string, url: string): Promise<Response> =>
+      customerShareResponse(new Request(base + url, { headers: { host } }), { storeId }, "qr");
+    for (const [host, site] of [["store.example", domain], [ip, "http://" + ip],
+      [ip + ":8443", "https://" + ip + ":8443"], [local, "http://" + ip]]) {
+      const share = await customerShareResponse(new Request(base + path + "/share", { headers: { host } }), { storeId }, "share");
+      const qr = path + "/qr?origin=" + encodeURIComponent(site);
+      expect(await share.json()).toMatchObject({ qrUrl: qr, url: site + "/s/" + storeId });
+      expect((await fetchQr(host, qr)).status).toBe(200);
+      expect((await fetchQr(site === domain ? local : "store.example", qr)).status).toBe(409);
+    }
+    const old = path + "/qr?origin=" + encodeURIComponent("http://" + ip);
+    await writeFile(file, "http://10.1.1.1\n");
+    expect((await fetchQr(local, old)).status).toBe(409);
+    expect((await fetchQr(ip, old)).status).toBe(503);
+    expect((await fetchQr("spoof.example", old)).status).toBe(503);
   },
 );

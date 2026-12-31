@@ -4,14 +4,18 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-vi.mock("next/headers", () => ({ headers: async () => new Headers({ host: "localhost:3000" }) }));
+import { headers } from "next/headers";
+vi.mock("next/headers", /** 让元数据测试使用与分享接口相同的入口。 */ () => ({ headers: vi.fn() }));
 import { customerOrigin, customerPageMetadata } from "./customer-site";
 
-afterEach(() => vi.unstubAllEnvs());
+afterEach(/** 清除入口配置和本轮请求头。 */ (): void => {
+  vi.unstubAllEnvs();
+  vi.mocked(headers).mockReset();
+});
 
 describe("customer public origin", () => {
-  it("明确配置优先于网关文件和后台地址，规范化末尾斜线", /** 已有域名部署不依赖网关。 */ async (): Promise<void> => {
-    vi.stubEnv("CUSTOMER_ORIGIN_FILE", "/missing/lan-origin");
+  it("仅固定域名时忽略后台地址，规范化末尾斜线", /** 已有域名部署不依赖网关。 */ async (): Promise<void> => {
+    vi.stubEnv("CUSTOMER_ORIGIN_FILE", "");
     vi.stubEnv("CUSTOMER_PUBLIC_ORIGIN", "https://stores.example.com/");
     expect(await customerOrigin(new Request("http://localhost:3000/api", { headers: { host: "127.0.0.1:3000" } })))
       .toBe("https://stores.example.com");
@@ -102,3 +106,52 @@ it("未指定分享封面时优先选择公开外观图，忽略私有图和项�
   ] }, "/s/shop", "门店首页");
   expect(data.openGraph).toMatchObject({ images: [{ url: "https://stores.example.com/api/shop-photos/shop/facade" }] });
 });
+
+it("双入口按实际站点生成链接、canonical 和分享封面，只允许网关确认的地址",
+  /** 模拟同一 Web 进程收到由域名、局域网和本机管理端转来的请求。 */
+  async (): Promise<void> => {
+    const root = await mkdtemp(join(tmpdir(), "customer-gateway-"));
+    const file = join(root, "origin");
+    const domain = "https://store.example";
+    const ip = "192.168.10.84";
+    vi.stubEnv("CUSTOMER_PUBLIC_ORIGIN", domain + "/");
+    vi.stubEnv("CUSTOMER_ORIGIN_FILE", file);
+    /** 外部来源头不能覆盖经代理规范化的 Host。 */
+    const request = (host: string): Request => new Request("http://127.0.0.1:3189/share", {
+      headers: { host, "x-forwarded-host": "other.example", "x-forwarded-proto": "https", "x-forwarded-port": "8443" },
+    });
+    try {
+      expect(await customerOrigin(request("STORE.EXAMPLE"))).toBe(domain);
+      expect(await customerOrigin(request("127.0.0.1:3189"))).toBeNull();
+      await writeFile(file, "http://" + ip + "\n");
+      for (const [host, expected] of [
+        ["store.example", domain], ["store.example:443", domain],
+        [ip, "http://" + ip], [ip + ":80", "http://" + ip], [ip + ":8443", "https://" + ip + ":8443"],
+        ["127.0.0.1:3189", "http://" + ip], ["127.0.0.1:13189", "http://" + ip],
+      ]) {
+        expect(await customerOrigin(request(host))).toBe(expected);
+        vi.mocked(headers).mockResolvedValue(request(host).headers);
+        const metadata = await customerPageMetadata({ status: "active", merchant: {
+          id: "shop", name: "门店", category: "other", categoryLabel: "其他",
+          description: "", address: "", businessHours: "", reviewTargets: [],
+        }, photos: [{ id: "photo", itemId: null, category: "exterior", caption: "",
+          takenOn: "", uploadedAt: "2026-12-13T00:00:00Z", visible: true, cover: true }] }, "/s/shop", "门店首页");
+        expect(metadata.alternates?.canonical).toBe(expected + "/s/shop");
+        expect(metadata.openGraph).toMatchObject({ url: expected + "/s/shop",
+          images: [{ url: expected + "/api/shop-photos/shop/photo" }] });
+      }
+      for (const host of ["other.example", "store.example.attacker.test", "store.example:8443", "192.168.10.85",
+        ip + ":3189", ip + ":443", ip + ":8443@evil.test", "127.0.0.1:4444", "store.example, " + ip]) {
+        expect(await customerOrigin(request(host))).toBeNull();
+      }
+      await writeFile(file, "http://10.0.0.55\n");
+      expect(await customerOrigin(request(ip))).toBeNull();
+      expect(await customerOrigin(request("127.0.0.1:3189"))).toBe("http://10.0.0.55");
+      await writeFile(file, "http://public.example\n");
+      expect(await customerOrigin(request("127.0.0.1:3189"))).toBeNull();
+      expect(await customerOrigin(request("store.example"))).toBe(domain);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
