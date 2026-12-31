@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# 在开发机执行。默认只核对 Q1 旧版，明确选择 --backup 才会停旧容器并把备份写到本机。
+# 在开发机执行。默认只核对 Q1 旧版，明确选择 --backup 或 --finish 才会停旧容器并把备份写到本机。
 set -euo pipefail
 umask 077
 mode=${1:---check}
 case "$mode" in
   --check) test "$#" -le 1 ;;
-  --backup) test "$#" -eq 2 || { echo '请指定尚不存在的本机私有目录' >&2; exit 2; } ;;
-  *) echo '用法：bash backup-old.sh [--check | --backup 本机新目录]' >&2; exit 2 ;;
+  --backup|--stage|--finish) test "$#" -eq 2 || { echo '请指定尚不存在的本机私有目录' >&2; exit 2; } ;;
+  *) echo '用法：bash backup-old.sh [--check | --stage 新目录 | --finish 已暂存目录 | --backup 新目录]' >&2; exit 2 ;;
 esac
 
 # 明确使用已登记的 SSH 主机和设备密钥。
@@ -71,17 +71,30 @@ if [ "$mode" = --check ]; then
 fi
 for tool in zstd tar sha256sum;do command -v "$tool" >/dev/null;done
 out=$2
-mkdir -m 0700 -- "$out"
+if [ "$mode" != --finish ]; then mkdir -m 0700 -- "$out"; fi
 out=$(realpath -- "$out")
-printf '%s\n' "$inventory" > "$out/containers.tsv"
+if [ "$mode" = --finish ]; then
+  test "$(cat "$out/containers.tsv")" = "$inventory"
+  (cd "$out" && sha256sum -c images.sha256)
+else
+  printf '%s\n' "$inventory" > "$out/containers.tsv"
+fi
 mapfile -t images < <(cut -f3 "$out/containers.tsv" | sort -u)
 for img in "${images[@]}";do [[ $img =~ ^edge/[a-zA-Z0-9_.:-]+$ ]];done
 mapfile -t ids < <(cut -f2 "$out/containers.tsv")
 for cid in "${ids[@]}";do [[ $cid =~ ^[a-f0-9]{64}$ ]];done
-# 先导出不可变镜像，停服期间仅传输状态文件。压缩和校验均在开发机完成。
-edge_ssh sudo -n docker image save "${images[@]}" | zstd -T2 -3 -q > "$out/images.tar.zst"
-zstd -qdc "$out/images.tar.zst" | tar -tf - > "$out/images.index"
-grep -qx 'manifest.json' "$out/images.index"
+# 逐个导出，避免 dockerd 同时在小容量系统盘上摊开所有镜像。归档只写入开发机。
+if [ "$mode" != --finish ]; then
+  for img in "${images[@]}"; do
+    base="${img#edge/}"
+    echo "归档 ${base%%:*}"
+    edge_ssh sudo -n docker image save "$img" | zstd -T3 -2 -q > "$out/$base.tar.zst"
+    zstd -qdc "$out/$base.tar.zst" | tar -tf - > "$out/$base.index"
+    grep -qx 'manifest.json' "$out/$base.index"
+  done
+  (cd "$out" && sha256sum ./*.tar.zst containers.tsv > images.sha256)
+  if [ "$mode" = --stage ]; then exit 0; fi
+fi
 test "$(old_inventory)" = "$inventory" || { echo '备份期间版本变化，停止' >&2; exit 1; }
 # 出错时仅恢复本次清单内的旧容器。成功后保留所有原始容器、镜像和目录并维持停机。
 function resume_old() {
@@ -101,6 +114,6 @@ zstd -qdc "$out/state.tar.zst" | tar -tf - > "$out/state.index"
 for f in opt/nfc-agent-plaza/deploy/compose.yaml opt/nfc-agent-plaza/b1-classic/compose.yaml etc/nfc-agent-plaza/config/plaza.yaml var/lib/nfc-agent-plaza/shop-data/shops.sqlite var/lib/nfc-agent-plaza/a2-data/library.sqlite var/lib/nfc-agent-plaza/lianjing/postgres/pgdata/PG_VERSION var/lib/nfc-agent-plaza/b1-classic/neo4j/databases/;do
   grep -Fxq "$f" "$out/state.index"
 done
-(cd "$out" && sha256sum images.tar.zst state.tar.zst containers.tsv > SHA256SUMS && sha256sum -c SHA256SUMS)
+(cd "$out" && cat images.sha256 > SHA256SUMS && sha256sum state.tar.zst >> SHA256SUMS && sha256sum -c SHA256SUMS)
 trap - ERR INT TERM
 echo '备份校验通过，旧版已停止，原容器和数据均已保留。'
