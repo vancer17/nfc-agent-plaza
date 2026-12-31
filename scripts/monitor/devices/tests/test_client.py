@@ -4,13 +4,18 @@ import socket
 import threading
 import unittest
 from contextlib import contextmanager
+from io import BytesIO
 from ipaddress import IPv4Network
 from typing import Iterator
 from unittest.mock import patch
+from uuid import uuid4
 from xml.etree import ElementTree as ET
 
 from scripts.monitor.devices import client
 from scripts.monitor.devices.tests import fake_nvr
+from scripts.monitor.onvif.discovery import _Responder
+from scripts.monitor.onvif.model import Device
+from scripts.monitor.onvif.service import Application
 
 _UUID = "cc9392ce-b6e1-4324-8dc5-0403d015ebe5"
 _LOCAL = "127.0.0.1"
@@ -77,8 +82,6 @@ class ClientDiscoveryTests(unittest.TestCase):
                     </d:ProbeMatch></d:ProbeMatches></s:Body></s:Envelope>""".encode()
                 queue.append((response, (host, 3702)))
                 queue.append((response.replace(message.text.encode(), b"stale").replace(b"8080", b"8090"), (host, 3702)))
-                queue.append((response.replace(b":8080", b":8081").replace(
-                    b"/name/Shop%20Recorder", b"/hardware/AgentPlaza-test"), (host, 3702)))
             queue.append((b"<!DOCTYPE s><s/>", (_ADDRESS, 3702)))
 
         with patch.object(client.socket, "socket") as create:
@@ -91,6 +94,60 @@ class ClientDiscoveryTests(unittest.TestCase):
             self.assertCountEqual(types, ["tds:Device", "tds:Device", "dn:NetworkVideoTransmitter"])
         self.assertEqual(devices, [{"name": "Shop Recorder", "host": _ADDRESS, "port": 8080,
                                    "path": _PATH, "https": False, "uuid": _UUID}])
+
+    def test_other_plaza_discovery_and_connection(self) -> None:
+        """用实际服务的发现和 SOAP 响应核验异机双机位，重复应答去重，未授权机位不可见。"""
+        readers = (IPv4Network(_BIND + "/32"),)
+        cameras = [
+            Device("door", "入口", _ADDRESS, 18081, _UUID, readers),
+            Device("area", "区域", _ADDRESS, 18082, str(uuid4()), readers),
+        ]
+        hidden = Device("cam" + "a" * 16, "未授权", _ADDRESS, 18100, str(uuid4()),
+                        (IPv4Network("192.168.33.50/32"),))
+        responder = _Responder([*cameras, hidden])
+        app = Application([*cameras, hidden])
+        queue = []
+
+        def send(probe: bytes, _target: tuple[str, int]) -> None:
+            """将组播请求送到同网段另一台广场，由发布端决定读者范围。"""
+            queue.extend((raw, (_ADDRESS, 3702)) for raw in responder.reply(probe, (_BIND, 45000)))
+
+        def receive(_size: int) -> tuple[bytes, tuple[str, int]]:
+            """所有已授权的机位逐个回应。"""
+            if queue:
+                return queue.pop(0)
+            raise TimeoutError
+
+        with patch.object(client.socket, "socket") as create:
+            sock = create.return_value.__enter__.return_value
+            sock.sendto.side_effect = send
+            sock.recvfrom.side_effect = receive
+            found = client.discover(_BIND, IPv4Network("192.168.33.0/24"))
+        self.assertEqual([(d["name"], d["uuid"]) for d in found], [(d.name, d.uuid) for d in cameras])
+
+        for candidate, camera in zip(found, cameras, strict=True):
+            with patch.object(client, "HTTPConnection") as http:
+                connection = http.return_value
+                response = connection.getresponse.return_value
+
+                def request(method: str, path: str, body: bytes, _headers: dict) -> None:
+                    """沿用真实发布端的端口、读者和服务路径校验，不创建网络连接。"""
+                    def start(status: str, _headers: list) -> None:
+                        """向客户端交回 SOAP 处理状态。"""
+                        response.status = int(status.split()[0])
+                    host, port = http.call_args.args
+                    self.assertEqual((host, port), (_ADDRESS, camera.port))
+                    response.read.return_value = b"".join(app({
+                        "SERVER_PORT": str(port), "REMOTE_ADDR": _BIND, "PATH_INFO": path, "REQUEST_METHOD": method,
+                        "CONTENT_LENGTH": str(len(body)), "wsgi.input": BytesIO(body),
+                    }, start))
+
+                connection.request.side_effect = request
+                result = client.inspect_device(candidate["host"], candidate["port"], candidate["path"],
+                                               candidate["https"], "", "")
+                self.assertTrue(result["virtual"])
+                self.assertEqual(result["identity"], camera.uuid)
+                self.assertEqual([c["main"] for c in result["channels"]], [camera.stream("h264")])
 
     def test_outside_network_rejected_before_opening_socket(self) -> None:
         """不允许选择不属于授权网段的网卡或非私网地址。"""

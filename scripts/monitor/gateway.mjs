@@ -3,12 +3,19 @@ import { execFile, spawn } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { isIPv4 } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { gatewayAccess, mediaPath, readPrivateConfig } from "../../src/server/monitor/config.ts";
 import { getServerRuntimeConfig } from "../../src/config/runtime.ts";
+
+// 边缘盒子仅通告当前门店的一个媒体地址。内部信令和分析仍走回环。
+const mediaBind = process.env.MONITOR_WEBRTC_BIND;
+if (mediaBind && (!isIPv4(mediaBind) || !/^(10[.]|172[.](1[6-9]|2[0-9]|3[01])[.]|192[.]168[.])/.test(mediaBind))) {
+  throw new Error("监控媒体绑定必须是门店私网 IPv4。");
+}
 
 // 限制子进程环境，避免继承 MTX_* 覆盖本机的监听和读取范围。
 const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot };
@@ -22,8 +29,8 @@ async function configuration() {
     `${monitor.gatewayHost}:${monitor.gatewaySignalingPort}`,
   );
   // 现场单机部署可限制 ICE 候选与媒体监听范围。普通门店仍允许网段内的授权浏览器直连。
-  const localOnly = monitor.webrtcLoopback;
-  const media = localOnly ? `${monitor.gatewayHost}:${monitor.gatewayMediaPort}` : `:${monitor.gatewayMediaPort}`;
+  const mediaHost = mediaBind || (monitor.webrtcLoopback ? monitor.gatewayHost : "");
+  const media = `${mediaHost}:${monitor.gatewayMediaPort}`;
   /** @type {Record<string, {source:string, sourceOnDemand:boolean, rtspTransport:string, sourceOnDemandCloseAfter:string}>} 已登记的媒体路径。 */
   const paths = {};
   const readers = [];
@@ -46,7 +53,7 @@ async function configuration() {
   return JSON.stringify({
     logLevel: "error", rtsp: true, rtspAddress: `${monitor.gatewayHost}:${monitor.gatewayRtspPort}`, rtspTransports: ["tcp"],
     rtmp: false, srt: false, hls: false, moq: false, webrtc: true,
-    webrtcAddress: address, webrtcAdditionalHosts: ["127.0.0.1"], webrtcIPsFromInterfaces: !localOnly,
+    webrtcAddress: address, webrtcAdditionalHosts: [mediaHost || "127.0.0.1"], webrtcIPsFromInterfaces: !mediaHost,
     webrtcLocalUDPAddress: media, webrtcLocalTCPAddress: media, paths,
     authInternalUsers: [{ user, pass: password, ips: ["127.0.0.1"], permissions: [{ action: "read" }] }, ...readers],
   });

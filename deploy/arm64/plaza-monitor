@@ -1,0 +1,22 @@
+#!/sbin/openrc-run
+# 独立跟随与 Web 入口相同的网卡。外部相机掉线不应阻塞网页和工作台启动。
+description="Q1 LAN video services"
+supervisor=supervise-daemon
+command=/usr/bin/python3
+directory=/opt/plaza-q1
+command_args="-B -m deploy.arm64.monitor_lan"
+respawn_delay=5
+respawn_max=0
+if [ -f /etc/conf.d/plaza-entry ]; then
+    . /etc/conf.d/plaza-entry
+fi
+export PLAZA_LAN_INTERFACE="${PLAZA_LAN_INTERFACE:-eth0}"
+
+depend() {
+    need localmount
+    after networkmanager plaza-guard plaza-limits
+}
+
+stop_post() {
+    cd "$directory" && "$command" -B -m deploy.arm64.monitor_lan --stop
+}

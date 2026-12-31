@@ -43,11 +43,20 @@ def _replace_host(uri: str, host: str) -> str:
 class Network:
     """限定一个直连私网，排除本机全部地址和本服务的虚拟出口。"""
 
-    def __init__(self, bind: str | None) -> None:
+    def __init__(self, bind: str | None, *, home: str = "", home_id: str = "", current_id: str = "") -> None:
+        """启用换网时，未标记的旧登记仅属于原网络。当前网段由实际网卡推导。"""
         address, ranges = lan.network(bind)
         self.bind = address.split(":")[0]
         self.subnet = IPv4Network(ranges[0])
+        self.home = {"subnet": str(IPv4Network(home)), "id": home_id} if home else None
+        self.current = {"subnet": str(self.subnet), "id": current_id} if home else None
+        self.unidentified = bool(home and home_id and not current_id)
         self.refresh()
+
+    def active(self, device: dict) -> bool:
+        """不同网段、同网段不同网关或本机占用了原设备地址时，保留登记但不启用凭据。"""
+        return (not self.unidentified and device.get("network", self.home) == self.current
+                and (not self.home or device["host"] not in self.own))
 
     def refresh(self) -> None:
         """操作前确认网卡绑定未漂移，防止换网后继续访问旧网段。"""
@@ -71,6 +80,8 @@ class Network:
 
 def authorize(network: Network, devices: list[dict], request: dict) -> dict:
     """单次授权仅针对显式选定的端点，按稳定硬件标识及来源去重。"""
+    if network.unidentified:
+        raise DeviceError("门店网络尚未识别，请稍后重试。", 503)
     previous = next((d for d in devices if d["id"] == request.get("deviceId")), {})
     kind = request["kind"]
     if request.get("deviceId") and previous.get("kind") != kind:
@@ -85,9 +96,12 @@ def authorize(network: Network, devices: list[dict], request: dict) -> dict:
         except ValueError:
             host = ""
     host = network.validate(host)
-    if any(c.get("reader") == host for d in devices for c in d["channels"]):
+    active = [d for d in devices if network.active(d)]
+    if any(c.get("reader") == host for d in active for c in d["channels"]):
         raise DeviceError("该地址正在接收共享视频，请先解除共享，避免取流回路。")
     device = dict(id=previous.get("id") or "dev" + secrets.token_hex(8), kind=kind, host=host, username=user, password=password)
+    if network.current:
+        device["network"] = network.current
     if kind == "onvif":
         device.update({k: request.get(k, previous.get(k, default)) for k, default in (
             ("port", 80), ("path", "/onvif/device_service"), ("https", False),
@@ -97,8 +111,11 @@ def authorize(network: Network, devices: list[dict], request: dict) -> dict:
         if (previous and (previous["identity"] != identity or (not identity and previous["host"] != host))
             or (request.get("uuid") and identity and not identity.startswith("serial-") and identity != request["uuid"])):
             raise DeviceError("设备身份与登记信息不符，请核对设备。", 409)
+        if identity and any(c["uuid"] == identity for d in devices for c in d["channels"]):
+            raise DeviceError("不能接入本机共享的通道。", 409)
         if any(d["id"] != device["id"] and d["kind"] == kind and (
-            (identity and d["identity"] == identity) or (host == d["host"] and device["port"] == d["port"])
+            (identity and d["identity"] == identity)
+            or (network.active(d) and host == d["host"] and device["port"] == d["port"])
         ) for d in devices):
             raise DeviceError("此设备已登记，请在设备管理中添加通道或重新授权。", 409)
     elif kind == "rtsp":
@@ -113,7 +130,7 @@ def authorize(network: Network, devices: list[dict], request: dict) -> dict:
     else:
         raise DeviceError("接入协议无效。")
     existing = {endpoint(c[q], d["host"]): (d["id"], c["key"], q)
-                for d in devices for c in d["channels"] for q in c["profiles"]}
+                for d in active for c in d["channels"] for q in c["profiles"]}
     available = []
     for channel in device["channels"]:
         endpoints = [endpoint(channel[q], host) for q in ("main", "sub") if q in channel]
@@ -128,7 +145,7 @@ def authorize(network: Network, devices: list[dict], request: dict) -> dict:
     return device
 
 
-def validate_profiles(device: dict, original: dict, keys: list[str], slots: set[int]) -> list[dict]:
+def validate_profiles(device: dict, original: dict, keys: list[str], slots: set[int], *, moved: bool = False) -> list[dict]:
     """仅验证确认接入的通道，逐路限时解码，同一设备改授权时同步核验已登记的通道。"""
     old = {c["key"]: c for c in original.get("channels", [])}
     candidates = {c["key"]: c for c in device["channels"]}
@@ -137,7 +154,7 @@ def validate_profiles(device: dict, original: dict, keys: list[str], slots: set[
         raise DeviceError("通道已变化，请重新连接并确认选择。", 409)
     if len(keys) > len(slots):
         raise DeviceError("当前门店已达到机位数量上限。")
-    changed = any(device[field] != original.get(field) for field in ("username", "password", "host"))
+    changed = moved or any(device[field] != original.get(field) for field in ("username", "password", "host"))
     deadline = time.monotonic() + 80
     result = []
     for key in [*old, *keys]:
@@ -148,6 +165,8 @@ def validate_profiles(device: dict, original: dict, keys: list[str], slots: set[
             result.append(before)
             continue
         channel = {**before, **candidate, "profiles": {}, "revision": secrets.token_hex(8)}
+        if moved:
+            channel["reader"] = ""
         if "sub" not in urls:
             channel.pop("sub", None)
         if not before:

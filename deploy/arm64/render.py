@@ -10,6 +10,28 @@ LEGACY = "934027ef11acb2153a014cab02e1d9dff88b52ac-arm64-1"
 PROFILE = "seccomp=/opt/plaza-q1/config/b1-worker-seccomp-arm64.json"
 
 
+def configure_monitor(services):
+    """仅让 OpenRC 启动依赖网卡的服务，避免 Docker 冷启动时恢复上次的监听与共享。"""
+    for service in ("monitor-gateway", "monitor-device-manager", "monitor-lan-rtsp", "monitor-onvif"):
+        services[service].update(profiles=["lan-monitor"], restart="on-failure:3")
+    # 客流服务会等待取流恢复。未取得 IP 时其余业务仍可独立启动。
+    services["monitor-vision"]["depends_on"]["monitor-gateway"]["required"] = False
+    manager = services["monitor-device-manager"]
+    manager["environment"] = dict(manager["environment"])
+    for key in ("BIND", "HOME_NETWORK", "HOME_ID", "NETWORK_ID"):
+        name = "PLAZA_MONITOR_" + key
+        manager["environment"][name] = "${" + name + ":-}"
+    for script in ("service", "admission", "manager", "client"):
+        path = f"scripts/monitor/devices/{script}.py"
+        manager["volumes"].append({"type": "bind", "source": "./" + path, "target": "/app/" + path,
+                                   "read_only": True, "bind": {"create_host_path": False}})
+    # 授权范围来自原配置，运行时文件只替换监听地址，不向新场地放开匿名读流。
+    for name, directory in (("monitor-lan-rtsp", "lan"), ("monitor-onvif", "onvif")):
+        for mount in services[name]["volumes"]:
+            if mount["target"] == f"/var/lib/plaza/runtime/{directory}":
+                mount["source"] = f"{DATA}/lan/monitor/{directory}"
+
+
 def compose():
     """只启动已恢复的站点，排除初始化任务、开发机回环转发以及旧容器网络。"""
     text = (DEPLOY / "compose.yaml").read_text()
@@ -31,6 +53,13 @@ def compose():
         for mount in service.get("volumes", []):
             if isinstance(mount, dict):
                 mount["bind"] = {"create_host_path": False}
+    # 只绑定当前门店的媒体地址。未传入地址时回到仅本机模式。
+    gateway = services["monitor-gateway"]
+    gateway["environment"] = dict(gateway["environment"], MONITOR_WEBRTC_BIND="${PLAZA_MONITOR_BIND:-}")
+    gateway["volumes"].append({"type": "bind", "source": "./scripts/monitor/gateway.mjs",
+                               "target": "/app/scripts/monitor/gateway.mjs", "read_only": True,
+                               "bind": {"create_host_path": False}})
+    configure_monitor(services)
     services["lianjing"]["image"] = f"edge/plaza-lianjing:{LEGACY}"
     services["lianjing-dns"]["image"] = "edge/dnsproxy:arm64"
     db = services["lianjing-db"]

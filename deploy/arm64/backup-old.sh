@@ -12,7 +12,7 @@ esac
 # 明确使用已登记的 SSH 主机和设备密钥。
 function edge_ssh() {
   ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 \
-    -o ServerAliveInterval=15 -o IdentitiesOnly=yes -i "$HOME/.ssh/mytos-pro-q1_user_ed25519" user@192.168.10.84 "$@"
+    -o ServerAliveInterval=15 -o IdentitiesOnly=yes -i "$HOME/.ssh/mytos-pro-q1_user_ed25519" "user@${PLAZA_Q1_HOST:?请设置盒子当前地址}" "$@"
 }
 
 # 核对项目归属、容器名、镜像与数据挂载。不把包含环境变量的完整 inspect 输出带出盒子。
