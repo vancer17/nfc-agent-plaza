@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""由生产编排生成 Q1 运行清单。复用盒子上已验证的连镜、采集和数据库镜像。"""
+from pathlib import Path
+
+import yaml
+
+DEPLOY = Path(__file__).resolve().parent.parent
+DATA = "/var/lib/plaza-q1"
+LEGACY = "934027ef11acb2153a014cab02e1d9dff88b52ac-arm64-1"
+PROFILE = "seccomp=/opt/plaza-q1/config/b1-worker-seccomp-arm64.json"
+
+
+def compose():
+    """只启动已恢复的站点，排除初始化任务、开发机回环转发以及旧容器网络。"""
+    text = (DEPLOY / "compose.yaml").read_text()
+    text = text.replace("172.30.242.", "172.30.243.")
+    text = text.replace("${PLAZA_STATE_ROOT:-/var/lib/nfc-agent-plaza}", DATA)
+    text = text.replace("${PLAZA_CONFIG_ROOT:-/etc/nfc-agent-plaza}", "/etc/plaza-q1")
+    text = text.replace("${PLAZA_SECRETS_ROOT:-/etc/nfc-agent-plaza/secrets}", "/etc/plaza-q1/secrets")
+    config = yaml.safe_load(text)
+    services = config["services"]
+    for name in ("deploy-config", "monitor-config", "monitor-rtsp-loopback", "lianjing-init", "lianjing-check"):
+        del services[name]
+    for name, service in services.items():
+        service.pop("profiles", None)
+        for dependency in ("monitor-config", "lianjing-init"):
+            service.get("depends_on", {}).pop(dependency, None)
+        if name.startswith("monitor-"):
+            service["image"] = f"edge/plaza-monitor:{LEGACY}"
+        service["pull_policy"] = "never"
+        for mount in service.get("volumes", []):
+            if isinstance(mount, dict):
+                mount["bind"] = {"create_host_path": False}
+    services["lianjing"]["image"] = f"edge/plaza-lianjing:{LEGACY}"
+    services["lianjing-dns"]["image"] = "edge/dnsproxy:arm64"
+    db = services["lianjing-db"]
+    db["image"] = "edge/postgres:arm64"
+    db["volumes"] += ["./pg-shmem.so:/opt/plaza/pg-shmem.so:ro", "./pg-preload:/etc/ld.so.preload:ro"]
+    worker = services["b1-worker"]
+    worker["image"] = "${FACTORY_WORKER_IMAGE:?缺少 ARM64 B1 镜像}"
+    worker["security_opt"] = ["no-new-privileges:true", PROFILE]
+    web = services["web"]
+    web["image"] = "${FACTORY_WEB_IMAGE:?缺少 ARM64 Web 镜像}"
+    web["security_opt"] = ["no-new-privileges:true", PROFILE]
+    web["command"] = [
+        "node", "--env-file=/run/secrets/app-factory.env", "--import", "./scripts/deploy/load-secrets.mts",
+        "node_modules/next/dist/bin/next", "start", "--hostname", "127.0.0.1", "--port", "3189",
+    ]
+    web["depends_on"] = {"lianjing": {"condition": "service_healthy"}}
+    web["environment"].update(
+        CUSTOMER_PUBLIC_ORIGIN="https://a8f3c21d.lan.yizuxing.com",
+        FACTORY_SQL_SOCKET="/run/factory-sql/control.sock",
+        FACTORY_BROWSER_SOCKET="/run/factory-browser/control.sock",
+        FACTORY_SQL_SHOPS="*",
+    )
+    for path, dest in (("run", "/run/factory"), ("sql-run", "/run/factory-sql"),
+                       ("browser-run", "/run/factory-browser"), ("web.env", "/run/secrets/app-factory.env")):
+        web["volumes"].append({
+            "type": "bind", "source": f"{DATA}/app-factory/{path}", "target": dest,
+            "read_only": path != "run", "bind": {"create_host_path": False},
+        })
+    return {"name": "plaza-q1", "networks": config["networks"], "services": services}
+
+
+if __name__ == "__main__":
+    print(yaml.safe_dump(compose(), sort_keys=False, allow_unicode=True))
