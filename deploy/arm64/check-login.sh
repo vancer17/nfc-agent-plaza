@@ -37,6 +37,26 @@ function postStatus(page, path, body, credentials = "same-origin") {
   })).status, { path, body, credentials });
 }
 
+/**
+ * 通过同一浏览器的商家和顾客入口检查创作会话隔离。
+ * @param {import("playwright-core").Page} page 已登录的工作台页面
+ * @param {import("playwright-core").BrowserContext} context 共享两种身份的浏览器环境
+ * @returns {Promise<void>} 检查失败时中止验收
+ */
+async function checkContentSessions(page, context) {
+  const projects = "/api/a2/projects";
+  const merchant = projects + "?contentScope=merchant";
+  const status = path => page.evaluate(async url => (await fetch(url)).status, path);
+  const hasGuest = async () => (await context.cookies()).some(c => c.name === "a2_device");
+  assert.equal(await status(merchant), 200);
+  assert.equal(await hasGuest(), false);
+  assert.equal(await status(projects), 200);
+  assert.equal(await hasGuest(), true, "顾客入口应签发独立的匿名会话");
+  assert.equal(await status(merchant), 200);
+  assert.equal(await status(merchant + "&contentScope=customer"), 400);
+  console.log("商家和顾客共用浏览器时的内容身份检查通过");
+}
+
 // 接通和挂断走真实按钮，其间只读通话状态，不向模型提交问题。
 async function checkPreview(page) {
   assert.equal(await postStatus(page, "/api/merchant/shops", { name: "接待预览测试", category: "other" }), 201);
@@ -89,11 +109,18 @@ try {
     const menu = page.getByRole("button", { name: "账号菜单，回归测试" });
     await menu.waitFor();
     assert.equal(await page.evaluate(async () => (await fetch("/api/merchant/shops")).status), 200);
-    if (previous === "none") await checkPreview(page);
+    if (previous === "none") {
+      await checkContentSessions(page, context);
+      await checkPreview(page);
+    }
     await menu.click();
     await page.getByRole("button", { name: "退出登录", exact: true }).click();
     await page.waitForURL(baseURL + "/plaza");
     assert.equal(await page.evaluate(async () => (await fetch("/api/merchant/shops")).status), 401);
+    if (previous === "none") {
+      assert.equal(await page.evaluate(async () => (await fetch("/api/a2/projects?contentScope=merchant")).status), 401);
+      assert.equal(await page.evaluate(async () => (await fetch("/api/a2/projects")).status), 200);
+    }
     if (previous === "https") {
       assert.ok((await context.cookies()).some(c => c.name === "plaza_session" && c.secure));
     }
