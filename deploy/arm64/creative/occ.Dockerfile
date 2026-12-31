@@ -12,7 +12,7 @@ RUN npm ci --ignore-scripts --no-audit --no-fund \
   && ln -sf /usr/bin/ffmpeg node_modules/ffmpeg-static/ffmpeg \
   && ln -sf /usr/bin/ffprobe node_modules/@ffprobe-installer/linux-arm64/ffprobe \
   && rm -rf node_modules/@github node_modules/@huggingface node_modules/onnxruntime-* \
-       node_modules/electron* node_modules/@electron* node_modules/@oxlint \
+       node_modules/electron node_modules/electron-builder node_modules/electron-winstaller node_modules/@electron node_modules/@oxlint \
        node_modules/@remotion/compositor-linux-arm64-musl \
   && find node_modules -type f -name '*.map' -delete \
   && test -x node_modules/@esbuild/linux-arm64/bin/esbuild \

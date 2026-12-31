@@ -14,11 +14,14 @@ RUN node --input-type=module -e 'await import("./scripts/c1-worker/engine.mts");
 FROM python:3.11-slim-bookworm AS deps
 COPY requirements.txt /tmp/
 # jieba only publishes a source distribution. All other packages must have ARM wheels.
+# FunASR 0.3.2 eagerly imports the unrelated SenseVoice backend and its 700 MB Torch
+# runtime. We use only the three ONNX models checked below.
 RUN test "$(dpkg --print-architecture)" = arm64 \
   && python -m venv --without-pip /opt/c1/.venv \
   && python -m pip --python /opt/c1/.venv/bin/python install --no-cache-dir --no-compile \
        --require-hashes --only-binary=:all: --no-binary=jieba -r /tmp/requirements.txt \
   && cd /opt/c1/.venv/lib/python3.11/site-packages \
+  && sed -i '/^from \.sensevoice_bin import SenseVoiceSmallONNX$/d' funasr_onnx/__init__.py \
   && rm -f imageio_ffmpeg/binaries/ffmpeg-* \
   && find . -name '__pycache__' -type d -prune -exec rm -rf {} +
 
