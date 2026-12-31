@@ -65,14 +65,7 @@ def copy_item(src, dest):
 
 
 def adapt_monitor(out):
-    """只改副本的绑定地址和局域网发现标识，不改摄像头地址、业务主键或访问密钥。"""
-    for name in ("etc/config/plaza.yaml", "data/generated/web.yaml",
-                 "data/runtime/lan/mediamtx.json", "data/runtime/onvif/devices.json"):
-        path = out / name
-        source = path.read_text()
-        if source.count("192.168.10.39") != 1:
-            raise ValueError("开发机监控地址已变化")
-        path.write_text(source.replace("192.168.10.39", "192.168.10.84"))
+    """保留摄像头与读者授权，派生本机发现标识。监听地址由盒子启动时从网卡读取。"""
     private = out / "etc/secrets/monitor/state/identity.json"
     public = out / "data/runtime/onvif/devices.json"
     identity, runtime = json.loads(private.read_text()), json.loads(public.read_text())
