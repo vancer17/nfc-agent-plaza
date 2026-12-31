@@ -39,6 +39,12 @@
 		method GET HEAD
 		path /_next/static/* /a2/* /a5/mic.js /images/* /audio/* /app-factory/* /favicon.ico
 	}
+	# 广场首页的 Next.js 图片优化仅用于公开静态图片。
+	@image {
+		method GET HEAD
+		path /_next/image
+		expression `{query.url}.matches('^/images/[a-zA-Z0-9_-]+[.](webp|png|jpg|jpeg)$')`
+	}
 	@read {
 		method GET HEAD
 		path_regexp read ^/api/(shop-map/[A-Za-z0-9_-]+|shop-photos/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+|stores/(entry/)?[A-Za-z0-9_-]+/(qr|share)|a2/(assets/[A-Za-z0-9_-]+|creative-templates|cutout|generations(/[A-Za-z0-9_-]+)?|library|library/[A-Za-z0-9_-]+/(editor(/render)?|export)|projects(/[A-Za-z0-9_-]+)?|shops/[A-Za-z0-9_-]+/photos/[A-Za-z0-9_-]+))$
@@ -61,6 +67,9 @@
 			import proxy
 		}
 		handle @static {
+			import proxy
+		}
+		handle @image {
 			import proxy
 		}
 		handle @read {
