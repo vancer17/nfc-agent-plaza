@@ -88,6 +88,8 @@ def protect_proc(args: list[str]) -> list[str]:
 
 def launch(worker: bool) -> None:
     """Worker 仅能看到本 PID 空间。仅在 bwrap 准备独立文件系统时提供其所需的内核映射。"""
+    # 只在子进程覆盖 proc。监督进程保留容器原来的挂载视图，供 runc 进入并检查心跳。
+    check(libc.unshare(CLONE_NEWNS))
     flags = MS_NOSUID | MS_NODEV | MS_NOEXEC
     check(libc.mount(b"proc", b"/proc", b"proc", flags, b"subset=pid" if worker else None))
     check(libc.mount(b"tmpfs", b"/sys", b"tmpfs", flags | MS_RDONLY, b"size=4096"))
