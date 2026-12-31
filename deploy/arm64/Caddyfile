@@ -17,6 +17,10 @@
 		header_up -X-Rewrite-URL
 		header_up -Authorization
 		header_up -Proxy-Authorization
+		# 同一 IP 上旧 HTTPS 的 Secure Cookie 会阻止 HTTP 覆盖同名凭据。
+		# 浏览器使用独立名称。只改名称，保留应用签发的凭据、过期时间和其他属性。
+		header_up Cookie "(^|;[[:space:]]*)plaza_lan_session=" "${1}plaza_session="
+		header_down Set-Cookie "^plaza_session=" "plaza_lan_session="
 		header_up Host {$PLAZA_LAN_IP}
 		header_up X-Forwarded-Host {$PLAZA_LAN_IP}
 		header_up X-Forwarded-Port {http.request.local.port}
@@ -123,6 +127,8 @@ http://:80 {
 		header / Vary Referer
 		header / Cache-Control "private, no-store"
 		redir @back /plaza 302
+		# 不接受旧同名 Cookie，避免切换账号或退出后又回到旧会话。
+		request_header Cookie "(^|;[[:space:]]*)plaza_session=[^;]*" "$1"
 		handle @plaza {
 			rewrite * /
 			import proxy
@@ -135,7 +141,7 @@ http://:80 {
 		}
 		handle {
 			# 顾客请求只保留匿名会话。工作台专用接口与商家创作请求保留登录 Cookie。
-			request_header Cookie "(?i)plaza_session=[^;]*" ""
+			request_header Cookie "(^|;[[:space:]]*)plaza_lan_session=[^;]*" "$1"
 			import customer
 		}
 	}

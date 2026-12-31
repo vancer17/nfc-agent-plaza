@@ -12,6 +12,8 @@
 
 网关核对门店网段和目标地址。工作台继续由 Web 检查用户、登录状态和门店归属。已有账号的站点沿用现有自主注册规则，新注册账号拥有独立的工作台。顾客请求不携带工作台会话进入 Web，内部执行接口不对局域网开放。
 
+同一个 IP 曾经提供过 HTTPS 时，浏览器会阻止 HTTP 覆盖旧的同名 Secure Cookie。这会导致登录接口返回成功，进入工作台却又跳回登录页。网关在 HTTP 侧使用独立的 `plaza_lan_session`，只对工作台请求转换为应用原有的会话名称。首次切换后需要重新登录一次，无需清除旧 Cookie。
+
 **只在可信网络中使用。** HTTP 明文传输密码、会话和上传内容。登录控制无法保护传输链路。需要保护这些内容时应先部署受信任的 HTTPS。普通浏览器通过局域网 HTTP 无法申请麦克风，顾客可以打字。
 
 ## 先确认现场条件
@@ -55,6 +57,8 @@ rc-service plaza-entry status
 确认 Web 的 `CUSTOMER_ORIGIN_FILE` 是 `/run/plaza-lan/origin`。不要再配置优先级更高的 `CUSTOMER_PUBLIC_ORIGIN` 或 `security.customerPublicOrigin`。换址后重新获取分享链接和二维码，已印刷的二维码、已写入的 NFC 和浏览器收藏仍指向旧地址。需要长期张贴时建议给盒子保留 DHCP 租约。
 
 从同网段的另一台电脑执行 `bash deploy/arm64/check-entry.sh 盒子当前IP`，核对顾客首页、广场图片、登录跳转、未登录的权限和内部接口。首次初始化仍按应用的本机认领流程进行。用手机直接访问门店，店员登录后核对自己的门店及分享二维码。若浏览器仍使用之前缓存的域名跳转，使用 `/customer` 或无痕窗口确认。
+
+盒子上可从 `/opt/plaza-q1` 执行 `bash deploy/arm64/check-login.sh ./Caddyfile`。脚本复用现有 Web 和 Caddy 镜像，在隔离网络和空数据库中启动 Chromium，覆盖新浏览器、旧 HTTPS 和旧 HTTP 三种登录状态，验证真实表单、刷新和退出后的权限变化。脚本不连接现场数据库。
 
 升级现有 Q1 时，先备份旧配置，对比现场清单、镜像和运行中的任务。保留业务目录、.env 和原证书。仅安装本次变动文件。更换入口配置后执行 `rc-service plaza-entry restart`，首次安装用 `start`。仅在 Web 清单需要更换分享地址配置时执行 `docker compose up -d --no-deps --pull never --wait web`。无需重新导入数据。离线测试可在仓库根目录执行 `python3 -B -m unittest deploy.arm64.test_lan`。
 
