@@ -1,0 +1,59 @@
+# 仅旧版工厂应用使用。单独启动保留站点，不随 SQLPage 常驻。数据库及密钥仅保留在独立目录。
+name: plaza-q1-baserow
+services:
+  baserow:
+    # 仅用已由 restore-baserow.sh 校验配置 ID 的本机 ARM64 离线镜像。
+    image: baserow/baserow:3.0.2
+    platform: linux/arm64
+    pull_policy: never
+    restart: unless-stopped
+    cpus: 2
+    mem_limit: 2500m
+    environment:
+      BASEROW_PUBLIC_URL: http://127.0.0.1:18965
+      BASEROW_CADDY_ADDRESSES: ":80"
+      # 清单、编辑器和工单仍用同一工作区，限制空闲进程和重启时的模板导入。
+      BASEROW_TRIGGER_SYNC_TEMPLATES_AFTER_MIGRATION: "false"
+      BASEROW_AMOUNT_OF_GUNICORN_WORKERS: "1"
+      BASEROW_AMOUNT_OF_WORKERS: "1"
+      BASEROW_RUN_MINIMAL: "true"
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:18965:80"
+    volumes:
+      - type: bind
+        source: /var/lib/plaza-q1/baserow
+        target: /baserow/data
+        bind:
+          create_host_path: false
+      # Q1 内核未启用 System V IPC。适配库只挂载到此容器，宿主运行环境不变。
+      - type: bind
+        source: /opt/plaza-q1/pg-shmem.so
+        target: /opt/plaza/pg-shmem.so
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /opt/plaza-q1/pg-preload
+        target: /etc/ld.so.preload
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      start_period: 5m
+      interval: 30s
+      timeout: 8s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+networks:
+  default:
+    # internal 网络会取消回环端口发布。用专有网桥，关闭容器间互访与出口地址转换。
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+      com.docker.network.bridge.enable_icc: "false"
+      com.docker.network.bridge.host_binding_ipv4: "127.0.0.1"

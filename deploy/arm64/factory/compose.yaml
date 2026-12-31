@@ -1,0 +1,88 @@
+# Q1 的应用工厂。三个进程只经各自的 Unix 套接字与 Web 协作，不加入业务网络。
+name: plaza-q1-factory
+x-isolated: &isolated
+  platform: linux/arm64
+  restart: unless-stopped
+  user: "1000:1000"
+  read_only: true
+  network_mode: none
+  cap_drop: [ALL]
+  cpus: 2
+  logging:
+    driver: json-file
+    options:
+      max-size: "5m"
+      max-file: "3"
+x-execution: &execution
+  - no-new-privileges:true
+  # 两个启动器都在非特权用户命名空间内隔离单个项目，不需要宿主的 SYS_ADMIN。
+  - seccomp=${FACTORY_SECCOMP:-/opt/plaza-q1/deploy/config/b1-worker-seccomp-arm64.json}
+x-probe: &probe
+  interval: 20s
+  timeout: 4s
+  retries: 3
+  start_period: 10s
+
+services:
+  runtime:
+    <<: *isolated
+    image: ${FACTORY_SQL_IMAGE:?请指定原生 SQLPage 运行镜像}
+    security_opt: *execution
+    mem_limit: 768m
+    pids_limit: 128
+    stop_grace_period: 35s
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    volumes:
+      - type: bind
+        source: ${FACTORY_DIR:-/var/lib/plaza-q1/app-factory}/sql-run
+        target: /run/factory-sql
+        bind:
+          create_host_path: false
+      # 仅此容器能访问 SQL 工程和各版本的 SQLite 库，Web 只访问 sql-run。
+      - type: bind
+        source: ${FACTORY_DIR:-/var/lib/plaza-q1/app-factory}/sql-data
+        target: /var/lib/factory-sql
+        bind:
+          create_host_path: false
+    healthcheck:
+      <<: *probe
+      test: ["CMD", "python", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect('/run/factory-sql/control.sock'); s.close()"]
+
+  browser:
+    <<: *isolated
+    image: ${FACTORY_WEB_IMAGE:?请指定配套 Web 镜像}
+    entrypoint: ["/usr/bin/tini", "--", "node", "scripts/app-factory/browser.mts"]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 1g
+    pids_limit: 192
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=256m
+    volumes:
+      - type: bind
+        source: ${FACTORY_DIR:-/var/lib/plaza-q1/app-factory}/browser-run
+        target: /run/factory-browser
+        bind:
+          create_host_path: false
+    healthcheck:
+      <<: *probe
+      test: ["CMD", "node", "-e", "require('node:net').connect('/run/factory-browser/control.sock').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"]
+
+  sandbox:
+    <<: *isolated
+    image: ${FACTORY_WORKER_IMAGE:?请指定配套执行镜像}
+    entrypoint: ["/usr/bin/tini", "--", "node", "deploy/app-factory/sandbox.mts"]
+    security_opt: *execution
+    mem_limit: 1g
+    pids_limit: 256
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m
+    volumes:
+      - type: bind
+        source: ${FACTORY_DIR:-/var/lib/plaza-q1/app-factory}/run
+        target: /run/factory
+        bind:
+          create_host_path: false
+    healthcheck:
+      <<: *probe
+      test: ["CMD", "node", "-e", "require('node:net').connect('/run/factory/control.sock').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"]
