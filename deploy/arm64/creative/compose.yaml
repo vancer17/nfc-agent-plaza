@@ -1,0 +1,79 @@
+# 与 Web 共享本机 A2/C1 队列及门店库。单实例独占 c1.lock，不发布任何端口。
+name: plaza-q1-creative
+services:
+  c1:
+    image: ${PLAZA_C1_IMAGE:?请指定已校验的 C1 ARM64 镜像}
+    platform: linux/arm64
+    restart: unless-stopped
+    stop_grace_period: 20s
+    user: "${PLAZA_UID:-1000}:${PLAZA_GID:-1000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      # 外层 bwrap 必须能挂私有 proc，内层仅在新用户命名空间禁止继续嵌套。
+      # 内层私有 UTS 需要 sethostname。FFmpeg 的 libgcrypt 还要 mlock / munlock。
+      - systempaths=unconfined
+      - seccomp=${C1_SECCOMP:-/opt/plaza-q1/deploy/arm64/creative/c1-seccomp.json}
+    ulimits:
+      memlock: 65536
+    mem_limit: 3g
+    cpus: 3
+    cgroup_parent: /plaza-q1-c1
+    environment:
+      TZ: ${PLAZA_TZ:-Asia/Shanghai}
+      HOME: /tmp
+    tmpfs:
+      - /tmp:rw,nodev,noexec,nosuid,size=64m,mode=1777
+    volumes:
+      - type: bind
+        source: /sys/fs/cgroup/unified/plaza-q1-c1/compute/cgroup.procs
+        target: /run/c1-procs
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${C1_RUNTIME:-/opt/plaza-q1/c1-runtime}/engine.mts
+        target: /app/scripts/c1-worker/engine.mts
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${C1_RUNTIME:-/opt/plaza-q1/c1-runtime}/computation.py
+        target: /app/scripts/c1-storyline/computation.py
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/plaza-q1}/c1-engine/worker.env
+        target: /run/secrets/c1.env
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/plaza-q1}/c1-asr
+        target: /opt/c1/c1-asr
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/plaza-q1}/a2-data
+        target: /var/lib/plaza/a2-data
+        bind: {create_host_path: false}
+      # 门店库只读打开，SQLite 仍可能需要在同目录创建共享内存。
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/plaza-q1}/shop-data
+        target: /var/lib/plaza/shop-data
+        bind: {create_host_path: false}
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - |
+          const db = new (require("node:sqlite").DatabaseSync)(process.env.A2_DATA_DIR+"/library.sqlite",{readOnly:true});
+          const age = Date.now() - db.prepare("SELECT heartbeat FROM c1_worker WHERE singleton=1").get().heartbeat;
+          if (!(age >= 0 && age < 30000)) process.exit(1);
+      interval: 15s
+      timeout: 4s
+      retries: 3
+      start_period: 75s
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"

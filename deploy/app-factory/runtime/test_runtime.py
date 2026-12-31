@@ -1,6 +1,8 @@
 """SQLPage 私有运行服务集成验收。使用真实二进制、隔离进程和临时库，不依赖广场凭据。"""
 
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -8,6 +10,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from daemon import Runtime
+from processes import JAIL
 from project import Fault, manifest
 
 INITIAL = "sqlpage/migrations/001_initial.sql"
@@ -117,6 +120,24 @@ class RuntimeTests(unittest.TestCase):
             replies = [pool.submit(self.book, ref, name) for name in ("甲", "乙")]
         self.assertEqual(sorted(reply.result() for reply in replies), [201, 409])
         self.assertEqual(len(self.runtime.dispatch("/inspect", {"ref": ref, "table": "book"})), 1)
+
+    def test_project_filesystem(self) -> None:
+        """经真实启动器验证进程只能改自己的数据，不能读控制目录、其他项目和操作系统文件。"""
+        current = self.runtime.root / self.build(BOOKING)["ref"]
+        neighbor = self.build(BOOKING)["ref"]
+        probe = """
+            set -eu
+            : < index.sql
+            printf ok > ../data/probe
+            if (: > index.sql) 2>/dev/null; then exit 11; fi
+            if (: < ../manifest.json) 2>/dev/null; then exit 12; fi
+            if (: < ../../NEIGHBOR/data/app.db) 2>/dev/null; then exit 13; fi
+            if (: < /etc/passwd) 2>/dev/null; then exit 14; fi
+            if (: < /proc/self/environ) 2>/dev/null; then exit 15; fi
+        """.replace("NEIGHBOR", neighbor)
+        subprocess.run([sys.executable, "-I", "-B", str(JAIL), str(Path("/bin/dash").resolve())],
+                       cwd=current / "www", env={}, input=probe, text=True, check=True, timeout=10)
+        self.assertEqual((current / "data/probe").read_text(), "ok")
 
     def test_boundaries(self) -> None:
         """正式库既不能用作试用基线，也不能通过模型工具读取。未授权路径和 GET 写入均失败。"""

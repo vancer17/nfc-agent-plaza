@@ -8,7 +8,7 @@ on:
         description: 预构建范围
         type: choice
         default: all
-        options: [all, b1, factory, sqlpage, web]
+        options: [all, b1, factory, sqlpage, web, arm-core, arm-web, arm-b1, arm-sqlpage, arm-creative, arm-c1, arm-occ]
   push:
     branches: ["release/**"]
     tags: ["v*"]
@@ -28,6 +28,7 @@ env:
 
 jobs:
   publish:
+    if: "!startsWith(inputs.scope, 'arm-')"
     name: plaza-${{ matrix.service }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -118,6 +119,65 @@ jobs:
         if: "!startsWith(github.ref, 'refs/tags/')"
         with:
           name: plaza-${{ matrix.service }}-${{ github.sha }}
+          path: |
+            /tmp/image.tar.gz
+            /tmp/image.sha256
+          compression-level: 0
+          retention-days: 2
+          if-no-files-found: error
+
+  arm64:
+    if: startsWith(inputs.scope, 'arm-')
+    name: ARM64 / ${{ matrix.service }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(inputs.scope == 'arm-core' && '["web","b1-worker"]' || inputs.scope == 'arm-creative' && '["c1","occ"]' || inputs.scope == 'arm-web' && '["web"]' || inputs.scope == 'arm-b1' && '["b1-worker"]' || inputs.scope == 'arm-c1' && '["c1"]' || inputs.scope == 'arm-occ' && '["occ"]' || '["sqlpage"]') }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: docker/setup-buildx-action@v3
+      - name: 提取现场运行版本
+        if: matrix.service == 'c1'
+        run: bash deploy/arm64/creative/prepare-c1.sh
+      - name: 构建独立 ARM64 离线镜像
+        if: matrix.service != 'occ'
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.service == 'c1' && format('{0}/plaza-c1', runner.temp) || '.' }}
+          file: ${{ matrix.service == 'c1' && 'deploy/arm64/creative/c1.Dockerfile' || matrix.service == 'sqlpage' && 'deploy/app-factory/runtime/Dockerfile' || format('deploy/docker/{0}.Dockerfile', matrix.service) }}
+          platforms: linux/arm64
+          tags: plaza-q1/${{ matrix.service }}:${{ github.sha }}-arm64
+          outputs: type=docker,dest=/tmp/image.tar
+          cache-from: type=gha,scope=q1-${{ matrix.service }}
+          cache-to: type=gha,scope=q1-${{ matrix.service }},mode=max,ignore-error=true
+      - uses: actions/setup-node@v4
+        if: matrix.service == 'occ'
+        with:
+          node-version: 24
+      - name: 直接从锁文件交付剪辑引擎的 ARM64 运行目录
+        if: matrix.service == 'occ'
+        run: bash deploy/arm64/creative/prepare-occ.sh
+      - name: 生成校验摘要
+        env:
+          SERVICE: ${{ matrix.service }}
+        run: |
+          cd /tmp
+          if [ "$SERVICE" = occ ]; then
+            mv "$RUNNER_TEMP/occ.tar" image.tar
+          else
+            docker load -i image.tar
+            test "$(docker inspect --format '{{.Architecture}}' "plaza-q1/$SERVICE:$GITHUB_SHA-arm64")" = arm64
+          fi
+          gzip -1 image.tar
+          sha256sum image.tar.gz > image.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plaza-${{ matrix.service }}-${{ github.sha }}-arm64
           path: |
             /tmp/image.tar.gz
             /tmp/image.sha256

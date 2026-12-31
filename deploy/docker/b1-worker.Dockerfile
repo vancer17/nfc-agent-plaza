@@ -8,12 +8,28 @@ COPY package.json package-lock.json ./
 RUN node -p 'const d = require("./package.json").dependencies; JSON.stringify({type: "module", dependencies: {zod: d.zod, yaml: d.yaml, "@modelcontextprotocol/sdk": d["@modelcontextprotocol/sdk"]}})' > worker.json \
     && mv worker.json package.json \
     && npm ci --ignore-scripts --omit=dev --no-audit --no-fund
-# 仅解包 linux/amd64 的原生 codex，固定 npm 完整性摘要并附带对应的上游许可。
-RUN archive="$(npm pack --silent --ignore-scripts @openai/codex@0.180.0-linux-x64)" \
-    && echo "27834356eb39a264c22bea2737e6bc28551c5e63f675d737141fc53e292b1907c8539789c8c67fe60bb96efa78f7ef696dbbf1d98c0ee950ccaa64fe6ab73242  $archive" | sha512sum -c - \
-    && tar -xzf "$archive" --strip-components=4 package/vendor/x86_64-unknown-linux-musl/bin/codex
+# 按目标平台选择同一版本的原生程序。两个架构的发布包独立校验，不使用宿主机架构推断。
+ARG TARGETARCH
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) platform=x64; triple=x86_64; digest=27834356eb39a264c22bea2737e6bc28551c5e63f675d737141fc53e292b1907c8539789c8c67fe60bb96efa78f7ef696dbbf1d98c0ee950ccaa64fe6ab73242 ;; \
+      arm64) platform=arm64; triple=aarch64; digest=f1b881aa3e572eb8df0753ca079fd69598ca506850f24a110558b908847083ded95e571dd37f6f8b327780e7ebff7cffd2c51a23ef51c7c19512d4be7ec439b0 ;; \
+      *) echo "不支持的 Codex 架构 $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    archive="$(npm pack --silent --ignore-scripts "@openai/codex@0.180.0-linux-$platform")"; \
+    echo "$digest  $archive" | sha512sum -c -; \
+    tar -xzf "$archive" --strip-components=4 "package/vendor/$triple-unknown-linux-musl/bin/codex"
 ADD --checksum=sha256:d17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc https://raw.githubusercontent.com/openai/codex/rust-v0.180.0/LICENSE /app/LICENSE
 ADD --checksum=sha256:9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915 https://raw.githubusercontent.com/openai/codex/rust-v0.180.0/NOTICE /app/NOTICE
+
+# PDFium 含平台相关的共享库。由 BuildKit 仅获取目标平台对应的 wheel。
+FROM scratch AS pdfium-amd64
+ADD --checksum=sha256:d0267f03985910f8e43e7b59047a8e89a26c64d842c7f30e3328f560edcb2f98 https://files.pythonhosted.org/packages/b9/53/cd274fdf1992f05bfd748f9b59748857367bb7782f4105ad18d867464b0d/pypdfium2-5.16.1-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl /tmp/pdf.whl
+
+FROM scratch AS pdfium-arm64
+ADD --checksum=sha256:79cdfe0c2eb9c51748742f644530493199f7e3714a4eff906e895ac2b7c447cc https://files.pythonhosted.org/packages/fa/93/101c80a8f2b543078d65321a0ccc3f4ce97f7d1f9d19cdf3f1de02085221/pypdfium2-5.16.1-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl /tmp/pdf.whl
+
+FROM pdfium-${TARGETARCH} AS pdfium
 
 FROM node:24-bookworm-slim AS runtime
 # systemd 只提供沙箱回环的两个套接字工具，容器 PID 1 由 tini 管理。
@@ -25,8 +41,7 @@ RUN apt-get update \
     && test -x /usr/bin/systemd-socket-activate && test -x /usr/lib/systemd/systemd-socket-proxyd
 # bookworm 未提供 python-pptx 二进制包。只解开已固定摘要的纯 Python wheel，不执行安装脚本。
 ADD --checksum=sha256:d8f7bee1bd568a9b6e9dd9ee595c07bcd5421a559d8eb625235c981c80654141 https://files.pythonhosted.org/packages/39/d1/7f5efd277441dadded29413973b444b8e71d0e2af9433dc9ac3769608265/python_pptx-1.0.1-py3-none-any.whl /tmp/pptx.whl
-# 对应 Worker 的 Linux x86_64 架构，PDFium 在独立计算进程内按需渲染指定页。
-ADD --checksum=sha256:d0267f03985910f8e43e7b59047a8e89a26c64d842c7f30e3328f560edcb2f98 https://files.pythonhosted.org/packages/b9/53/cd274fdf1992f05bfd748f9b59748857367bb7782f4105ad18d867464b0d/pypdfium2-5.16.1-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl /tmp/pdf.whl
+COPY --from=pdfium /tmp/pdf.whl /tmp/pdf.whl
 RUN python3 -m zipfile -e /tmp/pdf.whl /usr/lib/python3/dist-packages && rm /tmp/pdf.whl \
     && python3 -m zipfile -e /tmp/pptx.whl /usr/lib/python3/dist-packages && rm /tmp/pptx.whl \
     && python3 -c 'import pandas,openpyxl,xlrd,docx,pptx,PyPDF2,PIL,sqlite3,pypdfium2,matplotlib,reportlab'

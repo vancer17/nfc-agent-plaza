@@ -1,0 +1,18 @@
+#!/sbin/openrc-run
+# Q1 的厂商服务使用 Docker。只阻断门店网卡访问管理端口，保留本机和内部容器网络。
+description="Isolate Q1 Docker management from the store LAN"
+
+# 网络和厂商容器启动前装入规则。
+depend() {
+    need localmount
+    before docker networkmanager mytsvr
+}
+
+# 不刷新其他防火墙规则。服务重启时重复检查，停服务也不自动开放管理接口。
+start() {
+    for tool in iptables ip6tables; do
+        set -- INPUT -i eth0 -p tcp --dport 2375 -j DROP
+        "$tool" -w -C "$@" 2>/dev/null || "$tool" -w -I "$@" || return 1
+        "$tool" -w -C "$@" || return 1
+    done
+}
