@@ -99,6 +99,13 @@ http://:80 {
 		method GET HEAD
 	}
 	@internal path /api/internal* /api/b1/store-tools*
+	# 工作台的品牌链接和“返回广场”指向根路径。来源只影响导航，不参与鉴权。
+	@back {
+		method GET HEAD
+		path /
+		header Referer http://{$PLAZA_LAN_IP}/*
+		header_regexp Referer ^http://[^/]+/(login|account|merchant|agents|plaza)([/?]|$)
+	}
 	@plaza {
 		method GET HEAD
 		path /plaza
@@ -113,6 +120,9 @@ http://:80 {
 		respond @wrong 421
 		respond @ready 204
 		respond @internal 404
+		header / Vary Referer
+		header / Cache-Control "private, no-store"
+		redir @back /plaza 302
 		handle @plaza {
 			rewrite * /
 			import proxy

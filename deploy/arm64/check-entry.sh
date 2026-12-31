@@ -38,6 +38,8 @@ function check_workspace() {
     [[ "$target" == "307 $base/login?next=%2Fmerchant" || "$target" == "307 $base/login?next=/merchant" ]] || {
         echo '工作台没有转到同站登录页' >&2; return 1;
     }
+    target=$(curl "${options[@]}" -e "$base/login?next=%2Fmerchant" -w '%{http_code} %{redirect_url}' "$base/")
+    [[ "$target" == "302 $base/plaza" ]] || { echo '返回广场未命中本站广场' >&2; return 1; }
     expect_status 200 /login
     expect_status 200 /plaza
     expect_status 200 '/_next/image?url=%2Fimages%2Fnfc-fold-base.webp&w=48&q=75'
