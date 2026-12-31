@@ -56,11 +56,14 @@ def compose():
     ]
     web["depends_on"] = {"lianjing": {"condition": "service_healthy"}}
     web["environment"].update(
-        CUSTOMER_PUBLIC_ORIGIN="https://a8f3c21d.lan.yizuxing.com",
+        CUSTOMER_ORIGIN_FILE="/run/plaza-lan/origin",
         FACTORY_SQL_SOCKET="/run/factory-sql/control.sock",
         FACTORY_BROWSER_SOCKET="/run/factory-browser/control.sock",
         FACTORY_SQL_SHOPS="*",
     )
+    # 挂载目录而非单个文件，确保原子换址后工作台立刻读到新的分享入口。
+    web["volumes"].append({"type": "bind", "source": f"{DATA}/lan/public", "target": "/run/plaza-lan",
+                           "read_only": True, "bind": {"create_host_path": False}})
     for path, dest in (("run", "/run/factory"), ("sql-run", "/run/factory-sql"),
                        ("browser-run", "/run/factory-browser"), ("web.env", "/run/secrets/app-factory.env")):
         web["volumes"].append({
