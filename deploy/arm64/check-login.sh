@@ -30,6 +30,35 @@ docker exec -i -e HOME=/tmp "$web" node --input-type=module - <<'JS'
 import assert from "node:assert/strict";
 import { chromium } from "playwright-core";
 
+// 浏览器实际走局域网网关，切换 credentials 可在同一次预览中验证未登录访问。
+function postStatus(page, path, body, credentials = "same-origin") {
+  return page.evaluate(async ({ path, body, credentials }) => (await fetch(path, {
+    method: "POST", credentials, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  })).status, { path, body, credentials });
+}
+
+// 接通和挂断走真实按钮，其间只读通话状态，不向模型提交问题。
+async function checkPreview(page) {
+  assert.equal(await postStatus(page, "/api/merchant/shops", { name: "接待预览测试", category: "other" }), 201);
+  await page.goto("/agents/tap-manager");
+  await page.getByLabel("经营内容", { exact: true }).fill("尚未发布的接待介绍");
+  await page.getByRole("button", { name: "预览接待", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "预览小禾接待" });
+  const connecting = page.waitForResponse("**/api/a5/call");
+  await dialog.getByRole("button", { name: "打字聊" }).click();
+  const opened = await connecting;
+  assert.equal(opened.status(), 200, "已登录的经营者应能接通预览");
+  const { callId } = await opened.json();
+  assert.equal(await postStatus(page, "/api/a5/state", { callId }), 200);
+  assert.equal(await postStatus(page, "/api/a5/call", opened.request().postDataJSON(), "omit"), 401);
+  assert.equal(await postStatus(page, "/api/a5/state", { callId }, "omit"), 403);
+  const closing = page.waitForResponse("**/api/a5/close");
+  await dialog.getByRole("button", { name: "挂断" }).click();
+  assert.equal((await closing).status(), 200);
+  await page.goto("/merchant");
+  console.log("商家预览接通、状态查询、匿名访问限制和挂断通过");
+}
+
 const local = "http://127.0.0.1:3189";
 const baseURL = "http://192.168.42.9";
 const username = "lan-check", password = crypto.randomUUID();
@@ -60,6 +89,7 @@ try {
     const menu = page.getByRole("button", { name: "账号菜单，回归测试" });
     await menu.waitFor();
     assert.equal(await page.evaluate(async () => (await fetch("/api/merchant/shops")).status), 200);
+    if (previous === "none") await checkPreview(page);
     await menu.click();
     await page.getByRole("button", { name: "退出登录", exact: true }).click();
     await page.waitForURL(baseURL + "/plaza");

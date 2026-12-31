@@ -55,7 +55,7 @@
 	}
 	@write {
 		method POST
-		path_regexp write ^/api/(generate|(vision|shop-visits)/[A-Za-z0-9_-]+|a5/(call|close|interrupt|speech|state|turn|voice)|a2/(assets|creative-templates|cutout|generations(/[A-Za-z0-9_-]+)?|library|library/[A-Za-z0-9_-]+/editor(/copy)?))$
+		path_regexp write ^/api/(generate|(vision|shop-visits)/[A-Za-z0-9_-]+|a2/(assets|creative-templates|cutout|generations(/[A-Za-z0-9_-]+)?|library|library/[A-Za-z0-9_-]+/editor(/copy)?))$
 	}
 	@remove {
 		method DELETE
@@ -115,6 +115,11 @@ http://:80 {
 		path /plaza
 	}
 	@workspace path /login /account /merchant /merchant/* /agents/* /api/auth/* /api/merchant/* /api/b2/* /api/c1/studio /api/c1/studio/* /api/a5/stores/*
+	# 商家预览和顾客接待共用通话接口。Web 校验预览登录态和门店归属，顾客通话使用独立匿名凭据。
+	@a5Call {
+		method POST
+		path /api/a5/call /api/a5/close /api/a5/interrupt /api/a5/speech /api/a5/state /api/a5/turn /api/a5/voice
+	}
 	@content {
 		path /api/a2/*
 		query contentScope=merchant
@@ -139,8 +144,11 @@ http://:80 {
 		handle @content {
 			import proxy
 		}
+		handle @a5Call {
+			import proxy
+		}
 		handle {
-			# 顾客请求只保留匿名会话。工作台专用接口与商家创作请求保留登录 Cookie。
+			# 仅供顾客使用的接口和页面只保留匿名会话。
 			request_header Cookie "(^|;[[:space:]]*)plaza_lan_session=[^;]*" "$1"
 			import customer
 		}
