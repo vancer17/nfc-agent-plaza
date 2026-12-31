@@ -61,8 +61,9 @@ check_home
 check_workspace
 expect_status 421 / -H 'Host: wrong.invalid'
 expect_status 421 /merchant -H "Host: $1:3189"
-expect_status 404 / -X POST
-expect_status 404 /customer -X PUT
+# Next.js 为路由生成 OPTIONS 响应。网关无需再登记每个业务接口支持的方法。
+expect_status 204 /api/a5/call -X OPTIONS
+expect_status 404 '/_next/image?url=%2Fapi%2Fmerchant%2Fshops&w=48&q=75'
 for path in /api/internal/b1/execution /api/internal/b1/analysis /api/b1/store-tools /_gateway/ready; do
     expect_status 404 "$path" -H 'X-Forwarded-For: 127.0.0.1' -H 'X-Plaza-Local-Peer: 1'
 done
