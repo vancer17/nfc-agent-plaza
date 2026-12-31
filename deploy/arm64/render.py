@@ -38,7 +38,14 @@ def compose():
     db["volumes"] += ["./pg-shmem.so:/opt/plaza/pg-shmem.so:ro", "./pg-preload:/etc/ld.so.preload:ro"]
     worker = services["b1-worker"]
     worker["image"] = "${FACTORY_WORKER_IMAGE:?缺少 ARM64 B1 镜像}"
-    worker["security_opt"] = ["no-new-privileges:true", PROFILE]
+    # 只有受信启动器能接触原始 proc。完成 PID、挂载和用户隔离后才运行 Worker。
+    worker["security_opt"] = ["no-new-privileges:true", PROFILE, "systempaths=unconfined"]
+    worker["entrypoint"] = ["/usr/bin/python3", "-I", "-B", "/opt/plaza/private-proc.py", "worker"]
+    worker["ulimits"] = {"nproc": 4096}
+    for src, dst in (("private-proc.py", "/opt/plaza/private-proc.py"),
+                     ("app-server.ts", "/app/src/server/b1/app-server.ts")):
+        worker["volumes"].append({"type": "bind", "source": f"./{src}", "target": dst,
+                                  "read_only": True, "bind": {"create_host_path": False}})
     web = services["web"]
     web["image"] = "${FACTORY_WEB_IMAGE:?缺少 ARM64 Web 镜像}"
     web["security_opt"] = ["no-new-privileges:true", PROFILE]

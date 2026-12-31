@@ -357,7 +357,10 @@ export async function checkSandboxDirectory(directory: string): Promise<void> {
 
 /** 在独立文件与网络命名空间启动唯一的 stdio 子进程，内部回环只连本轮 Unix 套接字。 */
 export function launchAppServer(binary: string, socket: string, home?: string, workspace?: AppServerTurn["workspace"]): ChildProcessWithoutNullStreams {
-  return spawn("/usr/bin/bwrap", [
+  // Q1 的执行进程仅可查看本 PID 空间，须由受信启动器为 bwrap 单独准备 procfs。
+  const isolated = process.env.B1_PRIVATE_PROC === "1";
+  return spawn(isolated ? "/usr/bin/python3" : "/usr/bin/bwrap", [
+    ...(isolated ? ["-I", "-B", "/opt/plaza/private-proc.py", "bwrap"] : []),
     "--unshare-all", "--die-with-parent", "--new-session",
     // 只有计算轮需要嵌套沙箱。proc 属于新 PID 命名空间，宿主的进程和业务目录都不挂载。
     ...(workspace ? [
