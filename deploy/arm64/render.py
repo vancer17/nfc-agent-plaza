@@ -31,6 +31,12 @@ def compose():
         for mount in service.get("volumes", []):
             if isinstance(mount, dict):
                 mount["bind"] = {"create_host_path": False}
+    # 只绑定当前门店的媒体地址。未传入地址时回到仅本机模式。
+    gateway = services["monitor-gateway"]
+    gateway["environment"] = dict(gateway["environment"], MONITOR_WEBRTC_BIND="${PLAZA_MONITOR_BIND:-}")
+    gateway["volumes"].append({"type": "bind", "source": "./scripts/monitor/gateway.mjs",
+                               "target": "/app/scripts/monitor/gateway.mjs", "read_only": True,
+                               "bind": {"create_host_path": False}})
     services["lianjing"]["image"] = f"edge/plaza-lianjing:{LEGACY}"
     services["lianjing-dns"]["image"] = "edge/dnsproxy:arm64"
     db = services["lianjing-db"]

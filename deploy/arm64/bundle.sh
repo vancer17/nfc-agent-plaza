@@ -21,3 +21,4 @@ install -m 755 deploy/arm64/creative/prepare-q1.py "$dest/deploy/arm64/creative/
 install -Dm 644 scripts/deploy/lan_gateway.py "$dest/scripts/deploy/lan_gateway.py"
 install -m 644 deploy/arm64/lan.py "$dest/deploy/arm64/"
 install -m 755 deploy/arm64/{plaza-entry,check-entry.sh,check-login.sh} "$dest/deploy/arm64/"
+install -Dm 644 scripts/monitor/gateway.mjs "$dest/scripts/monitor/gateway.mjs"
