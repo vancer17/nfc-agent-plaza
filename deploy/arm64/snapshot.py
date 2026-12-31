@@ -102,6 +102,26 @@ def inventory(data):
     return result
 
 
+def export_pg(out):
+    """让统计与 pg_dump 共享同一快照，否则后台清理已完成任务也会造成行数差异。"""
+    sql = Path(__file__).with_name("pg-counts.sql").read_text()
+    start, counts = sql.split("READ ONLY;", 1)
+    psql = ["docker", "exec", "-i", PG[-1], "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "nfc_lianjing"]
+    with subprocess.Popen(psql, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
+        process.stdin.write(start + "READ ONLY; SELECT pg_export_snapshot();\n")
+        process.stdin.flush()
+        token = process.stdout.readline().strip()
+        if not token:
+            raise RuntimeError("无法取得 PostgreSQL 快照")
+        with (out / "lianjing.dump").open("wb") as target:
+            subprocess.run(PG + ["pg_dump", "-Fc", "--snapshot", token, "-U", "postgres", "nfc_lianjing"],
+                           stdout=target, check=True)
+        rows, _ = process.communicate(counts)
+        if process.returncode or not rows:
+            raise RuntimeError("无法核对 PostgreSQL 表")
+        (out / "pg-counts.txt").write_text(rows)
+
+
 def snapshot(out):
     """仅在本地生成快照期间持写锁。源服务仍可读，网络传输和校验在释放锁之后进行。"""
     os.umask(0o077)
@@ -119,8 +139,7 @@ def snapshot(out):
         if subprocess.check_output(PG + ["psql", "-U", "postgres", "-d", "nfc_lianjing", "-Atc", check]).strip() != b"0":
             raise RuntimeError("连镜有待执行任务")
         (out / "epoch").write_text(str(int(time.time())))
-        with (out / "lianjing.dump").open("wb") as target:
-            subprocess.run(PG + ["pg_dump", "-Fc", "-U", "postgres", "nfc_lianjing"], stdout=target, check=True)
+        export_pg(out)
         for name in FILES:
             copy_item(ROOT / name, out / "data" / name)
         for name in ("config/plaza.yaml", "secrets/monitor"):
@@ -130,7 +149,7 @@ def snapshot(out):
     (out / "inventory.json").write_text(json.dumps(counts, sort_keys=True))
     with (out / "SHA256SUMS").open("w") as manifest:
         for file in sorted(out.rglob("*")):
-            if file.is_file() and file.name != "SHA256SUMS":
+            if file.is_file() and file != out / "SHA256SUMS":
                 with file.open("rb") as stream:
                     checksum = hashlib.file_digest(stream, "sha256").hexdigest()
                 print(checksum, " " + str(file.relative_to(out)), file=manifest)
