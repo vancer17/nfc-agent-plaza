@@ -1,0 +1,127 @@
+# Q1 局域网入口。证书由站点管理员续期，只监听门店网卡的 IPv4。
+{
+	admin off
+	auto_https off
+	servers {
+		protocols h1 h2
+	}
+}
+
+# 代理直连 Web，不信任客户端自报的来源信息。保留流式语音和对话的断线取消。
+(upstream) {
+	header_up -Forwarded
+	header_up -X-Plaza-Local-Peer
+	header_up -X-Middleware-*
+	header_up -X-Nextjs-*
+	header_up -X-Invoke-*
+	header_up -X-Matched-Path
+	header_up Host {args[0]}
+	header_up X-Forwarded-Host {args[0]}
+	header_up X-Forwarded-Port {http.request.local.port}
+	header_up X-Real-IP {remote_host}
+	flush_interval 25ms
+}
+
+# 管理员仍需通过工作台登录。执行服务与商家内部工具不经任何浏览器入口转发。
+(workspace) {
+	@internal path /api/internal* /api/b1/store-tools*
+	respond @internal 404
+	redir /admin / 302
+	reverse_proxy 127.0.0.1:3189 {
+		import upstream {args[0]}
+	}
+}
+
+# 顾客端不转发工作台凭据，保留 A2、A3 和 A5 的匿名会话。
+(customer_proxy) {
+	reverse_proxy 127.0.0.1:3189 {
+		import upstream a8f3c21d.lan.yizuxing.com
+		header_up -Authorization
+		header_up Cookie "(?i)plaza_session=[^;]*" ""
+	}
+}
+
+# 按方法和路径开放顾客页面、静态资源及匿名操作。新增商家 API 不会随之开放。
+(customer) {
+	@home {
+		method GET HEAD
+		path /
+	}
+	@merchant query contentScope=merchant
+	@pages {
+		method GET HEAD
+		path_regexp pages ^/(customer|[st]/[A-Za-z0-9_-]+(/(experience|member|video|manager|studio(/new|/projects/[A-Za-z0-9_-]+)?))?)/?$
+	}
+	@static {
+		method GET HEAD
+		path /_next/static/* /a2/* /a5/mic.js /favicon.ico
+	}
+	@read {
+		method GET HEAD
+		path_regexp read ^/api/(shop-map/[A-Za-z0-9_-]+|shop-photos/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+|stores/(entry/)?[A-Za-z0-9_-]+/(qr|share)|a2/(assets/[A-Za-z0-9_-]+|creative-templates|cutout|generations(/[A-Za-z0-9_-]+)?|library|library/[A-Za-z0-9_-]+/(editor(/render)?|export)|projects(/[A-Za-z0-9_-]+)?|shops/[A-Za-z0-9_-]+/photos/[A-Za-z0-9_-]+))$
+	}
+	@write {
+		method POST
+		path_regexp write ^/api/(generate|(vision|shop-visits)/[A-Za-z0-9_-]+|a5/(call|close|interrupt|speech|state|turn|voice)|a2/(assets|creative-templates|cutout|generations(/[A-Za-z0-9_-]+)?|library|library/[A-Za-z0-9_-]+/editor(/copy)?))$
+	}
+	@remove {
+		method DELETE
+		path_regexp remove ^/api/a2/(assets|library)/[A-Za-z0-9_-]+$
+	}
+	@member {
+		method GET HEAD POST PATCH
+		path_regexp member ^/api/a3/cards/[A-Za-z0-9_-]+$
+	}
+	route {
+		respond @merchant 404
+		rewrite @home /customer
+		handle @pages {
+			import customer_proxy
+		}
+		handle @static {
+			import customer_proxy
+		}
+		handle @read {
+			import customer_proxy
+		}
+		handle @write {
+			import customer_proxy
+		}
+		handle @remove {
+			import customer_proxy
+		}
+		handle @member {
+			import customer_proxy
+		}
+		respond 404
+	}
+}
+
+# 保留现有的门店和点位路径。明文入口只提供跳转，表单和上传必须通过 HTTPS。
+http://a8f3c21d.lan.yizuxing.com, http://{$PLAZA_LAN_IP:192.168.10.84} {
+	bind {$PLAZA_LAN_IP:192.168.10.84}
+	@outside not remote_ip {$PLAZA_LAN_CIDR:192.168.10.0/24}
+	@navigation method GET HEAD
+	route {
+		respond @outside 403
+		redir @navigation https://a8f3c21d.lan.yizuxing.com{uri} 308
+		respond 405
+	}
+}
+
+# 默认只有顾客入口。配置受信管理终端时，指定其固定 IPv4，工作台仍要求登录。
+https://a8f3c21d.lan.yizuxing.com {
+	bind {$PLAZA_LAN_IP:192.168.10.84}
+	tls /run/tls/fullchain.pem /run/tls/privkey.pem
+	@outside not remote_ip {$PLAZA_LAN_CIDR:192.168.10.0/24}
+	@admins remote_ip {$PLAZA_LAN_ADMINS:127.0.0.1}
+	route {
+		respond @outside 403
+		handle @admins {
+			import workspace a8f3c21d.lan.yizuxing.com
+		}
+		handle {
+			import customer
+		}
+	}
+}

@@ -1,0 +1,28 @@
+# 只部署已验收的门店入口。上线前需先完成主机防护、业务发布与证书权限检查。
+name: plaza-q1-entry
+services:
+  gateway:
+    image: caddy:2.11.2-alpine@sha256:834468128c7696cec0ceea6172f7d692daf645ae51983ca76e39da54a97c570d
+    network_mode: host
+    user: "0:0"
+    read_only: true
+    restart: unless-stopped
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
+    environment:
+      PLAZA_LAN_IP: ${PLAZA_LAN_IP:-192.168.10.84}
+      PLAZA_LAN_CIDR: ${PLAZA_LAN_CIDR:-192.168.10.0/24}
+      PLAZA_LAN_ADMINS: ${PLAZA_LAN_ADMINS:-127.0.0.1}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - /etc/plaza-q1/tls:/run/tls:ro
+    tmpfs:
+      - /data:rw,nosuid,noexec,nodev,mode=0700,uid=0,gid=0,size=16m
+      - /config:rw,nosuid,noexec,nodev,mode=0700,uid=0,gid=0,size=4m
+      - /tmp:rw,nosuid,noexec,nodev,mode=0700,uid=0,gid=0,size=8m
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
