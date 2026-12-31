@@ -14,7 +14,7 @@ FROM python:3.13-slim-bookworm AS runtime
 # 验收工具保留在镜像内，生产容器仍以只读根文件系统和非 root 身份运行。
 RUN apt-get update \
     && apt-get install --no-install-recommends -y \
-        ca-certificates chromium curl ffmpeg fonts-noto-cjk tini tzdata \
+        bubblewrap ca-certificates chromium curl ffmpeg fonts-noto-cjk tini tzdata \
         libreoffice-writer-nogui libreoffice-impress-nogui libreoffice-calc-nogui python3-seccomp python3-olefile \
     && rm -rf /var/lib/apt/lists/*
 
