@@ -8,7 +8,9 @@ RUN test "$(dpkg --print-architecture)" = arm64 \
   && git checkout -q --detach FETCH_HEAD && test "$(git rev-parse HEAD)" = "$REV" && rm -rf .git
 # Keep the CLI, editor, tsx and Remotion compositor. Never download Electron, desktop
 # inference runtimes or bundled ffmpeg binaries. Web already provides Chromium and ffmpeg.
-RUN npm ci --ignore-scripts --no-audit --no-fund \
+# 保留上游锁定的完整性摘要，避免海外 runner 反复等待区域镜像超时。
+RUN sed -i 's|https://registry.npmmirror.com/|https://registry.npmjs.org/|g' package-lock.json \
+  && npm ci --ignore-scripts --no-audit --no-fund --fetch-retries=2 --fetch-timeout=45000 \
   && ln -sf /usr/bin/ffmpeg node_modules/ffmpeg-static/ffmpeg \
   && ln -sf /usr/bin/ffprobe node_modules/@ffprobe-installer/linux-arm64/ffprobe \
   && rm -rf node_modules/@github node_modules/@huggingface node_modules/onnxruntime-* \
@@ -19,7 +21,7 @@ RUN npm ci --ignore-scripts --no-audit --no-fund \
   && test -d node_modules/@remotion/compositor-linux-arm64-gnu \
   && node --import tsx --input-type=module -e 'if (process.arch!=="arm64") process.exit(1); \
      for (const file of ["src/editor/store.ts","src/editor/timelineTypes.ts","cli/store.ts","server/plugins/project-store.ts"]) await import("./"+file)' \
-  && node --import tsx cli/main.ts render --help >/dev/null
+  && timeout 30 node --import tsx cli/main.ts render --help >/dev/null
 
 FROM scratch
 COPY --from=occ /opt/occ/ /
