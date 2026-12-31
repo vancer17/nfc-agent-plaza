@@ -1,0 +1,63 @@
+# 与 Web 共享本机 A2/C1 队列及门店库。单实例独占 c1.lock，不发布任何端口。
+name: plaza-q1-creative
+services:
+  c1:
+    image: ${PLAZA_C1_IMAGE:?请指定已校验的 C1 ARM64 镜像}
+    platform: linux/arm64
+    restart: unless-stopped
+    stop_grace_period: 20s
+    user: "${PLAZA_UID:-1000}:${PLAZA_GID:-1000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      # 外层 bwrap 必须能挂私有 proc，内层仅在新用户命名空间禁止继续嵌套。
+      # 与 B1 相比仅放行 sethostname，用于给内层新建的 UTS 命名空间设置名称。
+      - systempaths=unconfined
+      - seccomp=${C1_SECCOMP:-/opt/plaza-q1/deploy/arm64/creative/c1-seccomp.json}
+    mem_limit: 3g
+    cpus: 3
+    pids_limit: 384
+    environment:
+      TZ: ${PLAZA_TZ:-Asia/Shanghai}
+      HOME: /tmp
+    tmpfs:
+      - /tmp:rw,nodev,noexec,nosuid,size=64m,mode=1777
+    volumes:
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/plaza-q1}/c1-engine/worker.env
+        target: /run/secrets/c1.env
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/plaza-q1}/c1-asr
+        target: /opt/c1/c1-asr
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/plaza-q1}/a2-data
+        target: /var/lib/plaza/a2-data
+        bind: {create_host_path: false}
+      # 门店库只读打开，SQLite 仍可能需要在同目录创建共享内存。
+      - type: bind
+        source: ${PLAZA_STATE_ROOT:-/var/lib/plaza-q1}/shop-data
+        target: /var/lib/plaza/shop-data
+        bind: {create_host_path: false}
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - |
+          const db = new (require("node:sqlite").DatabaseSync)(process.env.A2_DATA_DIR+"/library.sqlite",{readOnly:true});
+          const age = Date.now() - db.prepare("SELECT heartbeat FROM c1_worker WHERE singleton=1").get().heartbeat;
+          if (!(age >= 0 && age < 30000)) process.exit(1);
+      interval: 15s
+      timeout: 4s
+      retries: 3
+      start_period: 75s
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
