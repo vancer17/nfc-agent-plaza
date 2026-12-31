@@ -56,7 +56,7 @@ class ManagerTests(unittest.TestCase):
         interfaces = [{"ifname": "eth0", "addr_info": [
             {"local": _BIND, "prefixlen": 24}, {"local": _OWN, "prefixlen": 24},
         ]}]
-        self.enterContext(patch.object(admission.subprocess, "check_output", return_value=json.dumps(interfaces)))
+        self.interfaces = self.enterContext(patch.object(admission.subprocess, "check_output", return_value=json.dumps(interfaces)))
         self.network = admission.Network(_BIND)
         self.inspect = self.enterContext(patch.object(client, "inspect_device", side_effect=recorder))
         self.discover = self.enterContext(patch.object(client, "discover", return_value=[]))
@@ -92,10 +92,17 @@ class ManagerTests(unittest.TestCase):
         """保存权威登记、标准投影和合并配置，比较失败前后的实际文件。"""
         return tuple(path.read_bytes() for path in (self.service.registry, self.service.projection, self.config))
 
+    def restart(self, bind: str, current_id: str = "", home_id: str = "") -> None:
+        """模拟换址监督服务重建容器，沿用私有设备登记和门店配置。"""
+        self.service.close()
+        self.interfaces.return_value = json.dumps([{"ifname": "eth0", "addr_info": [{"local": bind, "prefixlen": 24}]}])
+        self.network = admission.Network(bind, home="192.168.72.0/24", home_id=home_id, current_id=current_id)
+        self.service = self.create_service()
+
     def test_discovery_filters_self_and_does_not_authorize(self) -> None:
         """发现只返回候选，排除本机多个接口，短时间重复搜索受限。"""
-        self.discover.return_value = [{"host": host} for host in (_BIND, _OWN, _HOST)]
-        self.assertEqual(self.command("discover"), {"candidates": [{"host": _HOST}]})
+        self.discover.return_value = [{"host": host, "port": 80, "uuid": _UUID} for host in (_BIND, _OWN, _HOST)]
+        self.assertEqual(self.command("discover"), {"candidates": [{"host": _HOST, "port": 80, "uuid": _UUID}]})
         with self.assertRaises(DeviceError) as error:
             self.command("discover")
         self.assertEqual(error.exception.status, 429)
@@ -103,6 +110,109 @@ class ManagerTests(unittest.TestCase):
         self.inspect.assert_not_called()
         self.sample.assert_not_called()
         self.assertFalse(self.service.registry.exists())
+
+    def test_discovery_keeps_sibling_ports_and_prevents_loops(self) -> None:
+        """排除已接入的端点及其别名、已授权读者和本机虚拟机位，保留其他端口。"""
+        channel, = self.add("one")["devices"][0]["channels"]
+        self.command("share", id=channel["id"], reader=_READER)
+        exported = read_private(self.service.registry)["devices"][0]["channels"][0]["uuid"]
+        sibling = {"host": _HOST, "port": 18082, "uuid": "58e3ce8b-fe8d-497f-9c63-ebe0d1d979ae"}
+        self.discover.return_value = [
+            {**sibling, "host": _READER}, {**sibling, "port": 80}, {**sibling, "uuid": _UUID},
+            {**sibling, "uuid": exported}, sibling, {**sibling, "port": 18083},
+        ]
+        self.assertEqual(self.command("discover"), {"candidates": [sibling]})
+        self.inspect.reset_mock()
+        for address in (_READER, _BIND, _OWN):
+            with self.assertRaises(DeviceError):
+                self.connect(host=address)
+        self.inspect.assert_not_called()
+        self.inspect.side_effect = None
+        self.inspect.return_value = {**recorder(_HOST), "identity": exported}
+        with self.assertRaisesRegex(DeviceError, "本机"):
+            self.connect(port=18082)
+        self.inspect.return_value = {"identity": sibling["uuid"], "virtual": True, "name": "异机共享",
+                                     "channels": [{"key": "door", "label": "入口", "main": f"rtsp://{_HOST}:8554/door/h264"}]}
+        ticket = self.connect(**sibling, username="", password="")["ticket"]
+        added = self.command("add", ticket=ticket, keys=["door"])["devices"][1]["channels"][0]
+        with self.assertRaisesRegex(DeviceError, "再次共享"):
+            self.command("share", id=added["id"], reader=_READER)
+
+    def test_departure_preserves_registration_and_return_restores_streams(self) -> None:
+        """原登记离网后可见但不取流、不共享，回原网后仅恢复未删除机位。"""
+        first, second = self.add("one", "two")["devices"][0]["channels"]
+        self.command("share", id=first["id"], reader=_READER)
+        original = self.snapshot()
+        self.restart("192.168.91.7")
+        self.broker.apply.assert_called_with([])
+        self.sharing.apply.assert_called_with([])
+        self.assertEqual(self.snapshot(), original)
+        channels = self.command("list")["devices"][0]["channels"]
+        self.assertEqual([c["status"] for c in channels], ["offline", "offline"])
+        self.assertNotIn("share", channels[0])
+        self.assertEqual(self.command("discover"), {"candidates": []})
+        with self.assertRaises(DeviceError):
+            self.command("share", id=first["id"], reader="192.168.91.8")
+        with self.assertRaises(DeviceError):
+            self.connect()
+        self.command("disable", id=second["id"])
+        with self.assertRaises(DeviceError):
+            self.command("enable", id=second["id"])
+        self.command("remove", id=second["id"])
+        self.broker.apply.assert_called_with([])
+        self.sharing.apply.assert_called_with([])
+        self.restart("192.168.72.8")
+        restored, = self.command("list")["devices"][0]["channels"]
+        self.assertEqual(restored["id"], first["id"])
+        self.assertEqual(restored["share"]["reader"], _READER)
+        self.assertIn("192.168.72.8:", restored["share"]["onvif"])
+        self.assertEqual(len(self.broker.apply.call_args.args[0]), 1)
+        self.assertEqual(len(self.sharing.apply.call_args.args[0]), 1)
+
+    def test_gateway_change_and_manual_reauthorization(self) -> None:
+        """相同网段换网关仍暂停旧凭据，必须显式换授权，旧共享不跟随设备迁移。"""
+        device, = self.add("one")["devices"]
+        channel = device["channels"][0]
+        self.command("share", id=channel["id"], reader=_READER)
+        self.restart(_BIND, home_id="ab")
+        self.broker.apply.assert_called_with([])
+        self.sharing.apply.assert_called_with([])
+        self.inspect.reset_mock()
+        with self.assertRaises(DeviceError):
+            self.connect(deviceId=device["id"])
+        self.inspect.assert_not_called()
+        self.restart(_BIND, current_id="cd", home_id="ab")
+        self.broker.apply.assert_called_with([])
+        self.sharing.apply.assert_called_with([])
+        self.sample.reset_mock()
+        ticket = self.connect(deviceId=device["id"], password="fresh")["ticket"]
+        self.command("preview", ticket=ticket, key="one")
+        self.assertIn("fresh", self.sample.call_args.args[0])
+        self.command("add", ticket=ticket, keys=["two"])
+        self.assertEqual(self.sample.call_count, 4)
+        self.sharing.apply.assert_called_with([])
+        self.restart(_BIND, current_id="ab", home_id="ab")
+        self.broker.apply.assert_called_with([])
+        self.restart(_BIND, current_id="cd", home_id="ab")
+        registered, = self.broker.apply.call_args.args[0]
+        self.assertEqual(registered["password"], "fresh")
+        self.assertEqual(registered["channels"][0]["id"], channel["id"])
+        self.sharing.apply.assert_called_with([])
+
+    def test_dhcp_collision_never_uses_own_address(self) -> None:
+        """同网段重新分配到原上游或读者地址时不形成回环。"""
+        channel, = self.add("one")["devices"][0]["channels"]
+        self.command("share", id=channel["id"], reader=_READER)
+        self.restart(_HOST)
+        self.broker.apply.assert_called_with([])
+        self.sharing.apply.assert_called_with([])
+        self.restart(_READER)
+        self.sharing.apply.assert_called_with([])
+        self.assertNotIn("share", self.command("list")["devices"][0]["channels"][0])
+        with self.assertRaises(DeviceError):
+            self.command("share", id=channel["id"], reader=_READER)
+        self.restart(_BIND)
+        self.assertEqual(self.sharing.apply.call_args.args[0][0]["reader"], _READER)
 
     def test_unix_command_rejects_wrong_shop_and_invalid_session(self) -> None:
         """只在进程内用 Unix 套接字对模拟命令，不向局域网打开任何端口。"""

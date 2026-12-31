@@ -140,8 +140,6 @@ def _matches(payload: bytes, host: str, requests: dict[str, tuple[str, str, str]
     result = []
     for candidate in response.findall(f"{{{ns}}}ProbeMatch")[:64]:
         scopes = candidate.findtext(f"{{{ns}}}Scopes", "").split()
-        if any(s.lower().startswith("onvif://www.onvif.org/hardware/agentplaza-") for s in scopes):
-            continue
         name = next((unquote(s.split("/name/", 1)[1]) for s in scopes if "/name/" in s), "")
         uid = candidate.findtext(f"{{{addressing}}}EndpointReference/{{{addressing}}}Address", "")
         for raw in candidate.findtext(f"{{{ns}}}XAddrs", "").split()[:16]:
@@ -326,16 +324,14 @@ class _Session:
         raise ClientError(_AUTH_ERROR)
 
 
-def _identity(session: _Session, path: str) -> tuple[str, str]:
-    """优先使用端点 UUID，缺失时采用型号与设备序列号摘要。信息不足时禁止自动匹配。"""
+def _identity(session: _Session, path: str) -> tuple[str, str, bool]:
+    """优先使用端点 UUID，缺失时采用型号与序列号摘要。标记平台机位，防止再次分发。"""
     manufacturer = model = serial = identifier = ""
     try:
         info = session.call(path, DEVICE, "GetDeviceInformation")
         manufacturer = info.findtext(_E + "Manufacturer", "").strip()
         model = info.findtext(_E + "Model", "").strip()
         serial = info.findtext(_E + "SerialNumber", "").strip()
-        if manufacturer.casefold() == "agent plaza":
-            raise ClientError("不能将平台发布的虚拟机位再次接入。")
     except _Unsupported:
         # 部分录像机的只读账户不具备设备信息能力，仍可通过服务端点确认身份。
         pass
@@ -349,7 +345,7 @@ def _identity(session: _Session, path: str) -> tuple[str, str]:
         and len(set(serial)) > 1):
         fields = "\0".join((manufacturer, model, serial))
         identifier = "serial-" + hashlib.sha256(fields.encode()).hexdigest()
-    return identifier, _name(manufacturer + " " + model, "ONVIF 设备")
+    return identifier, _name(manufacturer + " " + model, "ONVIF 设备"), manufacturer.casefold() == "agent plaza"
 
 
 def _services(session: _Session, path: str) -> dict[str, str]:
@@ -485,14 +481,14 @@ def inspect_device(host: str, port: int, path: str, https: bool, username: str, 
     timer.daemon = True
     timer.start()
     try:
-        identity, name = _identity(session, path)
+        identity, name, virtual = _identity(session, path)
         for service, endpoint in _services(session, path).items():
             try:
                 channels = _channels(session, endpoint, service)
             except _Unsupported:
                 continue
             if channels:
-                return {"identity": identity, "name": name, "channels": channels}
+                return {"identity": identity, "name": name, "channels": channels, "virtual": virtual}
         raise ClientError("没有可用的 H.264 或 H.265 视频通道，请检查视频输出设置。")
     except ClientError:
         raise

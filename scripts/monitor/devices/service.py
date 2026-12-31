@@ -87,7 +87,12 @@ def main() -> None:
     shop = site["shopId"]
     if not re.fullmatch("[A-Za-z0-9_-]{1,90}", shop) or any(s["shopId"] != shop for s in read_private(config)["sources"]):
         raise ValueError("门店绑定无效")
-    network = Network(site.get("lanRtsp", {}).get("bind"))
+    network = Network(
+        os.environ.get("PLAZA_MONITOR_BIND") or site.get("lanRtsp", {}).get("bind"),
+        home=os.environ.get("PLAZA_MONITOR_HOME_NETWORK", ""),
+        home_id=os.environ.get("PLAZA_MONITOR_HOME_ID", ""),
+        current_id=os.environ.get("PLAZA_MONITOR_NETWORK_ID", ""),
+    )
     private = Path("/run/secrets/monitor-devices")
     if private.is_symlink() or private.stat().st_mode & 0o077 or private.stat().st_uid != os.getuid():
         raise PermissionError("设备登记目录必须私有")
