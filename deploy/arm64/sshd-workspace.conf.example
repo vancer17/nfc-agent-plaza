@@ -1,0 +1,4 @@
+# 只允许当前管理机在已有 SSH 会话内打开本机工作台，不转发其他服务。
+Match User SSH_USER Address ADMIN_IP LocalAddress BOX_IP LocalPort 22
+    AllowTcpForwarding local
+    PermitOpen 127.0.0.1:3189
