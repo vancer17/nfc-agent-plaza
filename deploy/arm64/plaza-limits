@@ -1,0 +1,22 @@
+#!/sbin/openrc-run
+# Q1 的 Docker 使用 cgroup v1，只有混合层级的 v2 提供 pids。独立父组只约束本项目。
+description="Q1 native process limits"
+
+# 开机时要先创建各组，再由 Docker 恢复工作负载。
+depend() {
+    need cgroup
+    before docker mytsvr
+}
+
+# 禁止将其他进程迁入本项目。所有上限由内核继承至 Docker 创建的子组。
+start() {
+    root=/sys/fs/cgroup/unified
+    grep -qw pids "$root/cgroup.controllers" || return 1
+    echo +pids > "$root/cgroup.subtree_control" || return 1
+    for pair in b1:512 sql:128 browser:192 sandbox:256; do
+        dir="$root/plaza-q1-${pair%:*}"
+        mkdir -p "$dir" || return 1
+        echo "${pair#*:}" > "$dir/pids.max" || return 1
+        test "$(cat "$dir/pids.max")" = "${pair#*:}" || return 1
+    done
+}

@@ -63,6 +63,29 @@ def supervise() -> None:
     os.close(reader)
 
 
+def protect_proc(args: list[str]) -> list[str]:
+    """恢复 Docker 通常在 proc 上的遮蔽，sys 下只给嵌套 bwrap 提供溢出身份编号。"""
+    if "--proc" not in args:
+        return args  # 非计算回合只创建 /proc/self/exe 链接。
+    pos = args.index("--proc") + 2
+    if args[pos - 1] != "/proc":
+        raise ValueError("无效的 proc 挂载点")
+    masks = ["--tmpfs", "/proc/sys"]
+    for name in ("overflowuid", "overflowgid"):
+        path = "/proc/sys/kernel/" + name
+        masks += ["--ro-bind", path, path]
+    masks += ["--remount-ro", "/proc/sys"]
+    for name in ("acpi", "asound", "bus", "fs", "irq", "scsi"):
+        path = "/proc/" + name
+        if os.path.isdir(path):
+            masks += ["--tmpfs", path, "--remount-ro", path]
+    for name in ("kcore", "keys", "latency_stats", "sched_debug", "sysrq-trigger", "timer_list"):
+        path = "/proc/" + name
+        if os.path.exists(path):
+            masks += ["--ro-bind", "/dev/null", path]
+    return args[:pos] + masks + args[pos:]
+
+
 def launch(worker: bool) -> None:
     """Worker 仅能看到本 PID 空间。仅在 bwrap 准备独立文件系统时提供其所需的内核映射。"""
     flags = MS_NOSUID | MS_NODEV | MS_NOEXEC
@@ -76,7 +99,7 @@ def launch(worker: bool) -> None:
         os.environ["B1_PRIVATE_PROC"] = "1"
         os.execv("/usr/bin/tini", ["tini", "--", "/usr/local/bin/node", "scripts/b1-worker/run.mts", *sys.argv[2:]])
     # bwrap 读取 overflowuid 和 overflowgid 后立即新建自己的 PID、挂载和网络命名空间。
-    os.execv("/usr/bin/bwrap", ["bwrap", *sys.argv[2:]])
+    os.execv("/usr/bin/bwrap", ["bwrap", *protect_proc(sys.argv[2:])])
 
 
 if __name__ == "__main__":

@@ -29,7 +29,7 @@ services:
     image: ${FACTORY_SQL_IMAGE:?请指定原生 SQLPage 运行镜像}
     security_opt: *execution
     mem_limit: 768m
-    pids_limit: 128
+    cgroup_parent: /plaza-q1-sql
     stop_grace_period: 35s
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=16m
@@ -55,7 +55,7 @@ services:
     entrypoint: ["/usr/bin/tini", "--", "node", "scripts/app-factory/browser.mts"]
     security_opt: [no-new-privileges:true]
     mem_limit: 1g
-    pids_limit: 192
+    cgroup_parent: /plaza-q1-browser
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=256m
     volumes:
@@ -74,7 +74,7 @@ services:
     entrypoint: ["/usr/bin/tini", "--", "node", "deploy/app-factory/sandbox.mts"]
     security_opt: *execution
     mem_limit: 1g
-    pids_limit: 256
+    cgroup_parent: /plaza-q1-sandbox
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=128m
     volumes:

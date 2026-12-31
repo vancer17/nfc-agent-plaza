@@ -2,7 +2,9 @@
 name: plaza-q1-entry
 services:
   gateway:
-    image: caddy:2.11.2-alpine@sha256:834468128c7696cec0ceea6172f7d692daf645ae51983ca76e39da54a97c570d
+    # 离线加载 Docker 归档会丢失清单摘要，交付时核对 ARM64 配置 ID 再使用本地标签。
+    image: caddy:2.11.2-alpine
+    pull_policy: never
     network_mode: host
     user: "0:0"
     read_only: true

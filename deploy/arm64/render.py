@@ -41,7 +41,8 @@ def compose():
     # 只有受信启动器能接触原始 proc。完成 PID、挂载和用户隔离后才运行 Worker。
     worker["security_opt"] = ["no-new-privileges:true", PROFILE, "systempaths=unconfined"]
     worker["entrypoint"] = ["/usr/bin/python3", "-I", "-B", "/opt/plaza/private-proc.py", "worker"]
-    worker["ulimits"] = {"nproc": 4096}
+    worker["cgroup_parent"] = "/plaza-q1-b1"
+    worker.pop("pids_limit")
     for src, dst in (("private-proc.py", "/opt/plaza/private-proc.py"),
                      ("app-server.ts", "/app/src/server/b1/app-server.ts")):
         worker["volumes"].append({"type": "bind", "source": f"./{src}", "target": dst,
