@@ -12,18 +12,34 @@ services:
     security_opt:
       - no-new-privileges:true
       # 外层 bwrap 必须能挂私有 proc，内层仅在新用户命名空间禁止继续嵌套。
-      # 与 B1 相比仅放行 sethostname，用于给内层新建的 UTS 命名空间设置名称。
+      # 内层私有 UTS 需要 sethostname。FFmpeg 的 libgcrypt 还要 mlock / munlock。
       - systempaths=unconfined
       - seccomp=${C1_SECCOMP:-/opt/plaza-q1/deploy/arm64/creative/c1-seccomp.json}
+    ulimits:
+      memlock: 65536
     mem_limit: 3g
     cpus: 3
-    pids_limit: 384
+    cgroup_parent: /plaza-q1-c1
     environment:
       TZ: ${PLAZA_TZ:-Asia/Shanghai}
       HOME: /tmp
     tmpfs:
       - /tmp:rw,nodev,noexec,nosuid,size=64m,mode=1777
     volumes:
+      - type: bind
+        source: /sys/fs/cgroup/unified/plaza-q1-c1/compute/cgroup.procs
+        target: /run/c1-procs
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${C1_RUNTIME:-/opt/plaza-q1/c1-runtime}/engine.mts
+        target: /app/scripts/c1-worker/engine.mts
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${C1_RUNTIME:-/opt/plaza-q1/c1-runtime}/computation.py
+        target: /app/scripts/c1-storyline/computation.py
+        read_only: true
+        bind: {create_host_path: false}
       - type: bind
         source: ${PLAZA_STATE_ROOT:-/var/lib/plaza-q1}/c1-engine/worker.env
         target: /run/secrets/c1.env

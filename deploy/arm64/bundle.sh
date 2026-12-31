@@ -15,3 +15,6 @@ install -m 644 deploy/arm64/creative/{c1-seccomp.json,compose.yaml} "$dest/deplo
 install -m 755 deploy/arm64/creative/{check,check-occ}.sh "$dest/deploy/arm64/creative/"
 install -m 644 deploy/arm64/factory/{compose,baserow}.yaml "$dest/deploy/arm64/factory/"
 install -m 755 deploy/arm64/factory/restore-baserow.sh "$dest/deploy/arm64/factory/"
+install -m 644 deploy/arm64/pg-counts.sql "$dest/"
+install -m 755 deploy/arm64/import.sh "$dest/"
+install -m 755 deploy/arm64/creative/prepare-q1.py "$dest/deploy/arm64/creative/"

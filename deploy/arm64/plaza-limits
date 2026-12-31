@@ -19,4 +19,11 @@ start() {
         echo "${pair#*:}" > "$dir/pids.max" || return 1
         test "$(cat "$dir/pids.max")" = "${pair#*:}" || return 1
     done
+    # C1 的受信启动器只把自己移进计算子组，模型代码不挂载任何控制文件。
+    base="$root/plaza-q1-c1"
+    mkdir -p "$base/compute" || return 1
+    echo 384 > "$base/pids.max" || return 1
+    echo +pids > "$base/cgroup.subtree_control" || return 1
+    echo 32 > "$base/compute/pids.max" || return 1
+    chown 1000:1000 "$base/cgroup.procs" "$base/compute/cgroup.procs" || return 1
 }

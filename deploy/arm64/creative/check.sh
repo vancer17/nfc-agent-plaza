@@ -5,7 +5,10 @@ cd "$(dirname "$0")"
 docker run --rm -i --network none --user "${PLAZA_UID:-1000}:${PLAZA_GID:-1000}" \
   --read-only --cap-drop ALL --security-opt no-new-privileges --security-opt systempaths=unconfined \
   --security-opt "seccomp=${C1_SECCOMP:-$PWD/c1-seccomp.json}" \
-  --cpus 3 --memory 3g --pids-limit 384 --tmpfs /tmp:rw,nodev,noexec,nosuid,size=64m,mode=1777 \
+  --cpus 3 --memory 3g --ulimit memlock=65536:65536 --cgroup-parent=/plaza-q1-c1 --tmpfs /tmp:rw,nodev,noexec,nosuid,size=64m,mode=1777 \
+  --mount type=bind,source=/sys/fs/cgroup/unified/plaza-q1-c1/compute/cgroup.procs,target=/run/c1-procs \
+  --mount "type=bind,source=${C1_RUNTIME:-/opt/plaza-q1/c1-runtime}/engine.mts,target=/app/scripts/c1-worker/engine.mts,readonly" \
+  --mount "type=bind,source=${C1_RUNTIME:-/opt/plaza-q1/c1-runtime}/computation.py,target=/app/scripts/c1-storyline/computation.py,readonly" \
   --mount "type=bind,source=${PLAZA_STATE_ROOT:-/var/lib/plaza-q1}/c1-asr,target=/opt/c1/c1-asr,readonly" \
   --env HOME=/tmp "${PLAZA_C1_IMAGE:?请指定已校验的 C1 ARM64 镜像}" node --input-type=module <<'JS'
 import {execFileSync} from "node:child_process";
