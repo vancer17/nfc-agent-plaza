@@ -8,7 +8,7 @@ import { getServerRuntimeConfig } from "@/config/runtime";
 import { selectShopCover, type ShopConfig } from "@/domain/shops";
 
 /** 从网关原子更新的只读文件读取单行私网地址。文件未就绪或损坏时停止分享，不能退回工作台地址。 */
-async function lanOrigin(path: string): Promise<string | null> {
+async function lanOrigin(path: string, ipTls = false): Promise<string | null> {
   try {
     const file = await open(path, "r");
     try {
@@ -16,7 +16,7 @@ async function lanOrigin(path: string): Promise<string | null> {
       const { bytesRead, buffer } = await file.read(Buffer.alloc(64));
       if (bytesRead === buffer.length) return null;
       const value = buffer.toString("utf8", 0, bytesRead).trim();
-      const match = /^https?:\/\/([\d.]+)\/?$/u.exec(value);
+      const match = (ipTls ? /^https:\/\/([\d.]+):8443$/u : /^https?:\/\/([\d.]+)\/?$/u).exec(value);
       if (!match || !isIPv4(match[1]) || ipaddr.parse(match[1]).range() !== "private") return null;
       return new URL(value).origin;
     } finally {
@@ -33,12 +33,10 @@ async function gatewayOrigin(request: Request, site: URL, file: string): Promise
   if (host === site.host || (!site.port && host === site.hostname + (site.protocol === "https:" ? ":443" : ":80"))) {
     return site.origin;
   }
-  const lan = await lanOrigin(file);
-  if (!lan || !lan.startsWith("http://")) return null;
-  const ip = new URL(lan).hostname;
-  // 本机管理端复制的链接供同一局域网的顾客使用，不能包含回环地址或后端端口。
-  if (host === ip || host === ip + ":80" || host === "127.0.0.1:3189" || host === "127.0.0.1:13189") return lan;
-  return host === ip + ":8443" ? "https://" + ip + ":8443" : null;
+  // 工作台继续生成受信任的域名链接。IP 直连的分享与二维码仅使用当前网卡的 HTTPS 地址。
+  if (host === "127.0.0.1:3189" || host === "127.0.0.1:13189" || host === "localhost:13189") return site.origin;
+  const lan = await lanOrigin(file, true);
+  return lan && new URL(lan).host === host ? lan : null;
 }
 
 /** 单独配置固定站点或网关文件时始终使用该来源。都未配置时沿用原有代理规则。 */

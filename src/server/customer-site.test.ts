@@ -122,12 +122,12 @@ it("双入口按实际站点生成链接、canonical 和分享封面，只允许
     });
     try {
       expect(await customerOrigin(request("STORE.EXAMPLE"))).toBe(domain);
-      expect(await customerOrigin(request("127.0.0.1:3189"))).toBeNull();
-      await writeFile(file, "http://" + ip + "\n");
+      expect(await customerOrigin(request("127.0.0.1:3189"))).toBe(domain);
+      await writeFile(file, "https://" + ip + ":8443\n");
       for (const [host, expected] of [
         ["store.example", domain], ["store.example:443", domain],
-        [ip, "http://" + ip], [ip + ":80", "http://" + ip], [ip + ":8443", "https://" + ip + ":8443"],
-        ["127.0.0.1:3189", "http://" + ip], ["127.0.0.1:13189", "http://" + ip],
+        [ip + ":8443", "https://" + ip + ":8443"],
+        ["127.0.0.1:3189", domain], ["127.0.0.1:13189", domain], ["localhost:13189", domain],
       ]) {
         expect(await customerOrigin(request(host))).toBe(expected);
         vi.mocked(headers).mockResolvedValue(request(host).headers);
@@ -141,14 +141,18 @@ it("双入口按实际站点生成链接、canonical 和分享封面，只允许
           images: [{ url: expected + "/api/shop-photos/shop/photo" }] });
       }
       for (const host of ["other.example", "store.example.attacker.test", "store.example:8443", "192.168.10.85",
-        ip + ":3189", ip + ":443", ip + ":8443@evil.test", "127.0.0.1:4444", "store.example, " + ip]) {
+        ip, ip + ":80", ip + ":3189", ip + ":443", ip + ":8443@evil.test", "127.0.0.1:4444", "store.example, " + ip]) {
         expect(await customerOrigin(request(host))).toBeNull();
       }
-      await writeFile(file, "http://10.0.0.55\n");
-      expect(await customerOrigin(request(ip))).toBeNull();
-      expect(await customerOrigin(request("127.0.0.1:3189"))).toBe("http://10.0.0.55");
-      await writeFile(file, "http://public.example\n");
-      expect(await customerOrigin(request("127.0.0.1:3189"))).toBeNull();
+      await writeFile(file, "https://10.0.0.55:8443\n");
+      expect(await customerOrigin(request(ip + ":8443"))).toBeNull();
+      expect(await customerOrigin(request("10.0.0.55:8443"))).toBe("https://10.0.0.55:8443");
+      for (const invalid of ["http://10.0.0.55:8443", "https://10.0.0.55:3189", "https://8.8.8.8:8443",
+        "https://127.0.0.1:8443", "https://public.example:8443"]) {
+        await writeFile(file, invalid);
+        expect(await customerOrigin(request(new URL(invalid).host))).toBeNull();
+      }
+      expect(await customerOrigin(request("127.0.0.1:3189"))).toBe(domain);
       expect(await customerOrigin(request("store.example"))).toBe(domain);
     } finally {
       await rm(root, { recursive: true, force: true });

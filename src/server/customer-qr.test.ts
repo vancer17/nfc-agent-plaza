@@ -71,7 +71,7 @@ it.each(["store", "card"])("%s 分享二维码按当前局域网地址更新，�
   },
 );
 
-it("双入口的二维码不能跨站点使用，管理端换址后必须重新获取",
+it("双入口的二维码不能跨站点使用，局域网换址后必须重新获取",
   /** 验证同一分享入口在 HTTPS 域名、局域网端口和回环管理端生成不同且受约束的二维码。 */
   async (): Promise<void> => {
     const draft = createShop("owner", { name: "门店", category: "other" });
@@ -82,22 +82,22 @@ it("双入口的二维码不能跨站点使用，管理端换址后必须重新�
     const domain = "https://store.example";
     const ip = "192.168.10.84";
     vi.stubEnv("CUSTOMER_PUBLIC_ORIGIN", domain);
-    await writeFile(file, "http://" + ip + "\n");
+    await writeFile(file, "https://" + ip + ":8443\n");
     /** Host 由网关填入，图片地址的参数只参与一致性校验。 */
     const fetchQr = (host: string, url: string): Promise<Response> =>
       customerShareResponse(new Request(base + url, { headers: { host } }), { storeId }, "qr");
-    for (const [host, site] of [["store.example", domain], [ip, "http://" + ip],
-      [ip + ":8443", "https://" + ip + ":8443"], [local, "http://" + ip]]) {
+    for (const [host, site] of [["store.example", domain],
+      [ip + ":8443", "https://" + ip + ":8443"], [local, domain]]) {
       const share = await customerShareResponse(new Request(base + path + "/share", { headers: { host } }), { storeId }, "share");
       const qr = path + "/qr?origin=" + encodeURIComponent(site);
       expect(await share.json()).toMatchObject({ qrUrl: qr, url: site + "/s/" + storeId });
       expect((await fetchQr(host, qr)).status).toBe(200);
-      expect((await fetchQr(site === domain ? local : "store.example", qr)).status).toBe(409);
+      expect((await fetchQr(site === domain ? ip + ":8443" : "store.example", qr)).status).toBe(409);
     }
-    const old = path + "/qr?origin=" + encodeURIComponent("http://" + ip);
-    await writeFile(file, "http://10.1.1.1\n");
-    expect((await fetchQr(local, old)).status).toBe(409);
-    expect((await fetchQr(ip, old)).status).toBe(503);
+    const old = path + "/qr?origin=" + encodeURIComponent("https://" + ip + ":8443");
+    await writeFile(file, "https://10.1.1.1:8443\n");
+    expect((await fetchQr("10.1.1.1:8443", old)).status).toBe(409);
+    expect((await fetchQr(ip + ":8443", old)).status).toBe(503);
     expect((await fetchQr("spoof.example", old)).status).toBe(503);
   },
 );
