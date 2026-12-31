@@ -1,0 +1,21 @@
+#!/sbin/openrc-run
+# Q1 的门店入口独立于业务进程。厂商自行拉起 Docker，入口在网络和 Docker 就绪后生效。
+description="Q1 LAN gateway"
+supervisor=supervise-daemon
+command=/usr/bin/python3
+directory=/opt/plaza-q1
+command_args="-B -m deploy.arm64.lan"
+respawn_delay=5
+respawn_max=0
+export PLAZA_LAN_INTERFACE="${PLAZA_LAN_INTERFACE:-eth0}"
+
+# 允许没有外网的门店启动，不等待公网 DNS。
+depend() {
+    need localmount
+    after networkmanager plaza-guard
+}
+
+# 管理员停服务时同步撤下入口和二维码地址。
+stop_post() {
+    cd "$directory" && "$command" -B -m deploy.arm64.lan --stop
+}

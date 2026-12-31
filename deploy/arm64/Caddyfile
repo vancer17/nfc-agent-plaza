@@ -1,43 +1,31 @@
-# Q1 局域网入口。证书由站点管理员续期，只监听门店网卡的 IPv4。
+# 同一门店网段共用一个 HTTP 站点，工作台登录和数据归属沿用应用权限。
 {
 	admin off
 	auto_https off
-	servers {
-		protocols h1 h2
-	}
 }
 
-# 代理直连 Web，不信任客户端自报的来源信息。保留流式语音和对话的断线取消。
-(upstream) {
-	header_up -Forwarded
-	header_up -X-Plaza-Local-Peer
-	header_up -X-Middleware-*
-	header_up -X-Nextjs-*
-	header_up -X-Invoke-*
-	header_up -X-Matched-Path
-	header_up Host {args[0]}
-	header_up X-Forwarded-Host {args[0]}
-	header_up X-Forwarded-Port {http.request.local.port}
-	header_up X-Real-IP {remote_host}
-	flush_interval 25ms
-}
-
-# 管理员仍需通过工作台登录。执行服务与商家内部工具不经任何浏览器入口转发。
-(workspace) {
-	@internal path /api/internal* /api/b1/store-tools*
-	respond @internal 404
-	redir /admin / 302
+# 只信任网关观察到的来源，禁止客户端伪造本机身份或覆盖转发目标。
+(proxy) {
 	reverse_proxy 127.0.0.1:3189 {
-		import upstream {args[0]}
-	}
-}
-
-# 顾客端不转发工作台凭据，保留 A2、A3 和 A5 的匿名会话。
-(customer_proxy) {
-	reverse_proxy 127.0.0.1:3189 {
-		import upstream a8f3c21d.lan.yizuxing.com
+		header_up -Forwarded
+		header_up -X-Plaza-*
+		header_up -X-Middleware-*
+		header_up -X-Nextjs-*
+		header_up -X-Invoke-*
+		header_up -X-Matched-Path
+		header_up -X-Original-URL
+		header_up -X-Rewrite-URL
 		header_up -Authorization
-		header_up Cookie "(?i)plaza_session=[^;]*" ""
+		header_up -Proxy-Authorization
+		# 同一 IP 上旧 HTTPS 的 Secure Cookie 会阻止 HTTP 覆盖同名凭据。
+		# 浏览器使用独立名称。只改名称，保留应用签发的凭据、过期时间和其他属性。
+		header_up Cookie "(^|;[[:space:]]*)plaza_lan_session=" "${1}plaza_session="
+		header_down Set-Cookie "^plaza_session=" "plaza_lan_session="
+		header_up Host {$PLAZA_LAN_IP}
+		header_up X-Forwarded-Host {$PLAZA_LAN_IP}
+		header_up X-Forwarded-Port {http.request.local.port}
+		header_up X-Real-IP {remote_host}
+		flush_interval 25ms
 	}
 }
 
@@ -47,14 +35,19 @@
 		method GET HEAD
 		path /
 	}
-	@merchant query contentScope=merchant
 	@pages {
 		method GET HEAD
 		path_regexp pages ^/(customer|[st]/[A-Za-z0-9_-]+(/(experience|member|video|manager|studio(/new|/projects/[A-Za-z0-9_-]+)?))?)/?$
 	}
 	@static {
 		method GET HEAD
-		path /_next/static/* /a2/* /a5/mic.js /favicon.ico
+		path /_next/static/* /a2/* /a5/mic.js /images/* /audio/* /app-factory/* /favicon.ico
+	}
+	# 广场首页的 Next.js 图片优化仅用于公开静态图片。
+	@image {
+		method GET HEAD
+		path /_next/image
+		expression `{query.url}.matches('^/images/[a-zA-Z0-9_-]+[.](webp|png|jpg|jpeg)$')`
 	}
 	@read {
 		method GET HEAD
@@ -73,54 +66,82 @@
 		path_regexp member ^/api/a3/cards/[A-Za-z0-9_-]+$
 	}
 	route {
-		respond @merchant 404
 		rewrite @home /customer
 		handle @pages {
-			import customer_proxy
+			import proxy
 		}
 		handle @static {
-			import customer_proxy
+			import proxy
+		}
+		handle @image {
+			import proxy
 		}
 		handle @read {
-			import customer_proxy
+			import proxy
 		}
 		handle @write {
-			import customer_proxy
+			import proxy
 		}
 		handle @remove {
-			import customer_proxy
+			import proxy
 		}
 		handle @member {
-			import customer_proxy
+			import proxy
 		}
 		respond 404
 	}
 }
 
-# 保留现有的门店和点位路径。明文入口只提供跳转，表单和上传必须通过 HTTPS。
-http://a8f3c21d.lan.yizuxing.com, http://{$PLAZA_LAN_IP:192.168.10.84} {
-	bind {$PLAZA_LAN_IP:192.168.10.84}
-	@outside not remote_ip {$PLAZA_LAN_CIDR:192.168.10.0/24}
-	@navigation method GET HEAD
-	route {
-		respond @outside 403
-		redir @navigation https://a8f3c21d.lan.yizuxing.com{uri} 308
-		respond 405
+# 只有当前网卡地址和标准 HTTP 端口有效。工作台不依赖开发机地址或 SSH。
+http://:80 {
+	bind {$PLAZA_LAN_IP}
+	@outside not remote_ip {$PLAZA_LAN_CIDR}
+	@wrong expression `{http.request.hostport} != "{$PLAZA_LAN_IP}" && {http.request.hostport} != "{$PLAZA_LAN_IP}:80"`
+	@ready {
+		remote_ip {$PLAZA_LAN_IP}
+		path /_gateway/ready
+		method GET HEAD
 	}
-}
-
-# 默认只有顾客入口。配置受信管理终端时，指定其固定 IPv4，工作台仍要求登录。
-https://a8f3c21d.lan.yizuxing.com {
-	bind {$PLAZA_LAN_IP:192.168.10.84}
-	tls /run/tls/fullchain.pem /run/tls/privkey.pem
-	@outside not remote_ip {$PLAZA_LAN_CIDR:192.168.10.0/24}
-	@admins remote_ip {$PLAZA_LAN_ADMINS:127.0.0.1}
+	@internal path /api/internal* /api/b1/store-tools*
+	# 工作台的品牌链接和“返回广场”指向根路径。来源只影响导航，不参与鉴权。
+	@back {
+		method GET HEAD
+		path /
+		header Referer http://{$PLAZA_LAN_IP}/*
+		header_regexp Referer ^http://[^/]+/(login|account|merchant|agents|plaza)([/?]|$)
+	}
+	@plaza {
+		method GET HEAD
+		path /plaza
+	}
+	@workspace path /login /account /merchant /merchant/* /agents/* /api/auth/* /api/merchant/* /api/b2/* /api/c1/studio /api/c1/studio/* /api/a5/stores/*
+	@content {
+		path /api/a2/*
+		query contentScope=merchant
+	}
 	route {
 		respond @outside 403
-		handle @admins {
-			import workspace a8f3c21d.lan.yizuxing.com
+		respond @wrong 421
+		respond @ready 204
+		respond @internal 404
+		header / Vary Referer
+		header / Cache-Control "private, no-store"
+		redir @back /plaza 302
+		# 不接受旧同名 Cookie，避免切换账号或退出后又回到旧会话。
+		request_header Cookie "(^|;[[:space:]]*)plaza_session=[^;]*" "$1"
+		handle @plaza {
+			rewrite * /
+			import proxy
+		}
+		handle @workspace {
+			import proxy
+		}
+		handle @content {
+			import proxy
 		}
 		handle {
+			# 顾客请求只保留匿名会话。工作台专用接口与商家创作请求保留登录 Cookie。
+			request_header Cookie "(^|;[[:space:]]*)plaza_lan_session=[^;]*" "$1"
 			import customer
 		}
 	}
